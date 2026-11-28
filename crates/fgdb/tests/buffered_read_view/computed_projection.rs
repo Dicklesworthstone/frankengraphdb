@@ -6,10 +6,53 @@ use super::*;
 mod edge;
 #[path = "computed_join.rs"]
 mod join;
+use fgdb::BufferedProjectionCursor;
+use fgdb_gql::edge_stream::EdgeScanError;
 use fgdb_gql::scan_stream::ScanError;
 use fgdb_gql::{GqlExecutionBudget, PreparedGraphSet, PreparedGraphSetText};
+use fgdb_strata::tiered::buffer::BufferError;
+use fgdb_types::QueryCx;
 use fgdb_types::context::SimulationCheckpointProbe;
 use std::sync::Arc;
+
+const VM_HEADROOM: usize = 3 * 1024 * 1024;
+
+async fn assert_cold_workspace_refusal(
+    mut cursor: BufferedProjectionCursor<'_, '_, MemVfs>,
+    cx: &QueryCx,
+    pool: &MemoryPool,
+    headroom: usize,
+) {
+    let occupied = pool.reserve(cx, pool.available() - headroom).unwrap();
+    let error = cursor.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            GqlQueryError::Source(ScanError::Vertex(VertexScanError::Source(read)))
+                | GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(read)))
+                if matches!(
+                    read,
+                    BufferedReadError::Buffer(BufferError::Memory(_)) | BufferedReadError::Memory(_)
+                )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(cursor.state(), VertexScanState::Failed);
+    assert!(cursor.next().await.is_none());
+    drop(cursor);
+    drop(occupied);
+}
+
+async fn assert_source_fits(
+    mut cursor: BufferedProjectionCursor<'_, '_, MemVfs>,
+    cx: &QueryCx,
+    pool: &MemoryPool,
+) {
+    let occupied = pool.reserve(cx, pool.available() - VM_HEADROOM).unwrap();
+    assert!(cursor.next().await.unwrap().is_ok());
+    drop(cursor);
+    drop(occupied);
+}
 
 fn projection(text: &str, args: &GqlParameters) -> PreparedGraphSet {
     let declarations: Vec<_> = args.parameter_types().collect();
@@ -358,7 +401,7 @@ fn computed_buffered_vm_allocations_refuse_host_memory_before_copying_and_can_re
         let commit = contexts.commit();
         let cx = contexts.query();
         let (vfs, _) = history(&commit).await;
-        let pool = pool();
+        let pool = MemoryPool::new(64 * 1024 * 1024, 0).unwrap();
         let mut view = Database::open_buffered_read_view_with_vfs(
             &commit,
             vfs.clone(),
@@ -373,20 +416,47 @@ fn computed_buffered_vm_allocations_refuse_host_memory_before_copying_and_can_re
         let args = GqlParameters::new()
             .with_scalar("payload", payload.clone())
             .unwrap();
-        let prepared = projection(
+        let original = projection(
             "MATCH (n) RETURN n,{first:$payload,second:$payload} AS payload LIMIT 1",
             &args,
         );
+        let cold = view
+            .stream_graph_projection_governed(&cx, &original, query_policy())
+            .unwrap();
+        assert_cold_workspace_refusal(cold, &cx, &pool, 96 * 1024).await;
+        let copies = vec!["$payload"; 64].join(",");
+        let prepared = projection(
+            &format!(
+                "MATCH (n) RETURN n,{{first:[{copies}],second:[{copies}]}} AS payload LIMIT 1"
+            ),
+            &args,
+        );
+        let small = projection(
+            "MATCH (n) RETURN n,{first:0,second:0} AS payload LIMIT 1",
+            &GqlParameters::new(),
+        );
+        let control = view
+            .stream_graph_projection_governed(&cx, &small, query_policy())
+            .unwrap();
+        assert_source_fits(control, &cx, &pool).await;
         let mut cursor = view
             .stream_graph_projection_governed(&cx, &prepared, query_policy())
             .unwrap();
-        let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
-        assert!(matches!(
-            cursor.next().await,
-            Some(Err(GqlQueryError::Source(ScanError::Vertex(
-                VertexScanError::Source(BufferedReadError::Memory(_))
-            ))))
-        ));
+        let occupied = pool.reserve(&cx, pool.available() - VM_HEADROOM).unwrap();
+        let error = cursor
+            .next()
+            .await
+            .unwrap()
+            .expect_err("VM copies must exhaust the pool");
+        assert!(
+            matches!(
+                error,
+                GqlQueryError::Source(ScanError::Vertex(VertexScanError::Source(
+                    BufferedReadError::Memory(_)
+                )))
+            ),
+            "{error:?}"
+        );
         assert_eq!(cursor.state(), VertexScanState::Failed);
         assert!(cursor.next().await.is_none());
         drop(cursor);
@@ -399,15 +469,16 @@ fn computed_buffered_vm_allocations_refuse_host_memory_before_copying_and_can_re
         cursor.close();
         drop(cursor);
         drop(view);
+        let expected = GraphValue::List(vec![GraphValue::Scalar(payload); 64].into_boxed_slice());
         assert_eq!(
             held.values()[1],
             GraphValue::map(vec![
-                ("first".into(), GraphValue::Scalar(payload.clone())),
-                ("second".into(), GraphValue::Scalar(payload)),
+                ("first".into(), expected.clone()),
+                ("second".into(), expected),
             ])
             .unwrap(),
         );
-        assert!(pool.used() >= 64 * 1024);
+        assert!(pool.used() >= 128 * 32 * 1024);
         drop(held);
         assert_eq!(pool.used(), 0);
     });

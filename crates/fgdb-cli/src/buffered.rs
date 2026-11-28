@@ -216,7 +216,7 @@ impl StreamSource {
 }
 
 pub(super) enum PreparedQuery {
-    Streaming(Prepared),
+    Streaming(Box<Prepared>),
     Spilling(super::spill::PreparedBuffered),
 }
 
@@ -224,7 +224,7 @@ pub(super) fn prepare_query(options: &Options) -> Result<PreparedQuery, Failure>
     if options.spill.enabled() {
         super::spill::prepare_buffered(options).map(PreparedQuery::Spilling)
     } else {
-        prepare(options).map(PreparedQuery::Streaming)
+        prepare(options).map(Box::new).map(PreparedQuery::Streaming)
     }
 }
 

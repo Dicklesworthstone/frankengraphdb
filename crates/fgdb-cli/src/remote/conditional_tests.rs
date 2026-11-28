@@ -282,7 +282,7 @@ fn head_flag_and_discovery_have_unambiguous_cli_and_wire_contracts() {
         invalid.extend(additional.into_iter().map(str::to_owned));
         assert_eq!(parse(&invalid).err().unwrap().code, 2);
     }
-    let ((), report) = run_async_under_lab(0x2b10_5501, |root| async move {
+    let ((), report) = run_async_under_lab(0x2b10_5501, move |root| async move {
         let reply = frame(
             FrameKind::BranchHead,
             4,

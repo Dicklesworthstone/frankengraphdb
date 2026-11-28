@@ -279,7 +279,7 @@ impl Database<asupersync::fs::UnixVfs> {
                 if !journal.file_type().is_file() {
                     return Err(error.into());
                 }
-                let root = fgdb_chronicle::RootStore::with_vfs(vfs.clone(), path);
+                let root = fgdb_chronicle::RootStore::with_vfs(vfs, path);
                 let slot = root.current(cx).await.map_err(crate::OpenError::Slot)?;
                 crate::validate_plain_slot(&slot, &keys, path)?;
                 let chain = fgdb_chronicle::CommitCoordinator::scan_committed_chain(cx, &vfs, path)
@@ -324,14 +324,10 @@ impl Database<asupersync::fs::UnixVfs> {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut coordinator = fgdb_chronicle::CommitCoordinator::open_with_vfs(
-            cx,
-            vfs.clone(),
-            path,
-            keys.capsule_keys(),
-        )
-        .await
-        .map_err(crate::OpenError::from)?;
+        let mut coordinator =
+            fgdb_chronicle::CommitCoordinator::open_with_vfs(cx, vfs, path, keys.capsule_keys())
+                .await
+                .map_err(crate::OpenError::from)?;
         let root = crate::authenticated_root_store(cx, &vfs, path, &keys).await?;
         let store = crate::open_block_store(cx, &vfs, path, &keys).await?;
         crate::select_checkpoint(cx, coordinator.chain(), &store, &root, &keys, path)

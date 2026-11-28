@@ -337,7 +337,8 @@ mod tests {
                 bytes[0] ^= 1;
                 vfs.write(&object, &bytes).await.unwrap();
                 let mut out = Vec::new();
-                let error = run(&mut db, &commit, true, &mut out)
+                let no_backups = restore::Inputs::default();
+                let error = run(&mut db, &commit, &no_backups, true, &mut out)
                     .await
                     .expect_err("loss must fail after delivering the object record");
                 assert_eq!((error.code, error.class), (5, "io"));

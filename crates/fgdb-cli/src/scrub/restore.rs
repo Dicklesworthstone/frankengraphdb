@@ -29,7 +29,8 @@ impl Inputs {
             ));
         }
         let mut bytes = [0; 32];
-        for (slot, pair) in bytes.iter_mut().zip(oid.as_bytes().chunks_exact(2)) {
+        let (pairs, _) = oid.as_bytes().as_chunks::<2>();
+        for (slot, pair) in bytes.iter_mut().zip(pairs) {
             let digits = std::str::from_utf8(pair).map_err(Failure::usage)?;
             *slot = u8::from_str_radix(digits, 16).map_err(Failure::usage)?;
         }

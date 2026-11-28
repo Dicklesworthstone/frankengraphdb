@@ -284,10 +284,6 @@ fn buffered_limits_refuse_whole_opens_or_reads_and_refund_every_reservation() {
                 max_work: 0,
                 ..limits()
             },
-            BufferedReadLimits {
-                max_root_bytes: usize::MAX,
-                ..limits()
-            },
         ] {
             let pool = pool();
             assert!(
@@ -305,6 +301,49 @@ fn buffered_limits_refuse_whole_opens_or_reads_and_refund_every_reservation() {
             );
             assert_eq!(pool.used(), 0, "failed admission retains no decoded state");
         }
+        let bounded_pool = pool();
+        let wide_root_limit = BufferedReadLimits {
+            max_root_bytes: usize::MAX,
+            ..limits()
+        };
+        let mut wide_view = Database::open_buffered_read_view_with_vfs(
+            &commit,
+            vfs.clone(),
+            &path,
+            keys(),
+            bounded_pool.clone(),
+            wide_root_limit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wide_view.frontier(), CommitSeq(3));
+        let answer = wide_view.vertex(&cx, VId(1)).await.unwrap().unwrap();
+        assert_eq!(answer.props, [(PROPERTY, CanonicalScalar::Int(11).into())]);
+        drop(answer);
+        drop(wide_view);
+        assert_eq!(bounded_pool.used(), 0);
+
+        let overflowing_policy = BufferedReadLimits {
+            buffer: BufferLimits {
+                max_ghost_entries: usize::MAX,
+                ..limits().buffer
+            },
+            ..limits()
+        };
+        assert!(matches!(
+            Database::open_buffered_read_view_with_vfs(
+                &commit,
+                vfs.clone(),
+                &path,
+                keys(),
+                bounded_pool.clone(),
+                overflowing_policy,
+            )
+            .await,
+            Err(BufferedOpenError::Read(BufferedReadError::SizeOverflow))
+        ));
+        assert_eq!(bounded_pool.used(), 0);
+
         let empty_pool = MemoryPool::new(0, 0).unwrap();
         assert!(matches!(
             Database::open_buffered_read_view_with_vfs(

@@ -257,18 +257,45 @@ fn local_computed_join_siblings_retain_and_refund_independent_vm_reservations() 
             &GqlParameters::new(),
         );
 
-        let mut cursor = view
+        let cold = view
             .stream_graph_projection_governed(&cx, &prepared, query_policy())
             .unwrap();
-        // Native input copies fit; the 64 repeated VM payloads need their own
-        // independent admission before each allocation.
-        let occupied = pool.reserve(&cx, pool.available() - 512 * 1024).unwrap();
-        assert!(matches!(
-            cursor.next().await,
-            Some(Err(GqlQueryError::Source(ScanError::Edge(
-                fgdb_gql::edge_stream::EdgeScanError::Source(BufferedReadError::Memory(_))
-            ))))
-        ));
+        assert_cold_workspace_refusal(cold, &cx, &pool, 512 * 1024).await;
+        let small = projection(
+            "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,[r.p] AS copies",
+            &GqlParameters::new(),
+        );
+        let control = view
+            .stream_graph_projection_governed(&cx, &small, query_policy())
+            .unwrap();
+        assert_source_fits(control, &cx, &pool).await;
+        let large = projection(
+            &format!(
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,[{}] AS copies",
+                vec!["r.p"; 1024].join(","),
+            ),
+            &GqlParameters::new(),
+        );
+        let mut cursor = view
+            .stream_graph_projection_governed(&cx, &large, query_policy())
+            .unwrap();
+        // The source fits in this pool. Repeating its property must reserve
+        // each VM copy independently.
+        let occupied = pool.reserve(&cx, pool.available() - VM_HEADROOM).unwrap();
+        let error = cursor
+            .next()
+            .await
+            .unwrap()
+            .expect_err("VM copies must exhaust the pool");
+        assert!(
+            matches!(
+                error,
+                GqlQueryError::Source(ScanError::Edge(
+                    fgdb_gql::edge_stream::EdgeScanError::Source(BufferedReadError::Memory(_))
+                ))
+            ),
+            "{error:?}"
+        );
         assert_eq!(cursor.state(), VertexScanState::Failed);
         assert!(cursor.next().await.is_none());
         drop(cursor);

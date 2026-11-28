@@ -127,7 +127,9 @@ fn mounted_capsule_donor_recovers_only_lost_local_history_across_reopens() {
         // donor object supplies that evidence before recreating the directory.
         let slot_file = path.join("manifest.root");
         let mut slots = fs::read(&slot_file).unwrap();
-        for frame in slots.chunks_exact_mut(fgdb_chronicle::root::SLOT_LEN) {
+        let (frames, remainder) = slots.as_chunks_mut::<{ fgdb_chronicle::root::SLOT_LEN }>();
+        assert!(remainder.is_empty());
+        for frame in frames {
             if let Ok(mut slot) = fgdb_chronicle::RootSlot::parse(frame) {
                 slot.format_minor = 0;
                 slot.bootstrap.opener_payload_len = 2;

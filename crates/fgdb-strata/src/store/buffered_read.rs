@@ -914,77 +914,84 @@ impl<V: Vfs + Clone> BlockStore<V> {
     /// Bounded counterpart of resolve_manifest for the native one-partition
     /// database. The caller reserves metadata before opening the store. The
     /// selected root retains the charge for its decoded metadata.
-    pub async fn resolve_manifest_bounded(
+    /// An explicit Send bound keeps callers from having to expand the nested
+    /// storage futures to prove that the resolver can run on a worker.
+    pub fn resolve_manifest_bounded(
         &self,
         cx: &impl StorageReadCx,
         id: crate::manifest::ManifestVersion,
         limits: BufferedReadLimits,
         mut metadata: MemoryCharge,
-    ) -> Result<
-        Option<(crate::manifest::ManifestRecord, BufferedRootSelection<V>)>,
-        BufferedReadError,
-    > {
-        let requested = limits.metadata_bytes()?;
-        if metadata.bytes() < requested {
-            return Err(MemoryError::ResourceExhausted {
-                requested,
-                available: metadata.bytes(),
-                limit: metadata.bytes(),
+    ) -> impl Future<
+        Output = Result<
+            Option<(crate::manifest::ManifestRecord, BufferedRootSelection<V>)>,
+            BufferedReadError,
+        >,
+    > + Send {
+        let requested = limits.metadata_bytes();
+        async move {
+            let requested = requested?;
+            if metadata.bytes() < requested {
+                return Err(MemoryError::ResourceExhausted {
+                    requested,
+                    available: metadata.bytes(),
+                    limit: metadata.bytes(),
+                }
+                .into());
             }
-            .into());
-        }
-        let store = self.clone().with_buffered_reads(metadata.pool().clone());
-        let sized = limits.use_sized_root(cx, &mut metadata)?;
-        let frame_pool = sized.then_some(metadata.pool());
-        let (records, manifest_charge) = store
-            .read_object_selected_owned(
-                cx,
-                super::StoredObjectKind::Manifest,
-                id.0,
-                (limits.max_root_bytes as u64).min(super::MANIFEST_HEADER_AND_RECORDS_CEILING),
-                |bytes| async move {
-                    let charge = reserve_frame_decode(cx, frame_pool, bytes.len())?;
-                    let records = crate::manifest::read_manifest(
-                        self.k_oid.expose(),
-                        self.namespace,
-                        &bytes,
-                        id,
-                    )
-                    .map_err(StoreError::MalformedManifest)?;
-                    Ok((records, charge))
+            let store = self.clone().with_buffered_reads(metadata.pool().clone());
+            let sized = limits.use_sized_root(cx, &mut metadata)?;
+            let frame_pool = sized.then_some(metadata.pool());
+            let (records, manifest_charge) = store
+                .read_object_selected_owned(
+                    cx,
+                    super::StoredObjectKind::Manifest,
+                    id.0,
+                    (limits.max_root_bytes as u64).min(super::MANIFEST_HEADER_AND_RECORDS_CEILING),
+                    |bytes| async move {
+                        let charge = reserve_frame_decode(cx, frame_pool, bytes.len())?;
+                        let records = crate::manifest::read_manifest(
+                            self.k_oid.expose(),
+                            self.namespace,
+                            &bytes,
+                            id,
+                        )
+                        .map_err(StoreError::MalformedManifest)?;
+                        Ok((records, charge))
+                    },
+                    |_| true,
+                    frame_pool,
+                )
+                .await?;
+            limit("native manifest roots", records.len(), 1)?;
+            let Some(record) = records.into_iter().next() else {
+                return Ok(None);
+            };
+            drop(manifest_charge);
+            let id = record.root;
+            let mut decoded = store
+                .decode_buffered_root(cx, id, limits, metadata, sized)
+                .await?;
+            let (block_capacity, patch_capacity) =
+                decoded.published.as_ref().map_or((0, 0), |published| {
+                    (published.blocks.capacity(), published.patches.capacity())
+                });
+            limits.retain_root_charge(
+                &mut decoded.metadata,
+                &decoded.root,
+                block_capacity,
+                patch_capacity,
+            )?;
+            Ok(Some((
+                record,
+                BufferedRootSelection {
+                    store,
+                    id,
+                    limits,
+                    decoded,
                 },
-                |_| true,
-                frame_pool,
-            )
-            .await?;
-        limit("native manifest roots", records.len(), 1)?;
-        let Some(record) = records.into_iter().next() else {
-            return Ok(None);
-        };
-        drop(manifest_charge);
-        let id = record.root;
-        let mut decoded = store
-            .decode_buffered_root(cx, id, limits, metadata, sized)
-            .await?;
-        let (block_capacity, patch_capacity) =
-            decoded.published.as_ref().map_or((0, 0), |published| {
-                (published.blocks.capacity(), published.patches.capacity())
-            });
-        limits.retain_root_charge(
-            &mut decoded.metadata,
-            &decoded.root,
-            block_capacity,
-            patch_capacity,
-        )?;
-        Ok(Some((
-            record,
-            BufferedRootSelection {
-                store,
-                id,
-                limits,
-                decoded,
-            },
-        )))
+            )))
+        }
     }
 
     /// An arbitrary keyed root ID is not published-source authority. This
@@ -1027,7 +1034,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
     /// Root metadata and every accessed payload still authenticate normally.
     /// Fallback admission honors the same edge-history allowance as
     /// [`Self::open_buffered_root_with_history_counts`].
-    pub async fn open_buffered_root_with_admission(
+    pub fn open_buffered_root_with_admission(
         &self,
         cx: &impl BufferedReadCx,
         id: PartitionRootVersion,
@@ -1035,21 +1042,18 @@ impl<V: Vfs + Clone> BlockStore<V> {
         pool: MemoryPool,
         limits: BufferedReadLimits,
         history_count_bytes: usize,
-    ) -> Result<BufferedPartition<V>, BufferedReadError> {
-        self.clone()
-            .with_buffered_reads(pool.clone())
-            .open_buffered_root_inner(
-                cx,
-                id,
-                pool,
-                limits,
-                RootOpenOptions {
-                    proof: admission.map(BufferedAdmissionProof::Captured),
-                    history_count_bytes,
-                    ..Default::default()
-                },
-            )
-            .await
+    ) -> impl Future<Output = Result<BufferedPartition<V>, BufferedReadError>> + Send {
+        let options = RootOpenOptions {
+            proof: admission.map(BufferedAdmissionProof::Captured),
+            history_count_bytes,
+            ..Default::default()
+        };
+        async move {
+            self.clone()
+                .with_buffered_reads(pool.clone())
+                .open_buffered_root_inner(cx, id, pool, limits, options)
+                .await
+        }
     }
 
     /// Reuse a complete admission already earned by this live publish lineage.

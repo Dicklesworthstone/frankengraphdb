@@ -4,7 +4,9 @@
 
 use super::*;
 use fgdb_gql::PreparedGraphSet;
-use fgdb_gql::edge_stream::{AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionPlan, EdgeScanState};
+use fgdb_gql::edge_stream::{
+    AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionPlan, EdgeScanError, EdgeScanState,
+};
 use fgdb_gql::scan_stream::ScanError;
 use fgdb_gql::stream::{AsyncVertexProjectionCursor, AsyncVertexProjectionPlan};
 use std::sync::{Arc, Mutex};
@@ -83,15 +85,28 @@ pub type BufferedProjectionRow = BufferedQueryRow<GraphValueRow, BufferedProject
 pub struct BufferedProjectionCursor<'view, 'q, V: Vfs + Clone> {
     inner: NativeProjection<'view, 'q, V>,
     cx: &'q QueryCx,
+    _cursor_memory: MemoryCharge,
 }
+
+type VertexProjection<'view, 'q, V> =
+    AsyncVertexProjectionCursor<ProjectionSource<'view, 'q, V>, Checkpoint<'q>>;
 
 enum NativeProjection<'view, 'q, V: Vfs + Clone> {
     Vertex {
-        cursor: AsyncVertexProjectionCursor<ProjectionSource<'view, 'q, V>, Checkpoint<'q>>,
+        cursor: Box<VertexProjection<'view, 'q, V>>,
         _metadata: MemoryCharge,
     },
-    Edge(super::edge::projection::Cursor<'view, 'q, V>),
-    Join(super::edge::projection::JoinCursor<'view, 'q, V>),
+    Edge(Box<super::edge::projection::Cursor<'view, 'q, V>>),
+    Join(Box<super::edge::projection::JoinCursor<'view, 'q, V>>),
+}
+
+fn own_cursor<T>(
+    pool: &MemoryPool,
+    cx: &QueryCx,
+    cursor: T,
+) -> Result<(Box<T>, MemoryCharge), BufferedReadError> {
+    let memory = pool.reserve(cx, size_of::<T>())?;
+    Ok((Box::new(cursor), memory))
 }
 
 impl<V: Vfs + Clone> core::fmt::Debug for BufferedProjectionCursor<'_, '_, V> {
@@ -299,25 +314,33 @@ impl<V: Vfs + Clone> BufferedReadView<V> {
         policy: GqlQueryPolicy,
     ) -> Result<BufferedProjectionCursor<'view, 'q, V>, BufferedProjectionError> {
         cx.checkpoint().map_err(GqlQueryError::Interrupted)?;
+        let pool = self.memory_pool().clone();
         let plan = match AsyncVertexProjectionPlan::compile(query) {
             Ok(plan) => plan,
             Err(error) => {
                 // These are complete physical-definition proofs. Selection
                 // ends before opening one source; no runtime fallback exists.
+                let edge_source_error =
+                    |error| GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(error)));
                 if let Ok(plan) = AsyncEdgeProjectionPlan::compile(query) {
                     let cursor = self.open_edge_projection(cx, plan, at, policy)?;
+                    let (cursor, memory) =
+                        own_cursor(&pool, cx, cursor).map_err(edge_source_error)?;
                     return Ok(BufferedProjectionCursor {
                         inner: NativeProjection::Edge(cursor),
                         cx,
+                        _cursor_memory: memory,
                     });
                 }
                 let plan = AsyncEdgeJoinProjectionPlan::compile(query).map_err(|_| {
                     GqlQueryError::Source(ScanError::Vertex(VertexScanError::Plan(error)))
                 })?;
                 let cursor = self.open_edge_join_projection(cx, plan, at, policy)?;
+                let (cursor, memory) = own_cursor(&pool, cx, cursor).map_err(edge_source_error)?;
                 return Ok(BufferedProjectionCursor {
                     inner: NativeProjection::Join(cursor),
                     cx,
+                    _cursor_memory: memory,
                 });
             }
         };
@@ -325,17 +348,21 @@ impl<V: Vfs + Clone> BufferedReadView<V> {
             .vertex_input_source(cx, at, plan.property_demand())
             .map_err(|error| error.map_source(ScanError::Vertex))?;
         let checkpoint: Checkpoint<'q> = Box::new(move || cx.with_restriction(|| cx.checkpoint()));
+        let cursor = AsyncVertexProjectionCursor::new(
+            ProjectionSource { inner: source },
+            plan,
+            policy,
+            checkpoint,
+        );
+        let (cursor, memory) = own_cursor(&pool, cx, cursor)
+            .map_err(|error| source_error(error).map_source(ScanError::Vertex))?;
         Ok(BufferedProjectionCursor {
             inner: NativeProjection::Vertex {
-                cursor: AsyncVertexProjectionCursor::new(
-                    ProjectionSource { inner: source },
-                    plan,
-                    policy,
-                    checkpoint,
-                ),
+                cursor,
                 _metadata: metadata,
             },
             cx,
+            _cursor_memory: memory,
         })
     }
 }
