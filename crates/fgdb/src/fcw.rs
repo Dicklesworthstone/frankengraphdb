@@ -18,6 +18,9 @@ const FCW_LAW: &str = "FG-LAW-FCW-01";
 pub struct FirstCommitterWinsValidator {
     last_writer: BTreeMap<ElementId, CommitSeq>,
     adjacency_insertions: BTreeMap<VId, CommitSeq>,
+    /// Latest catalog or constraint change observed after this validator's basis.
+    /// A previously prepared draft cannot assume such a change is independent.
+    catalog_transition: Option<CommitSeq>,
     dependencies: BTreeSet<ElementId>,
     adjacency_dependencies: BTreeSet<VId>,
     scalar_resolver: Option<std::sync::Arc<dyn fgdb_types::CanonicalScalarResolver + Send + Sync>>,
@@ -28,6 +31,7 @@ impl core::fmt::Debug for FirstCommitterWinsValidator {
         f.debug_struct("FirstCommitterWinsValidator")
             .field("last_writer", &self.last_writer)
             .field("adjacency_insertions", &self.adjacency_insertions)
+            .field("catalog_transition", &self.catalog_transition)
             .field("dependencies", &self.dependencies)
             .field("adjacency_dependencies", &self.adjacency_dependencies)
             .finish_non_exhaustive()
@@ -149,6 +153,9 @@ impl FirstCommitterWinsValidator {
             }
             Ok::<(), E>(())
         })?;
+        if matches!(row, DeltaRow::Schema { .. } | DeltaRow::Constraint { .. }) {
+            self.catalog_transition = Some(at);
+        }
         if let DeltaRow::CreateEdge { src, dst, .. } = row {
             for vertex in [src, dst] {
                 checkpoint()?;
@@ -165,6 +172,9 @@ impl FirstCommitterWinsValidator {
         touched_elements(row, &mut touched);
         for element in touched {
             self.last_writer.insert(element, at);
+        }
+        if matches!(row, DeltaRow::Schema { .. } | DeltaRow::Constraint { .. }) {
+            self.catalog_transition = Some(at);
         }
         if let DeltaRow::CreateEdge { src, dst, .. } = row {
             self.adjacency_insertions.insert(*src, at);
@@ -186,6 +196,19 @@ impl CommitValidator for FirstCommitterWinsValidator {
             law: FCW_LAW,
             detail: format!("malformed logical delta template: {error:?}"),
         })?;
+
+        // A new schema or constraint invalidates every previously prepared
+        // basis. Reject before installing any element heads, including a
+        // disjoint draft or one with no element mutations.
+        if let Some(at) = self.catalog_transition {
+            return Err(ValidationRejection {
+                law: FCW_LAW,
+                detail: format!(
+                    "schema or constraint changed at {at:?}; draft {:?} requires preparation at the new catalog basis",
+                    draft.commit_seq
+                ),
+            });
+        }
 
         let mut touched = BTreeSet::new();
         let mut required_vertices = BTreeSet::new();
@@ -397,6 +420,51 @@ mod tests {
             None,
             "a rejected draft must not partially install disjoint keys"
         );
+    }
+
+    #[test]
+    fn schema_and_constraint_transitions_fence_prepared_and_regular_fcw() {
+        use fgdb_delta_types::SchemaEpoch;
+
+        for transition in [
+            DeltaRow::Schema {
+                transition_oid: ObjectId([0xa1; 32]),
+                before_epoch: SchemaEpoch(1),
+                after_epoch: SchemaEpoch(2),
+            },
+            DeltaRow::Constraint {
+                before_schema_root: ObjectId([0xa2; 32]),
+                after_schema_root: ObjectId([0xa3; 32]),
+                before_constraint_root: ObjectId([0xa4; 32]),
+                after_constraint_root: ObjectId([0xa5; 32]),
+            },
+        ] {
+            let mut ordinary = FirstCommitterWinsValidator::default();
+            let prepared = LogicalDeltaTemplate::decode_canonical(&template(&[88])).unwrap();
+            let mut prepared_validator = FirstCommitterWinsValidator::for_prepared(
+                &prepared,
+                std::iter::empty(),
+                std::iter::empty(),
+                &mut || Ok::<_, core::convert::Infallible>(()),
+            )
+            .unwrap();
+            ordinary.observe(&transition, CommitSeq(7));
+            prepared_validator
+                .observe_prepared_row(
+                    &transition,
+                    CommitSeq(7),
+                    &mut || Ok::<_, core::convert::Infallible>(()),
+                )
+                .unwrap();
+            for validator in [&mut ordinary, &mut prepared_validator] {
+                let refusal = validate(validator, &template(&[88]), 8)
+                    .expect_err("new schema invalidates a previously prepared draft");
+                assert_eq!(refusal.law, FCW_LAW);
+                assert!(refusal.detail.contains("schema or constraint"));
+                assert_eq!(validator.catalog_transition, Some(CommitSeq(7)));
+                assert!(validator.last_writer.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -696,6 +696,18 @@ impl WriteTxn {
     // One witness interpretation for ordinary completion, refresh and rebase.
     // Reads are never refined to just output identities or to current values:
     // every original positive/negative observation and intervening write counts.
+    /// An intervening schema or constraint transition changes the basis on
+    /// which every prepared statement and read scope was admitted. Preserve
+    /// the stable FCW refusal class rather than inventing an element identity.
+    fn catalog_transition_conflict(basis: CommitSeq, at: CommitSeq) -> WriteTxnError {
+        WriteTxnError::Write(WriteError::FirstCommitterWins {
+            law: "FG-LAW-FCW-READ-01",
+            detail: format!(
+                "schema or constraint changed at {at:?} after transaction basis {basis:?}"
+            ),
+        })
+    }
+
     fn transaction_conflict_in<V: Vfs + Clone>(
         &self,
         database: &Database<V>,
@@ -710,12 +722,18 @@ impl WriteTxn {
             return Ok(None);
         }
         for batch in database.delta_since(self.basis)? {
-            if let Some(conflict) = self.transaction_conflict_in_batch(
+            let mut catalog_change = None;
+            let conflict = self.transaction_conflict_in_batch(
                 database,
                 batch,
                 &mutation_footprint,
+                &mut catalog_change,
                 checkpoint,
-            )? {
+            )?;
+            if let Some(at) = catalog_change {
+                return Err(Self::catalog_transition_conflict(self.basis, at));
+            }
+            if let Some(conflict) = conflict {
                 return Ok(Some(conflict));
             }
         }
@@ -733,6 +751,7 @@ impl WriteTxn {
             || !self.scanned_vertex_labels.borrow().is_empty()
             || !self.scanned_edge_relations.borrow().is_empty()
             || !mutation_footprint.is_empty()
+            || self.prepared.is_some()
             || self.scanned_vertices.get()
             || self.scanned_edges.get()
     }
@@ -750,7 +769,9 @@ impl WriteTxn {
         let observed = self.has_conflict_observations(&mutation_footprint);
         let basis = self.basis;
         let mut first_conflict = None;
+        let mut first_catalog_change = None;
         let conflict = &mut first_conflict;
+        let catalog_change = &mut first_catalog_change;
         // Move the exclusive transaction borrow into the callback. Shared
         // RefCell borrows are confined to the synchronous batch helper; none
         // survives source I/O or makes the completion future require Sync.
@@ -760,11 +781,12 @@ impl WriteTxn {
             .visit_delta_history(cx, basis, move |database, batch| {
                 let mut poll = || validation_checkpoint.private_validation();
                 poll()?;
-                if observed && conflict.is_none() {
+                if observed && conflict.is_none() && catalog_change.is_none() {
                     *conflict = transaction.transaction_conflict_in_batch(
                         database,
                         batch,
                         &mutation_footprint,
+                        catalog_change,
                         &mut poll,
                     )?;
                 }
@@ -783,6 +805,9 @@ impl WriteTxn {
             }
             crate::delta_replay::DeltaHistoryError::Observer(error) => error,
         })?;
+        if let Some(at) = first_catalog_change {
+            return Err(Self::catalog_transition_conflict(basis, at));
+        }
         Ok(first_conflict)
     }
 
@@ -794,6 +819,7 @@ impl WriteTxn {
         database: &Database<V>,
         batch: &fgdb_delta_types::LogicalDeltaBatch,
         mutation_footprint: &std::collections::BTreeSet<ElementId>,
+        catalog_change: &mut Option<CommitSeq>,
         checkpoint: &mut impl FnMut() -> Result<(), WriteTxnError>,
     ) -> Result<Option<(&'static str, ElementId, CommitSeq)>, WriteTxnError> {
         let read_set = self.read_set.borrow();
@@ -813,6 +839,12 @@ impl WriteTxn {
             for row in &coordinate.rows {
                 checkpoint()?;
                 match row {
+                    fgdb_delta_types::DeltaRow::Schema { .. }
+                    | fgdb_delta_types::DeltaRow::Constraint { .. } => {
+                        if catalog_change.is_none() {
+                            *catalog_change = Some(seq);
+                        }
+                    }
                     fgdb_delta_types::DeltaRow::CreateVertex { vid, labels, .. } => {
                         if scanned_vertices {
                             return Ok(Some(("FG-LAW-FCW-READ-01", ElementId::Vertex(*vid), seq)));
