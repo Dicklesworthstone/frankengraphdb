@@ -850,9 +850,12 @@ impl CalibratedFreeJoin {
                 .required_order(atom_idx)
                 .expect("one schema per edge atom");
             let trie = if req.len() == 1 {
-                let pairs = extract_pairs(&oriented_runs[atom_forward_idx[atom_idx]], control)?;
-                admitted_trie(SliceAdjacencyTrie::diagonal_from_sorted_pairs(
-                    req[0], &pairs, 0, control,
+                admitted_trie(SliceAdjacencyTrie::diagonal_from_sorted_rows(
+                    req[0],
+                    &oriented_runs[atom_forward_idx[atom_idx]],
+                    |&(src, dst, _)| (src, dst),
+                    0,
+                    control,
                 ))?
             } else {
                 let run_idx = if req[0] == atom.var_u && req[1] == atom.var_v {
@@ -861,10 +864,10 @@ impl CalibratedFreeJoin {
                     debug_assert_eq!((req[0], req[1]), (atom.var_v, atom.var_u));
                     atom_reverse_idx[atom_idx]
                 };
-                let pairs = extract_pairs(&oriented_runs[run_idx], control)?;
-                admitted_trie(SliceAdjacencyTrie::from_sorted_pairs(
+                admitted_trie(SliceAdjacencyTrie::from_sorted_rows(
                     [req[0], req[1]],
-                    &pairs,
+                    &oriented_runs[run_idx],
+                    |&(src, dst, _)| (src, dst),
                     0,
                     control,
                 ))?
@@ -1648,19 +1651,6 @@ where
         }
     }
     Ok(domain)
-}
-
-fn extract_pairs<M, Err>(run: &[(VId, VId, EId)], control: &mut M) -> Result<Vec<(VId, VId)>, Err>
-where
-    M: FnMut(GlaExecutionEvent) -> Result<(), Err>,
-{
-    let mut pairs = Vec::with_capacity(run.len());
-    for &(src, dst, _) in run {
-        control(GlaExecutionEvent::Work)?;
-        control(GlaExecutionEvent::ScratchEntry)?;
-        pairs.push((src, dst));
-    }
-    Ok(pairs)
 }
 
 fn admitted_trie<T, E>(result: Result<T, GraphTrieError<E>>) -> Result<T, E> {

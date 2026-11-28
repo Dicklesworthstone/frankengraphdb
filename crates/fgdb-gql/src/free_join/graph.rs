@@ -363,6 +363,18 @@ impl SliceAdjacencyTrie {
         generation: u64,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
     ) -> Result<Self, GraphTrieError<E>> {
+        Self::from_sorted_rows(order, pairs, |&pair| pair, generation, control)
+    }
+
+    /// Project endpoints directly from an admitted sorted run. Edge identities
+    /// stay in that run for DIFFERENT EDGES checks.
+    pub(super) fn from_sorted_rows<T, E>(
+        order: [JoinVariable; 2],
+        rows: &[T],
+        endpoints: impl Fn(&T) -> (VId, VId),
+        generation: u64,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Self, GraphTrieError<E>> {
         if order[0] == order[1] {
             return Err(GraphTrieError::RepeatedVariable);
         }
@@ -378,19 +390,19 @@ impl SliceAdjacencyTrie {
         let mut neighbor_weights = Vec::new();
 
         let mut idx = 0_usize;
-        while idx < pairs.len() {
+        while idx < rows.len() {
             meter(GlaExecutionEvent::Work)?;
-            let (src, first_dst) = pairs[idx];
-            if idx > 0 && pairs[idx] < pairs[idx - 1] {
+            let (src, first_dst) = endpoints(&rows[idx]);
+            if idx > 0 && (src, first_dst) < endpoints(&rows[idx - 1]) {
                 return Err(GraphTrieError::UnsortedInput);
             }
             let neighbor_start = neighbor_keys.len();
             let mut cur_dst = first_dst;
             let mut weight = 1_usize;
             idx += 1;
-            while idx < pairs.len() && pairs[idx].0 == src {
+            while idx < rows.len() && endpoints(&rows[idx]).0 == src {
                 meter(GlaExecutionEvent::Work)?;
-                let next_dst = pairs[idx].1;
+                let next_dst = endpoints(&rows[idx]).1;
                 if next_dst < cur_dst {
                     return Err(GraphTrieError::UnsortedInput);
                 }
@@ -440,6 +452,16 @@ impl SliceAdjacencyTrie {
         generation: u64,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
     ) -> Result<Self, GraphTrieError<E>> {
+        Self::diagonal_from_sorted_rows(variable, pairs, |&pair| pair, generation, control)
+    }
+
+    pub(super) fn diagonal_from_sorted_rows<T, E>(
+        variable: JoinVariable,
+        rows: &[T],
+        endpoints: impl Fn(&T) -> (VId, VId),
+        generation: u64,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Self, GraphTrieError<E>> {
         let mut meter = |event| control(event).map_err(GraphTrieError::Control);
         meter(GlaExecutionEvent::ScratchEntry)?;
         let mut prefix_keys_raw = Vec::new();
@@ -447,19 +469,19 @@ impl SliceAdjacencyTrie {
         let mut prefix_unary_weights = Vec::new();
 
         let mut idx = 0_usize;
-        while idx < pairs.len() {
+        while idx < rows.len() {
             meter(GlaExecutionEvent::Work)?;
-            if idx > 0 && pairs[idx] < pairs[idx - 1] {
+            if idx > 0 && endpoints(&rows[idx]) < endpoints(&rows[idx - 1]) {
                 return Err(GraphTrieError::UnsortedInput);
             }
-            let (src, dst) = pairs[idx];
+            let (src, dst) = endpoints(&rows[idx]);
             if src != dst {
                 idx += 1;
                 continue;
             }
             let mut weight = 1_usize;
             idx += 1;
-            while idx < pairs.len() && pairs[idx] == (src, src) {
+            while idx < rows.len() && endpoints(&rows[idx]) == (src, src) {
                 meter(GlaExecutionEvent::Work)?;
                 weight += 1;
                 idx += 1;
@@ -691,5 +713,47 @@ impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
             child.weight = self.trie.neighbor_weights[start + self.position];
         }
         Ok(Some(child))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_projection_retains_parallel_weights_with_constant_scratch() {
+        let rows: Vec<_> = (0..4096).map(|edge| (VId(8), VId(8), edge)).collect();
+        let endpoints = |&(src, dst, _): &(VId, VId, i32)| (src, dst);
+        let order = [JoinVariable(0), JoinVariable(1)];
+        for diagonal in [false, true] {
+            let mut scratch = 0;
+            let mut work = 0;
+            let mut meter = |event| {
+                match event {
+                    GlaExecutionEvent::ScratchEntry => scratch += 1,
+                    GlaExecutionEvent::Work => work += 1,
+                    GlaExecutionEvent::ResultRow => unreachable!(),
+                }
+                if scratch > 4 { Err("scratch") } else { Ok(()) }
+            };
+            let trie = if diagonal {
+                SliceAdjacencyTrie::diagonal_from_sorted_rows(
+                    order[0], &rows, endpoints, 0, &mut meter,
+                )
+            } else {
+                SliceAdjacencyTrie::from_sorted_rows(order, &rows, endpoints, 0, &mut meter)
+            }
+            .unwrap();
+            assert_eq!(work, rows.len());
+            assert_eq!(trie.distinct_pair_count(), 1);
+            let mut allow = |_| Ok::<_, ()>(());
+            let child = trie.cursor().open(&mut allow).unwrap().unwrap();
+            let leaf = if diagonal {
+                child
+            } else {
+                child.open(&mut allow).unwrap().unwrap()
+            };
+            assert_eq!(leaf.multiplicity(), Some(rows.len()));
+        }
     }
 }
