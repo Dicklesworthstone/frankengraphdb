@@ -82,6 +82,111 @@ fn metadata_row_domains_do_not_revive_shadowed_graph_bindings() {
     }
 }
 
+#[test]
+fn composite_operand_domains_are_rejected_before_empty_inputs_or_catalog_reads() {
+    for expression in [
+        "properties(range(1,2))",
+        "properties([x IN [1] | x])",
+        "properties(tail([1,2]))",
+        "properties(split('a,b',','))",
+        "properties(keys({a:1}))",
+        "properties(reverse([1,2]))",
+        "labels(properties({a:1}))",
+        "type(properties({a:1}))",
+        "labels(CASE WHEN true THEN {a:1} ELSE NULL END)",
+        "properties(coalesce(NULL, [1,2]))",
+        "properties(coalesce([NULL]))",
+        "head({a:1})",
+        "last({a:1})",
+        "tail(1)",
+        "[x IN {a:1} | x]",
+        "any(x IN true WHERE true)",
+        "reduce(s=0, x IN {a:1} | s)",
+        "1 IN properties({a:1})",
+        "1 IN CASE WHEN true THEN {a:1} ELSE {b:2} END",
+    ] {
+        for prefix in [
+            "RETURN ",
+            "MATCH (n) RETURN ",
+            "UNWIND [] AS unused RETURN ",
+        ] {
+            for suffix in ["", " LIMIT 0"] {
+                let statement = format!("{prefix}{expression} AS value{suffix}");
+                let calls = Cell::new(0);
+                let refusal = PreparedGraphSetText::prepare(&statement, |kind, name| {
+                    calls.set(calls.get() + 1);
+                    Catalog("p").resolve_symbol(kind, name)
+                })
+                .map(|_| ())
+                .expect_err(&statement);
+                assert!(
+                    matches!(
+                        refusal.kind,
+                        fgdb_gql::GraphSetTextErrorKind::Pattern(
+                            fgdb_gql::GraphPatternTextErrorKind::InvalidArgumentType(_)
+                        )
+                    ),
+                    "{statement}: {refusal:?}"
+                );
+                assert_eq!(calls.get(), 0, "{statement}");
+            }
+        }
+    }
+}
+
+#[test]
+fn composite_admission_preserves_null_maps_subscripts_and_dynamic_inputs() {
+    let source = metadata_fixture();
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    let list = |values: Vec<GraphValue>| GraphValue::List(values.into_boxed_slice());
+    for (expression, expected) in [
+        ("properties(NULL)", null.clone()),
+        ("properties(tail(NULL))", null.clone()),
+        ("properties(split(NULL, ','))", null.clone()),
+        ("properties([1][NULL..])", null.clone()),
+        ("properties([1] + NULL)", null.clone()),
+        ("properties([] = NULL)", null.clone()),
+        ("properties([] < NULL)", null.clone()),
+        ("properties(1 IN NULL)", null.clone()),
+        ("properties(coalesce(NULL))", null.clone()),
+        ("head(NULL)", null.clone()),
+        ("any(x IN NULL WHERE true)", null.clone()),
+        ("reduce(s=0, x IN NULL | s)", null.clone()),
+        ("1 IN NULL", null),
+        ("properties({a:1})", map(&[("a", integer(1))])),
+        (
+            "properties(CASE WHEN true THEN {a:1} ELSE NULL END)",
+            map(&[("a", integer(1))]),
+        ),
+        (
+            "properties(coalesce(NULL, {a:1}))",
+            map(&[("a", integer(1))]),
+        ),
+        ("{a:1}['a']", integer(1)),
+        ("size('abc')", integer(3)),
+        ("head([1,2])", integer(1)),
+        ("tail([1,2])", list(vec![integer(2)])),
+    ] {
+        let statement = format!("RETURN {expression} AS value");
+        let result = source
+            .dynamic(&statement, &Cell::new(0))
+            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(result, vec![vec![expected]], "{statement}");
+    }
+    // Indexed elements remain unknown to the constructor proof; the ordinary
+    // reader still owns and authorizes their metadata.
+    let expected = source
+        .dynamic("MATCH (n) RETURN properties(n) AS value", &Cell::new(0))
+        .unwrap();
+    let indexed = source
+        .dynamic(
+            "MATCH (n) RETURN properties(head([n])) AS value",
+            &Cell::new(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, expected);
+}
+
 enum FixtureRead<'a> {
     Property(PropertyKeyId),
     Metadata {

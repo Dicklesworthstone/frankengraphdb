@@ -678,24 +678,22 @@ impl<'a> Parser<'a> {
         nesting: usize,
         at: usize,
     ) -> Result<ReadValueTemplate, GraphMutationTextError> {
-        if self.sum_has_list(columns)? {
-            return self.list_sum_value(columns, nesting, at);
-        }
-        let row = self.routing_row(columns);
-        if let Some(column) = self.row_list_column(row)? {
-            return self.bare_column_value(columns, column);
-        }
-        if self.list_case_follows(self.route(columns))? {
-            return self.list_case_value(columns, nesting, at);
-        }
-        // Only the value read that starts here is bounded: it takes the flag
-        // on entry, so nothing nested inside the operand inherits it.
         let operand_at = self.current.at;
-        self.membership_list = true;
-        let list = self.composite_value(columns, nesting);
-        self.membership_list = false;
-        let list = list?;
-        if matches!(list, ReadValueTemplate::MapLiteral { guard: None, .. }) {
+        let list = if self.sum_has_list(columns)? {
+            self.list_sum_value(columns, nesting, at)?
+        } else if let Some(column) = self.row_list_column(self.routing_row(columns))? {
+            self.bare_column_value(columns, column)?
+        } else if self.list_case_follows(self.route(columns))? {
+            self.list_case_value(columns, nesting, at)?
+        } else {
+            // Only the value read that starts here is bounded: it takes the
+            // flag on entry, so nested operands do not inherit it.
+            self.membership_list = true;
+            let list = self.composite_value(columns, nesting);
+            self.membership_list = false;
+            list?
+        };
+        if super::return_projection::known_nonlist(&list) {
             return Err(failure(
                 operand_at,
                 GraphMutationTextErrorKind::Query(GraphPatternTextErrorKind::InvalidArgumentType(
