@@ -42,7 +42,7 @@ use fgdb_sketch::distinct::{DistinctProfile, DistinctSketch};
 use fgdb_types::{CanonicalPropertyValue, EId, ObjectId, VId};
 
 /// Versioned policy epoch for Loom's calibrated FreeJoin controller.
-pub const JOIN_DECISION_POLICY_EPOCH: u64 = 2;
+pub const JOIN_DECISION_POLICY_EPOCH: u64 = 3;
 
 const SKETCH_SEED_BASE: u64 = 0x4647_4442_4c4f_4f4d;
 const SKETCH_PRECISION: u8 = 8;
@@ -301,111 +301,21 @@ fn derived_oid(domain: &[u8], payload: &[u8]) -> ObjectId {
     ObjectId(hasher.finalize().0)
 }
 
-/// Exact half-integral fractional edge-cover AGM bound for up to 10 binary/unary
-/// atoms, with deterministic greedy fallback above 10 atoms.
-fn compute_agm_exponent(
-    variables: &[JoinVariable],
-    edge_atoms: &[EdgeAtom],
-    unary_vars: &[bool],
-) -> AgmExponent {
-    let n = variables.len();
-    if n == 0 {
-        return AgmExponent {
-            numerator: 0,
-            denominator: 1,
-        };
-    }
-    let var_pos = |v: JoinVariable| {
+mod edge_cover;
+
+fn compute_agm_exponent(variables: &[JoinVariable], edge_atoms: &[EdgeAtom]) -> AgmExponent {
+    let position = |variable| {
         variables
-            .binary_search(&v)
-            .expect("variable in canonical list")
+            .binary_search(&variable)
+            .expect("edge endpoint in canonical variable list")
     };
-    let mut atom_masks: Vec<u128> = Vec::with_capacity(edge_atoms.len() + n);
-    for atom in edge_atoms {
-        let u = var_pos(atom.var_u);
-        let v = var_pos(atom.var_v);
-        if u < 128 && v < 128 {
-            atom_masks.push((1_u128 << u) | (1_u128 << v));
-        }
-    }
-    // Ensure isolated scanned variables also have a covering unary atom.
-    let mut covered_any = 0_u128;
-    for &mask in &atom_masks {
-        covered_any |= mask;
-    }
-    for (idx, &is_scanned) in unary_vars.iter().enumerate() {
-        if idx < 128 && (covered_any & (1_u128 << idx)) == 0 && is_scanned {
-            atom_masks.push(1_u128 << idx);
-        }
-    }
-
-    if n <= 20 && !atom_masks.is_empty() && atom_masks.len() <= 10 {
-        let m = atom_masks.len();
-        let mut total_states = 1_u32;
-        for _ in 0..m {
-            total_states *= 3;
-        }
-        let mut best_twice = u32::MAX;
-        let mut cov = [0_u8; 20];
-        for state in 0..total_states {
-            cov.fill(0);
-            let mut rem = state;
-            let mut sum_twice = 0_u32;
-            for &mask in &atom_masks {
-                let weight = (rem % 3) as u8;
-                rem /= 3;
-                if weight == 0 {
-                    continue;
-                }
-                sum_twice += u32::from(weight);
-                if sum_twice >= best_twice {
-                    break;
-                }
-                let mut bits = mask;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    if b < n {
-                        cov[b] = cov[b].saturating_add(weight);
-                    }
-                    bits &= bits - 1;
-                }
-            }
-            if sum_twice < best_twice && cov[..n].iter().all(|&c| c >= 2) {
-                best_twice = sum_twice;
-            }
-        }
-        if best_twice < u32::MAX {
-            return AgmExponent::reduced(best_twice, 2);
-        }
-    }
-
-    // Deterministic greedy integral cover fallback for wide hypergraphs.
-    let full_mask = if n >= 128 {
-        u128::MAX
-    } else {
-        (1_u128 << n) - 1
-    };
-    let mut uncovered = full_mask;
-    let mut chosen = 0_u32;
-    while uncovered != 0 {
-        let best_gain = atom_masks
-            .iter()
-            .map(|&mask| (mask & uncovered).count_ones())
-            .max()
-            .unwrap_or(0);
-        if best_gain == 0 {
-            chosen += uncovered.count_ones();
-            break;
-        }
-        let pick = atom_masks
-            .iter()
-            .find(|&&mask| (mask & uncovered).count_ones() == best_gain)
-            .copied()
-            .unwrap_or(0);
-        uncovered &= !pick;
-        chosen += 1;
-    }
-    AgmExponent::reduced(chosen, 1)
+    let edges = edge_atoms
+        .iter()
+        .map(|atom| (position(atom.var_u), position(atom.var_v)));
+    AgmExponent::reduced(
+        edge_cover::twice_fractional_cover(variables.len(), edges),
+        2,
+    )
 }
 
 impl CalibratedFreeJoin {
@@ -680,7 +590,7 @@ impl CalibratedFreeJoin {
             return None;
         }
 
-        let agm_exponent = compute_agm_exponent(&variables, &edge_atoms, &scanned_vars);
+        let agm_exponent = compute_agm_exponent(&variables, &edge_atoms);
 
         Some(Self {
             slot_to_var,
