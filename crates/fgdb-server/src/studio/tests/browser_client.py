@@ -49,6 +49,17 @@ def mount(page):
         if (fixture.mode === '403') return new Response('<html>Forbidden</html>', {status:403});
         if (fixture.mode === '401-oversize') return new Response('denied', {status:401,headers:{'content-length':'9000000'}});
         if (fixture.mode === 'network') throw new TypeError('Fixture connection lost');
+        if (url.endsWith('/query-batch')) {
+          const {statements} = JSON.parse(options.body);
+          const topology = result();
+          delete topology.v;
+          const component = statements[1].statement.includes('connected_components');
+          const vertex = topology.rows[0][0];
+          const metrics = {columns:['vertex',component ? 'component' : 'score'],
+            rows:[[vertex,component ? vertex : {type:'float',value:'0.25'}]],
+            seq: fixture.mode === 'different-cuts' ? 13 : 12};
+          return new Response(JSON.stringify({v:1,results:[topology,metrics]}));
+        }
         if (url.endsWith('/query-diff')) {
           const {before, after} = JSON.parse(options.body);
           const changes = Array.from({length:26}, (_,i) => ({weight:i ? '1' : '-9007199254740993',row:[{type:'text',value:'row '+i}]}));
@@ -241,6 +252,36 @@ class ClientState(unittest.TestCase):
         self.assertEqual(self.page.input_value('#query-parameters'), '{}')
         self.assertEqual(self.page.locator('#history-count').inner_text(), '0')
         self.assertTrue(self.page.locator('#export-button').is_disabled())
+
+    def test_prism_batch_preserves_exact_inputs_and_publishes_together(self):
+        self.assertTrue(self.page.locator('#prism-analysis').is_hidden())
+        self.page.fill('#query-editor', 'MATCH (n) RETURN n LIMIT $size')
+        self.page.click('#parameters-toggle')
+        self.page.fill('#query-parameters', '{"size":9007199254740993}')
+        self.connect()
+        self.page.fill('#query-editor', 'RETURN 42')
+        self.page.click('#prism-analysis summary')
+        self.page.click('#prism-rank')
+        self.page.wait_for_function("document.getElementById('analysis-toggle').getAttribute('aria-pressed') === 'true'")
+        request = self.page.evaluate('fixture.requests.at(-1).body')
+        self.assertIn('"size":9007199254740993', request)
+        self.assertIn('MATCH (n) RETURN n LIMIT $size', request)
+        self.assertIn('fnx.pagerank', request)
+        self.assertEqual(self.page.input_value('#query-editor'), 'RETURN 42')
+        self.assertIn('1 mapped vertices', self.page.locator('#comparison-banner').inner_text())
+        self.page.click('#tab-json')
+        self.assertIn('"results":[', self.page.locator('#json-result').inner_text())
+        self.page.click('#prism-components')
+        self.page.wait_for_selector('#component-focus')
+        self.assertIn('MATCH (n) RETURN n LIMIT $size', self.page.evaluate('fixture.requests.at(-1).body'))
+        self.page.evaluate("fixture.mode = 'different-cuts'")
+        self.page.click('#prism-rank')
+        self.page.wait_for_function("document.getElementById('toast').textContent.includes('same exact snapshot')")
+        self.assertTrue(self.page.locator('#component-focus').is_visible())
+        self.page.evaluate("fixture.mode = '403'")
+        self.page.click('#prism-rank')
+        self.page.wait_for_function("document.getElementById('prism-analysis').hidden")
+        self.assertEqual(self.page.locator('#history-count').inner_text(), '0')
 
     def test_no_capability_or_invalid_parameters_issue_no_http_request(self):
         self.assertEqual(self.page.evaluate('fixture.requests.length'), 0)

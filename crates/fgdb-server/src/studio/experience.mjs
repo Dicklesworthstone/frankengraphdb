@@ -281,3 +281,19 @@ export function analyticsOverlay(topology, result) {
   if (hasScores || !result.columns.includes('component')) return scoreOverlay(topology, result);
   return componentOverlay(topology, result);
 }
+
+// The HTTP read-batch route preserves statement order and the selected cut
+// of each statement, including an explicit historical cut in the first one.
+export function analyzeReadBatch(data) {
+  if (data?.v !== 1 || !Array.isArray(data.results) || data.results.length !== 2) {
+    throw new Error('Expected topology and Prism results from one read batch.');
+  }
+  const [topology, metrics] = data.results.map(result => ({ ...result, v: 1 }));
+  validateResult(topology);
+  validateResult(metrics);
+  if (topology.rows.length + metrics.rows.length > LIMITS.rows) {
+    throw new Error('The combined result exceeds the browser row limit.');
+  }
+  const overlay = analyticsOverlay(topology, metrics);
+  return { topology, metrics, overlay };
+}
