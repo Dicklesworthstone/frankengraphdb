@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+nightly-arena = ["fgdb/nightly-arena"]
+nightly-simd = ["fgdb/nightly-simd"]
+
 [dependencies]
 # The composition-layer engine (fgdb-j0vu, then fgdb-khec).
 #

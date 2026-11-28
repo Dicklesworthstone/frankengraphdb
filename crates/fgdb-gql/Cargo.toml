@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+nightly-arena = ["fgdb-sketch/nightly-arena"]
+nightly-simd = ["fgdb-unsafe-simd/nightly-simd"]
+
 [dependencies]
 fgdb-calibrate = { path = "../fgdb-calibrate" }
 fgdb-crypto = { path = "../fgdb-crypto" }

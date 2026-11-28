@@ -5,6 +5,9 @@ edition = "2024"
 description = "Deterministic in-memory collection kernels for FrankenGraphDB."
 publish = false
 
+[features]
+nightly-arena = ["fgdb-unsafe-arena/nightly-arena"]
+
 [dependencies]
 fgdb-types = { path = "../fgdb-types" }
 fgdb-unsafe-arena = { path = "../fgdb-unsafe-arena" }

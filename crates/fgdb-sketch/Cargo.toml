@@ -8,6 +8,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+nightly-arena = ["fgdb-collections/nightly-arena"]
+
 [dependencies]
 asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "3d0151aecae2443a735388e6ae4fbd387e78db2c", version = "=0.6.0", default-features = false }
 fgdb-collections = { path = "../fgdb-collections" }
