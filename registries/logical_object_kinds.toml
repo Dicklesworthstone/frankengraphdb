@@ -5423,7 +5423,7 @@ name = "PartitionManifest"
 status = "active"
 construction_order = 35
 role_predicate = "true"
-max_size_bytes = 152043530
+max_size_bytes = 152043546
 golden_corpus = "corpus/logical/partition_manifest/"
 
 [[kind]]

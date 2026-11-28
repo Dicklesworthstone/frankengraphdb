@@ -3281,11 +3281,51 @@ impl<V: Vfs> BlockStore<V> {
         cx: &CommitCx,
         records: &[crate::manifest::ManifestRecord],
     ) -> Result<crate::manifest::ManifestVersion, StoreError> {
-        let bytes =
-            crate::manifest::encode_manifest(records).map_err(StoreError::MalformedManifest)?;
+        self.put_manifest_with_reservations(cx, records, None).await
+    }
+
+    /// Store a manifest that also preserves the database's reserved identity
+    /// upper bounds. Selecting its identity in a durable root slot remains the
+    /// caller's responsibility; writing an unselected object grants no IDs.
+    pub async fn put_manifest_with_reservations(
+        &self,
+        cx: &CommitCx,
+        records: &[crate::manifest::ManifestRecord],
+        identity_reservation: Option<crate::manifest::IdentityReservation>,
+    ) -> Result<crate::manifest::ManifestVersion, StoreError> {
+        let bytes = crate::manifest::encode_manifest_with_reservations(
+            records,
+            identity_reservation,
+        )
+        .map_err(StoreError::MalformedManifest)?;
         self.put_object_with_steps(StoredObjectKind::Manifest, cx, &bytes, None, || {}, || {})
             .await
             .map(crate::manifest::ManifestVersion)
+    }
+
+    /// Authenticate a manifest and retain both its partition records and its
+    /// reserved identity upper bounds, without following partition references.
+    pub async fn get_manifest_with_reservations(
+        &self,
+        cx: &impl StorageReadCx,
+        id: crate::manifest::ManifestVersion,
+    ) -> Result<crate::manifest::DecodedManifest, StoreError> {
+        self.read_object_proven(
+            cx,
+            StoredObjectKind::Manifest,
+            id.0,
+            MANIFEST_HEADER_AND_RECORDS_CEILING,
+            |bytes| async move {
+                crate::manifest::read_manifest_with_reservations(
+                    self.k_oid.expose(),
+                    self.namespace,
+                    &bytes,
+                    id,
+                )
+                .map_err(StoreError::MalformedManifest)
+            },
+        )
+        .await
     }
 
     /// Resolve a manifest to every partition root it names, failing closed —
@@ -3297,19 +3337,10 @@ impl<V: Vfs> BlockStore<V> {
         id: crate::manifest::ManifestVersion,
     ) -> Result<Vec<(crate::manifest::ManifestRecord, crate::root::PartitionRoot)>, StoreError>
     {
-        let limit = MANIFEST_HEADER_AND_RECORDS_CEILING;
         let records = self
-            .read_object_proven(
-                cx,
-                StoredObjectKind::Manifest,
-                id.0,
-                limit,
-                |bytes| async move {
-                    crate::manifest::read_manifest(self.k_oid.expose(), self.namespace, &bytes, id)
-                        .map_err(StoreError::MalformedManifest)
-                },
-            )
-            .await?;
+            .get_manifest_with_reservations(cx, id)
+            .await?
+            .records;
         let mut resolved = Vec::with_capacity(records.len());
         for (at, record) in records.into_iter().enumerate() {
             let root = self.get_root(cx, record.root).await.map_err(|error| {
@@ -4439,8 +4470,25 @@ impl<V: Vfs> BlockStore<V> {
         records: &[crate::manifest::ManifestRecord],
         receipts: &mut PublishReceipts,
     ) -> Result<(crate::manifest::ManifestVersion, usize), StoreError> {
-        let manifest =
-            crate::manifest::encode_manifest(records).map_err(StoreError::MalformedManifest)?;
+        self.publish_root_and_manifest_with_reservations(cx, root, records, None, receipts)
+            .await
+    }
+
+    /// Publish a verified root and preserve the selected database allocator
+    /// reservation in the same immutable manifest and durability barrier.
+    pub async fn publish_root_and_manifest_with_reservations(
+        &self,
+        cx: &CommitCx,
+        root: VerifiedRoot,
+        records: &[crate::manifest::ManifestRecord],
+        identity_reservation: Option<crate::manifest::IdentityReservation>,
+        receipts: &mut PublishReceipts,
+    ) -> Result<(crate::manifest::ManifestVersion, usize), StoreError> {
+        let manifest = crate::manifest::encode_manifest_with_reservations(
+            records,
+            identity_reservation,
+        )
+        .map_err(StoreError::MalformedManifest)?;
         let manifest_id =
             StoredObjectKind::Manifest.identity(self.k_oid.expose(), self.namespace, &manifest);
         let VerifiedRoot {

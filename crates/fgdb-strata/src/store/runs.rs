@@ -512,6 +512,41 @@ impl<V: Vfs> BlockStore<V> {
         ),
         StoreError,
     > {
+        self.publish_adj_run_with_reservations(
+            cx,
+            query_cx,
+            selected,
+            run,
+            limits,
+            published_chain_hash,
+            schema,
+            None,
+        )
+        .await
+    }
+
+    /// Publish a run without losing the database allocator's reserved upper
+    /// bounds when replacing the selected manifest.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_adj_run_with_reservations(
+        &self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        selected: PartitionRootVersion,
+        run: &AdjRunSegment,
+        limits: SealedLimits,
+        published_chain_hash: Digest,
+        schema: Option<crate::catalog::CatalogRef>,
+        identity_reservation: Option<crate::manifest::IdentityReservation>,
+    ) -> Result<
+        (
+            PartitionRootVersion,
+            AdjRunSegmentVersion,
+            crate::manifest::ManifestVersion,
+            usize,
+        ),
+        StoreError,
+    > {
         let selected_bytes = self.get_root_bytes(cx, selected).await?;
         let attached = decode_root_runs(&selected_bytes).map_err(StoreError::MalformedRoot)?;
         let base = attached
@@ -557,14 +592,17 @@ impl<V: Vfs> BlockStore<V> {
             self.namespace,
             &root_bytes,
         ));
-        let manifest_bytes = crate::manifest::encode_manifest(&[crate::manifest::ManifestRecord {
-            graph,
-            branch,
-            partition,
-            root,
-            published_chain_hash,
-            schema,
-        }])
+        let manifest_bytes = crate::manifest::encode_manifest_with_reservations(
+            &[crate::manifest::ManifestRecord {
+                graph,
+                branch,
+                partition,
+                root,
+                published_chain_hash,
+                schema,
+            }],
+            identity_reservation,
+        )
         .map_err(StoreError::MalformedManifest)?;
         let manifest = crate::manifest::ManifestVersion(crate::manifest::manifest_id(
             self.k_oid.expose(),

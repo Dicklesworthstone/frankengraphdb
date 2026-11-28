@@ -17,8 +17,10 @@
 use asupersync::lab::run_async_under_lab;
 use fgdb_delta_types::RelationId;
 use fgdb_strata::manifest::{
-    MANIFEST_FORMAT_V2, MANIFEST_FORMAT_V3, MANIFEST_FORMAT_V4, ManifestError, ManifestRecord,
-    ManifestVersion, decode_manifest, encode_manifest, manifest_id, read_manifest,
+    DecodedManifest, IdentityReservation, MANIFEST_FORMAT_V2, MANIFEST_FORMAT_V3,
+    MANIFEST_FORMAT_V4, MANIFEST_FORMAT_V5, ManifestError, ManifestRecord, ManifestVersion,
+    decode_manifest, decode_manifest_with_reservations, encode_manifest,
+    encode_manifest_with_reservations, manifest_id, read_manifest, read_manifest_with_reservations,
 };
 use fgdb_strata::root::{BlockRef, PartitionRoot};
 use fgdb_strata::store::{BlockStore, StoreError};
@@ -133,7 +135,7 @@ fn manifests_are_written_as_v3_and_v2_stays_readable() {
     previous[4..6].copy_from_slice(&MANIFEST_FORMAT_V2.to_be_bytes());
     assert_eq!(decode_manifest(&previous).expect("a V2 manifest"), records);
     assert_eq!(decode_manifest(&bytes).expect("a V3 manifest"), records);
-    for format in [0, 1, MANIFEST_FORMAT_V4 + 1, u16::MAX] {
+    for format in [0, 1, MANIFEST_FORMAT_V5 + 1, u16::MAX] {
         let mut other = bytes.clone();
         other[4..6].copy_from_slice(&format.to_be_bytes());
         assert_eq!(
@@ -156,11 +158,11 @@ fn foreign_bytes_future_formats_and_identity_are_distinct_refusals() {
     );
 
     let mut future = bytes.clone();
-    future[4..6].copy_from_slice(&(MANIFEST_FORMAT_V4 + 1).to_be_bytes());
+    future[4..6].copy_from_slice(&(MANIFEST_FORMAT_V5 + 1).to_be_bytes());
     assert_eq!(
         decode_manifest(&future),
         Err(ManifestError::UnsupportedFormat {
-            format: MANIFEST_FORMAT_V4 + 1
+            format: MANIFEST_FORMAT_V5 + 1
         })
     );
 
@@ -580,5 +582,290 @@ fn catalog_objects_reopen_through_manifest_and_corruption_cannot_supply_names() 
             store.get_catalog(&cx, schema.root).await,
             Err(StoreError::IdentityMismatch { .. })
         ));
+    });
+}
+
+#[test]
+fn unreserved_manifests_keep_independent_legacy_wire_images() {
+    use fgdb_delta_types::SchemaEpoch;
+    use fgdb_strata::catalog::{CatalogRef, CatalogVersion};
+
+    let mut record = distinct_records()[0];
+    let mut expected = b"FGSM\x00\x03\x00\x00\x00\x01".to_vec();
+    expected.extend_from_slice(&3u128.to_be_bytes());
+    expected.extend_from_slice(&5u128.to_be_bytes());
+    expected.extend_from_slice(&7u64.to_be_bytes());
+    expected.extend_from_slice(&[0x11; 32]);
+    expected.extend_from_slice(&[0xa1; 32]);
+    assert_eq!(encode_manifest(&[record]).unwrap(), expected);
+    assert_eq!(
+        encode_manifest_with_reservations(&[record], None).unwrap(),
+        expected
+    );
+    let decoded = DecodedManifest {
+        records: vec![record],
+        identity_reservation: None,
+    };
+    assert_eq!(decode_manifest_with_reservations(&expected).unwrap(), decoded);
+    let mut v2 = expected.clone();
+    v2[4..6].copy_from_slice(&MANIFEST_FORMAT_V2.to_be_bytes());
+    assert_eq!(decode_manifest_with_reservations(&v2).unwrap(), decoded);
+
+    record.schema = Some(CatalogRef {
+        root: CatalogVersion(ObjectId([0x64; 32])),
+        epoch: SchemaEpoch(7),
+    });
+    expected[4..6].copy_from_slice(&MANIFEST_FORMAT_V4.to_be_bytes());
+    expected.push(1);
+    expected.extend_from_slice(&[0x64; 32]);
+    expected.extend_from_slice(&7u64.to_be_bytes());
+    assert_eq!(encode_manifest(&[record]).unwrap(), expected);
+    assert_eq!(
+        encode_manifest_with_reservations(&[record], None).unwrap(),
+        expected
+    );
+    assert_eq!(
+        decode_manifest_with_reservations(&expected).unwrap(),
+        DecodedManifest {
+            records: vec![record],
+            identity_reservation: None,
+        }
+    );
+    assert_eq!(
+        encode_manifest_with_reservations(&[], None).unwrap(),
+        b"FGSM\x00\x03\x00\x00\x00\x00".to_vec()
+    );
+}
+
+#[test]
+fn reservations_round_trip_with_catalogs_and_the_full_counter_domain() {
+    use fgdb_delta_types::SchemaEpoch;
+    use fgdb_strata::catalog::{CatalogRef, CatalogVersion};
+
+    let reservations = [
+        IdentityReservation {
+            vertex: 0x0102_0304_0506_0708,
+            edge: 0x1112_1314_1516_1718,
+        },
+        IdentityReservation {
+            vertex: u64::MAX,
+            edge: 0,
+        },
+        IdentityReservation {
+            vertex: 0,
+            edge: u64::MAX,
+        },
+        IdentityReservation {
+            vertex: u64::MAX,
+            edge: u64::MAX,
+        },
+    ];
+    for reservation in reservations {
+        for with_catalog in [false, true] {
+            let mut records = distinct_records();
+            if with_catalog {
+                let schema = Some(CatalogRef {
+                    root: CatalogVersion(ObjectId([0x65; 32])),
+                    epoch: SchemaEpoch(23),
+                });
+                records[0].schema = schema;
+                records[1].schema = schema;
+            }
+            let bytes = encode_manifest_with_reservations(&records, Some(reservation)).unwrap();
+            assert_eq!(&bytes[4..6], &MANIFEST_FORMAT_V5.to_be_bytes());
+            assert_eq!(&bytes[10..18], &reservation.vertex.to_be_bytes());
+            assert_eq!(&bytes[18..26], &reservation.edge.to_be_bytes());
+            assert_eq!(bytes.len(), 26 + 145 * records.len());
+            let expected = DecodedManifest {
+                records: records.clone(),
+                identity_reservation: Some(reservation),
+            };
+            assert_eq!(decode_manifest_with_reservations(&bytes).unwrap(), expected);
+            assert_eq!(decode_manifest(&bytes).unwrap(), records);
+            let id = ManifestVersion(manifest_id(&K_OID, NAMESPACE, &bytes));
+            assert_eq!(
+                read_manifest_with_reservations(&K_OID, NAMESPACE, &bytes, id).unwrap(),
+                expected
+            );
+            assert_eq!(read_manifest(&K_OID, NAMESPACE, &bytes, id).unwrap(), records);
+        }
+    }
+    assert_eq!(
+        fgdb_strata::manifest::MAX_ENCODED_MANIFEST_BYTES,
+        26 + fgdb_strata::manifest::MAX_MANIFEST_RECORDS as usize * 145
+    );
+}
+
+#[test]
+fn reservations_can_precede_the_first_partition_but_cannot_be_all_zero() {
+    let reservation = IdentityReservation { vertex: 37, edge: 0 };
+    let bytes = encode_manifest_with_reservations(&[], Some(reservation)).unwrap();
+    assert_eq!(bytes.len(), 26);
+    assert_eq!(
+        decode_manifest_with_reservations(&bytes).unwrap(),
+        DecodedManifest {
+            records: vec![],
+            identity_reservation: Some(reservation),
+        }
+    );
+    assert_eq!(
+        encode_manifest_with_reservations(&[], Some(IdentityReservation::default())),
+        Err(ManifestError::InvalidIdentityReservation)
+    );
+    let mut zeroed = bytes;
+    zeroed[10..26].fill(0);
+    assert_eq!(
+        decode_manifest_with_reservations(&zeroed),
+        Err(ManifestError::InvalidIdentityReservation)
+    );
+}
+
+#[test]
+fn reservation_header_lengths_and_identity_are_independently_checked() {
+    let records = distinct_records();
+    let reservation = IdentityReservation {
+        vertex: 0x0102_0304_0506_0708,
+        edge: 0x1112_1314_1516_1718,
+    };
+    let bytes = encode_manifest_with_reservations(&records, Some(reservation)).unwrap();
+    let id = ManifestVersion(manifest_id(&K_OID, NAMESPACE, &bytes));
+    for cut in 0..bytes.len() {
+        assert!(
+            matches!(
+                decode_manifest_with_reservations(&bytes[..cut]),
+                Err(ManifestError::Truncated { .. }) | Err(ManifestError::NotAManifest)
+            ),
+            "reserved manifest prefix {cut}"
+        );
+    }
+    let mut appended = bytes.clone();
+    appended.push(0);
+    assert_eq!(
+        decode_manifest_with_reservations(&appended),
+        Err(ManifestError::TrailingBytes { extra: 1 })
+    );
+    for at in [10, 17, 18, 25] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 0x40;
+        assert_ne!(
+            decode_manifest_with_reservations(&changed)
+                .unwrap()
+                .identity_reservation,
+            Some(reservation)
+        );
+        assert!(matches!(
+            read_manifest_with_reservations(&K_OID, NAMESPACE, &changed, id),
+            Err(ManifestError::IdentityMismatch { .. })
+        ));
+    }
+    let mut excessive = bytes;
+    let count = fgdb_strata::manifest::MAX_MANIFEST_RECORDS + 1;
+    excessive[6..10].copy_from_slice(&count.to_be_bytes());
+    assert_eq!(
+        decode_manifest_with_reservations(&excessive),
+        Err(ManifestError::ImplausibleRecordCount { declared: count })
+    );
+}
+
+#[test]
+fn reservation_records_retain_catalog_root_and_order_refusals() {
+    let records = distinct_records();
+    let reservation = Some(IdentityReservation { vertex: 41, edge: 97 });
+    let bytes = encode_manifest_with_reservations(&records, reservation).unwrap();
+    let first = 26;
+    let second = first + 145;
+    let mut duplicate = bytes.clone();
+    let coordinate = duplicate[first..first + 40].to_vec();
+    duplicate[second..second + 40].copy_from_slice(&coordinate);
+    assert_eq!(
+        decode_manifest_with_reservations(&duplicate),
+        Err(ManifestError::NonCanonicalOrder { at: 1 })
+    );
+    assert_eq!(
+        encode_manifest_with_reservations(&[records[0], records[0]], reservation),
+        Err(ManifestError::NonCanonicalOrder { at: 1 })
+    );
+    let mut zero_root = bytes.clone();
+    zero_root[first + 40..first + 72].fill(0);
+    assert_eq!(
+        decode_manifest_with_reservations(&zero_root),
+        Err(ManifestError::ZeroRoot { at: 0 })
+    );
+    let mut invalid_flag = bytes.clone();
+    invalid_flag[first + 104] = 2;
+    assert_eq!(
+        decode_manifest_with_reservations(&invalid_flag),
+        Err(ManifestError::InvalidCatalog { at: 0 })
+    );
+    let mut hidden_catalog = bytes.clone();
+    hidden_catalog[first + 105] = 1;
+    assert_eq!(
+        decode_manifest_with_reservations(&hidden_catalog),
+        Err(ManifestError::InvalidCatalog { at: 0 })
+    );
+    let mut empty_catalog = bytes;
+    empty_catalog[first + 104] = 1;
+    assert_eq!(
+        decode_manifest_with_reservations(&empty_catalog),
+        Err(ManifestError::InvalidCatalog { at: 0 })
+    );
+}
+
+#[test]
+fn root_publication_preserves_reservations_across_a_store_reopen() {
+    use fgdb_strata::store::PublishReceipts;
+
+    let dir = scratch_dir("reservation-reopen");
+    let reservation = IdentityReservation { vertex: 89, edge: 233 };
+    let (manifest, record) = under_lab(71, {
+        let dir = dir.clone();
+        move |cx| async move {
+            let store = BlockStore::open(&cx, &dir, K_OID, NAMESPACE).await.unwrap();
+            let root_id = publish_partition(&cx, &store, 0, 3).await;
+            let root = store.get_root(&cx, root_id).await.unwrap();
+            let mut receipts = PublishReceipts::new();
+            let verified = store.verify_root(&cx, &root, &mut receipts).await.unwrap();
+            let record = ManifestRecord {
+                graph: root.graph,
+                branch: root.branch,
+                partition: root.partition,
+                root: verified.id(),
+                published_chain_hash: fgdb_crypto::Digest([0xd7; 32]),
+                schema: None,
+            };
+            let (manifest, encoded_len) = store
+                .publish_root_and_manifest_with_reservations(
+                    &cx,
+                    verified,
+                    &[record],
+                    Some(reservation),
+                    &mut receipts,
+                )
+                .await
+                .unwrap();
+            assert_eq!(encoded_len, 26 + 145);
+            assert_eq!(
+                store
+                    .put_manifest_with_reservations(&cx, &[record], Some(reservation))
+                    .await
+                    .unwrap(),
+                manifest
+            );
+            assert_ne!(store.put_manifest(&cx, &[record]).await.unwrap(), manifest);
+            (manifest, record)
+        }
+    });
+    under_lab(72, move |cx| async move {
+        let store = BlockStore::open(&cx, &dir, K_OID, NAMESPACE).await.unwrap();
+        let decoded = store
+            .get_manifest_with_reservations(&cx, manifest)
+            .await
+            .unwrap();
+        assert_eq!(decoded.identity_reservation, Some(reservation));
+        assert_eq!(decoded.records, vec![record]);
+        let resolved = store.resolve_manifest(&cx, manifest).await.unwrap();
+        assert_eq!(resolved[0].0, record);
+        assert_eq!(resolved[0].1.published_at, CommitSeq(2));
+        assert!(!resolved[0].1.blocks.is_empty());
     });
 }
