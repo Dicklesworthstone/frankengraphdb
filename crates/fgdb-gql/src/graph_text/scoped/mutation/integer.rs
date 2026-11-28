@@ -81,6 +81,30 @@ fn static_text(root: Option<&ParsedOp>) -> bool {
     }
 }
 
+/// Definition-only scalar witnesses for the existing bytecode type checker.
+/// They are never evaluated or retained in the executable template. Unknown
+/// domains must remain actual local/column instructions in the type witness.
+fn scalar_type_witness(kind: CanonicalScalarKind) -> Option<GraphIntegerOp> {
+    let scalar = match kind {
+        CanonicalScalarKind::Null => return Some(GraphIntegerOp::Literal(None)),
+        CanonicalScalarKind::Int => return Some(GraphIntegerOp::Literal(Some(0))),
+        CanonicalScalarKind::Bool => return Some(GraphIntegerOp::Truth(Some(false))),
+        CanonicalScalarKind::Float => CanonicalScalar::Float(fgdb_types::CanonicalF64::new(0.0)),
+        CanonicalScalarKind::Decimal => {
+            CanonicalScalar::Decimal(fgdb_types::CanonicalDecimal::default())
+        }
+        CanonicalScalarKind::Text => {
+            CanonicalScalar::ucs_basic_text("").expect("empty text is canonical")
+        }
+        _ => return None,
+    };
+    Some(GraphIntegerOp::Scalar(
+        crate::GqlScalarParameter::new(scalar)
+            .expect("the canonical scalar witness is admitted")
+            .predicate(IntegerComparison::Equal),
+    ))
+}
+
 fn failure(at: usize, kind: GraphMutationTextErrorKind) -> GraphMutationTextError {
     GraphMutationTextError { offset: at, kind }
 }
@@ -885,6 +909,22 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Local offsets precede the current expression's private let slots.
+    /// Resolve the lexical binding, so a same-named nested element cannot
+    /// inherit the outer collection's domain.
+    fn element_scalar_kind(&self, offset: usize) -> Option<CanonicalScalarKind> {
+        let binding = self.elements.len().checked_sub(offset.checked_add(1)?)?;
+        self.scalar_elements
+            .iter()
+            .rev()
+            .find_map(|&(slot, kind)| (slot == binding).then_some(kind))
+    }
+
+    fn text_element(&self, root: Option<&ParsedOp>) -> bool {
+        matches!(root, Some(ParsedOp::Bound(GraphIntegerOp::Local(offset)))
+            if self.element_scalar_kind(*offset) == Some(CanonicalScalarKind::Text))
+    }
+
     /// Whether a lone operand (a number or text literal, a parameter, a
     /// name with optional `.key` reads, TRUE/FALSE/NULL, or a parenthesized
     /// expression such as `(a = b)`) stands here directly before IN, and the
@@ -1526,6 +1566,17 @@ impl<'a> Parser<'a> {
         let shape: Vec<_> = program
             .iter()
             .map(|op| match op {
+                MutationIntegerTemplateOp::Bound(GraphIntegerOp::Local(offset)) => {
+                    // A private let slot is not a lexical list element. Only
+                    // the latter has a source-domain proof, and only this
+                    // temporary shape substitutes the type witness. Runtime
+                    // locals, nullable values and short circuiting are intact.
+                    Ok(offset
+                        .checked_sub(slots)
+                        .and_then(|offset| self.element_scalar_kind(offset))
+                        .and_then(scalar_type_witness)
+                        .unwrap_or(GraphIntegerOp::Local(*offset)))
+                }
                 MutationIntegerTemplateOp::Bound(op) => Ok(op.clone()),
                 MutationIntegerTemplateOp::ParameterField { .. } => {
                     // A field's kind is known only after the Map argument is
@@ -1541,58 +1592,16 @@ impl<'a> Parser<'a> {
                 MutationIntegerTemplateOp::RegexParameter { .. } => Ok(regex_parameter_shape()),
                 MutationIntegerTemplateOp::Parameter { index, at } => {
                     let kind = self.syntax.parameters[*index].parameter_type;
-                    let witness = match kind {
-                        GqlParameterType::Int64
-                        | GqlParameterType::Scalar(CanonicalScalarKind::Int) => {
-                            GraphIntegerOp::Literal(Some(0))
-                        }
-                        GqlParameterType::Scalar(CanonicalScalarKind::Null) => {
-                            GraphIntegerOp::Literal(None)
-                        }
-                        GqlParameterType::Scalar(CanonicalScalarKind::Bool) => {
-                            noninteger_parameter.get_or_insert(*at);
-                            GraphIntegerOp::Truth(Some(false))
-                        }
-                        GqlParameterType::Scalar(CanonicalScalarKind::Float) => {
-                            noninteger_parameter.get_or_insert(*at);
-                            // Keep the declared domain: an integer witness would
-                            // admit integer-only uses and change numeric lowering.
-                            // This value is never executed, even in a denominator.
-                            GraphIntegerOp::Scalar(
-                                crate::GqlScalarParameter::new(CanonicalScalar::Float(
-                                    fgdb_types::CanonicalF64::new(0.0),
-                                ))
-                                .expect("zero float is an admitted scalar")
-                                .predicate(IntegerComparison::Equal),
-                            )
-                        }
-                        GqlParameterType::Scalar(CanonicalScalarKind::Decimal) => {
-                            noninteger_parameter.get_or_insert(*at);
-                            // Preserve the declared exact domain during shape
-                            // validation. This zero is never evaluated: binding
-                            // still substitutes the caller's decimal or NULL.
-                            GraphIntegerOp::Scalar(
-                                crate::GqlScalarParameter::new(CanonicalScalar::Decimal(
-                                    fgdb_types::CanonicalDecimal::default(),
-                                ))
-                                .expect("zero decimal is an admitted scalar")
-                                .predicate(IntegerComparison::Equal),
-                            )
-                        }
-                        GqlParameterType::Scalar(CanonicalScalarKind::Text) => {
-                            noninteger_parameter.get_or_insert(*at);
-                            GraphIntegerOp::Scalar(
-                                crate::GqlScalarParameter::new(
-                                    CanonicalScalar::ucs_basic_text("")
-                                        .expect("empty text is canonical"),
-                                )
-                                .expect("empty text is an admitted scalar")
-                                .predicate(IntegerComparison::Equal),
-                            )
-                        }
+                    let kind = match kind {
+                        GqlParameterType::Int64 => CanonicalScalarKind::Int,
+                        GqlParameterType::Scalar(kind) => kind,
                         _ => return Err(failure(*at, GraphMutationTextErrorKind::IntegerOperand)),
                     };
-                    Ok(witness)
+                    if !matches!(kind, CanonicalScalarKind::Int | CanonicalScalarKind::Null) {
+                        noninteger_parameter.get_or_insert(*at);
+                    }
+                    scalar_type_witness(kind)
+                        .ok_or_else(|| failure(*at, GraphMutationTextErrorKind::IntegerOperand))
                 }
             })
             .collect::<Result<_, _>>()?;
@@ -2071,8 +2080,14 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            if matches!(op, GraphIntegerBinary::Subtract) {
+                self.require_numeric_local(program.last(), at)?;
+            }
             let right = program.len();
             self.integer_product(columns, depth, program)?;
+            if matches!(op, GraphIntegerBinary::Subtract) {
+                self.require_numeric_local(program.last(), at)?;
+            }
             // openCypher `+` concatenates when either operand is statically
             // text (fgdb-j687q), compiling to exactly the program `||` does.
             // Over operands of unknown type, Add concatenates when a value is
@@ -2081,7 +2096,9 @@ impl<'a> Parser<'a> {
             let concat = matches!(op, GraphIntegerBinary::Add)
                 && [program[..right].last(), program.last()]
                     .into_iter()
-                    .any(|root| static_text(root) || self.text_parameter(root));
+                    .any(|root| {
+                        static_text(root) || self.text_parameter(root) || self.text_element(root)
+                    });
             if concat {
                 emit(program, ParsedOp::Bound(GraphIntegerOp::Concat), at)?;
             } else {
@@ -2356,6 +2373,7 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             self.integer_unary(columns, depth + 1, program)?;
+            self.require_numeric_local(program.last(), at)?;
             return emit(program, ParsedOp::Unary(op), at);
         }
         // A bare pattern in a Boolean position is its existence test, read
@@ -2567,9 +2585,16 @@ impl<'a> Parser<'a> {
             return emit(program, ParsedOp::Bound(op), at);
         }
         if let Some(numeric) = GraphNumericFunction::named(function) {
+            // toFloat additionally accepts text. Other numeric functions
+            // cannot consume a proved nonnumeric collection element, even
+            // when its domain is a non-scalar list/map mixture.
+            if numeric != GraphNumericFunction::ToFloat {
+                self.require_numeric_local(program.last(), at)?;
+            }
             // Neo4j's round(value, precision).
             if numeric == GraphNumericFunction::Round && self.take(b',')? {
                 self.scalar_boolean(columns, depth + 1, program)?;
+                self.require_numeric_local(program.last(), at)?;
                 self.punct(b')', ")")?;
                 return emit(program, ParsedOp::Bound(GraphIntegerOp::RoundTo), at);
             }
@@ -2612,6 +2637,7 @@ impl<'a> Parser<'a> {
             return emit(program, ParsedOp::Bound(op), at);
         }
         if function.eq_ignore_ascii_case("ABS") {
+            self.require_numeric_local(program.last(), at)?;
             self.punct(b')', ")")?;
             return emit(program, ParsedOp::Unary(GraphIntegerUnary::Abs), at);
         }
@@ -2620,6 +2646,9 @@ impl<'a> Parser<'a> {
         if function.eq_ignore_ascii_case("COALESCE") && self.take(b')')? {
             return self.admit_lazy_collected_calls(start, at);
         }
+        if function.eq_ignore_ascii_case("ATAN2") {
+            self.require_numeric_local(program.last(), at)?;
+        }
         self.punct(b',', ",")?;
         self.scalar_boolean(columns, depth + 1, program)?;
         if function.eq_ignore_ascii_case("NULLIF") {
@@ -2627,6 +2656,7 @@ impl<'a> Parser<'a> {
             return emit(program, ParsedOp::Binary(GraphIntegerBinary::NullIf), at);
         }
         if function.eq_ignore_ascii_case("ATAN2") {
+            self.require_numeric_local(program.last(), at)?;
             self.punct(b')', ")")?;
             return emit(program, ParsedOp::Bound(GraphIntegerOp::Atan2), at);
         }

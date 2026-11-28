@@ -4755,9 +4755,14 @@ impl<'a> Parser<'a> {
                 let list = Box::new(next(self, inputs.as_deref_mut(), resolve)?);
                 self.punct(b'|', "|")?;
                 self.elements.push(accumulator.text);
+                let scalar_types = self.scalar_elements.len();
+                let nonnumeric_types = self.nonnumeric_elements.len();
+                self.record_element_type(&list);
                 self.elements.push(element.text);
                 let expr = next(self, inputs, resolve);
                 self.elements.truncate(self.elements.len() - 2);
+                self.scalar_elements.truncate(scalar_types);
+                self.nonnumeric_elements.truncate(nonnumeric_types);
                 ReadValueTemplate::Reduce {
                     init,
                     list,
@@ -4789,27 +4794,65 @@ impl<'a> Parser<'a> {
         self.word("IN")?;
         self.infer_collection_parameter(GqlParameterType::List, schema)?;
         let list = self.read_recursive_value(inputs.as_deref_mut(), schema, resolve, depth + 1)?;
-        // Refine an element only when every member is known to be
-        // incompatible. Mixed and computed sources keep their runtime checks.
-        let nonnumeric = matches!(&list, ReadValueTemplate::List(items)
-        if !items.is_empty() && items.iter().all(|item| match item {
-            ReadValueTemplate::Literal(value) => matches!(
-                value.value(), CanonicalScalar::Text(_) | CanonicalScalar::Bool(_)
-            ),
-            ReadValueTemplate::List(_) | ReadValueTemplate::MapLiteral { guard: None, .. } => true,
-            _ => false,
-        }));
-        if nonnumeric {
-            self.nonnumeric_elements.push(self.elements.len());
-        }
+        let scalar_types = self.scalar_elements.len();
+        let nonnumeric_types = self.nonnumeric_elements.len();
+        self.record_element_type(&list);
         self.elements.push(element.text);
         let parts = self.element_parts(inputs, schema, resolve, depth, projection);
         self.elements.pop();
-        if nonnumeric {
-            self.nonnumeric_elements.pop();
-        }
+        self.scalar_elements.truncate(scalar_types);
+        self.nonnumeric_elements.truncate(nonnumeric_types);
         let (filter, map) = parts?;
         Ok((list, filter, map))
+    }
+
+    /// Retain a literal collection's element domain at its lexical binding,
+    /// never at its spelling. NULL members are compatible with a known scalar
+    /// domain; an all-NULL list has the NULL domain. Empty, heterogeneous and
+    /// computed collections keep dynamic scalar admission. The separate
+    /// nonnumeric proof also covers mixtures of text, Boolean, list and map
+    /// values without pretending those mixtures have one scalar type.
+    fn record_element_type(&mut self, list: &ReadValueTemplate) {
+        use fgdb_types::CanonicalScalarKind as Kind;
+
+        let ReadValueTemplate::List(items) = list else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let mut kind = Some(Kind::Null);
+        let mut nonnumeric = true;
+        let mut nonnull = false;
+        for item in items {
+            let literal = match item {
+                ReadValueTemplate::Literal(value) => Some(value.kind()),
+                _ => None,
+            };
+            kind = match (kind, literal) {
+                (Some(previous), Some(Kind::Null)) => Some(previous),
+                (Some(Kind::Null), Some(next)) => Some(next),
+                (Some(previous), Some(next)) if previous == next => Some(previous),
+                _ => None,
+            };
+            match item {
+                ReadValueTemplate::Literal(value) => match value.value() {
+                    CanonicalScalar::Null => {}
+                    CanonicalScalar::Text(_) | CanonicalScalar::Bool(_) => nonnull = true,
+                    _ => nonnumeric = false,
+                },
+                ReadValueTemplate::List(_) | ReadValueTemplate::MapLiteral { guard: None, .. } => {
+                    nonnull = true
+                }
+                _ => nonnumeric = false,
+            }
+        }
+        if let Some(kind) = kind {
+            self.scalar_elements.push((self.elements.len(), kind));
+        }
+        if nonnumeric && nonnull {
+            self.nonnumeric_elements.push(self.elements.len());
+        }
     }
 
     #[allow(clippy::type_complexity)]

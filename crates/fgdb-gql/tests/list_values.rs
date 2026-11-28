@@ -60,13 +60,17 @@ fn singleton_coalesce_rebinds_lists_without_changing_the_template() {
             vec![int(1), int(2)],
             vec![GraphValue::List(vec![int(3)].into_boxed_slice())],
         ] {
-            let arguments = GqlParameters::new().with_list("xs", values.clone()).unwrap();
+            let arguments = GqlParameters::new()
+                .with_list("xs", values.clone())
+                .unwrap();
             let result = prepared
                 .bind_parameters(&arguments)
                 .unwrap()
                 .execute_governed(
                     GqlQueryPolicy::new(100, 1000, 100_000, 100_000),
-                    |_, _| -> Result<
+                    |_,
+                     _|
+                     -> Result<
                         fgdb_gql::GqlQueryExecution<Vec<fgdb_gql::algebra::GraphValueRow>>,
                         (),
                     > {
