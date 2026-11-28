@@ -3489,6 +3489,189 @@ fn relationship_merge_takes_endpoints_the_row_computes() {
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
+/// fgdb-r37yy / fgdb-merge-tail-maps-q2fhs: successful relationship MERGE
+/// endpoints have vertex semantics even when their input columns were open.
+/// Their RETURN and following writes must read the post-write properties.
+#[test]
+fn computed_relationship_merge_endpoints_return_post_write_properties_and_maps() {
+    let ((), report) = run_async_under_lab(0x1a5e_c4d1, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let (commit, cx, txcx) = (contexts.commit(), contexts.query(), contexts.txn());
+        let write = async |db: &mut Database<MemVfs>, text: &str, limits| {
+            let (mut vertices, mut edges) = reserve(db, &cx, 4, 4);
+            db.query_write(
+                &txcx,
+                &cx,
+                &commit,
+                text,
+                &GqlParameters::new(),
+                symbols,
+                R,
+                limits,
+                |request| {
+                    Ok::<_, &'static str>(match request.request {
+                        GraphInsertRequest::Vertex { .. } => vertices.pop_front().unwrap(),
+                        GraphInsertRequest::Edge { .. } => edges.pop_front().unwrap(),
+                    })
+                },
+            )
+            .await
+            .map_err(|error| format!("{text}: {error}"))
+        };
+        let rows = |result| {
+            let QueryResult::Rows { rows, .. } = result else {
+                panic!("relationship MERGE RETURN must return rows");
+            };
+            rows
+        };
+        let int = |value| QueryValue::Value(GraphValue::Scalar(CanonicalScalar::Int(value)));
+        let map = |fields: &[(&str, i64)]| {
+            QueryValue::Value(
+                GraphValue::map(
+                    fields
+                        .iter()
+                        .map(|(name, value)| {
+                            (
+                                (*name).into(),
+                                GraphValue::Scalar(CanonicalScalar::Int(*value)),
+                            )
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let mut db = fresh(&commit, true).await;
+        let text = "MATCH (n:Source) WITH n ORDER BY n.p WITH collect(n) AS ns \
+            WITH head(ns) AS x,last(ns) AS y MERGE (x)-[r:T]->(y) \
+            ON CREATE SET x.q=7 ON MATCH SET x.q=x.q+1 \
+            RETURN x.p AS value,properties(x) AS properties,x{.*,echo:x.q} AS projected,y.p AS end";
+        for q in [7, 8] {
+            assert_eq!(
+                rows(write(&mut db, text, policy()).await.unwrap()),
+                [vec![
+                    int(10),
+                    map(&[("p", 10), ("q", q)]),
+                    map(&[("p", 10), ("q", q), ("echo", q)]),
+                    int(20),
+                ]]
+            );
+            assert_eq!(
+                db.edges()
+                    .unwrap()
+                    .iter()
+                    .filter(|edge| edge.entry.relation == T)
+                    .count(),
+                1,
+                "the second invocation matches the original relationship"
+            );
+        }
+
+        // Same-column endpoints, repeated occurrences and renamed WITH rows
+        // all preserve the endpoint proof. Output observes the final overlay,
+        // so both occurrences of vertex 10 see the later ON MATCH update.
+        let mut db = fresh(&commit, true).await;
+        let text = "MATCH (n:Source) WITH n ORDER BY n.p WITH collect(n) AS ns \
+            UNWIND [ns[0],ns[0],ns[1]] AS x MERGE (x)-[r:T]->(x) \
+            ON CREATE SET x.q=1 ON MATCH SET x.q=x.q+1 \
+            WITH x AS saved RETURN saved.p AS value,properties(saved) AS properties \
+            ORDER BY value";
+        assert_eq!(
+            rows(write(&mut db, text, policy()).await.unwrap()),
+            [
+                vec![int(10), map(&[("p", 10), ("q", 2)])],
+                vec![int(10), map(&[("p", 10), ("q", 2)])],
+                vec![int(20), map(&[("p", 20), ("q", 1)])],
+            ]
+        );
+
+        // Both explicit and implicit WITH boundaries carry final-state fields
+        // into the next write, rather than retaining a pre-MERGE hidden cell.
+        for continuation in [
+            "WITH x AS saved CREATE (:Copy {p:saved.p,q:saved.q}) RETURN saved{.*} AS properties",
+            "CREATE (:Copy {p:x.p,q:x.q}) RETURN x{.*} AS properties",
+        ] {
+            let mut db = fresh(&commit, true).await;
+            let text = format!(
+                "MATCH (n:Source) WITH n ORDER BY n.p WITH collect(n) AS ns \
+                 WITH ns[0] AS x,ns[1] AS y MERGE (x)-[r:T]->(y) \
+                 ON CREATE SET x.q=9 {continuation}"
+            );
+            assert_eq!(
+                rows(write(&mut db, &text, policy()).await.unwrap()),
+                [vec![map(&[("p", 10), ("q", 9)])]]
+            );
+            let copies: Vec<_> = db
+                .vertices()
+                .unwrap()
+                .into_iter()
+                .filter(|vertex| vertex.labels == [COPY])
+                .map(|vertex| vertex.props)
+                .collect();
+            assert_eq!(
+                copies,
+                [vec![
+                    (P, CanonicalScalar::Int(10).into()),
+                    (Q, CanonicalScalar::Int(9).into()),
+                ]]
+            );
+        }
+
+        // Static output refinement must never admit a bad dynamic endpoint.
+        // A late bad row, a late expression error, and a governed refusal all
+        // restore the complete statement, including earlier endpoint updates.
+        let mut db = fresh(&commit, true).await;
+        let before = (
+            db.frontier().unwrap(),
+            db.vertices().unwrap(),
+            db.edges().unwrap(),
+        );
+        for bad in ["NULL", "1", "{p:1}"] {
+            let text = format!(
+                "MATCH (n:Source {{p:10}}) WITH [n,{bad}] AS xs UNWIND xs AS x \
+                 MERGE (x)-[r:T]->(x) ON CREATE SET x.q=1 RETURN x{{.*}} AS properties"
+            );
+            assert!(write(&mut db, &text, policy()).await.is_err(), "{text}");
+            assert_eq!(
+                (
+                    db.frontier().unwrap(),
+                    db.vertices().unwrap(),
+                    db.edges().unwrap()
+                ),
+                before
+            );
+        }
+        for suffix in ["", " LIMIT 0"] {
+            let text = format!(
+                "MATCH (n:Source) WITH collect(n) AS ns UNWIND ns AS x \
+                 MERGE (x)-[r:T]->(x) ON CREATE SET x.q=0 RETURN 1/x.q AS value{suffix}"
+            );
+            assert!(write(&mut db, &text, policy()).await.is_err(), "{text}");
+            assert_eq!(
+                (
+                    db.frontier().unwrap(),
+                    db.vertices().unwrap(),
+                    db.edges().unwrap()
+                ),
+                before
+            );
+        }
+        let mut limited = policy();
+        limited.mutations.query.evaluator.max_work_units = 0;
+        assert!(write(&mut db, text, limited).await.is_err());
+        assert_eq!(
+            (
+                db.frontier().unwrap(),
+                db.vertices().unwrap(),
+                db.edges().unwrap()
+            ),
+            before
+        );
+        assert_eq!(txcx.outstanding_obligations(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 /// A relationship MERGE map value the row computes (fgdb-at06q): a WITH
 /// alias, a value over MATCH bindings, a literal or parameter UNWIND member,
 /// a list (TCK Merge5 [14]). Each row's values filter existing edges and

@@ -1205,6 +1205,14 @@ impl PreparedGraphEdgeMergeText {
             parser.call_element_reads = reads;
             parsed.actions = Some(actions?);
         }
+        // MERGE checks both endpoint values before it can produce a row.
+        // Its successful continuation therefore carries vertices even when
+        // the input expression (head(ns), ns[i] or UNWIND) had an open type.
+        // Refine only the outgoing scope: pattern keys and ON actions above
+        // retain their original input domains and occurrence read boundary.
+        parsed.row[source].1 = GraphSetColumnType::Vertex;
+        parsed.row[destination].1 = GraphSetColumnType::Vertex;
+        let schema = parsed.row.as_slice();
         let continues = parser.chain_write && parser.at_chained_write()?;
         // In a chain, a WITH head owns its complete native row tail. That
         // tail either returns this statement's rows or stops at the next
