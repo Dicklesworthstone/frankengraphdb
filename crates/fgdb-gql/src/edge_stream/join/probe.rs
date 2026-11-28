@@ -85,7 +85,8 @@ pub(crate) struct Collection {
 
 /// One terminal correlated OPTIONAL scope. It shares the probe's checked
 /// binding program; its complete witnesses escape one at a time, never as a
-/// collected bag. Only external ordering owns its eventual row order/page.
+/// collected bag. The external sort or aggregate consumer owns its eventual
+/// row order/page; numeric input occurrences do not spend delivered-row quota.
 pub(super) struct Optional {
     probe: Probe,
     projection: GlaOperator,

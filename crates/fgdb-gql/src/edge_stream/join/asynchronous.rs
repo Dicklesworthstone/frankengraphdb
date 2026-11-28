@@ -97,9 +97,9 @@ pub trait AsyncEdgeJoinSource: AsyncEdgeScanSource {
 /// before its containing row can be delivered.
 /// Independent vertex scans, variable collection atoms, nested collection
 /// probes, OPTIONAL and returned variable-length paths remain typed refusals
-/// for ordinary ordered streams. External-sort input additionally admits one
-/// terminal correlated fixed-hop OPTIONAL and retains its resumable local
-/// witness frame, without materializing the nullable relation;
+/// for ordinary ordered streams. External sort and numeric aggregate inputs
+/// additionally admit one terminal correlated fixed-hop OPTIONAL and retain
+/// its resumable local witness frame, without materializing the nullable relation;
 /// missing indexes and interrupted reads never establish existential absence.
 #[derive(Clone)]
 pub struct AsyncEdgeJoinPlan {
@@ -180,6 +180,13 @@ impl AsyncEdgeJoinPlan {
         plan: &GlaPlan<GraphValueRow>,
     ) -> Result<Self, EdgeScanBuildError> {
         Self::check_access(plan)?;
+        if let Some(start) = plan
+            .operators()
+            .iter()
+            .position(|op| matches!(op, GlaOperator::Optional { .. }))
+        {
+            return Self::compile_optional_input(plan, start, Output::AggregateInput);
+        }
         Ok(Self::from_inner(compile_output(
             plan,
             Output::AggregateInput,
@@ -206,19 +213,51 @@ impl AsyncEdgeJoinPlan {
             .iter()
             .position(|op| matches!(op, GlaOperator::Optional { .. }))
         {
-            return Self::compile_optional_sort_input(plan, start);
+            let tail = crate::scan_stream::ScanSortTail::compile(plan)
+                .map_err(|operator| EdgeScanBuildError { operator })?;
+            return Ok((
+                Self::compile_optional_input(plan, start, Output::SortInput)?,
+                tail,
+            ));
         }
         let (inner, tail) = EdgeScanPlan::compile_sort_input(plan)?;
         Ok((Self::from_inner(inner), tail))
     }
 
-    fn compile_optional_sort_input(
+    fn compile_optional_input(
         plan: &GlaPlan<GraphValueRow>,
         start: usize,
-    ) -> Result<(Self, crate::scan_stream::ScanSortTail), EdgeScanBuildError> {
+        output: Output,
+    ) -> Result<Self, EdgeScanBuildError> {
         let ops = plan.operators();
-        let tail = crate::scan_stream::ScanSortTail::compile(plan)
-            .map_err(|operator| EdgeScanBuildError { operator })?;
+        if output == Output::AggregateInput {
+            let GlaOperator::Optional { end, .. } = ops[start] else {
+                return Err(EdgeScanBuildError { operator: start });
+            };
+            let projection = (end as usize)
+                .checked_add(1)
+                .ok_or(EdgeScanBuildError { operator: start })?;
+            // A direct reducer consumes every projected occurrence. Child
+            // DISTINCT, ordering keys or a page require a complete relation
+            // owner; none may disappear when constructing the positive prefix.
+            if plan.visible_columns.is_some()
+                || !matches!(
+                    ops.get(projection..),
+                    Some([
+                        GlaOperator::ProjectValues { .. },
+                        GlaOperator::OrderByValues,
+                        GlaOperator::Limit {
+                            offset: 0,
+                            count: None
+                        }
+                    ])
+                )
+            {
+                return Err(EdgeScanBuildError {
+                    operator: projection,
+                });
+            }
+        }
         let prefix = &ops[..start];
         let width = 2 + prefix
             .iter()
@@ -255,15 +294,12 @@ impl AsyncEdgeJoinPlan {
             count: None,
         });
         let positive = GlaPlan::from_operators(positive);
-        let inner = compile_output(&positive, Output::SortInput)?;
-        Ok((
-            Self {
-                inner,
-                columns,
-                optional: Some(Arc::new(optional)),
-            },
-            tail,
-        ))
+        let inner = compile_output(&positive, output)?;
+        Ok(Self {
+            inner,
+            columns,
+            optional: Some(Arc::new(optional)),
+        })
     }
 
     fn check_access(plan: &GlaPlan<GraphValueRow>) -> Result<(), EdgeScanBuildError> {

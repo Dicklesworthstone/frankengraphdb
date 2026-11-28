@@ -243,7 +243,8 @@ impl AsyncSpillAggregatePlan {
         ) {
             // Select the access contract from the bound program, never by
             // retrying a rejected compiler or a failed storage operation.
-            // A copy-only probe needs the join driver despite having no Expand.
+            // A copy-only probe or OPTIONAL needs the join driver despite
+            // having no Expand.
             if aggregate
                 .input_pattern()
                 .plan()
@@ -252,7 +253,9 @@ impl AsyncSpillAggregatePlan {
                 .any(|operator| {
                     matches!(
                         operator,
-                        GlaOperator::Expand { .. } | GlaOperator::Probe { .. }
+                        GlaOperator::Expand { .. }
+                            | GlaOperator::Probe { .. }
+                            | GlaOperator::Optional { .. }
                     )
                 })
             {

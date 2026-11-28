@@ -357,3 +357,175 @@ fn optional_compilation_never_erases_a_middle_instruction_or_a_second_projection
         assert!(AsyncEdgeJoinPlan::compile_sort_input(&malformed).is_err());
     }
 }
+
+fn aggregate_input_plan(text: &str) -> AsyncEdgeJoinPlan {
+    let definition = prepared(text);
+    let transcript = definition.plan().canonical_bytes();
+    let plan = AsyncEdgeJoinPlan::compile_aggregate(definition.plan()).unwrap();
+    assert_eq!(definition.plan().canonical_bytes(), transcript);
+    plan
+}
+
+#[test]
+fn optional_aggregate_input_preserves_bags_without_spending_delivered_row_quota() {
+    let directions = [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ];
+    for mask in [0, 2, 6, 10, 63] {
+        for first in directions {
+            for second in directions {
+                for filter in ["", "WHERE s.p >= 0", "WHERE c.p > a.p"] {
+                    let text = format!(
+                        "MATCH (a){} OPTIONAL MATCH (b){} {filter} \
+                         RETURN r,a,b,s,c,r.p AS rp,s.p AS sp,c.p AS cp",
+                        atom("r", "b", first, false),
+                        atom("s", "c", second, true),
+                    );
+                    let input = source(mask);
+                    let expected = eager(&text, &input);
+                    let counts = input.counts.clone();
+                    let mut cursor = AsyncEdgeJoinCursor::new(
+                        input,
+                        aggregate_input_plan(&text),
+                        GqlQueryPolicy::new(100_000, 0, 10_000_000, 10_000_000),
+                        ok,
+                    );
+                    let mut rows = Vec::new();
+                    while let Some(row) = run(cursor.next_inner::<false, ()>()) {
+                        rows.push(row.unwrap().values().to_vec());
+                    }
+                    rows.sort(); // Numeric reduction consumes a bag, not this order.
+                    assert_eq!(rows, expected, "{text}; mask {mask}");
+                    assert_eq!(cursor.row_stats().result_rows, 0);
+                    assert_eq!(cursor.state(), EdgeScanState::Exhausted);
+                    assert!(counts.peak.load(Ordering::SeqCst) <= 2);
+                    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+                    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn optional_numeric_definition_selects_join_even_without_an_expansion() {
+    use crate::spill_aggregate::AsyncSpillAggregatePlan;
+
+    for body in [
+        "OPTIONAL MATCH (b)-[s:R]->(c) RETURN COUNT(*) AS rows,SUM(s.p) AS total",
+        "OPTIONAL MATCH (b) WHERE b.p < 0 RETURN COUNT(*) AS rows",
+    ] {
+        let definition = crate::PreparedGraphAggregateText::prepare(
+            &format!("MATCH (a)-[r:R]->(b) {body}"),
+            symbols,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+        assert!(definition.input_relation().is_none());
+        let identity = definition.canonical_bytes();
+        let plan = AsyncSpillAggregatePlan::compile(&definition).unwrap();
+        let AsyncSpillAggregatePlan::Join(plan) = plan else {
+            panic!("direct OPTIONAL numeric input must use the bounded join driver");
+        };
+        assert!(plan.selected_property_demand().is_some());
+        assert_eq!(definition.canonical_bytes(), identity);
+    }
+}
+
+#[test]
+fn optional_aggregate_input_keeps_child_barriers_and_unproved_scopes() {
+    let head = "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c)";
+    for tail in [
+        "RETURN DISTINCT r,s",
+        "RETURN r,s ORDER BY s.p",
+        "RETURN r,s SKIP 1",
+        "RETURN r,s LIMIT 0",
+        "RETURN r,s LIMIT 1",
+    ] {
+        let definition = prepared(&format!("{head} {tail}"));
+        assert!(AsyncEdgeJoinPlan::compile_aggregate(definition.plan()).is_err());
+        // The complete external sort owner still admits and preserves them.
+        assert!(AsyncEdgeJoinPlan::compile_sort_input(definition.plan()).is_ok());
+    }
+    for text in [
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (c)-[s:R]->(d) RETURN r,s",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[:R*1..2]->(c) RETURN r,c",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (c)-[t:R]->(d) RETURN r,s,t",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) MATCH (c)-[t:R]->(d) RETURN r,s,t",
+    ] {
+        let definition = prepared(text);
+        assert!(AsyncEdgeJoinPlan::compile_aggregate(definition.plan()).is_err());
+    }
+    let definition = prepared(&format!("{head} RETURN r,s"));
+    let mut hidden = GlaPlan::from_operators(definition.plan().operators().to_vec());
+    hidden.visible_columns = Some(1);
+    assert!(AsyncEdgeJoinPlan::compile_aggregate(&hidden).is_err());
+    let mut operators = definition.plan().operators().to_vec();
+    let optional = operators
+        .iter_mut()
+        .find(|op| matches!(op, GlaOperator::Optional { .. }))
+        .unwrap();
+    let GlaOperator::Optional { end, .. } = optional else {
+        unreachable!("selected OPTIONAL")
+    };
+    *end = u32::MAX;
+    let malformed = GlaPlan::from_operators(operators);
+    assert!(AsyncEdgeJoinPlan::compile_aggregate(&malformed).is_err());
+    assert!(AsyncEdgeJoinPlan::compile_sort_input(&malformed).is_err());
+}
+
+#[test]
+fn optional_aggregate_input_owns_rows_and_fails_closed_on_incomplete_absence() {
+    let text = "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) RETURN r,s,c";
+    let allowance = GqlQueryPolicy::new(100_000, 0, 10_000_000, 10_000_000);
+    let input = source(6);
+    let counts = input.counts.clone();
+    let mut cursor = AsyncEdgeJoinCursor::new(input, aggregate_input_plan(text), allowance, ok);
+    let row = run(cursor.next_inner::<false, ()>()).unwrap().unwrap();
+    drop(cursor);
+    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        row.values(),
+        &[
+            GraphValue::Edge(EId(1)),
+            GraphValue::Scalar(CanonicalScalar::Null),
+            GraphValue::Scalar(CanonicalScalar::Null),
+        ]
+    );
+    drop(row);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+
+    for completed in [0, 1] {
+        let mut input = source(6);
+        input.fail_seek = Some(completed);
+        let counts = input.counts.clone();
+        let mut cursor = AsyncEdgeJoinCursor::new(input, aggregate_input_plan(text), allowance, ok);
+        for _ in 0..completed {
+            assert!(run(cursor.next_inner::<false, ()>()).unwrap().is_ok());
+        }
+        assert!(run(cursor.next_inner::<false, ()>()).unwrap().is_err());
+        assert_eq!(cursor.state(), EdgeScanState::Failed);
+        assert_eq!(cursor.row_stats().result_rows, 0);
+        assert!(run(cursor.next_inner::<false, ()>()).is_none());
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    }
+
+    let mut input = source(6);
+    input.suspend = true;
+    let counts = input.counts.clone();
+    let mut cursor = AsyncEdgeJoinCursor::new(input, aggregate_input_plan(text), allowance, ok);
+    let mut pull = Box::pin(cursor.next_inner::<false, ()>());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(pull.as_mut().poll(&mut context).is_pending());
+    assert_eq!(counts.records.load(Ordering::SeqCst), 1);
+    drop(pull);
+    assert_eq!(cursor.state(), EdgeScanState::Failed);
+    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    assert!(run(cursor.next_inner::<false, ()>()).is_none());
+}
