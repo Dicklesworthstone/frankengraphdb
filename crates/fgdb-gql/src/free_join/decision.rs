@@ -867,8 +867,7 @@ impl CalibratedFreeJoin {
                 control(GlaExecutionEvent::ScratchEntry)?;
                 scanned_domain.push(vid);
             }
-            sort_vids(&mut scanned_domain, control)?;
-            scanned_domain.dedup();
+            sort_unique_vids(&mut scanned_domain, control)?;
         }
 
         let mut unary_domains: Vec<Option<Vec<VId>>> = vec![None; self.variables.len()];
@@ -878,20 +877,23 @@ impl CalibratedFreeJoin {
             if !has_preds && !is_scanned {
                 continue;
             }
-            let candidates: Vec<VId> = if is_scanned {
-                scanned_domain.clone()
+            // A scanned variable borrows the already-admitted shared domain.
+            // Only its retained filtered domain below needs another allocation.
+            let endpoint_domain = if is_scanned {
+                None
             } else {
-                smallest_endpoint_domain(
+                Some(smallest_endpoint_domain(
                     var,
                     &self.edge_atoms,
                     &atom_forward_idx,
                     &atom_reverse_idx,
                     &oriented_runs,
                     control,
-                )?
+                )?)
             };
+            let candidates = endpoint_domain.as_deref().unwrap_or(&scanned_domain);
             let mut filtered = Vec::new();
-            for vid in candidates {
+            for &vid in candidates {
                 control(GlaExecutionEvent::Work)?;
                 let mut keep = true;
                 for (_, preds) in &self.var_predicates[var_idx] {
@@ -1564,6 +1566,11 @@ where
 {
     let max_obs = (run.len() as u64).saturating_add(1).max(16);
     let mut hist = DegreeHistogram::new(max_obs);
+    // The sketch owns a fixed register array in addition to the exact endpoint
+    // workspace. Admit its cells before construction, even for an empty run.
+    for _ in 0..(1_usize << SKETCH_PRECISION) {
+        control(GlaExecutionEvent::ScratchEntry)?;
+    }
     let mut hll = DistinctSketch::try_new(DistinctProfile::new(
         SKETCH_PRECISION,
         SKETCH_SEED_BASE ^ u64::from(relation_ordinal),
@@ -1580,15 +1587,20 @@ where
         control(GlaExecutionEvent::Work)?;
         let src = run[idx].0;
         let _ = hll.observe(&src.0.to_le_bytes());
+        control(GlaExecutionEvent::ScratchEntry)?;
         exact_endpoints.push(src);
         let mut out_distinct_neighbors = 0_u64;
         let mut prev_dst: Option<VId> = None;
         while idx < run.len() && run[idx].0 == src {
+            // Parallel edges also spend work: one high-degree row must not
+            // become an unbounded interval between cancellation checkpoints.
+            control(GlaExecutionEvent::Work)?;
             let dst = run[idx].1;
             if prev_dst != Some(dst) {
                 out_distinct_neighbors += 1;
                 distinct_pairs += 1;
                 let _ = hll.observe(&dst.0.to_le_bytes());
+                control(GlaExecutionEvent::ScratchEntry)?;
                 exact_endpoints.push(dst);
                 prev_dst = Some(dst);
             }
@@ -1599,8 +1611,7 @@ where
         let _ = hist.try_observe(out_distinct_neighbors);
     }
 
-    exact_endpoints.sort_unstable();
-    exact_endpoints.dedup();
+    sort_unique_vids(&mut exact_endpoints, control)?;
     let exact_distinct_endpoints = exact_endpoints.len() as u64;
     let estimated_distinct_endpoints = if exact_distinct_endpoints == 0 {
         0
@@ -1923,4 +1934,133 @@ where
         sift(values, 0, end, control)?;
     }
     Ok(())
+}
+
+/// Both sorting and duplicate removal are governed. The latter is a linear
+/// pass even when sorting found an already-ordered, duplicate-heavy input.
+fn sort_unique_vids<M, Err>(values: &mut Vec<VId>, control: &mut M) -> Result<(), Err>
+where
+    M: FnMut(GlaExecutionEvent) -> Result<(), Err>,
+{
+    sort_vids(values, control)?;
+    let mut retained = 0;
+    for at in 0..values.len() {
+        control(GlaExecutionEvent::Work)?;
+        if retained == 0 || values[at] != values[retained - 1] {
+            values[retained] = values[at];
+            retained += 1;
+        }
+    }
+    values.truncate(retained);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::Infallible;
+
+    #[test]
+    fn sketch_summary_retains_exact_hub_counts_and_admits_every_endpoint() {
+        let hub = VId(u128::MAX);
+        let mut run = Vec::new();
+        for target in (0..24).map(VId).chain([hub]) {
+            for _ in 0..3 {
+                run.push((hub, target, EId(run.len() as u128 + 1)));
+            }
+        }
+        let mut events = Vec::new();
+        let summary = summarize_run(7, &run, &mut |event| {
+            events.push(event);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+        assert_eq!(summary.relation_ordinal, 7);
+        assert_eq!(summary.total_edges, 75);
+        assert_eq!(summary.distinct_sources, 1);
+        assert_eq!(summary.distinct_pairs, 25);
+        assert_eq!(summary.exact_distinct_endpoints, 25);
+        assert_eq!(summary.max_degree, 25);
+        assert_eq!(summary.median_degree_upper, 25);
+        assert_eq!(summary.p99_degree_upper, 25);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|&&event| event == GlaExecutionEvent::ScratchEntry)
+                .count(),
+            (1 << SKETCH_PRECISION) + 1 + 25,
+            "registers and each retained endpoint require prior admission"
+        );
+        assert!(
+            events
+                .iter()
+                .filter(|&&event| event == GlaExecutionEvent::Work)
+                .count()
+                > run.len(),
+            "the hub and its exact-cardinality sort must spend work"
+        );
+
+        // Refuse every actual admission/work checkpoint, including those in
+        // the endpoint sort. No summary may escape after the first refusal.
+        for stop in 0..events.len() {
+            let mut visited = 0;
+            let result = summarize_run(7, &run, &mut |_| {
+                let at = visited;
+                visited += 1;
+                if at == stop { Err(stop) } else { Ok(()) }
+            });
+            assert_eq!(result, Err(stop));
+            assert_eq!(visited, stop + 1);
+        }
+        let retry = summarize_run(7, &run, &mut |_| Ok::<_, Infallible>(())).unwrap();
+        assert_eq!(retry, summary);
+    }
+
+    #[test]
+    fn parallel_edge_visits_cannot_hide_behind_one_degree_summary() {
+        let run: Vec<_> = (0..4096).map(|edge| (VId(2), VId(1), EId(edge))).collect();
+        let mut visited = 0;
+        let result = summarize_run(0, &run, &mut |event| {
+            if event == GlaExecutionEvent::Work {
+                visited += 1;
+                if visited > 32 {
+                    return Err("work ceiling");
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err("work ceiling"));
+        assert_eq!(visited, 33);
+
+        let summary = summarize_run(0, &run, &mut |_| Ok::<_, Infallible>(())).unwrap();
+        assert_eq!(summary.total_edges, 4096);
+        assert_eq!(summary.distinct_sources, 1);
+        assert_eq!(summary.distinct_pairs, 1);
+        assert_eq!(summary.exact_distinct_endpoints, 2);
+        assert_eq!(summary.max_degree, 1);
+    }
+
+    #[test]
+    fn ordered_duplicate_domains_still_observe_cancellation_during_deduplication() {
+        let original = vec![VId(1); 128];
+        let mut values = original.clone();
+        let mut work = 0;
+        let result = sort_unique_vids(&mut values, &mut |event| {
+            assert_eq!(event, GlaExecutionEvent::Work);
+            work += 1;
+            // The sorted-input check takes 127 units. Refuse inside the
+            // following duplicate-removal pass, not during sorting.
+            if work == 140 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("cancelled"));
+        assert_eq!(work, 140);
+
+        let mut retry = original;
+        sort_unique_vids(&mut retry, &mut |_| Ok::<_, Infallible>(())).unwrap();
+        assert_eq!(retry, [VId(1)]);
+    }
 }
