@@ -4568,6 +4568,14 @@ impl<'a> Parser<'a> {
                 first = false;
                 match token.kind {
                     TokenKind::Punct(b'[' | b'{') => return Ok(true),
+                    TokenKind::Parameter(name)
+                        if matches!(
+                            self.parameter_types.get(name),
+                            Some(GqlParameterType::List | GqlParameterType::Map)
+                        ) =>
+                    {
+                        return Ok(true);
+                    }
                     TokenKind::Word(word) => {
                         let next = lexer.clone().next()?.kind;
                         // A named subscript (including a later .property)
@@ -4622,8 +4630,9 @@ impl<'a> Parser<'a> {
     }
 
     /// The arguments and closing parenthesis of a value function call, after
-    /// its `(`: one argument is the value, more are the list of them. Out of
-    /// line, so the value reader's recursive frame stays as narrow as before.
+    /// its `(`: a fixed unary function takes its value directly. COALESCE
+    /// always keeps an argument vector, so one list value cannot be mistaken
+    /// for several arguments. Out of line to keep the recursive frame narrow.
     #[inline(never)]
     fn value_function_call(
         &mut self,
@@ -4648,7 +4657,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.punct(b')', ")")?;
-        let argument = if arguments.len() == 1 {
+        let argument = if arguments.len() == 1 && function != crate::GraphValueFunction::Coalesce {
             arguments.pop().expect("one argument")
         } else {
             ReadValueTemplate::List(arguments)

@@ -2615,6 +2615,11 @@ impl<'a> Parser<'a> {
             self.punct(b')', ")")?;
             return emit(program, ParsedOp::Unary(GraphIntegerUnary::Abs), at);
         }
+        // COALESCE accepts one or more operands. Its unary scalar form is
+        // the operand itself; binary functions below still require a comma.
+        if function.eq_ignore_ascii_case("COALESCE") && self.take(b')')? {
+            return self.admit_lazy_collected_calls(start, at);
+        }
         self.punct(b',', ",")?;
         self.scalar_boolean(columns, depth + 1, program)?;
         if function.eq_ignore_ascii_case("NULLIF") {
