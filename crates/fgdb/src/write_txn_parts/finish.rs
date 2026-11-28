@@ -95,30 +95,24 @@ impl<V: Vfs + Clone> Drop for TxnCompletionGuard<'_, '_, V> {
     }
 }
 
-/// The sole variable-width touched-element arm is the engine-derived cascade.
-/// Check it element by element instead of hiding an uninterruptible loop inside
-/// the shared infallible collector. Other current arms touch at most one ID.
+/// The delta type owns the complete element-dependency vocabulary. Preserve
+/// the existing first checkpoint, then check each additional cascade element
+/// independently so cancellation cannot disappear inside a wide delete.
 fn validation_touches(
     row: &fgdb_delta_types::DeltaRow,
     touched: &mut std::collections::BTreeSet<ElementId>,
     checkpoint: &mut impl FnMut() -> Result<(), WriteTxnError>,
 ) -> Result<(), WriteTxnError> {
     checkpoint()?;
-    if let fgdb_delta_types::DeltaRow::DeleteVertex {
-        vid,
-        sorted_retired_incident_edges,
-        ..
-    } = row
-    {
-        touched.insert(ElementId::Vertex(*vid));
-        for eid in sorted_retired_incident_edges {
+    let mut first = true;
+    row.visit_touched_elements(&mut |element| {
+        if !first {
             checkpoint()?;
-            touched.insert(ElementId::Edge(*eid));
         }
-    } else {
-        crate::touched_elements(row, touched);
-    }
-    Ok(())
+        first = false;
+        touched.insert(element);
+        Ok(())
+    })
 }
 
 impl WriteTxn {

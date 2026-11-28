@@ -267,42 +267,7 @@ fn visit_touched_elements<E>(
     row: &DeltaRow,
     visit: &mut impl FnMut(ElementId) -> Result<(), E>,
 ) -> Result<(), E> {
-    match row {
-        DeltaRow::CreateVertex { vid, .. } => {
-            visit(ElementId::Vertex(*vid))?;
-        }
-        DeltaRow::CreateEdge { eid, .. } => {
-            visit(ElementId::Edge(*eid))?;
-        }
-        DeltaRow::DeleteVertex {
-            vid,
-            sorted_retired_incident_edges,
-            ..
-        } => {
-            visit(ElementId::Vertex(*vid))?;
-            for eid in sorted_retired_incident_edges {
-                visit(ElementId::Edge(*eid))?;
-            }
-        }
-        DeltaRow::DeleteEdge { eid, .. } => {
-            visit(ElementId::Edge(*eid))?;
-        }
-        DeltaRow::LabelMembership { vid, .. } => {
-            visit(ElementId::Vertex(*vid))?;
-        }
-        DeltaRow::Property { elem, .. }
-        | DeltaRow::ValidTime { elem, .. }
-        | DeltaRow::Counter { elem, .. } => {
-            visit(*elem)?;
-        }
-        DeltaRow::Escrow { subject, .. } => {
-            visit(*subject)?;
-        }
-        // Non-element state has separate validation requirements. Keep this
-        // exhaustive so a new row family cannot silently escape FCW review.
-        DeltaRow::Sketch { .. } | DeltaRow::Schema { .. } | DeltaRow::Constraint { .. } => {}
-    }
-    Ok(())
+    row.visit_touched_elements(visit)
 }
 
 #[cfg(test)]

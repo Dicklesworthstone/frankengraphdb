@@ -6405,35 +6405,13 @@ pub(crate) fn adjacency_endpoints(
 /// Add every element `row` mutates to `touched`: a set, or a vector the caller
 /// sorts and deduplicates once per commit.
 fn touched_elements(row: &DeltaRow, touched: &mut impl Extend<ElementId>) {
-    match row {
-        DeltaRow::CreateVertex { vid, .. } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-        }
-        DeltaRow::CreateEdge { eid, .. } => {
-            touched.extend([ElementId::Edge(*eid)]);
-        }
-        DeltaRow::DeleteVertex {
-            vid,
-            sorted_retired_incident_edges,
-            ..
-        } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-            touched.extend(
-                sorted_retired_incident_edges
-                    .iter()
-                    .map(|eid| ElementId::Edge(*eid)),
-            );
-        }
-        DeltaRow::DeleteEdge { eid, .. } => {
-            touched.extend([ElementId::Edge(*eid)]);
-        }
-        DeltaRow::LabelMembership { vid, .. } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-        }
-        DeltaRow::Property { elem, .. } => {
-            touched.extend([*elem]);
-        }
-        _ => {}
+    let result = row.visit_touched_elements(&mut |element| {
+        touched.extend([element]);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
     }
 }
 
