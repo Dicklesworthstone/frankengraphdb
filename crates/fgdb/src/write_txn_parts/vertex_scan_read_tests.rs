@@ -69,6 +69,91 @@ fn is_read_conflict(result: Result<EmbeddedTxnCompletion, WriteTxnError>) -> boo
 }
 
 #[test]
+fn typed_vertex_deltas_cannot_erase_selective_scan_membership_witnesses() {
+    use fgdb_delta_types::{DeltaRow, EscrowDomainId, OperationKey, ValidTimePeriod};
+    use fgdb_types::ObjectId;
+
+    let ((), report) = run_async_under_lab(0x7653_0015, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        let txcx = contexts.txn();
+        let query_cx = contexts.query();
+        let database = fixture(&cx).await;
+        let mut transaction = database.begin(&txcx).unwrap();
+        assert_eq!(select(&transaction, &database, &query_cx), vec![VId(1)]);
+        assert!(transaction.point_reads.borrow().2[0].complete);
+
+        // The old classifier ignored these typed vertex changes altogether.
+        // Their predicate effect may not yet be visible in a resident row
+        // image; conservatively retain the original label-domain witness.
+        for row in [
+            DeltaRow::ValidTime {
+                elem: ElementId::Vertex(VId(2)),
+                contract_id: ObjectId([0x31; 32]),
+                before: None,
+                after: Some(ValidTimePeriod {
+                    start_micros: 1,
+                    end_micros: None,
+                }),
+            },
+            DeltaRow::Counter {
+                operation_key: OperationKey([0x32; 32]),
+                elem: ElementId::Vertex(VId(2)),
+                property: P,
+                algebra_profile: ObjectId([0x33; 32]),
+                delta: 5,
+                before: 2,
+                after: 7,
+            },
+            DeltaRow::Escrow {
+                domain_id: EscrowDomainId(1),
+                epoch: 1,
+                operation_key: OperationKey([0x34; 32]),
+                subject: ElementId::Vertex(VId(2)),
+                subject_property: Some(P),
+                delta: 5,
+                before_value: 2,
+                after_value: 7,
+            },
+        ] {
+            assert_eq!(VertexScanRead::target(&row), Some(VId(2)));
+            assert_eq!(
+                transaction
+                    .point_reads
+                    .borrow()
+                    .vertex_scan_conflict(&database, &row, CommitSeq(1), &mut || Ok(()))
+                    .unwrap(),
+                Some(ElementId::Vertex(VId(2))),
+                "typed mutation must retain the label-domain predicate dependency"
+            );
+        }
+
+        // A vertex outside the required label domain cannot enter it through
+        // an unrelated typed value update.
+        let unrelated = DeltaRow::Counter {
+            operation_key: OperationKey([0x35; 32]),
+            elem: ElementId::Vertex(VId(3)),
+            property: P,
+            algebra_profile: ObjectId([0x36; 32]),
+            delta: 5,
+            before: 7,
+            after: 12,
+        };
+        assert_eq!(
+            transaction
+                .point_reads
+                .borrow()
+                .vertex_scan_conflict(&database, &unrelated, CommitSeq(1), &mut || Ok(()))
+                .unwrap(),
+            None
+        );
+        transaction.abort();
+        assert_eq!(txcx.outstanding_obligations(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn selective_scans_allow_disjoint_writers_in_the_same_label_domain() {
     let ((), report) = run_async_under_lab(0x7653_0001, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
