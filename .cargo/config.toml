@@ -1,6 +1,5 @@
-# Parallel rustc front-end (nightly). Added by build-settings sweep.
-[build]
-rustflags = ["-Z", "threads=4"]
+# Nightly builds can opt into the parallel front-end with RUSTFLAGS="-Z threads=4".
+# Shared build flags must also be accepted by stable arena and scalar builds.
 
 # Crashpacks and regression bundles must survive `cargo clean`
 # (fgdb-crashpack-artifacts-durable-home-vd35). asupersync's lab runtime reads

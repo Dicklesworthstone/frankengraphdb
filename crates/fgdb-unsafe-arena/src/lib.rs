@@ -32,8 +32,8 @@
 //! once; the borrow checker cannot see that two byte ranges carved from one
 //! chunk do not overlap, so [`Region::blocks_mut`] proves it at runtime and
 //! forms the views in a single ledgered block. Together with the sealed
-//! allocator adapter below, that makes the whole unsafe surface of this crate:
-//! two sites with separate invariants and ledger rows.
+//! typed-storage operations below, these are the unsafe boundaries of this
+//! crate. Their individual invariants are recorded in the ledger.
 //!
 //! # What a site must carry
 //!
@@ -61,14 +61,13 @@
 //! exposing it to ART, succinct, or hash storage would export byte handles
 //! instead of preserving generic value ownership and drop glue.
 //!
-//! The second operation is the sealed allocator adapter behind [`RegionVec`].
-//! Rust's allocator API makes the trait and its deallocation callback unsafe;
-//! the adapter therefore lives entirely inside this island. Its type, pointer
-//! vocabulary, allocator-parameterized `Vec`, and unsafe callbacks never cross
-//! the public surface. Safe consumers see a typed container whose allocating
-//! methods require a [`fgdb_types::QueryCx`]. ART, succinct, and deterministic
-//! hash storage consume that surface directly; the safe collection integration
-//! never names the private allocator or raw pointer vocabulary.
+//! [`RegionVec`] stores its initialized elements in aligned region blocks.
+//! By default a stable Rust buffer owns the initialized prefix of each block.
+//! The opt-in `nightly-arena` Cargo feature uses the standard library's
+//! allocator-parameterized `Vec` for that job. Both use the same region
+//! allocation, exact-layout release, and owner tracking. ART, succinct, and
+//! deterministic hash storage use the same typed container. Its allocating
+//! methods require a [`fgdb_types::QueryCx`].
 //!
 //! # Reclamation is an audited claim, not a hope
 //!
@@ -101,13 +100,11 @@
 //!
 //! No public raw pointers and no public `unsafe fn`: every export is safe to
 //! call from a `forbid(unsafe_code)` crate. Typed placement is available only
-//! through [`RegionVec`], which delegates initialization, moves, and drop glue
-//! to the standard library's `Vec<T, A>` implementation. No `Send`/`Sync`
-//! claim beyond what the compiler derives, and no concurrent allocation claim
-//! is made: [`RegionScope`] is task-local and its vectors borrow it.
+//! through [`RegionVec`]. [`RegionScope`] is task-local and its vectors
+//! borrow it. The compiler derives their `Send`/`Sync` properties.
 
 #![deny(unsafe_code)]
-#![feature(allocator_api)]
+#![cfg_attr(feature = "nightly-arena", feature(allocator_api))]
 
 pub mod region;
 

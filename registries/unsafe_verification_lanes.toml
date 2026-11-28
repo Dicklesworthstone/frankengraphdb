@@ -3,7 +3,7 @@
 # =============================================================================
 # Bead: fgdb-4s28
 #
-# This is the executable lane manifest for the seven sites enumerated by
+# This is the executable lane manifest for the sites enumerated by
 # unsafe_boundary_ledger.toml.  It is deliberately a full site x tool matrix:
 # Miri, AddressSanitizer, and ThreadSanitizer each own exactly one cell for
 # every ledger row.  Silence is not an exclusion and is not evidence.
@@ -76,7 +76,7 @@ site_row_id = "arena-region-vec-allocator"
 tool = "miri"
 disposition = "checked"
 rationale = "Miri executes the private Allocator callbacks, default Vec grow/copy/deallocate path, typed drop glue, ZST/alignment cases, refusal atomicity, and close/cancel audits in the fixed-seed RegionVec workload; the native forgotten-owner case is excluded because its asserted fail-closed outcome intentionally leaks retained storage."
-workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --features nightly-arena --test edit_path_differential"
 
 [[cell]]
 site_row_id = "vfs-mmap-readonly"
@@ -195,4 +195,130 @@ site_row_id = "vfs-mapping-munmap"
 tool = "tsan"
 disposition = "candidate"
 rationale = "Native ThreadSanitizer instrumentation can execute inline assembly and the munmap syscall path, but no checked TSAN workload is claimed for this site today."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-slice"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-slice-mut"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-push"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-pop"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-append"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-truncate"
+tool = "miri"
+disposition = "checked"
+rationale = "The arena differential runs the stable buffer on Miri, including zero-sized types, aligned storage and owning values."
+workload = "cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential"
+
+[[cell]]
+site_row_id = "arena-stable-slice"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-slice-mut"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-push"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-pop"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-append"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-truncate"
+tool = "asan"
+disposition = "candidate"
+rationale = "Native AddressSanitizer can execute the stable buffer; there is no checked ASAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-slice"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-slice-mut"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-push"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-pop"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-append"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
+workload = ""
+
+[[cell]]
+site_row_id = "arena-stable-truncate"
+tool = "tsan"
+disposition = "candidate"
+rationale = "Native ThreadSanitizer can execute this task-local buffer; there is no checked TSAN workload for this site."
 workload = ""

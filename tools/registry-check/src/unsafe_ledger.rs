@@ -1991,6 +1991,9 @@ pub fn check_workspace(root: &Path) -> (Report, Vec<Violation>) {
                             "the pinned allocator override set must remain exactly safe \
                              `allocate` plus unsafe `deallocate`, matching the pinned nightly"
                         }
+                        "allocator_callback_delegation_changed" => {
+                            "the nightly callbacks must use the shared region allocation and release helpers"
+                        }
                         "allocator_adapter_declaration_changed" => {
                             "the Allocator self type must remain the one private, lifetime-bound \
                              `PrivateRegionAllocator<'region>` adapter"
@@ -2761,6 +2764,40 @@ fn top_level_methods<'a>(
     out
 }
 
+/// Both typed-buffer backends use this helper. Pin the pointer derivation in
+/// its body: materializing a slice can invalidate older blocks in the chunk.
+fn has_region_allocation_provenance(body: &[Token<'_>]) -> bool {
+    let direct_pointer_path = [
+        "region",
+        ".",
+        "chunks",
+        "[",
+        "slot",
+        ".",
+        "chunk",
+        "]",
+        ".",
+        "data",
+        ".",
+        "as_mut_ptr",
+        "(",
+        ")",
+        ".",
+        "wrapping_add",
+        "(",
+        "slot",
+        ".",
+        "start",
+        ")",
+    ];
+    lexeme_sequence_count(body, &direct_pointer_path) == 1
+        && lexeme_sequence_count(body, &["NonNull", "::", "new"]) == 1
+        && lexeme_sequence_count(body, &["NonNull", "::", "from"]) == 1
+        && !body
+            .iter()
+            .any(|lexeme| matches!(lexeme.text, "as_mut_slice" | "block_mut"))
+}
+
 /// Mechanically pin the sole private Allocator impl and the context-bearing
 /// RegionVec surface. These codes are mapped into ordinary checker violations
 /// by [`check_workspace`] and are exposed so mutation tests can exercise the
@@ -2798,49 +2835,35 @@ pub fn region_vec_contract_violations(text: &str) -> Vec<&'static str> {
         if methods.as_slice() != [("allocate", false), ("deallocate", true)] {
             findings.push("allocator_impl_method_set_changed");
         }
-        match allocator_methods
-            .iter()
-            .find(|(name, _, _, _)| matches!(*name, "allocate"))
-        {
-            Some((_, _, _, body_open)) => {
-                let body_close = matching_delimiter(&tokens, *body_open, close);
-                let body = tokens.get(*body_open..=body_close).unwrap_or_default();
-                let direct_pointer_path = [
-                    "region",
-                    ".",
-                    "chunks",
-                    "[",
-                    "slot",
-                    ".",
-                    "chunk",
-                    "]",
-                    ".",
-                    "data",
-                    ".",
-                    "as_mut_ptr",
-                    "(",
-                    ")",
-                    ".",
-                    "wrapping_add",
-                    "(",
-                    "slot",
-                    ".",
-                    "start",
-                    ")",
-                ];
-                let forms_backing_reference = body
-                    .iter()
-                    .any(|lexeme| matches!(lexeme.text, "as_mut_slice" | "block_mut"));
-                if lexeme_sequence_count(body, &direct_pointer_path) != 1
-                    || lexeme_sequence_count(body, &["NonNull", "::", "new"]) != 1
-                    || lexeme_sequence_count(body, &["NonNull", "::", "from"]) != 1
-                    || forms_backing_reference
-                {
-                    findings.push("allocator_pointer_provenance_changed");
-                }
+        for (name, _, _, body_open) in allocator_methods {
+            let expected: &[&str] = match name {
+                "allocate" => &["self", ".", "allocate_block", "(", "layout", ")"],
+                "deallocate" => &["self", ".", "release_block", "(", "ptr", ",", "layout", ")"],
+                _ => continue,
+            };
+            let body_close = matching_delimiter(&tokens, body_open, close);
+            let body = tokens.get(body_open..=body_close).unwrap_or_default();
+            if lexeme_sequence_count(body, expected) != 1 {
+                findings.push("allocator_callback_delegation_changed");
             }
-            None => findings.push("allocator_pointer_provenance_changed"),
         }
+    }
+
+    let adapter_impl = ["impl", "PrivateRegionAllocator", "<", "'", "_", ">", "{"];
+    let mut shared_paths = 0;
+    for index in (0..tokens.len()).filter(|&at| lexeme_sequence_at(&tokens, at, &adapter_impl)) {
+        let open = index + adapter_impl.len() - 1;
+        let close = matching_delimiter(&tokens, open, tokens.len());
+        for (name, _, _, body_open) in top_level_methods(&tokens, open, close, false) {
+            if name == "allocate_block" {
+                let body_close = matching_delimiter(&tokens, body_open, close);
+                let body = tokens.get(body_open..=body_close).unwrap_or_default();
+                shared_paths += usize::from(has_region_allocation_provenance(body));
+            }
+        }
+    }
+    if shared_paths != 1 {
+        findings.push("allocator_pointer_provenance_changed");
     }
 
     let private_adapter_declarations = (0..tokens.len())
@@ -3353,7 +3376,7 @@ impl ApiParser<'_> {
             if self.toks[i].ident
                 && matches!(
                     self.toks[i].text,
-                    "NonNull" | "Allocator" | "PrivateRegionAllocator"
+                    "NonNull" | "Allocator" | "PrivateRegionAllocator" | "StableBuffer"
                 )
             {
                 return true;
@@ -3451,10 +3474,12 @@ impl ApiParser<'_> {
                 Kind::Struct => {
                     let (unit_end, body) = self.unit_extent(head.kw, end);
                     let report = scope.report && public;
-                    if report && self.name_after(head.kw) == "PrivateRegionAllocator" {
+                    let name = self.name_after(head.kw);
+                    if report && matches!(name.as_str(), "PrivateRegionAllocator" | "StableBuffer")
+                    {
                         self.record(
                             "type",
-                            "PrivateRegionAllocator".to_owned(),
+                            name,
                             self.line(head.kw),
                             PublicApiHazards {
                                 unsafe_fn: false,
@@ -3604,7 +3629,10 @@ impl ApiParser<'_> {
                                     lexeme.ident
                                         && matches!(
                                             lexeme.text,
-                                            "NonNull" | "Allocator" | "PrivateRegionAllocator"
+                                            "NonNull"
+                                                | "Allocator"
+                                                | "PrivateRegionAllocator"
+                                                | "StableBuffer"
                                         )
                                 })
                                 .map_or("<allocator-boundary>", |lexeme| lexeme.text)

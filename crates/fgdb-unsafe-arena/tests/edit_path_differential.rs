@@ -1,4 +1,4 @@
-//! Differential harnesses for the two ledgered sites in `fgdb-unsafe-arena`.
+//! Differential harnesses for the ledgered sites in `fgdb-unsafe-arena`.
 //!
 //! `EditPath::Exclusive` borrows every block in a batch at once through the
 //! unsafe `Region::blocks_mut`; `EditPath::Sequential` applies the same batch
@@ -18,10 +18,11 @@
 //! the safe path is the specification, and a drift is a defect in the ledgered
 //! path rather than a tolerance to be documented.
 //!
-//! `RegionVec<T>` separately exercises the private allocator adapter through
-//! standard `Vec<T, A>` and compares every typed operation, refusal, move, and
-//! drop count with ordinary `Vec<T>`.
+//! The typed tests exercise the selected `RegionVec<T>` backend against
+//! ordinary `Vec<T>` and check the region's allocation and reclamation audits.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -487,6 +488,82 @@ fn allocation_refusals_leave_the_element_sequence_unchanged() {
     assert!(audit.balanced(), "{audit:?}");
 }
 
+#[test]
+fn amortized_growth_charges_the_same_layouts_as_vec() {
+    fn check<T: Default>(cx: &QueryCx, scope: &RegionScope) {
+        let mut values = RegionVec::new_in(scope).expect("region vector");
+        let mut oracle = Vec::new();
+        for _ in 0..18 {
+            values.try_push(cx, T::default()).expect("admitted growth");
+            oracle.push(T::default());
+            assert_eq!(values.capacity(), oracle.capacity());
+            assert_eq!(scope.live_bytes(), oracle.capacity() * size_of::<T>());
+        }
+    }
+
+    let cx = query_cx();
+    let scope = RegionScope::with_capacity(1 << 17, 1 << 20, 1 << 21);
+    check::<u8>(&cx, &scope);
+    check::<u32>(&cx, &scope);
+    check::<[[u64; 8]; 17]>(&cx, &scope);
+    let audit = scope.close().expect("growth vectors dropped");
+    assert!(audit.balanced(), "{audit:?}");
+}
+
+#[test]
+fn overlapping_vector_lifetimes_charge_actual_growth_and_retain_residency() {
+    let cx = query_cx();
+    let scope = RegionScope::with_capacity(128, 192, 254);
+    let mut left = RegionVec::with_capacity_in(&scope, &cx, 4).expect("four u64s");
+    let mut right = RegionVec::with_capacity_in(&scope, &cx, 8).expect("eight u32s");
+    for i in 0..4_u64 {
+        left.try_push(&cx, i).expect("reserved");
+    }
+    right.try_push(&cx, 17_u32).expect("reserved");
+    let sibling = &mut right.as_mut_slice()[0];
+    let resident = scope.resident_bytes();
+    assert_eq!(scope.live_bytes(), 64);
+    // Formatting the scope must not inspect the backing bytes behind this
+    // exclusive reference (or the uninitialized parts of other typed blocks).
+    assert!(!format!("{scope:?}").contains("data: ["));
+
+    // The old and new left allocations, plus the sibling, exactly fill the
+    // first chunk. A live reference into the sibling survives relocation.
+    left.try_reserve_exact(&cx, 4).expect("eight u64s");
+    *sibling += 1;
+    assert_eq!(left.as_slice(), [0, 1, 2, 3]);
+    assert_eq!(scope.live_bytes(), 96);
+    assert_eq!(scope.bytes_allocated(), 128);
+    assert_eq!(scope.bytes_reclaimed(), 32);
+    assert_eq!(scope.resident_bytes(), resident);
+
+    // One further allocation fits the live budget, but needs another chunk.
+    assert!(matches!(
+        left.try_reserve_exact(&cx, 8),
+        Err(RegionVecError::Arena(
+            ArenaError::ResidentLimitExceeded { .. }
+        ))
+    ));
+    assert_eq!(left.capacity(), 8);
+    assert_eq!(left.as_slice(), [0, 1, 2, 3]);
+    assert_eq!(*sibling, 18);
+    assert_eq!(scope.live_bytes(), 96);
+    assert_eq!(scope.bytes_allocated(), 128);
+    assert_eq!(scope.bytes_reclaimed(), 32);
+    drop(left);
+    assert_eq!(scope.live_bytes(), 32);
+    assert_eq!(right.as_slice(), [18]);
+    drop(right);
+    assert_eq!(scope.live_bytes(), 0);
+    assert_eq!(scope.bytes_reclaimed(), 128);
+    assert_eq!(scope.resident_bytes(), resident);
+    let audit = scope.cancel().expect("both dropped");
+    assert!(audit.balanced(), "{audit:?}");
+    assert_eq!(audit.blocks_allocated, 3);
+    assert_eq!(audit.chunks_allocated, 1);
+    assert_eq!(audit.peak_resident_bytes, resident as u64);
+}
+
 #[repr(align(2))]
 struct Align2;
 #[repr(align(4))]
@@ -533,18 +610,33 @@ fn supported_alignments_zsts_and_overaligned_refusal_are_explicit() {
     // capacity rule and the drop-bearing type above to pin maximum alignment.
     #[repr(align(64))]
     struct TrueZst;
+    static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for TrueZst {
+        fn drop(&mut self) {
+            ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let before = scope.bytes_allocated();
     let mut zsts = RegionVec::new_in(&scope).expect("maximum-aligned ZST");
     for _ in 0..1024 {
         zsts.try_push(&cx, TrueZst).expect("ZST push");
     }
     assert_eq!(zsts.len(), 1024);
+    assert_eq!(zsts.capacity(), usize::MAX);
+    assert_eq!(
+        zsts.try_reserve_exact(&cx, usize::MAX),
+        Err(RegionVecError::CapacityOverflow)
+    );
+    drop(zsts.swap_remove(512));
+    zsts.truncate(8);
+    assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 1016);
     assert_eq!(
         scope.bytes_allocated(),
         before,
         "ZSTs must not allocate a backing block"
     );
     drop(zsts);
+    assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 1024);
 
     let mut aligned_drop = RegionVec::new_in(&scope).expect("aligned drop value");
     aligned_drop
@@ -614,6 +706,12 @@ fn exercise_drop_glue(outcome: RegionOutcome) {
         let replacement = DropProbe::new(&created, &dropped, 1000);
         drop(values.replace(17, replacement).expect("replacement"));
         values
+            .try_insert(&cx, 17, DropProbe::new(&created, &dropped, 101))
+            .expect("insert between owned values");
+        assert_eq!(values.swap_remove(17).value, 101);
+        assert_eq!(values.get(17).expect("moved tail").value, 95);
+        assert_eq!(values.remove(18).value, 1000);
+        values
             .try_resize(&cx, 128, DropProbe::new(&created, &dropped, 2000))
             .expect("clone-backed growth");
         values.truncate(31);
@@ -641,6 +739,104 @@ fn exercise_drop_glue(outcome: RegionOutcome) {
 fn generic_drop_glue_is_exact_on_close_and_cancel() {
     exercise_drop_glue(RegionOutcome::Closed);
     exercise_drop_glue(RegionOutcome::Cancelled);
+}
+
+#[test]
+fn unwinding_while_staging_releases_only_staged_values_and_storage() {
+    let cx = query_cx();
+    let scope = RegionScope::with_capacity(512, 4096, 4096);
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut values = RegionVec::new_in(&scope).expect("vector");
+    values
+        .try_push(&cx, DropProbe::new(&created, &dropped, 42))
+        .expect("first value");
+    let live = scope.live_bytes();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut produced = 0;
+        values.try_resize_with(&cx, 5, || {
+            assert!(produced < 2, "stop after two staged elements");
+            produced += 1;
+            DropProbe::new(&created, &dropped, produced)
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(values.len(), 1);
+    assert_eq!(values.as_slice()[0].value, 42);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(scope.owners(), 1);
+    assert_eq!(scope.live_bytes(), live);
+    drop(values);
+    assert_eq!(dropped.load(Ordering::Relaxed), 3);
+    assert!(scope.close().expect("closed").balanced());
+}
+
+struct PanickingDrop<'a> {
+    index: usize,
+    drops: &'a [Cell<usize>; 4],
+}
+
+impl Drop for PanickingDrop<'_> {
+    fn drop(&mut self) {
+        let count = &self.drops[self.index];
+        count.set(count.get() + 1);
+        assert_ne!(self.index, 2, "panic while dropping index 2");
+    }
+}
+
+#[test]
+fn truncate_unwind_drops_the_removed_tail_once_and_preserves_the_prefix() {
+    let cx = query_cx();
+    let drops = [const { Cell::new(0) }; 4];
+    let scope = RegionScope::with_capacity(256, 4096, 4096);
+    let mut values = RegionVec::new_in(&scope).expect("vector");
+    for index in 0..4 {
+        values
+            .try_push(
+                &cx,
+                PanickingDrop {
+                    index,
+                    drops: &drops,
+                },
+            )
+            .expect("push");
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| values.truncate(1))).is_err());
+    assert_eq!(values.len(), 1);
+    assert_eq!(values.as_slice()[0].index, 0);
+    assert_eq!(drops.each_ref().map(Cell::get), [0, 1, 1, 1]);
+    drop(values);
+    assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 1, 1]);
+    assert!(scope.close().expect("closed").balanced());
+}
+
+// The fail-closed scope intentionally retains its chunk after a panicking
+// owner. As in the forgotten-owner case, Miri's leak checker would reject it.
+#[test]
+#[cfg(not(miri))]
+fn panicking_element_drop_refuses_to_finalize_the_owner() {
+    let cx = query_cx();
+    let drops = [const { Cell::new(0) }; 4];
+    let scope = RegionScope::with_capacity(256, 4096, 4096);
+    let mut values = RegionVec::new_in(&scope).expect("vector");
+    for index in 0..4 {
+        values
+            .try_push(
+                &cx,
+                PanickingDrop {
+                    index,
+                    drops: &drops,
+                },
+            )
+            .expect("push");
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(values))).is_err());
+    assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 1, 1]);
+    let error = scope
+        .cancel()
+        .expect_err("unwinding owner retains its lease");
+    assert_eq!(error.owners_remaining(), 1);
+    assert_eq!(error.allocator_fault(), None);
 }
 
 #[test]

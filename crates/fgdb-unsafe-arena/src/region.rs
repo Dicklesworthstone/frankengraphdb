@@ -1,18 +1,26 @@
 //! A chunked region allocator with generational handles.
 //!
-//! Everything here is safe Rust except two ledgered boundary sites:
-//! [`Region::blocks_mut`] (`arena-region-blocks-mut`) and the sealed
-//! [`core::alloc::Allocator`] implementation behind [`RegionVec`]
-//! (`arena-region-vec-allocator`). Neither site exports its proof obligations:
+//! The ledger covers [`Region::blocks_mut`], the stable typed-buffer
+//! operations, and the optional nightly allocator implementation.
+//! All three boundaries are private to the island:
 //! ordinary crates consume only safe byte handles or the safe typed container.
 
-use core::alloc::{AllocError, Layout};
+#[cfg(feature = "nightly-arena")]
+use core::alloc::AllocError;
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgdb_types::QueryCx;
+
+#[cfg(not(feature = "nightly-arena"))]
+mod stable;
+#[cfg(not(feature = "nightly-arena"))]
+use stable::StableBuffer as Buffer;
+#[cfg(feature = "nightly-arena")]
+type Buffer<'region, T> = Vec<T, PrivateRegionAllocator<'region>>;
 
 /// Region identities are minted from a process-wide counter so a handle from
 /// one region cannot resolve against another. Without this a foreign handle
@@ -364,10 +372,20 @@ struct Resolved {
 /// pads depend only on window offsets. The 63 unused bytes (base_pad plus
 /// trailing slack — always exactly 63 in sum) are the chunk's fixed
 /// alignment prologue, charged to `alignment_padding_bytes`.
-#[derive(Debug)]
 struct ChunkStorage {
     data: Vec<u8>,
     base_pad: usize,
+}
+
+impl std::fmt::Debug for ChunkStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A typed block may contain uninitialized padding or be borrowed
+        // exclusively by a caller. Formatting must never read the payload.
+        f.debug_struct("ChunkStorage")
+            .field("capacity", &self.data.capacity())
+            .field("base_pad", &self.base_pad)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Region {
@@ -1060,6 +1078,7 @@ impl std::error::Error for RegionVecError {}
 struct RegionScopeState {
     region: RefCell<Option<Region>>,
     owners: Cell<usize>,
+    #[cfg(feature = "nightly-arena")]
     last_allocation_error: Cell<Option<ArenaError>>,
     allocator_fault: Cell<Option<ArenaError>>,
 }
@@ -1122,6 +1141,7 @@ impl RegionScope {
                     max_resident_bytes,
                 ))),
                 owners: Cell::new(0),
+                #[cfg(feature = "nightly-arena")]
                 last_allocation_error: Cell::new(None),
                 allocator_fault: Cell::new(None),
             },
@@ -1289,53 +1309,29 @@ struct PrivateRegionAllocator<'region> {
     state: &'region RegionScopeState,
 }
 
-#[allow(unsafe_code)]
-// SAFETY: the allocator borrow keeps `RegionScopeState` alive, chunks never
-// resize, released ranges are never reused, every nonzero allocation is
-// aligned and disjoint, pointers come from `Vec::as_mut_ptr` without forming a
-// backing-slice reference, deallocation validates exact pointer/layout
-// identity, and a live or unwinding owner makes finalization retain the region.
-unsafe impl core::alloc::Allocator for PrivateRegionAllocator<'_> {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+impl PrivateRegionAllocator<'_> {
+    fn allocate_block(&self, layout: Layout) -> Result<NonNull<[u8]>, ArenaError> {
         if layout.align() > MAX_BLOCK_ALIGN {
-            let error = ArenaError::BadAlignment {
+            return Err(ArenaError::BadAlignment {
                 align: layout.align(),
-            };
-            self.state.last_allocation_error.set(Some(error));
-            return Err(AllocError);
+            });
         }
         if layout.size() == 0 {
             let pointer = NonNull::from(&MAXIMUM_ALIGNED_ZERO).cast::<u8>();
             return Ok(NonNull::slice_from_raw_parts(pointer, 0));
         }
-        let mut region_slot = match self.state.region.try_borrow_mut() {
-            Ok(region) => region,
-            Err(_) => {
-                self.state
-                    .last_allocation_error
-                    .set(Some(ArenaError::AllocatorReentered));
-                return Err(AllocError);
-            }
-        };
-        let Some(region) = region_slot.as_mut() else {
-            self.state
-                .last_allocation_error
-                .set(Some(ArenaError::RegionNotOpen));
-            return Err(AllocError);
-        };
-        let handle = match region.alloc_block(layout.size(), layout.align()) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.state.last_allocation_error.set(Some(error));
-                return Err(AllocError);
-            }
-        };
+        let mut region_slot = self
+            .state
+            .region
+            .try_borrow_mut()
+            .map_err(|_| ArenaError::AllocatorReentered)?;
+        let region = region_slot.as_mut().ok_or(ArenaError::RegionNotOpen)?;
+        let handle = region.alloc_block(layout.size(), layout.align())?;
         let index = match region.resolve(handle) {
             Ok(index) => index,
             Err(error) => {
                 self.state.record_allocator_fault(error);
-                self.state.last_allocation_error.set(Some(error));
-                return Err(AllocError);
+                return Err(error);
             }
         };
         let slot = region.slots[index];
@@ -1352,13 +1348,12 @@ unsafe impl core::alloc::Allocator for PrivateRegionAllocator<'_> {
                 requested: layout.size(),
             };
             self.state.record_allocator_fault(error);
-            self.state.last_allocation_error.set(Some(error));
-            return Err(AllocError);
+            return Err(error);
         };
         Ok(NonNull::slice_from_raw_parts(pointer, layout.size()))
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+    fn release_block(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() == 0 {
             return;
         }
@@ -1380,6 +1375,24 @@ unsafe impl core::alloc::Allocator for PrivateRegionAllocator<'_> {
     }
 }
 
+#[cfg(feature = "nightly-arena")]
+#[allow(unsafe_code)]
+// SAFETY: the allocator borrow keeps RegionScopeState alive. allocate_block
+// returns disjoint aligned blocks in never-resized chunks. release_block
+// checks the exact address and layout. A live or unwinding owner retains the region.
+unsafe impl core::alloc::Allocator for PrivateRegionAllocator<'_> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocate_block(layout).map_err(|error| {
+            self.state.last_allocation_error.set(Some(error));
+            AllocError
+        })
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        self.release_block(ptr, layout);
+    }
+}
+
 /// A typed vector whose actual element buffer is allocated from a
 /// [`RegionScope`].
 ///
@@ -1389,13 +1402,17 @@ unsafe impl core::alloc::Allocator for PrivateRegionAllocator<'_> {
 /// not implement `Deref`, `Clone`, `Extend`, or `FromIterator`, because those
 /// routes would expose allocating operations without the purpose context.
 pub struct RegionVec<'region, T> {
-    inner: Option<Vec<T, PrivateRegionAllocator<'region>>>,
+    inner: Option<Buffer<'region, T>>,
     state: &'region RegionScopeState,
 }
 
 impl<'region, T> RegionVec<'region, T> {
     /// Open an empty typed container in `scope`.
     pub fn new_in(scope: &'region RegionScope) -> Result<Self, RegionVecError> {
+        Self::new_with_state(&scope.state)
+    }
+
+    fn new_with_state(state: &'region RegionScopeState) -> Result<Self, RegionVecError> {
         let align = mem::align_of::<T>();
         if align > MAX_BLOCK_ALIGN {
             return Err(RegionVecError::UnsupportedAlignment {
@@ -1403,12 +1420,10 @@ impl<'region, T> RegionVec<'region, T> {
                 maximum: MAX_BLOCK_ALIGN,
             });
         }
-        scope.state.claim_owner()?;
+        state.claim_owner()?;
         Ok(Self {
-            inner: Some(Vec::new_in(PrivateRegionAllocator {
-                state: &scope.state,
-            })),
-            state: &scope.state,
+            inner: Some(Buffer::new_in(PrivateRegionAllocator { state })),
+            state,
         })
     }
 
@@ -1419,21 +1434,18 @@ impl<'region, T> RegionVec<'region, T> {
         capacity: usize,
     ) -> Result<Self, RegionVecError> {
         let mut vector = Self::new_in(scope)?;
-        if let Err(error) = vector.try_reserve_exact(cx, capacity) {
-            drop(vector);
-            return Err(error);
-        }
+        vector.try_reserve_exact(cx, capacity)?;
         Ok(vector)
     }
 
-    fn inner(&self) -> &Vec<T, PrivateRegionAllocator<'region>> {
+    fn inner(&self) -> &Buffer<'region, T> {
         let Some(inner) = self.inner.as_ref() else {
             unreachable!("RegionVec inner storage exists until Drop")
         };
         inner
     }
 
-    fn inner_mut(&mut self) -> &mut Vec<T, PrivateRegionAllocator<'region>> {
+    fn inner_mut(&mut self) -> &mut Buffer<'region, T> {
         let Some(inner) = self.inner.as_mut() else {
             unreachable!("RegionVec inner storage exists until Drop")
         };
@@ -1452,22 +1464,28 @@ impl<'region, T> RegionVec<'region, T> {
         exact: bool,
     ) -> Result<(), RegionVecError> {
         Self::checkpoint(cx)?;
+        #[cfg(not(feature = "nightly-arena"))]
+        self.inner_mut().reserve(additional, exact)?;
+        #[cfg(feature = "nightly-arena")]
+        self.reserve_nightly(additional, exact)?;
+        match self.state.allocator_fault.get() {
+            Some(error) => Err(RegionVecError::AllocatorFault(error)),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "nightly-arena")]
+    fn reserve_nightly(&mut self, additional: usize, exact: bool) -> Result<(), RegionVecError> {
         self.state.last_allocation_error.set(None);
         let result = if exact {
             self.inner_mut().try_reserve_exact(additional)
         } else {
             self.inner_mut().try_reserve(additional)
         };
-        match result {
-            Ok(()) => match self.state.allocator_fault.get() {
-                Some(error) => Err(RegionVecError::AllocatorFault(error)),
-                None => Ok(()),
-            },
-            Err(_) => match self.state.last_allocation_error.take() {
-                Some(error) => Err(RegionVecError::Arena(error)),
-                None => Err(RegionVecError::CapacityOverflow),
-            },
-        }
+        result.map_err(|_| match self.state.last_allocation_error.take() {
+            Some(error) => RegionVecError::Arena(error),
+            None => RegionVecError::CapacityOverflow,
+        })
     }
 
     /// Number of initialized elements.
@@ -1479,7 +1497,7 @@ impl<'region, T> RegionVec<'region, T> {
     /// Whether there are no initialized elements.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.inner().is_empty()
+        self.len() == 0
     }
 
     /// Number of elements the current region allocation can hold.
@@ -1502,12 +1520,12 @@ impl<'region, T> RegionVec<'region, T> {
 
     #[must_use]
     pub fn get(&self, index: usize) -> Option<&T> {
-        self.inner().get(index)
+        self.as_slice().get(index)
     }
 
     #[must_use]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.inner_mut().get_mut(index)
+        self.as_mut_slice().get_mut(index)
     }
 
     pub fn try_reserve(&mut self, cx: &QueryCx, additional: usize) -> Result<(), RegionVecError> {
@@ -1546,18 +1564,14 @@ impl<'region, T> RegionVec<'region, T> {
     /// Extend atomically with respect to structured allocation refusal.
     ///
     /// Items are first staged in the same region. If staging or final reserve
-    /// fails, `self` is unchanged; on success, `Vec::append` only moves already
+    /// fails, `self` is unchanged; on success, the append only moves already
     /// initialized `T` values into capacity reserved under `cx`.
     pub fn try_extend<I>(&mut self, cx: &QueryCx, values: I) -> Result<(), RegionVecError>
     where
         I: IntoIterator<Item = T>,
     {
         Self::checkpoint(cx)?;
-        self.state.claim_owner()?;
-        let mut staged = Self {
-            inner: Some(Vec::new_in(PrivateRegionAllocator { state: self.state })),
-            state: self.state,
-        };
+        let mut staged = Self::new_with_state(self.state)?;
         for value in values {
             staged.try_push(cx, value)?;
         }
@@ -1614,15 +1628,8 @@ impl<'region, T> RegionVec<'region, T> {
         T: Clone,
     {
         Self::checkpoint(cx)?;
-        self.state.claim_owner()?;
-        let mut cloned = Self {
-            inner: Some(Vec::new_in(PrivateRegionAllocator { state: self.state })),
-            state: self.state,
-        };
-        if let Err(error) = cloned.try_extend(cx, self.as_slice().iter().cloned()) {
-            drop(cloned);
-            return Err(error);
-        }
+        let mut cloned = Self::new_with_state(self.state)?;
+        cloned.try_extend(cx, self.as_slice().iter().cloned())?;
         Ok(cloned)
     }
 
@@ -1635,7 +1642,7 @@ impl<'region, T> RegionVec<'region, T> {
     }
 
     pub fn clear(&mut self) {
-        self.inner_mut().clear();
+        self.truncate(0);
     }
 
     pub fn remove(&mut self, index: usize) -> T {

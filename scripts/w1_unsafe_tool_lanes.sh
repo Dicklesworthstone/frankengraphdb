@@ -4,7 +4,7 @@
 # =============================================================================
 # Owner: fgdb-4s28
 #
-# The complete 7-site x 3-tool posture lives in
+# The complete site x tool posture lives in
 # registries/unsafe_verification_lanes.toml.  This gate asks the authoritative
 # Rust checker for the checked plan and executes every distinct returned
 # workload, attributing its exit status to every cell that names it. It does not
@@ -63,8 +63,8 @@ gate_pass "checked plan contains $PLAN_COUNT workload(s)"
 # Cargo/Miri uses ordinary non-zero statuses for a completed negative verdict,
 # including an assertion failure or a Miri UB finding. Those are FAIL. Process
 # interruption and runner-invocation statuses say that no verdict completed;
-# those are UNRUN. Keeping this translation in one function prevents the two
-# checked cells that share the arena workload from classifying the same exit
+# those are UNRUN. Keeping this translation in one function prevents the
+# checked cells that share a workload from classifying the same exit
 # differently.
 miri_outcome_from_rc() {
   local rc="$1"
@@ -119,67 +119,71 @@ else
 fi
 
 EXECUTED=0
-MIRI_ARENA_STATUS="not-started"
-MIRI_ARENA_RC=0
-MIRI_ARENA_UNRUN_DETAIL=""
-MIRI_ARENA_LOG="$EVIDENCE_DIR/miri-arena-edit-path.log"
+# A run on the stable backend cannot vouch for the nightly allocator. Cache
+# exit codes by backend so cells sharing one workload still run it only once.
+miri_status=(not-started not-started)
+miri_rc=(0 0)
 while IFS=$'\t' read -r tool site workload; do
   [ -n "$tool" ] || continue
-  case "$tool|$site|$workload" in
-    "miri|arena-region-blocks-mut|cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential" | \
-    "miri|arena-region-vec-allocator|cargo miri test --locked -p fgdb-unsafe-arena --test edit_path_differential")
-      if ! rustup component list --installed | grep -q '^miri-'; then
-        gate_unrun "$tool $site: pinned Miri component is not installed"
-        continue
-      fi
-      if ! rustup component list --installed | grep -q '^rust-src$'; then
-        gate_unrun "$tool $site: pinned rust-src component is not installed"
-        continue
-      fi
-      if [ "$MIRI_ARENA_STATUS" = "not-started" ]; then
-        if cargo miri test --locked -p fgdb-unsafe-arena \
-          --test edit_path_differential >"$MIRI_ARENA_LOG" 2>&1; then
-          MIRI_ARENA_RC=0
-          MIRI_ARENA_STATUS="passed"
-        else
-          MIRI_ARENA_RC=$?
-          case "$(gate_env_failure_class "$MIRI_ARENA_LOG")" in
-            rch-refusal | cargo-offline)
-              gate_diag "  Miri transcript: $MIRI_ARENA_LOG"
-              gate_abort_unrun "$tool $site: Miri workload did not execute ($(gate_env_failure_class "$MIRI_ARENA_LOG")); retryable environment refusal, not a product verdict"
-              ;;
-            *)
-              MIRI_ARENA_STATUS="$(miri_outcome_from_rc "$MIRI_ARENA_RC")"
-              if [ "$MIRI_ARENA_STATUS" = "unrun" ]; then
-                MIRI_ARENA_UNRUN_DETAIL="$(miri_unrun_detail "$MIRI_ARENA_RC")"
-              fi
-              ;;
-          esac
-        fi
-      fi
-      case "$MIRI_ARENA_STATUS" in
-        passed)
-          EXECUTED=$((EXECUTED + 1))
-          gate_pass "$tool $site: arena edit-path and typed-region differential passed"
-          ;;
-        failed)
-          EXECUTED=$((EXECUTED + 1))
-          gate_fail "$tool $site: edit-path differential failed"
-          gate_diag "  Miri transcript: $MIRI_ARENA_LOG"
-          ;;
-        unrun)
-          gate_unrun "$tool $site: Miri workload $MIRI_ARENA_UNRUN_DETAIL before completing"
-          gate_diag "  Miri transcript: $MIRI_ARENA_LOG"
-          ;;
-        *)
-          gate_unrun "$tool $site: Miri outcome classifier returned an unknown state"
-          gate_diag "  Miri transcript: $MIRI_ARENA_LOG"
-          ;;
-      esac
+  cmd=(cargo miri test --locked -p fgdb-unsafe-arena)
+  case "$tool/$site" in
+    miri/arena-region-blocks-mut | miri/arena-stable-slice | miri/arena-stable-slice-mut | \
+    miri/arena-stable-push | miri/arena-stable-pop | miri/arena-stable-append | miri/arena-stable-truncate)
+      backend=0
+      log="$EVIDENCE_DIR/miri-arena-stable.log"
+      ;;
+    miri/arena-region-vec-allocator)
+      backend=1
+      cmd+=(--features nightly-arena)
+      log="$EVIDENCE_DIR/miri-arena-nightly.log"
       ;;
     *)
       gate_unrun "$tool $site: checked workload has no fail-closed runner dispatch"
       gate_diag "  unrecognized workload: $workload"
+      continue
+      ;;
+  esac
+  cmd+=(--test edit_path_differential)
+  if [ "${cmd[*]}" != "$workload" ]; then
+    gate_unrun "$tool $site: unrecognized workload: $workload"
+    continue
+  fi
+  if [ "${miri_status[backend]}" = "not-started" ]; then
+    components="$(rustup component list --installed)"
+    if ! grep -q '^miri-' <<<"$components" || ! grep -q '^rust-src$' <<<"$components"; then
+      gate_unrun "$tool $site: pinned miri and rust-src components required"
+      continue
+    fi
+    if "${cmd[@]}" >"$log" 2>&1; then
+      miri_rc[backend]=0
+    else
+      miri_rc[backend]=$?
+      case "$(gate_env_failure_class "$log")" in
+        rch-refusal | cargo-offline)
+          gate_diag "  Miri transcript: $log"
+          gate_abort_unrun "$tool $site: Miri workload did not execute ($(gate_env_failure_class "$log")); retryable environment refusal, not a product verdict"
+          ;;
+      esac
+    fi
+    miri_status[backend]="$(miri_outcome_from_rc "${miri_rc[backend]}")"
+  fi
+  case "${miri_status[backend]}" in
+    passed)
+      EXECUTED=$((EXECUTED + 1))
+      gate_pass "$tool $site: arena differential passed"
+      ;;
+    failed)
+      EXECUTED=$((EXECUTED + 1))
+      gate_fail "$tool $site: arena differential failed"
+      gate_diag "  Miri transcript: $log"
+      ;;
+    unrun)
+      gate_unrun "$tool $site: Miri workload $(miri_unrun_detail "${miri_rc[backend]}")"
+      gate_diag "  Miri transcript: $log"
+      ;;
+    *)
+      gate_unrun "$tool $site: Miri outcome classifier returned an unknown state"
+      gate_diag "  Miri transcript: $log"
       ;;
   esac
 done <"$PLAN"

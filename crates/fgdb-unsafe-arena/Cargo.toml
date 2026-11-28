@@ -19,6 +19,10 @@ publish = false
 # `member_does_not_inherit_forbid`, and an island that grows one fails
 # `island_inherits_forbid` in `topology-check`.
 
+[features]
+default = []
+nightly-arena = []
+
 [dependencies]
 fgdb-types = { path = "../fgdb-types" }
 
