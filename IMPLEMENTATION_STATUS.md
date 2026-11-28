@@ -1,6 +1,6 @@
 # FrankenGraphDB Implementation Status
 
-Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-11-27 (qualification is stated separately).
+Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-11-28 (qualification is stated separately).
 
 This document is the compact, agent-facing map of **what executes now**, **where each live behavior is owned**, **what its evidence proves**, and **what remains target architecture**. The comprehensive plan remains normative for the finished system; this file records the present inhabitable subset.
 
@@ -11,6 +11,57 @@ FrankenGraphDB is not yet a released graph-database product. There are no tagged
 The repository contains real durable mechanisms and executable cross-layer paths. It does **not** yet contain the complete W10 surface, full ISO GQL, GLA/Loom physical execution, full SSI, or the distributed and incremental system described by the plan.
 
 ## Live product verticals
+
+### Automatic bounded cold history admission — qualification pending
+
+Cold buffered opens now select a bounded identity-counting allowance when
+overlapping V6 ranges could exhaust the ordinary history map. Selection uses
+actual descriptor row counts, available pool memory and the remaining source
+and work allowances. Separate authenticated passes count full 128-bit edge and
+vertex identities. A proved singleton needs no cross-object history entry;
+repeated identities and filter collisions keep the exact lifetime, topology,
+birth-identity, property and restatement checks. Edge counters are released
+before vertex counters are allocated. All passes spend the original memory,
+source-byte, work and cancellation budgets.
+
+The ordinary Strata and embedded publication APIs, plus `query --buffered`,
+select this policy automatically. Additive policy APIs expose `Automatic`,
+`Disabled` and `Bytes(usize)`. Existing byte-based APIs preserve zero as disabled;
+`--buffer-history-bytes 0` retains a single payload walk plus required birth
+refaults. Positive explicit allowances remain bounded by the same source pool.
+Automatic planning can reject a known unaffordable extra pass, but cannot
+predict every data-dependent birth refault. Repeated histories, saturated
+counters and strict budgets can still refuse; this is not general external
+history validation or a measured throughput improvement.
+
+Regression sources cover 12,288 interleaved full-width vertex identities in a
+3 MiB pool, overlapping/permuted edge identities, historical cuts, counted
+malicious-history matrices, corruption, explicit disable/saturation, source
+and work limits, cancellation and complete reservation refunds. Independent
+source/API reviews and scoped pinned formatting completed. Native compilation,
+runtime and exact-tree qualification remain pending: both the test build and
+metadata-only check attempted this session were killed in pinned `asupersync`
+before first-party diagnostics or assertions. Keep `fgdb-w3-buffer-g2v` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
+### Computed relationship MERGE result scopes — qualification pending
+
+Relationship MERGE now carries its successful endpoint validation into the
+outgoing row schema. Only the two endpoint columns become vertices; other
+open-typed values retain their existing types. Computed endpoints such as
+`head(ns)`, `ns[i]` and UNWIND members can therefore feed property reads,
+complete property maps, map projections and subsequent WITH/write clauses.
+Both the text compiler and prepared-query API derive the same result schema.
+Input/action checks, runtime endpoint refusal and failure atomicity remain
+under the existing MERGE execution owner.
+
+Regression sources cover aliases, grouping, create/match rounds, repeated
+occurrences, complete maps, later writes, wrong-typed or null endpoints,
+suffix errors including LIMIT 0, and work refusal. Source review, scoped
+formatting, whitespace and a Rust UBS scan completed; the scan had no critical
+findings and used its reduced fallback because ast-grep was unavailable.
+No native assertion executed after the pinned dependency compiler was killed.
+Keep `fgdb-r37yy`, `fgdb-merge-tail-maps-q2fhs` and integrated qualification open.
 
 ### Computed native source projections — qualification pending
 

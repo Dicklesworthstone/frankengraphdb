@@ -5,11 +5,14 @@
 //! source construction. Every cold open, including V6, still walks payloads
 //! and proves history: a keyed root or raw slot publication is not admission.
 //! Disjoint V6 patch ranges can prove vertex history within a single decoded
-//! patch. Overlapping and legacy patch histories retain charged lifecycle metadata and birth
+//! patch. A bounded same-root counting pass can also prove singleton edge and
+//! vertex identities in overlapping ranges. Repeated or ambiguous identities
+//! and legacy patch histories retain charged lifecycle metadata and birth
 //! locators; restatements refault their authenticated birth patch for exact
-//! payload comparison. Resident admission therefore depends on version count,
-//! not the sum of vertex property bytes. A metadata-heavy history may still
-//! refuse; this is not an unbounded external history validator. No durable
+//! payload comparison. Admission therefore need not retain metadata for every
+//! singleton identity or retain the sum of vertex property bytes. A
+//! metadata-heavy history may still refuse; this is not an unbounded external
+//! history validator. No durable
 //! permission to reclaim objects follows from this reader.
 
 mod admission;
@@ -50,6 +53,61 @@ const HISTORY_ENTRY_BYTES: usize = 512;
 // Initial edge chain/index capacity and tree nodes must fit even when a
 // root has only one statement.
 const INITIAL_EDGE_HISTORY_BYTES: usize = 4096;
+
+/// Bounded singleton counting before cold cross-block history admission.
+/// The filter never replaces validation of a repeated or ambiguous identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BufferedHistoryCounts {
+    /// Use a fixed share of the remaining source pool only when the ordinary
+    /// history allowance may not fit. All additional reads spend the original
+    /// source-byte and work budgets. Descriptor estimates can rule out an
+    /// unaffordable counting pass, but data-dependent birth refaults and
+    /// collisions may still exhaust a budget. Use `Disabled` to retain a
+    /// single payload walk plus the necessary restatement refaults.
+    #[default]
+    Automatic,
+    /// Do not perform a counting pass.
+    Disabled,
+    /// Use at most this many bytes from the source pool. Nonzero allowances
+    /// smaller than 32 bytes are rejected before storage access.
+    Bytes(usize),
+}
+
+impl From<usize> for BufferedHistoryCounts {
+    fn from(bytes: usize) -> Self {
+        if bytes == 0 {
+            Self::Disabled
+        } else {
+            Self::Bytes(bytes)
+        }
+    }
+}
+
+impl BufferedHistoryCounts {
+    fn explicit_bytes(self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Automatic | Self::Disabled => 0,
+        }
+    }
+
+    fn automatic_bytes(pool: &MemoryPool, rows: usize) -> usize {
+        // Keep two format-bounded images and the first exact-history nodes
+        // available beside the filter. The remaining allowance is shared with
+        // collisions, genuine repeated histories and I/O reservations; it is
+        // not permission to evict or reset another owner's charges.
+        let headroom = OBJECT_WORKSPACE_BYTES * 2 + INITIAL_EDGE_HISTORY_BYTES;
+        let allowance = pool.available().saturating_sub(headroom) / 4;
+        // Four bytes per observed identity supplies four independent lanes
+        // without reserving a large table for a small overlapping suffix.
+        let bytes = allowance.min(rows.saturating_mul(4));
+        if bytes < edge_counts::MIN_BYTES {
+            0
+        } else {
+            bytes
+        }
+    }
+}
 
 /// Storage contexts with a cancellation checkpoint; no new effect is granted.
 pub trait BufferedReadCx: StorageReadCx {
@@ -866,7 +924,7 @@ pub struct BufferedRootSelection<V: Vfs> {
 struct RootOpenOptions<'a> {
     proof: Option<BufferedAdmissionProof<'a>>,
     selected: Option<DecodedBufferedRoot>,
-    history_count_bytes: usize,
+    history_counts: BufferedHistoryCounts,
 }
 
 impl<V: Vfs + Clone> BufferedRootSelection<V> {
@@ -878,15 +936,27 @@ impl<V: Vfs + Clone> BufferedRootSelection<V> {
         self,
         cx: &impl BufferedReadCx,
     ) -> Result<BufferedPartition<V>, BufferedReadError> {
-        self.into_partition_with_history_counts(cx, 0).await
+        self.into_partition_with_history_policy(cx, BufferedHistoryCounts::Automatic)
+            .await
     }
 
-    /// Admit the selected root with an optional bounded edge-identity prepass.
+    /// Admit the selected root with bounded edge and vertex identity prepasses.
     /// See [`BlockStore::open_buffered_root_with_history_counts`].
     pub async fn into_partition_with_history_counts(
         self,
         cx: &impl BufferedReadCx,
         bytes: usize,
+    ) -> Result<BufferedPartition<V>, BufferedReadError> {
+        self.into_partition_with_history_policy(cx, bytes.into())
+            .await
+    }
+
+    /// Admit the same selected root under an automatic or explicit counting
+    /// policy. Root metadata and the counter table share the original pool.
+    pub async fn into_partition_with_history_policy(
+        self,
+        cx: &impl BufferedReadCx,
+        counts: BufferedHistoryCounts,
     ) -> Result<BufferedPartition<V>, BufferedReadError> {
         let pool = self.decoded.metadata.pool().clone();
         self.store
@@ -897,7 +967,7 @@ impl<V: Vfs + Clone> BufferedRootSelection<V> {
                 self.limits,
                 RootOpenOptions {
                     selected: Some(self.decoded),
-                    history_count_bytes: bytes,
+                    history_counts: counts,
                     ..Default::default()
                 },
             )
@@ -998,18 +1068,26 @@ impl<V: Vfs + Clone> BlockStore<V> {
         pool: MemoryPool,
         limits: BufferedReadLimits,
     ) -> Result<BufferedPartition<V>, BufferedReadError> {
-        self.open_buffered_root_with_history_counts(cx, id, pool, limits, 0)
-            .await
+        self.open_buffered_root_with_history_policy(
+            cx,
+            id,
+            pool,
+            limits,
+            BufferedHistoryCounts::Automatic,
+        )
+        .await
     }
 
-    /// Spend up to `bytes` of the same pool to count EId occurrences in
-    /// overlapping V6 block ranges before cross-block history admission.
-    /// The prepass authenticates each input against its immutable ObjectId.
-    /// Its block bytes and rows count again toward the source and work limits.
+    /// Spend up to `bytes` of the same pool to count identity occurrences in
+    /// overlapping V6 edge and vertex ranges before history admission.
+    /// Each prepass authenticates its inputs against their immutable ObjectIds.
+    /// Its payload bytes and rows count again toward the source and work limits.
     /// A proved singleton needs no history entry. Repeated IDs and ambiguous
-    /// counts take the ordinary exact validation path. The filter is released
-    /// before admitting vertex history. Zero disables the prepass; nonzero
-    /// allowances must be at least 32 bytes. Legacy roots use ordinary admission.
+    /// counts take the ordinary exact validation path. The edge filter is
+    /// released before constructing a separate vertex filter, so their charges
+    /// never overlap. Zero disables counting; nonzero allowances must be at
+    /// least 32 bytes. The ordinary `open_buffered_root` selects an allowance
+    /// automatically. Legacy roots use ordinary admission.
     pub async fn open_buffered_root_with_history_counts(
         &self,
         cx: &impl BufferedReadCx,
@@ -1018,14 +1096,28 @@ impl<V: Vfs + Clone> BlockStore<V> {
         limits: BufferedReadLimits,
         bytes: usize,
     ) -> Result<BufferedPartition<V>, BufferedReadError> {
-        self.open_buffered_root_with_admission(cx, id, None, pool, limits, bytes)
+        self.open_buffered_root_with_history_policy(cx, id, pool, limits, bytes.into())
+            .await
+    }
+
+    /// Select an automatic or explicit singleton-counting policy for a cold
+    /// root. Counting never increases the caller's memory, work or source limits.
+    pub async fn open_buffered_root_with_history_policy(
+        &self,
+        cx: &impl BufferedReadCx,
+        id: PartitionRootVersion,
+        pool: MemoryPool,
+        limits: BufferedReadLimits,
+        counts: BufferedHistoryCounts,
+    ) -> Result<BufferedPartition<V>, BufferedReadError> {
+        self.open_buffered_root_with_admission_policy(cx, id, None, pool, limits, counts)
             .await
     }
 
     /// Reuse the exact writer admission carried out of its publication
     /// guard. Only a matching descriptor-bearing root can use this proof.
     /// Root metadata and every accessed payload still authenticate normally.
-    /// Fallback admission honors the same edge-history allowance as
+    /// Fallback admission honors the same identity-counting allowance as
     /// [`Self::open_buffered_root_with_history_counts`].
     pub async fn open_buffered_root_with_admission(
         &self,
@@ -1034,7 +1126,22 @@ impl<V: Vfs + Clone> BlockStore<V> {
         admission: Option<super::BufferedRootAdmission>,
         pool: MemoryPool,
         limits: BufferedReadLimits,
-        history_count_bytes: usize,
+        bytes: usize,
+    ) -> Result<BufferedPartition<V>, BufferedReadError> {
+        self.open_buffered_root_with_admission_policy(cx, id, admission, pool, limits, bytes.into())
+            .await
+    }
+
+    /// Reuse a matching live admission, selecting the supplied counting policy
+    /// only if complete cold history validation is still required.
+    pub async fn open_buffered_root_with_admission_policy(
+        &self,
+        cx: &impl BufferedReadCx,
+        id: PartitionRootVersion,
+        admission: Option<super::BufferedRootAdmission>,
+        pool: MemoryPool,
+        limits: BufferedReadLimits,
+        counts: BufferedHistoryCounts,
     ) -> Result<BufferedPartition<V>, BufferedReadError> {
         self.clone()
             .with_buffered_reads(pool.clone())
@@ -1045,7 +1152,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 limits,
                 RootOpenOptions {
                     proof: admission.map(BufferedAdmissionProof::Captured),
-                    history_count_bytes,
+                    history_counts: counts,
                     ..Default::default()
                 },
             )
@@ -1120,7 +1227,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
         pool: &MemoryPool,
         bytes: usize,
         observe: &mut impl FnMut(RootReadEvent) -> Result<(), BufferedReadError>,
-    ) -> Result<Option<edge_counts::EdgeCounts>, BufferedReadError> {
+    ) -> Result<Option<edge_counts::IdentityCounts>, BufferedReadError> {
         let mut counts = None;
         for (at, (reference, hint)) in root.blocks.iter().zip(hints).enumerate() {
             cx.buffered_checkpoint()
@@ -1130,7 +1237,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             }
             let counters = match &mut counts {
                 Some(counters) => counters,
-                None => counts.insert(edge_counts::EdgeCounts::new(cx, pool, bytes)?),
+                None => counts.insert(edge_counts::IdentityCounts::new(cx, pool, bytes)?),
             };
             let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
             observe(RootReadEvent::ObjectStart)?;
@@ -1149,7 +1256,41 @@ impl<V: Vfs + Clone> BlockStore<V> {
             })?;
             observe(RootReadEvent::Incidences(rows.len()))?;
             for row in rows {
-                counters.note(row.eid);
+                counters.note(row.eid.0);
+            }
+        }
+        Ok(counts)
+    }
+
+    async fn count_overlapping_vertices(
+        &self,
+        cx: &impl BufferedReadCx,
+        root: &PartitionRoot,
+        isolated: &[bool],
+        pool: &MemoryPool,
+        bytes: usize,
+        observe: &mut impl FnMut(RootReadEvent) -> Result<(), BufferedReadError>,
+    ) -> Result<Option<edge_counts::IdentityCounts>, BufferedReadError> {
+        let mut counts = None;
+        for (at, reference) in root.vertex_patches.iter().enumerate() {
+            cx.buffered_checkpoint()
+                .map_err(BufferedReadError::Interrupted)?;
+            if isolated.get(at) == Some(&true) {
+                continue;
+            }
+            let counters = match &mut counts {
+                Some(counters) => counters,
+                None => counts.insert(edge_counts::IdentityCounts::new(cx, pool, bytes)?),
+            };
+            let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
+            let (rows, _encoded) = self
+                .resolve_root_patch_observed(cx, at, reference, observe)
+                .await?;
+            // Multiple versions of one VId must all retain the original
+            // lifetime, birth-ordinal and restatement checks. Only an identity
+            // appearing exactly once in this root can omit cross-patch state.
+            for row in rows.iter() {
+                counters.note(row.vid.0);
             }
         }
         Ok(counts)
@@ -1166,13 +1307,14 @@ impl<V: Vfs + Clone> BlockStore<V> {
         let RootOpenOptions {
             proof,
             selected,
-            history_count_bytes,
+            history_counts,
         } = options;
-        if (1..edge_counts::MIN_BYTES).contains(&history_count_bytes) {
+        let explicit_count_bytes = history_counts.explicit_bytes();
+        if (1..edge_counts::MIN_BYTES).contains(&explicit_count_bytes) {
             return Err(BufferedReadError::Limit {
                 resource: "edge history counter capacity",
                 requested: edge_counts::MIN_BYTES,
-                limit: history_count_bytes,
+                limit: explicit_count_bytes,
             });
         }
         cx.buffered_checkpoint()
@@ -1268,7 +1410,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             let mut hints = None;
             if verify_published
                 && blocks.len() == root.blocks.len()
-                && (history_count_bytes != 0
+                && (explicit_count_bytes != 0
                     || edge_admission::may_exhaust_edge_history(blocks.len(), &pool))
             {
                 let mut control = || {
@@ -1283,8 +1425,56 @@ impl<V: Vfs + Clone> BlockStore<V> {
             }
             let mut edge_history =
                 edge_admission::EdgeAdmission::new(cx, &pool, !root.blocks.is_empty())?;
+            let history_count_bytes = match (history_counts, hints.as_ref()) {
+                (BufferedHistoryCounts::Automatic, Some(hints)) => {
+                    let mut rows = 0usize;
+                    let mut source = 0usize;
+                    let mut planned_work = 0usize;
+                    for (block, hint) in blocks.iter().zip(hints.iter()) {
+                        cx.buffered_checkpoint()
+                            .map_err(BufferedReadError::Interrupted)?;
+                        advance(&mut work, 1, limits.max_work)?;
+                        // The ordinary payload walk is mandatory regardless
+                        // of whether a counter table is selected.
+                        source = source.saturating_add(block.block.len());
+                        planned_work = planned_work.saturating_add(1 + block.rows);
+                        if let Some(properties) = block.properties {
+                            source = source.saturating_add(properties.len());
+                            planned_work = planned_work.saturating_add(1);
+                        }
+                        if !hint.isolated {
+                            rows = rows.saturating_add(block.rows);
+                            source = source.saturating_add(block.block.len());
+                            planned_work = planned_work.saturating_add(1 + block.rows);
+                        }
+                    }
+                    for patch in &patches {
+                        cx.buffered_checkpoint()
+                            .map_err(BufferedReadError::Interrupted)?;
+                        advance(&mut work, 1, limits.max_work)?;
+                        source = source.saturating_add(patch.extent.len());
+                        planned_work = planned_work.saturating_add(1 + patch.rows);
+                    }
+                    // Leave the final patch-directory construction its
+                    // existing bounded heap-sort allowance. Birth refaults
+                    // still spend their actual bytes/work during validation.
+                    let height = patches.len().checked_ilog2().unwrap_or(0) as usize;
+                    planned_work =
+                        planned_work.saturating_add(patches.len().saturating_mul(3 * height + 3));
+                    if edge_admission::may_exhaust_routed_history(rows, &pool)
+                        && source <= limits.max_source_bytes
+                        && work.saturating_add(planned_work) <= limits.max_work
+                    {
+                        BufferedHistoryCounts::automatic_bytes(&pool, rows)
+                    } else {
+                        0
+                    }
+                }
+                (BufferedHistoryCounts::Automatic | BufferedHistoryCounts::Disabled, _) => 0,
+                (BufferedHistoryCounts::Bytes(bytes), _) => bytes,
+            };
             let mut source_bytes = 0usize;
-            let mut observe = |work: &mut usize, event| {
+            let observe = |work: &mut usize, source_bytes: &mut usize, event| {
                 cx.buffered_checkpoint()
                     .map_err(BufferedReadError::Interrupted)?;
                 match event {
@@ -1297,12 +1487,12 @@ impl<V: Vfs + Clone> BlockStore<V> {
                         advance(work, 1, limits.max_work)
                     }
                     RootReadEvent::SourceBytes(bytes) => {
-                        source_bytes = source_bytes
+                        *source_bytes = source_bytes
                             .checked_add(bytes)
                             .ok_or(BufferedReadError::SizeOverflow)?;
                         limit(
                             "buffered source bytes",
-                            source_bytes,
+                            *source_bytes,
                             limits.max_source_bytes,
                         )
                     }
@@ -1320,7 +1510,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
                     hints,
                     &pool,
                     history_count_bytes,
-                    &mut |event| observe(&mut work, event),
+                    &mut |event| observe(&mut work, &mut source_bytes, event),
                 )
                 .await?
             } else {
@@ -1328,7 +1518,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             };
             for (at, reference) in root.blocks.iter().enumerate() {
                 let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
-                observe(&mut work, RootReadEvent::ObjectStart)?;
+                observe(&mut work, &mut source_bytes, RootReadEvent::ObjectStart)?;
                 // Keep decoding in this future: the ordinary open's optional
                 // blocking-pool decode could outlive a dropped admission future
                 // and thus outlive this affine workspace charge. For the same
@@ -1344,7 +1534,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
                         root.partition,
                         reference,
                         Ok(((bytes, decoded), None)),
-                        &mut |event| observe(&mut work, event),
+                        &mut |event| observe(&mut work, &mut source_bytes, event),
                     )
                     .await?;
                 let (entries, _, predecessor) = &read.resolved;
@@ -1390,7 +1580,11 @@ impl<V: Vfs + Clone> BlockStore<V> {
             // population fits beside a decoded object, keep the original
             // admission and avoid building a second index during the walk.
             let mut isolated = None;
-            if verify_published && admission::may_exhaust_vertex_history(patches.len(), &pool) {
+            if verify_published
+                && patches.len() == root.vertex_patches.len()
+                && (explicit_count_bytes != 0
+                    || admission::may_exhaust_vertex_history(patches.len(), &pool))
+            {
                 let mut control = || {
                     cx.buffered_checkpoint()
                         .map_err(BufferedReadError::Interrupted)?;
@@ -1402,13 +1596,69 @@ impl<V: Vfs + Clone> BlockStore<V> {
                     Some(directory.isolated_patches(patches.len(), cx, &pool, &mut control)?);
                 early_patches = Some(directory);
             }
-            let mut vertex_history =
-                admission::VertexAdmission::new(cx, self, &root, pool.clone())?;
+            let vertex_count_bytes = match (history_counts, isolated.as_ref()) {
+                (BufferedHistoryCounts::Automatic, Some(isolated)) => {
+                    let mut rows = 0usize;
+                    let mut source = source_bytes;
+                    let mut planned_work = 0usize;
+                    for (patch, isolated) in patches.iter().zip(isolated.iter()) {
+                        cx.buffered_checkpoint()
+                            .map_err(BufferedReadError::Interrupted)?;
+                        advance(&mut work, 1, limits.max_work)?;
+                        source = source.saturating_add(patch.extent.len());
+                        planned_work = planned_work.saturating_add(1 + patch.rows);
+                        if !isolated {
+                            rows = rows.saturating_add(patch.rows);
+                            source = source.saturating_add(patch.extent.len());
+                            planned_work = planned_work.saturating_add(1 + patch.rows);
+                        }
+                    }
+                    if early_blocks.is_none() {
+                        // Four heap-sorted routes, two augmented intervals and
+                        // the initial fill still belong to the original open.
+                        let height = blocks.len().checked_ilog2().unwrap_or(0) as usize;
+                        planned_work = planned_work
+                            .saturating_add(blocks.len().saturating_mul(12 * height + 16));
+                    }
+                    if admission::may_exhaust_overlapping_history(rows, &pool)
+                        && source <= limits.max_source_bytes
+                        && work.saturating_add(planned_work) <= limits.max_work
+                    {
+                        BufferedHistoryCounts::automatic_bytes(&pool, rows)
+                    } else {
+                        0
+                    }
+                }
+                (BufferedHistoryCounts::Automatic | BufferedHistoryCounts::Disabled, _) => 0,
+                (BufferedHistoryCounts::Bytes(bytes), _) => bytes,
+            };
+            let vertex_counts = if vertex_count_bytes != 0
+                && let Some(isolated) = &isolated
+            {
+                self.count_overlapping_vertices(
+                    cx,
+                    &root,
+                    isolated,
+                    &pool,
+                    vertex_count_bytes,
+                    &mut |event| observe(&mut work, &mut source_bytes, event),
+                )
+                .await?
+            } else {
+                None
+            };
+            let mut vertex_history = admission::VertexAdmission::new(
+                cx,
+                self,
+                &root,
+                pool.clone(),
+                vertex_counts.as_ref(),
+            )?;
             for (at, reference) in root.vertex_patches.iter().enumerate() {
                 let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
                 let (rows, bytes) = self
                     .resolve_root_patch_observed(cx, at, reference, &mut |event| {
-                        observe(&mut work, event)
+                        observe(&mut work, &mut source_bytes, event)
                     })
                     .await?;
                 // The canonical decoder already proved ordering, birth ordinals
@@ -1420,7 +1670,9 @@ impl<V: Vfs + Clone> BlockStore<V> {
                     .is_some_and(|fences| fences.get(at) == Some(&true))
                 {
                     vertex_history
-                        .observe_patch(cx, at, &rows, &mut |event| observe(&mut work, event))
+                        .observe_patch(cx, at, &rows, &mut |event| {
+                            observe(&mut work, &mut source_bytes, event)
+                        })
                         .await?;
                 }
                 let actual = PatchDescriptor {
@@ -1436,6 +1688,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 }
             }
             drop(vertex_history);
+            drop(vertex_counts);
             // Preserve the priority of a later source, quota or history error.
             if !descriptors_match {
                 return Err(

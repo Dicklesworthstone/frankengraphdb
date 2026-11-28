@@ -5,9 +5,9 @@
 use super::{Failure, Options, emit, execution_failure, set_decimal, stream};
 use asupersync::fs::Vfs;
 use fgdb::{
-    BufferedOpenError, BufferedProjectionCursor, BufferedProjectionError, BufferedProjectionRow,
-    BufferedQueryCursor, BufferedQueryError, BufferedQueryRow, BufferedReadLimits,
-    BufferedReadView, MemoryPool, PreparedNativeRead,
+    BufferedHistoryCounts, BufferedOpenError, BufferedProjectionCursor, BufferedProjectionError,
+    BufferedProjectionRow, BufferedQueryCursor, BufferedQueryError, BufferedQueryRow,
+    BufferedReadLimits, BufferedReadView, MemoryPool, PreparedNativeRead,
 };
 use fgdb_gql::algebra::{GlaOperator, GraphValueRow, PreparedGraphPattern};
 use fgdb_gql::edge_stream::{
@@ -92,8 +92,11 @@ impl BufferedOptions {
         set_decimal(value, flag, raw)
     }
 
-    pub(super) fn history_bytes(&self) -> usize {
-        self.history_bytes.unwrap_or(0)
+    pub(super) fn history_counts(&self) -> BufferedHistoryCounts {
+        self.history_bytes.map_or(
+            BufferedHistoryCounts::Automatic,
+            BufferedHistoryCounts::from,
+        )
     }
 
     pub(super) fn validate(&self) -> Result<(), Failure> {

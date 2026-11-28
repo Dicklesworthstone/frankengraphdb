@@ -1,8 +1,10 @@
 //! Exact vertex-history admission without retaining the property history.
 //!
-//! One ordered entry per version binds the first authenticated patch row to
-//! the latest admitted retirement. Ordinary lifecycle checks use its scalars.
-//! A restatement refaults the original row to compare labels and properties.
+//! One ordered entry per repeated or ambiguous version binds the first
+//! authenticated patch row to the latest admitted retirement. Ordinary
+//! lifecycle checks use its scalars. A restatement refaults the original row
+//! to compare labels and properties. Same-root counters may prove singleton
+//! identities need no cross-patch history entry.
 
 use super::*;
 
@@ -17,6 +19,10 @@ const VERTEX_HISTORY_ENTRY_BYTES: usize = 256;
 /// selects a cheaper history proof; every allocation is still admitted.
 pub(super) fn may_exhaust_vertex_history(patches: usize, pool: &MemoryPool) -> bool {
     let rows = patches.saturating_mul(crate::vertex::MAX_PATCH_ROWS as usize);
+    may_exhaust_overlapping_history(rows, pool)
+}
+
+pub(super) fn may_exhaust_overlapping_history(rows: usize, pool: &MemoryPool) -> bool {
     rows.saturating_mul(VERTEX_HISTORY_ENTRY_BYTES)
         > pool
             .available()
@@ -45,6 +51,7 @@ impl VertexStatement {
 
 pub(super) struct VertexAdmission<'a, V: Vfs> {
     statements: BTreeMap<(VId, CommitSeq), VertexStatement>,
+    counts: Option<&'a super::edge_counts::IdentityCounts>,
     store: &'a BlockStore<V>,
     root: &'a PartitionRoot,
     pool: MemoryPool,
@@ -58,6 +65,7 @@ impl<'a, V: Vfs + Clone> VertexAdmission<'a, V> {
         store: &'a BlockStore<V>,
         root: &'a PartitionRoot,
         pool: MemoryPool,
+        counts: Option<&'a super::edge_counts::IdentityCounts>,
     ) -> Result<Self, BufferedReadError> {
         let metadata = pool.reserve(
             cx,
@@ -69,6 +77,7 @@ impl<'a, V: Vfs + Clone> VertexAdmission<'a, V> {
         )?;
         Ok(Self {
             statements: BTreeMap::new(),
+            counts,
             store,
             root,
             pool,
@@ -90,6 +99,17 @@ impl<'a, V: Vfs + Clone> VertexAdmission<'a, V> {
         for (row_at, row) in rows.iter().enumerate() {
             cx.buffered_checkpoint()
                 .map_err(BufferedReadError::Interrupted)?;
+            // The same-root prepass counts whole identities, not versions.
+            // A proved singleton has no restatement or adjacent lifetime to
+            // compare. Every repeated identity and every filter collision
+            // keeps the exact history law below. The ordinary patch decoder
+            // and final descriptor comparison still authenticate this row.
+            if self
+                .counts
+                .is_some_and(|counts| !counts.needs_history(row.vid.0))
+            {
+                continue;
+            }
             let key = (row.vid, row.created_at);
             let incoming = VertexStatement {
                 patch: patch_at,
@@ -228,15 +248,50 @@ mod tests {
                 ..root.clone()
             };
             let empty_pool = MemoryPool::new(0, 0).unwrap();
-            let empty =
-                VertexAdmission::new(&query, &store, &empty_root, empty_pool.clone()).unwrap();
+            let empty = VertexAdmission::new(&query, &store, &empty_root, empty_pool.clone(), None)
+                .unwrap();
             assert_eq!(empty_pool.used(), 0);
             drop(empty);
+
+            // Every event of either authenticated counting read can cancel.
+            // The partial counter table and current decoded patch must both
+            // release their reservations before a caller can retry.
+            for fail_at in 0..6 {
+                let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
+                let mut events = 0;
+                let result = store
+                    .count_overlapping_vertices(
+                        &query,
+                        &root,
+                        &[false, false],
+                        &pool,
+                        32 * 1024,
+                        &mut |_| {
+                            let at = events;
+                            events += 1;
+                            if at == fail_at {
+                                Err(BufferedReadError::Interrupted(Box::new(
+                                    asupersync::error::Error::cancelled(
+                                        &asupersync::types::CancelReason::user(
+                                            "vertex-count interruption",
+                                        ),
+                                    ),
+                                )))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await;
+                assert!(matches!(result, Err(BufferedReadError::Interrupted(_))));
+                assert_eq!(events, fail_at + 1);
+                assert_eq!(pool.used(), 0);
+            }
 
             for fail_at in 0..3 {
                 let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
                 let mut history =
-                    VertexAdmission::new(&query, &store, &root, pool.clone()).unwrap();
+                    VertexAdmission::new(&query, &store, &root, pool.clone(), None).unwrap();
                 {
                     let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                     let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -286,7 +341,8 @@ mod tests {
                 0,
             )
             .unwrap();
-            let mut history = VertexAdmission::new(&query, &store, &root, pool.clone()).unwrap();
+            let mut history =
+                VertexAdmission::new(&query, &store, &root, pool.clone(), None).unwrap();
             {
                 let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                 let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -318,7 +374,8 @@ mod tests {
             // Admission never trusts a birth locator after its object changes,
             // even though the first visit already authenticated those bytes.
             let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
-            let mut history = VertexAdmission::new(&query, &store, &root, pool.clone()).unwrap();
+            let mut history =
+                VertexAdmission::new(&query, &store, &root, pool.clone(), None).unwrap();
             {
                 let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                 let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -346,6 +403,160 @@ mod tests {
             }
             drop(history);
             assert_eq!(pool.used(), 0);
+        });
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn counted_vertices_preserve_restatements_birth_identity_and_lifetime_checks() {
+        let dir = std::env::temp_dir().join(format!("fgdb-counted-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, report) = run_async_under_lab(0xb0_12, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let store = BlockStore::open(
+                &commit,
+                &dir,
+                [0x23; 32],
+                DatabaseSecurityNamespaceId([0x24; 32]),
+            )
+            .await
+            .unwrap();
+            let row = |created: u64, retired: Option<u64>, value: i64| VertexRow {
+                vid: VId(u128::MAX - 10),
+                birth_ordinal: 7,
+                created_at: CommitSeq(created),
+                retired_at: retired.map(CommitSeq),
+                labels: vec![LabelId(9)],
+                props: vec![(PropertyKeyId(11), CanonicalScalar::Int(value).into())],
+            };
+            let cases = [
+                (
+                    "contiguous replacement",
+                    vec![row(1, Some(2), 10), row(2, None, 20)],
+                    true,
+                ),
+                (
+                    "retirement restatement",
+                    vec![row(1, None, 10), row(1, Some(2), 10)],
+                    true,
+                ),
+                (
+                    "prepend history",
+                    vec![row(2, None, 20), row(1, Some(2), 10)],
+                    true,
+                ),
+                (
+                    "changed property",
+                    vec![row(1, None, 10), row(1, None, 99)],
+                    false,
+                ),
+                (
+                    "changed labels",
+                    vec![
+                        row(1, None, 10),
+                        VertexRow {
+                            labels: vec![LabelId(10)],
+                            ..row(1, None, 10)
+                        },
+                    ],
+                    false,
+                ),
+                (
+                    "changed birth",
+                    vec![
+                        row(1, Some(2), 10),
+                        VertexRow {
+                            birth_ordinal: 8,
+                            ..row(2, None, 20)
+                        },
+                    ],
+                    false,
+                ),
+                (
+                    "removed retirement",
+                    vec![row(1, Some(2), 10), row(1, None, 10)],
+                    false,
+                ),
+                (
+                    "moved retirement",
+                    vec![row(1, Some(2), 10), row(1, Some(3), 10)],
+                    false,
+                ),
+                ("gap", vec![row(1, Some(2), 10), row(3, None, 20)], false),
+                (
+                    "overlap",
+                    vec![row(1, Some(3), 10), row(2, None, 20)],
+                    false,
+                ),
+            ];
+            for (name, rows, accepted) in cases {
+                let mut patches = Vec::new();
+                for (at, version) in rows.iter().enumerate() {
+                    let singleton = VertexRow {
+                        vid: VId(at as u128 + 1),
+                        ..row(1, None, 0)
+                    };
+                    let bytes = crate::vertex::encode_patch(&[singleton, version.clone()]).unwrap();
+                    let patch = store.put_patch(&commit, &bytes).await.unwrap();
+                    patches.push(crate::root::PatchRef {
+                        patch_id: patch.0,
+                        first_seq: CommitSeq(1),
+                        last_seq: version.retired_at.unwrap_or(version.created_at),
+                    });
+                }
+                let root = PartitionRoot {
+                    graph: GraphId(1),
+                    branch: BranchId(1),
+                    partition: 0,
+                    published_at: CommitSeq(3),
+                    blocks: Vec::new(),
+                    vertex_patches: patches,
+                };
+                let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
+                let counts = store
+                    .count_overlapping_vertices(
+                        &query,
+                        &root,
+                        &[false, false],
+                        &pool,
+                        32 * 1024,
+                        &mut |_| Ok(()),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(counts.needs_history(rows[0].vid.0), "{name}");
+                assert!(!counts.needs_history(1), "singleton in {name}");
+                let mut history =
+                    VertexAdmission::new(&query, &store, &root, pool.clone(), Some(&counts))
+                        .unwrap();
+                let mut result = Ok(());
+                for (at, patch) in root.vertex_patches.iter().enumerate() {
+                    let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
+                    let rows = store
+                        .get_patch(&query, crate::vertex::VertexPatchVersion(patch.patch_id))
+                        .await
+                        .unwrap();
+                    result = history
+                        .observe_patch(&query, at, &rows, &mut |_| Ok(()))
+                        .await;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
+                assert!(
+                    history
+                        .statements
+                        .keys()
+                        .all(|(vid, _)| vid.0 == u128::MAX - 10)
+                );
+                drop(history);
+                drop(counts);
+                assert_eq!(pool.used(), 0, "{name}");
+            }
         });
         assert!(report.invariant_violations.is_empty(), "{report:?}");
     }

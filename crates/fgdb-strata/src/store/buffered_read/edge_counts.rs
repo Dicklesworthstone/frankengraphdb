@@ -1,19 +1,19 @@
 //! A bounded counting Bloom filter for a second pass over the same authenticated
-//! blocks. A counter of one proves a recorded EId occurs once. A collision can
-//! only send another EId through full history validation.
+//! objects. A counter of one proves a recorded 128-bit identity occurs once.
+//! A collision can only send another identity through full history validation.
 
-use super::{BufferedReadCx, BufferedReadError, EId, MemoryError, MemoryPool};
+use super::{BufferedReadCx, BufferedReadError, MemoryError, MemoryPool};
 use crate::tiered::memory::TrackedBytes;
 
 const LANES: usize = 4;
 pub(super) const MIN_BYTES: usize = LANES * 8;
 
-pub(super) struct EdgeCounts {
+pub(super) struct IdentityCounts {
     counters: TrackedBytes,
     lane_bytes: usize,
 }
 
-impl EdgeCounts {
+impl IdentityCounts {
     /// Four equal, power-of-two lanes, with a minimum of eight bytes each.
     /// Round down so the caller's byte allowance remains a hard ceiling.
     pub(super) fn new(
@@ -39,7 +39,7 @@ impl EdgeCounts {
         })
     }
 
-    fn locations(&self, eid: EId) -> [(usize, u32); LANES] {
+    fn locations(&self, identity: u128) -> [(usize, u32); LANES] {
         // Mix both halves before masking. Separate salts, odd multipliers and
         // rotations keep sequential ordinals and repeated high prefixes from
         // selecting the same bucket across all four lanes.
@@ -56,8 +56,8 @@ impl EdgeCounts {
             0x9fb2_1c65_1e98_df25,
         ];
         const ROTATIONS: [u32; LANES] = [11, 27, 43, 59];
-        let low = eid.0 as u64;
-        let high = (eid.0 >> 64) as u64;
+        let low = identity as u64;
+        let high = (identity >> 64) as u64;
         std::array::from_fn(|lane| {
             let key = low
                 .wrapping_add(SALTS[lane])
@@ -73,8 +73,8 @@ impl EdgeCounts {
         })
     }
 
-    pub(super) fn note(&mut self, eid: EId) {
-        for (byte, shift) in self.locations(eid) {
+    pub(super) fn note(&mut self, identity: u128) {
+        for (byte, shift) in self.locations(identity) {
             let packed = &mut self.counters.as_mut()[byte];
             if (*packed >> shift) & 3 < 3 {
                 // No carry can reach an adjacent counter.
@@ -83,9 +83,9 @@ impl EdgeCounts {
         }
     }
 
-    pub(super) fn needs_history(&self, eid: EId) -> bool {
+    pub(super) fn needs_history(&self, identity: u128) -> bool {
         let mut singleton = false;
-        for (byte, shift) in self.locations(eid) {
+        for (byte, shift) in self.locations(identity) {
             match (self.counters.as_ref()[byte] >> shift) & 3 {
                 0 => return true, // Never certify an identity absent from this pass.
                 1 => singleton = true,
@@ -108,15 +108,15 @@ mod tests {
             let cx = PurposeContexts::narrow_runtime_root(&root).query();
             let pool = MemoryPool::new(64, 0).unwrap();
             for budget in [0, 1, 31] {
-                assert!(EdgeCounts::new(&cx, &pool, budget).is_err());
+                assert!(IdentityCounts::new(&cx, &pool, budget).is_err());
                 assert_eq!(pool.used(), 0);
             }
             for (budget, charge) in [(32, 32), (63, 32), (64, 64), (127, 64)] {
-                let _table = EdgeCounts::new(&cx, &pool, budget).unwrap();
+                let _table = IdentityCounts::new(&cx, &pool, budget).unwrap();
                 assert_eq!(pool.used(), charge);
             }
             assert!(matches!(
-                EdgeCounts::new(&cx, &pool, usize::MAX),
+                IdentityCounts::new(&cx, &pool, usize::MAX),
                 Err(BufferedReadError::Memory(
                     MemoryError::ResourceExhausted { .. }
                 ))
@@ -131,8 +131,8 @@ mod tests {
         let (_, report) = run_async_under_lab(72, |root| async move {
             let cx = PurposeContexts::narrow_runtime_root(&root).query();
             let pool = MemoryPool::new(32, 0).unwrap();
-            let mut table = EdgeCounts::new(&cx, &pool, 32).unwrap();
-            let first = EId(u128::MAX);
+            let mut table = IdentityCounts::new(&cx, &pool, 32).unwrap();
+            let first = u128::MAX;
             assert!(table.needs_history(first));
             table.note(first);
             assert!(!table.needs_history(first));
@@ -143,11 +143,11 @@ mod tests {
             // Saturate the 32 counters in each lane, including all packed
             // neighbors. Every one of these identities is now repeated.
             for i in 0..4096u128 {
-                table.note(EId(i));
-                table.note(EId(i));
+                table.note(i);
+                table.note(i);
             }
             assert!(table.counters.as_ref().iter().all(|&byte| byte == u8::MAX));
-            assert!((0..4096u128).all(|i| table.needs_history(EId(i))));
+            assert!((0..4096u128).all(|i| table.needs_history(i)));
         });
         assert!(report.invariant_violations.is_empty(), "{report:?}");
     }
@@ -164,9 +164,9 @@ mod tests {
                 |i| (u128::from(!i) << 64) | u128::from(i.reverse_bits()),
             ];
             for layout in layouts {
-                let mut table = EdgeCounts::new(&cx, &pool, 65_536).unwrap();
+                let mut table = IdentityCounts::new(&cx, &pool, 65_536).unwrap();
                 for i in 0..16_000 {
-                    let id = EId(layout(i));
+                    let id = layout(i);
                     table.note(id);
                     if i % 16 == 0 {
                         table.note(id);
@@ -174,7 +174,7 @@ mod tests {
                 }
                 let mut extra = 0;
                 for i in 0..16_000 {
-                    let track = table.needs_history(EId(layout(i)));
+                    let track = table.needs_history(layout(i));
                     if i % 16 == 0 {
                         assert!(track);
                     } else if track {

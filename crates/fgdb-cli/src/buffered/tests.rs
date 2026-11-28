@@ -408,7 +408,18 @@ fn buffered_flags_are_query_only_unique_and_do_not_change_ordinary_streaming() {
             .collect::<Vec<_>>();
         assert!(crate::parse(&args, "query").is_err());
     }
-    for (value, bytes) in [("0", 0), ("32", 32), ("97", 97)] {
+    let default_args = base
+        .into_iter()
+        .chain(["--buffered", "MATCH (n) RETURN n"])
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        okay(crate::parse(&default_args, "query"))
+            .buffered
+            .history_counts(),
+        BufferedHistoryCounts::Automatic
+    );
+    for (value, bytes) in [("0", 0usize), ("32", 32), ("97", 97)] {
         let args = base
             .into_iter()
             .chain([
@@ -420,8 +431,8 @@ fn buffered_flags_are_query_only_unique_and_do_not_change_ordinary_streaming() {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         assert_eq!(
-            okay(crate::parse(&args, "query")).buffered.history_bytes(),
-            bytes
+            okay(crate::parse(&args, "query")).buffered.history_counts(),
+            BufferedHistoryCounts::from(bytes)
         );
     }
     for flag in BufferedOptions::FLAGS {

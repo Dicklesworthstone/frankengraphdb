@@ -21,13 +21,22 @@ pub(super) fn may_exhaust_edge_history(blocks: usize, pool: &MemoryPool) -> bool
             .saturating_sub(OBJECT_WORKSPACE_BYTES + INITIAL_EDGE_HISTORY_BYTES)
 }
 
+/// Routed admission needs no family map. Use the actual overlapping row count
+/// when deciding whether a counting pass is worth its additional I/O.
+pub(super) fn may_exhaust_routed_history(rows: usize, pool: &MemoryPool) -> bool {
+    rows.saturating_mul(SINGLETON_BYTES)
+        > pool
+            .available()
+            .saturating_sub(OBJECT_WORKSPACE_BYTES + INITIAL_EDGE_HISTORY_BYTES)
+}
+
 /// For V6, original descriptor ordinals identify both the birth family and
 /// the preceding publication. Complete payload agreement gates every hint.
 pub(super) struct RoutedFamily<'a> {
     pub(super) descriptors: &'a [BlockDescriptor],
     pub(super) expected: Option<ObjectId>,
     pub(super) isolated: bool,
-    pub(super) counts: Option<&'a super::edge_counts::EdgeCounts>,
+    pub(super) counts: Option<&'a super::edge_counts::IdentityCounts>,
 }
 
 fn check_predecessor(
@@ -166,7 +175,7 @@ impl EdgeAdmission {
         }
         let before = self.first.len();
         for row in entries {
-            if counts.is_some_and(|counts| !counts.needs_history(row.eid)) {
+            if counts.is_some_and(|counts| !counts.needs_history(row.eid.0)) {
                 continue;
             }
             match self.first.entry(row.eid) {
@@ -250,5 +259,183 @@ impl EdgeAdmission {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::lab::run_async_under_lab;
+    use fgdb_types::{BranchId, DatabaseSecurityNamespaceId, GraphId, PurposeContexts};
+
+    #[test]
+    fn counted_edges_preserve_topology_restatements_and_lifetime_checks() {
+        let dir = std::env::temp_dir().join(format!("fgdb-counted-edges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, report) = run_async_under_lab(0xb0_13, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let store = BlockStore::open(
+                &commit,
+                &dir,
+                [0x27; 32],
+                DatabaseSecurityNamespaceId([0x28; 32]),
+            )
+            .await
+            .unwrap();
+            let row = |created: u64, retired: Option<u64>| AdjacencyEntry {
+                eid: EId(u128::MAX - 10),
+                src: VId(3),
+                relation: RelationId(5),
+                dst: VId(7),
+                created_at: CommitSeq(created),
+                retired_at: retired.map(CommitSeq),
+            };
+            let cases = [
+                ("exact restatement", vec![row(1, None), row(1, None)], true),
+                (
+                    "retirement restatement",
+                    vec![row(1, None), row(1, Some(2))],
+                    true,
+                ),
+                (
+                    "contiguous replacement",
+                    vec![row(1, Some(2)), row(2, None)],
+                    true,
+                ),
+                ("prepend history", vec![row(2, None), row(1, Some(2))], true),
+                (
+                    "changed source",
+                    vec![
+                        row(1, None),
+                        AdjacencyEntry {
+                            src: VId(4),
+                            ..row(1, None)
+                        },
+                    ],
+                    false,
+                ),
+                (
+                    "changed relation",
+                    vec![
+                        row(1, None),
+                        AdjacencyEntry {
+                            relation: RelationId(6),
+                            ..row(1, None)
+                        },
+                    ],
+                    false,
+                ),
+                (
+                    "changed destination",
+                    vec![
+                        row(1, None),
+                        AdjacencyEntry {
+                            dst: VId(8),
+                            ..row(1, None)
+                        },
+                    ],
+                    false,
+                ),
+                (
+                    "removed retirement",
+                    vec![row(1, Some(2)), row(1, None)],
+                    false,
+                ),
+                (
+                    "moved retirement",
+                    vec![row(1, Some(2)), row(1, Some(3))],
+                    false,
+                ),
+                ("gap", vec![row(1, Some(2)), row(3, None)], false),
+                ("overlap", vec![row(1, Some(3)), row(2, None)], false),
+            ];
+            for (name, versions, accepted) in cases {
+                let mut blocks = Vec::new();
+                let mut descriptors = Vec::new();
+                let mut inputs = Vec::new();
+                let mut heads = BTreeMap::new();
+                for (at, version) in versions.iter().enumerate() {
+                    let singleton = AdjacencyEntry {
+                        eid: EId(at as u128 + 1),
+                        dst: VId(1),
+                        created_at: CommitSeq(1),
+                        retired_at: None,
+                        ..*version
+                    };
+                    let entries = vec![singleton, *version];
+                    let family = (version.src, version.relation);
+                    let previous = heads.get(&family).copied();
+                    let bytes = crate::encode_block(0, previous, &entries).unwrap();
+                    let block = store.put(&commit, &bytes).await.unwrap();
+                    heads.insert(family, block);
+                    descriptors
+                        .push(BlockDescriptor::admitted(block.0, &bytes, &entries, None).unwrap());
+                    blocks.push(crate::root::BlockRef {
+                        block_id: block.0,
+                        first_seq: CommitSeq(1),
+                        last_seq: version.retired_at.unwrap_or(version.created_at),
+                    });
+                    inputs.push((entries, previous));
+                }
+                let root = PartitionRoot {
+                    graph: GraphId(1),
+                    branch: BranchId(1),
+                    partition: 0,
+                    published_at: CommitSeq(3),
+                    blocks,
+                    vertex_patches: Vec::new(),
+                };
+                let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
+                let directory =
+                    block_directory::BlockDirectory::new(&descriptors, &query, &pool, &mut || {
+                        Ok(())
+                    })
+                    .unwrap();
+                let hints = directory
+                    .history_hints(&descriptors, &query, &pool, &mut || Ok(()))
+                    .unwrap();
+                let counts = store
+                    .count_overlapping_edges(&query, &root, &hints, &pool, 32 * 1024, &mut |_| {
+                        Ok(())
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(counts.needs_history(versions[0].eid.0), "{name}");
+                assert!(!counts.needs_history(1), "singleton in {name}");
+                let mut history = EdgeAdmission::new(&query, &pool, true).unwrap();
+                let mut result = Ok(());
+                for (at, (entries, previous)) in inputs.iter().enumerate() {
+                    let hint = hints[at];
+                    result = history.observe_block(
+                        &query,
+                        at,
+                        root.blocks[at].block_id,
+                        entries,
+                        *previous,
+                        Some(RoutedFamily {
+                            descriptors: &descriptors,
+                            expected: (hint.previous != at)
+                                .then(|| root.blocks[hint.previous].block_id),
+                            isolated: hint.isolated,
+                            counts: Some(&counts),
+                        }),
+                    );
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
+                assert!(history.first.keys().all(|eid| *eid == versions[0].eid));
+                drop(history);
+                drop(counts);
+                drop(hints);
+                drop(directory);
+                assert_eq!(pool.used(), 0, "{name}");
+            }
+        });
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
     }
 }
