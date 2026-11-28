@@ -9,7 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
-asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "3d0151aecae2443a735388e6ae4fbd387e78db2c", version = "=0.6.0", default-features = false }
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3", version = "=0.7.0", default-features = false }
 fgdb-claim = { path = "../fgdb-claim" }
 fgdb-crypto = { path = "../fgdb-crypto" }
 fgdb-evidence = { path = "../fgdb-evidence" }

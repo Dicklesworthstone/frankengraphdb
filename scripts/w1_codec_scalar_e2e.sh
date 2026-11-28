@@ -30,7 +30,7 @@ DIRECT_METADATA="$(cargo metadata --locked --offline --no-deps --format-version 
 ' | LC_ALL=C sort)"
 EXPECTED_DIRECT="$(
   printf '%s\t%s\t%s\t%s\n' \
-    'asupersync' 'normal' 'git+https://github.com/Dicklesworthstone/asupersync?rev=3d0151aecae2443a735388e6ae4fbd387e78db2c' '' \
+    'asupersync' 'normal' 'git+https://github.com/Dicklesworthstone/asupersync?rev=d6364ac476b51b5dea9abeb10d7897d96ac8fba3' '' \
     'fgdb-types' 'normal' 'path' "$ROOT/crates/fgdb-types" \
     'fnx-generators' 'dev' 'git+https://github.com/Dicklesworthstone/franken_networkx.git?rev=9d710b1c33e99412c94de7fa4de2f7ce4954110f' '' \
     | LC_ALL=C sort

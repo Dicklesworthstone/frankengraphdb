@@ -1182,6 +1182,15 @@ Build both command-line programs with `cargo build --locked -p fgdb-cli -p fgdb-
 fgdb = { git = "https://github.com/Dicklesworthstone/frankengraphdb" }
 ```
 
+To pass a runtime `Cx` between your application and `fgdb`, resolve both to the same asupersync package. If your workspace uses the crates.io release, put this in its root manifest and use `asupersync = { version = "=0.7.0", default-features = false }` in the application crate.
+
+```toml
+[patch.crates-io]
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3" }
+```
+
+`cargo tree -i asupersync` should show one package shared by the application and `fgdb`. Dependencies that pin asupersync to an older Git revision must also move to the same release revision.
+
 > **Target state.** The snippet below is the 1.0 embedded surface. Today's crate root differs in shape, not substance (checked 2026-09-24): `Database::create`/`open`/`open_memory`/`write`/`compact` are `async fn`s taking an asupersync capability context (`&CommitCx`), so the caller owns the runtime; GQL runs through `db.query(&cx, text, &params, symbols, policy)`, pinned read views (`db.read_session()`), reusable prepared statements (`PreparedNativeRead::prepare`, `prepare_gql_query`), ordered write transactions (`db.begin(&txn_cx)` → `WriteTxn`), and capability-scoped `AuthorizedReadSession`s. What does not exist yet is this synchronous `db.session().prepare()` shape. The `open_a_database` example and `crates/fgdb/examples/` show today's calls.
 
 ```rust

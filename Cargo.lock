@@ -105,8 +105,8 @@ dependencies = [
 
 [[package]]
 name = "asupersync"
-version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/asupersync?rev=3d0151aecae2443a735388e6ae4fbd387e78db2c#3d0151aecae2443a735388e6ae4fbd387e78db2c"
+version = "0.7.0"
+source = "git+https://github.com/Dicklesworthstone/asupersync?rev=d6364ac476b51b5dea9abeb10d7897d96ac8fba3#d6364ac476b51b5dea9abeb10d7897d96ac8fba3"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -130,11 +130,11 @@ dependencies = [
  "parking_lot",
  "pin-project",
  "polling",
+ "portable-atomic",
  "prost",
  "rmp-serde",
  "rustls",
  "rustls-pki-types",
- "semver",
  "serde",
  "serde_json",
  "sha1",
@@ -971,8 +971,8 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "franken-decision"
-version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/asupersync?rev=3d0151aecae2443a735388e6ae4fbd387e78db2c#3d0151aecae2443a735388e6ae4fbd387e78db2c"
+version = "0.7.0"
+source = "git+https://github.com/Dicklesworthstone/asupersync?rev=d6364ac476b51b5dea9abeb10d7897d96ac8fba3#d6364ac476b51b5dea9abeb10d7897d96ac8fba3"
 dependencies = [
  "franken-evidence",
  "franken-kernel",
@@ -981,8 +981,8 @@ dependencies = [
 
 [[package]]
 name = "franken-evidence"
-version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/asupersync?rev=3d0151aecae2443a735388e6ae4fbd387e78db2c#3d0151aecae2443a735388e6ae4fbd387e78db2c"
+version = "0.7.0"
+source = "git+https://github.com/Dicklesworthstone/asupersync?rev=d6364ac476b51b5dea9abeb10d7897d96ac8fba3#d6364ac476b51b5dea9abeb10d7897d96ac8fba3"
 dependencies = [
  "serde",
  "serde_json",
@@ -990,8 +990,8 @@ dependencies = [
 
 [[package]]
 name = "franken-kernel"
-version = "0.6.0"
-source = "git+https://github.com/Dicklesworthstone/asupersync?rev=3d0151aecae2443a735388e6ae4fbd387e78db2c#3d0151aecae2443a735388e6ae4fbd387e78db2c"
+version = "0.7.0"
+source = "git+https://github.com/Dicklesworthstone/asupersync?rev=d6364ac476b51b5dea9abeb10d7897d96ac8fba3#d6364ac476b51b5dea9abeb10d7897d96ac8fba3"
 dependencies = [
  "serde",
 ]
@@ -1177,9 +1177,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "linux-raw-sys"
@@ -1525,6 +1525,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1813,10 +1819,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-dependencies = [
- "serde",
- "serde_core",
-]
 
 [[package]]
 name = "serde"
@@ -2024,9 +2026,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.39.6"
+version = "0.40.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
 dependencies = [
  "libc",
  "memchr",
