@@ -2132,6 +2132,138 @@ fn signed_rows_charge_only_final_pulls_and_work_reserves_before_scratch() {
 }
 
 #[test]
+fn complete_answer_admission_charges_only_remaining_final_rows_and_fuses_refusal() {
+    let ((), report) = run_async_under_lab(0x8600_00c0, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = database(&contexts.commit()).await;
+        let issuer = authority();
+        let mut scope = grant();
+        scope.limits.max_rows = 2;
+        let token = issuer.issue_at(&scope, 100).unwrap();
+        let pool = MemoryPool::new(32_768, 0).unwrap();
+        let params = GqlParameters::new();
+        let (mut ordered, _, _) = session(&db, &cx, &issuer, &token, &pool, || 100, limits()).await;
+        let full = ordered
+            .prepare(&cx, "MATCH (n:L) RETURN n.p AS p ORDER BY p DESC", &params)
+            .unwrap();
+        let mut cursor = ordered
+            .execute_ordered(&cx, &full, &params)
+            .unwrap()
+            .await
+            .unwrap();
+        refusal(
+            cursor.admit_remaining_rows(),
+            AuthorizationError::LimitExceeded(LimitDimension::Rows),
+        );
+        assert_eq!(cursor.state(), ScanState::Failed);
+        assert!(cursor.next_row().await.unwrap().is_none());
+        assert!(matches!(
+            cursor.admit_remaining_rows(),
+            Err(NativeSpoolError::IncompleteCursor)
+        ));
+        drop(cursor);
+        assert!(!ordered.is_closed());
+        assert_eq!(pool.used(), 0);
+
+        let page = ordered
+            .prepare(
+                &cx,
+                "MATCH (n:L) RETURN n.p AS p ORDER BY p DESC SKIP 2 LIMIT 2",
+                &params,
+            )
+            .unwrap();
+        for already_delivered in [false, true] {
+            let mut cursor = ordered
+                .execute_ordered(&cx, &page, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            if already_delivered {
+                let row = cursor.next_row().await.unwrap().unwrap();
+                assert_eq!(
+                    GraphValueRow::decode_canonical(row.as_ref())
+                        .unwrap()
+                        .values(),
+                    &[scalar(2)]
+                );
+            }
+            cursor.admit_remaining_rows().unwrap();
+            cursor.admit_remaining_rows().unwrap();
+            let expected = if already_delivered {
+                vec![vec![scalar(1)]]
+            } else {
+                vec![vec![scalar(2)], vec![scalar(1)]]
+            };
+            assert_eq!(values(&mut cursor).await, expected);
+            drop(cursor);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn complete_answer_admission_checks_empty_results_and_preserves_live_pull_checks() {
+    let ((), report) = run_async_under_lab(0x8600_00c1, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = database(&contexts.commit()).await;
+        let issuer = authority();
+        let pool = MemoryPool::new(32_768, 0).unwrap();
+        let params = GqlParameters::new();
+        let pins = Arc::strong_count(&db.snapshot);
+        for empty in [false, true] {
+            let mut scope = grant();
+            scope.limits.max_rows = if empty { 0 } else { 2 };
+            let token = issuer.issue_at(&scope, 100).unwrap();
+            let now = Arc::new(AtomicU64::new(100));
+            let sampled = Arc::clone(&now);
+            let (mut ordered, _, destination) = session(
+                &db,
+                &cx,
+                &issuer,
+                &token,
+                &pool,
+                move || sampled.load(Ordering::SeqCst),
+                limits(),
+            )
+            .await;
+            let text = if empty {
+                "MATCH (n:L) RETURN n.p AS p ORDER BY p LIMIT 0"
+            } else {
+                "MATCH (n:L) RETURN n.p AS p ORDER BY p LIMIT 2"
+            };
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            let mut cursor = ordered
+                .execute_ordered(&cx, &prepared, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            cursor.admit_remaining_rows().unwrap();
+            if empty {
+                // Even an already-admitted zero-row answer must recheck the
+                // original authority before a complete-answer schema escapes.
+                now.store(1001, Ordering::SeqCst);
+                refusal(cursor.admit_remaining_rows(), AuthorizationError::Expired);
+            } else {
+                // Prepayment removes only the debit, never the fresh delivery
+                // checks after awaited storage I/O.
+                destination.0.lock().unwrap().expire_after_read = Some(Arc::clone(&now));
+                refusal(cursor.next_row().await, AuthorizationError::Expired);
+            }
+            assert_eq!(cursor.state(), ScanState::Failed);
+            assert!(cursor.next_row().await.unwrap().is_none());
+            drop(cursor);
+            assert!(ordered.is_closed());
+            assert_eq!(Arc::strong_count(&db.snapshot), pins);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn foreign_handles_unsupported_limit_zero_and_unpolled_work_touch_no_scratch() {
     let ((), report) = run_async_under_lab(0x8600_0004, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

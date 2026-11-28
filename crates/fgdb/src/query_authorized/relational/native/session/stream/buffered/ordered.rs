@@ -936,6 +936,7 @@ where
                 columns,
                 at,
                 state: ScanState::Open,
+                rows_admitted: false,
             })
         });
         Ok(AuthorizedOrderExecution {
@@ -1043,6 +1044,7 @@ where
                 aggregates,
                 at,
                 state: ScanState::Open,
+                rows_admitted: false,
             })
         });
         Ok(AuthorizedAggregateOrderExecution {

@@ -341,6 +341,7 @@ where
                 aggregates,
                 at,
                 state: ScanState::Open,
+                rows_admitted: false,
             })
         });
         Ok(AuthorizedAggregateOrderExecution {
@@ -400,6 +401,7 @@ pub struct AuthorizedAggregateSpoolCursor<'q, F, Backend = EmbeddedReadView> {
     pub(in super::super) aggregates: Vec<String>,
     pub(in super::super) at: CommitSeq,
     pub(in super::super) state: ScanState,
+    pub(in super::super) rows_admitted: bool,
 }
 
 impl<F, Backend> core::fmt::Debug for AuthorizedAggregateSpoolCursor<'_, F, Backend> {
@@ -434,6 +436,56 @@ impl<F, Backend> AuthorizedAggregateSpoolCursor<'_, F, Backend> {
 
     pub fn state(&self) -> ScanState {
         self.state
+    }
+
+    /// Reserve the complete remaining aggregate answer under this cursor's
+    /// original live permit. This uses the finalized output row count after
+    /// ordering and paging, never the input population or intermediate groups.
+    /// Repeating admission does not debit rows twice. Subsequent pulls keep all
+    /// fresh delivery checks, and any admission refusal permanently fuses the
+    /// cursor without exposing either its count or a result prefix.
+    pub fn admit_remaining_rows(&mut self) -> Result<()> {
+        if self.state != ScanState::Open {
+            return Err(NativeSpoolError::IncompleteCursor);
+        }
+        self.state = ScanState::Failed;
+        let rows = if self.rows_admitted {
+            Ok(0)
+        } else {
+            usize::try_from(
+                self.reader
+                    .as_ref()
+                    .expect("open aggregate cursor owns its reader")
+                    .remaining_rows(),
+            )
+            .map_err(|_| NativeSpoolError::from(SpillError::SizeOverflow))
+        };
+        let guard = self
+            .guard
+            .as_mut()
+            .expect("open aggregate cursor guards its pin");
+        guard.armed = true;
+        let outcome = rows.and_then(|rows| {
+            self.control
+                .as_mut()
+                .expect("open aggregate cursor owns its permit")(Control::Deliver(rows))
+                .map_err(authorized)
+        });
+        match outcome {
+            Ok(()) => {
+                guard.armed = false;
+                self.rows_admitted = true;
+                self.state = ScanState::Open;
+                Ok(())
+            }
+            Err(error) => {
+                guard.armed = terminal_spool(&error);
+                self.reader.take();
+                self.control.take();
+                self.guard.take();
+                Err(error)
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -482,7 +534,7 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend>
         let outcome = match outcome {
             Ok(row) => {
                 guard.armed = true;
-                control(Control::Deliver(usize::from(row.is_some())))
+                control(Control::Deliver(usize::from(row.is_some() && !self.rows_admitted)))
                     .map(|()| row)
                     .map_err(authorized)
             }

@@ -1715,6 +1715,7 @@ where
                 columns,
                 at,
                 state: ScanState::Open,
+                rows_admitted: false,
             })
         });
         Ok(AuthorizedOrderExecution {
@@ -1774,6 +1775,7 @@ pub struct AuthorizedSpoolCursor<'q, F, Backend = EmbeddedReadView> {
     pub(super) columns: Vec<String>,
     pub(super) at: CommitSeq,
     pub(super) state: ScanState,
+    pub(super) rows_admitted: bool,
 }
 impl<F, Backend> core::fmt::Debug for AuthorizedSpoolCursor<'_, F, Backend> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1793,6 +1795,59 @@ impl<F, Backend> AuthorizedSpoolCursor<'_, F, Backend> {
     pub fn state(&self) -> ScanState {
         self.state
     }
+
+    /// Admit every remaining final result row before any is exposed. Complete
+    /// answer transports use this after sorting; streaming transports can keep
+    /// per-pull admission. The private count includes the final SKIP/LIMIT and
+    /// never escapes this owner. Repeated admission does not charge twice.
+    ///
+    /// Every later pull retains the original fresh delivery checks with a zero
+    /// row debit. A failed admission fuses this cursor and releases its pin;
+    /// expiry, cancellation and storage failures still refuse during delivery.
+    pub fn admit_remaining_rows(&mut self) -> Result<()> {
+        if self.state != ScanState::Open {
+            return Err(NativeSpoolError::IncompleteCursor);
+        }
+        self.state = ScanState::Failed;
+        let rows = if self.rows_admitted {
+            Ok(0)
+        } else {
+            usize::try_from(
+                self.reader
+                    .as_ref()
+                    .expect("open ordered cursor owns its reader")
+                    .remaining_rows(),
+            )
+            .map_err(|_| NativeSpoolError::from(SpillError::SizeOverflow))
+        };
+        let guard = self
+            .guard
+            .as_mut()
+            .expect("open ordered cursor guards its pin");
+        guard.armed = true;
+        let outcome = rows.and_then(|rows| {
+            self.control
+                .as_mut()
+                .expect("open ordered cursor owns its permit")(Control::Deliver(rows))
+                .map_err(authorized)
+        });
+        match outcome {
+            Ok(()) => {
+                guard.armed = false;
+                self.rows_admitted = true;
+                self.state = ScanState::Open;
+                Ok(())
+            }
+            Err(error) => {
+                guard.armed = terminal_spool(&error);
+                self.reader.take();
+                self.control.take();
+                self.guard.take();
+                Err(error)
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         if self.state == ScanState::Open {
             self.state = ScanState::Closed;
@@ -1837,7 +1892,7 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend> AuthorizedSpoolCurs
         let outcome = match outcome {
             Ok(row) => {
                 guard.armed = true;
-                control(Control::Deliver(usize::from(row.is_some())))
+                control(Control::Deliver(usize::from(row.is_some() && !self.rows_admitted)))
                     .map(|()| row)
                     .map_err(authorized)
             }
