@@ -205,6 +205,30 @@ impl Database<asupersync::fs::UnixVfs> {
         .await
     }
 
+    /// Restore supplied committed capsules and reconstruct derived graph data
+    /// in one exclusive recovery session. Authenticate the selected metadata
+    /// against the local marker chain before replacing any capsule. Replay the
+    /// entire restored history before publishing any reconstructed data.
+    /// A failed replay can leave verified capsule repairs available for retry.
+    /// The reconstructed Tier-D graph retains the committed history. Re-seal
+    /// relations to restore any optional run attachments after full recovery.
+    pub async fn open_restoring_capsules_and_derived(
+        cx: &CommitCx,
+        path: impl AsRef<std::path::Path>,
+        keys: crate::DatabaseKeys,
+        recovered: &[VerifiedObject],
+    ) -> Result<Self, CapsuleRecoveryError> {
+        Self::restore_capsules_with_replay(
+            cx,
+            asupersync::fs::UnixVfs::new(),
+            path.as_ref(),
+            keys,
+            recovered,
+            crate::OpenReplay::RepairDerived,
+        )
+        .await
+    }
+
     /// Open using a mounted native Chronicle donor to replace capsules lost
     /// from the locally committed history. The host supplies both contexts and
     /// the donor database directory. Donor markers and roots have no authority
@@ -350,7 +374,16 @@ impl Database<asupersync::fs::UnixVfs> {
                     CapsuleRecoveryError::Capsule { object_id, source }
                 }
             })?;
-        Self::finish_capsule_recovery(cx, vfs, path, keys, coordinator, verification).await
+        Self::finish_capsule_recovery(
+            cx,
+            vfs,
+            path,
+            keys,
+            coordinator,
+            verification,
+            crate::OpenReplay::Rebuild,
+        )
+        .await
     }
 
     /// When supervision fences a writer, resume from its on-disk history and
@@ -405,7 +438,25 @@ impl<V: Vfs + Clone> Database<V> {
         keys: crate::DatabaseKeys,
         recovered: &[VerifiedObject],
     ) -> Result<Self, CapsuleRecoveryError> {
-        let path = path.as_ref();
+        Self::restore_capsules_with_replay(
+            cx,
+            vfs,
+            path.as_ref(),
+            keys,
+            recovered,
+            crate::OpenReplay::Rebuild,
+        )
+        .await
+    }
+
+    async fn restore_capsules_with_replay(
+        cx: &CommitCx,
+        vfs: V,
+        path: &std::path::Path,
+        keys: crate::DatabaseKeys,
+        recovered: &[VerifiedObject],
+        replay: crate::OpenReplay,
+    ) -> Result<Self, CapsuleRecoveryError> {
         crate::require_database_dir(cx, &vfs, path).await?;
         let mut coordinator = fgdb_chronicle::CommitCoordinator::open_with_vfs(
             cx,
@@ -417,7 +468,12 @@ impl<V: Vfs + Clone> Database<V> {
         .map_err(crate::OpenError::from)?;
         // An otherwise valid recovered capsule must not let a wrong DEK or a
         // foreign selected root mutate this database's physical encoding.
-        crate::authenticated_root_store(cx, &vfs, path, &keys).await?;
+        let root = crate::authenticated_root_store(cx, &vfs, path, &keys).await?;
+        if matches!(replay, crate::OpenReplay::RepairDerived) {
+            let store = crate::open_block_store(cx, &vfs, path, &keys).await?;
+            crate::require_repair_checkpoint(cx, coordinator.chain(), &store, &root, &keys, path)
+                .await?;
+        }
         for object in recovered {
             checkpoint(cx).map_err(crate::OpenError::from)?;
             let object_id = object.object_id();
@@ -434,7 +490,7 @@ impl<V: Vfs + Clone> Database<V> {
                 .await
                 .map_err(|source| CapsuleRecoveryError::Capsule { object_id, source })?;
         }
-        Self::finish_capsule_recovery(cx, vfs, path, keys, coordinator, verification).await
+        Self::finish_capsule_recovery(cx, vfs, path, keys, coordinator, verification, replay).await
     }
 
     async fn finish_capsule_recovery(
@@ -444,6 +500,7 @@ impl<V: Vfs + Clone> Database<V> {
         keys: crate::DatabaseKeys,
         coordinator: fgdb_chronicle::CommitCoordinator<V>,
         mut verification: Vec<crate::CryptoVerificationEvent>,
+        replay: crate::OpenReplay,
     ) -> Result<Self, CapsuleRecoveryError> {
         // Move the lease-owning coordinator into the authoritative binder.
         // Checkpoint selection could hide an unrepaired retained capsule;
@@ -456,7 +513,7 @@ impl<V: Vfs + Clone> Database<V> {
                 vfs,
                 path,
                 keys,
-                crate::OpenReplay::Rebuild,
+                replay,
                 crate::ReplayRootCapacity::DURABLE,
                 coordinator,
             ));

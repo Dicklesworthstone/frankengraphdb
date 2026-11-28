@@ -3566,14 +3566,8 @@ impl<V: Vfs + Clone> Database<V> {
                 // Validate the selected metadata and its independent chain
                 // binding BEFORE replacing any data. This does not admit
                 // damaged payloads or let a foreign root authorize repair.
-                select_checkpoint(cx, coordinator.chain(), &store, &probe, &keys, path)
-                    .await?
-                    .ok_or_else(|| {
-                        OpenError::Slot(SlotStoreError::Io(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "derived-data repair requires an authenticated selected root",
-                        )))
-                    })?;
+                require_repair_checkpoint(cx, coordinator.chain(), &store, &probe, &keys, path)
+                    .await?;
                 None
             }
         };
@@ -6929,6 +6923,27 @@ async fn require_database_dir<V: Vfs>(
         }
         Err(error) => Err(OpenError::Io(error)),
     }
+}
+
+/// Both capsule replacement and derived publication require this independent
+/// checkpoint/chain binding during a combined repair.
+async fn require_repair_checkpoint<V: Vfs>(
+    cx: &CommitCx,
+    chain: &fgdb_chronicle::MarkerChain,
+    store: &BlockStore<V>,
+    root: &RootStore<V>,
+    keys: &DatabaseKeys,
+    path: &Path,
+) -> Result<(), OpenError> {
+    select_checkpoint(cx, chain, store, root, keys, path)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| {
+            OpenError::Slot(SlotStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "derived-data repair requires an authenticated selected root",
+            )))
+        })
 }
 
 /// Authenticate the selected opener before reading or repairing its storage.

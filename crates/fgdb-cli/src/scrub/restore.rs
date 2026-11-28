@@ -54,6 +54,7 @@ impl Inputs {
         cx: &CommitCx,
         database: &Path,
         keys: DatabaseKeys,
+        rebuild_derived: bool,
     ) -> Result<Database, Failure> {
         let capsule_keys = keys.capsule_keys();
         let mut recovered = Vec::with_capacity(self.files.len());
@@ -95,11 +96,14 @@ impl Inputs {
             );
         }
         cx.checkpoint().map_err(Failure::io)?;
-        Database::open_restoring_capsules(cx, database, keys, &recovered)
-            .await
-            .map_err(|error| match error {
-                fgdb::CapsuleRecoveryError::Open(error) => crate::open_failure(error),
-                fgdb::CapsuleRecoveryError::Capsule { .. } => Failure::io(error),
-            })
+        let opened = if rebuild_derived {
+            Database::open_restoring_capsules_and_derived(cx, database, keys, &recovered).await
+        } else {
+            Database::open_restoring_capsules(cx, database, keys, &recovered).await
+        };
+        opened.map_err(|error| match error {
+            fgdb::CapsuleRecoveryError::Open(error) => crate::open_failure(error),
+            fgdb::CapsuleRecoveryError::Capsule { .. } => Failure::io(error),
+        })
     }
 }

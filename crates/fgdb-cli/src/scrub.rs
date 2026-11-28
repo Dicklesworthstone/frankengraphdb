@@ -337,9 +337,15 @@ mod tests {
                 bytes[0] ^= 1;
                 vfs.write(&object, &bytes).await.unwrap();
                 let mut out = Vec::new();
-                let error = run(&mut db, &commit, true, &mut out)
-                    .await
-                    .expect_err("loss must fail after delivering the object record");
+                let error = run(
+                    &mut db,
+                    &commit,
+                    &restore::Inputs::default(),
+                    true,
+                    &mut out,
+                )
+                .await
+                .expect_err("loss must fail after delivering the object record");
                 assert_eq!((error.code, error.class), (5, "io"));
                 assert!(error.message.contains("1 lost object(s)"));
                 let text = String::from_utf8(out).unwrap();
