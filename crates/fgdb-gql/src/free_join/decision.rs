@@ -27,8 +27,9 @@ use crate::{
     GqlQueryPolicy,
 };
 use fgdb_calibrate::conformal::{
-    ConformalProfile, GraphMetricConformal, GraphMetricIdentity, MetricThresholdMode,
-    PolicySelection, SequenceWindow as ConformalWindow, SequencedMetricValue,
+    AssessmentEvidence, ConformalProfile, GraphMetricConformal, GraphMetricIdentity,
+    MAX_CALIBRATION_SAMPLES, MetricThresholdMode, PolicySelection,
+    SequenceWindow as ConformalWindow, SequencedMetricValue,
 };
 pub use fgdb_calibrate::eprocess::BinaryObservation;
 use fgdb_calibrate::eprocess::{
@@ -41,12 +42,14 @@ use fgdb_sketch::distinct::{DistinctProfile, DistinctSketch};
 use fgdb_types::{CanonicalPropertyValue, EId, ObjectId, VId};
 
 /// Versioned policy epoch for Loom's calibrated FreeJoin controller.
-pub const JOIN_DECISION_POLICY_EPOCH: u64 = 1;
+pub const JOIN_DECISION_POLICY_EPOCH: u64 = 2;
 
 const SKETCH_SEED_BASE: u64 = 0x4647_4442_4c4f_4f4d;
 const SKETCH_PRECISION: u8 = 8;
 const DEFAULT_CONFORMAL_ALPHA: f64 = 0.15;
-const DEFAULT_BASELINE_RESIDUALS: [f64; 6] = [0.02, 0.05, 0.08, 0.12, 0.18, 0.25];
+// ceil((n + 1) * (1 - alpha)) must not exceed n for a finite threshold.
+// With alpha = 0.15 the first such calibration size is six.
+const MIN_JOIN_CALIBRATION_SAMPLES: usize = 6;
 
 /// Physical join strategy members in Loom's unified FreeJoin operator family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,23 +127,14 @@ pub struct RelationSketchSummary {
     pub hll_relative_residual_ppm: u64,
 }
 
-/// Optional explicit conformal and e-process calibration history for testing
-/// distribution shift, nonconformity fallback, and drift detection.
-#[derive(Clone, Debug)]
+/// Caller-supplied conformal and e-process observation history. The default
+/// contains no observations and selects the pinned analytic fallback.
+/// Invalid or insufficient residual history cannot authorize an adaptive plan.
+#[derive(Clone, Debug, Default)]
 pub struct ConformalJoinCalibration {
     pub calibration_residuals: Vec<f64>,
     pub observed_residual_override: Option<f64>,
     pub drift_observations: Vec<BinaryObservation>,
-}
-
-impl Default for ConformalJoinCalibration {
-    fn default() -> Self {
-        Self {
-            calibration_residuals: DEFAULT_BASELINE_RESIDUALS.to_vec(),
-            observed_residual_override: None,
-            drift_observations: Vec::new(),
-        }
-    }
 }
 
 /// Replayable adaptive decision card emitted by [`CalibratedFreeJoin`]
@@ -1306,79 +1300,24 @@ impl CalibratedFreeJoin {
             .observed_residual_override
             .unwrap_or_else(|| (max_residual_ppm as f64) / 1_000_000.0);
 
-        // Conformal assessment via `fgdb-calibrate::conformal`.
-        let cal_samples = if calibration.calibration_residuals.is_empty() {
-            &DEFAULT_BASELINE_RESIDUALS[..]
-        } else {
-            calibration.calibration_residuals.as_slice()
-        };
-        let total_window = (cal_samples.len() as u64) + 1;
-        let conf_window =
-            ConformalWindow::try_new(1, total_window).expect("valid conformal window");
-        let metric_oid = derived_oid(b"fgdb:loom:hll-residual-metric:v1\0", &[]);
-        let pop_oid = derived_oid(
-            b"fgdb:loom:join-population:v1\0",
-            &(self.edge_atoms.len() as u32).to_le_bytes(),
-        );
-        let sel_oid = derived_oid(b"fgdb:loom:join-selection:v1\0", &[]);
-        let win_oid = derived_oid(b"fgdb:loom:join-window:v1\0", &total_window.to_le_bytes());
-        let conf_identity = GraphMetricIdentity::try_new(
-            metric_oid,
-            pop_oid,
-            sel_oid,
-            win_oid,
-            conf_window,
-            JOIN_DECISION_POLICY_EPOCH,
-            candidate_strategy.policy_oid(),
-            pinned_fallback.policy_oid(),
-        )
-        .expect("distinct candidate and fallback strategy OIDs");
-        let min_cal = cal_samples.len().clamp(1, 4);
-        let max_cal = cal_samples.len().max(min_cal);
-        let conf_profile = ConformalProfile::try_new(
-            derived_oid(b"fgdb:loom:conformal-profile:v1\0", &[]),
-            DEFAULT_CONFORMAL_ALPHA,
-            MetricThresholdMode::Upper,
-            min_cal,
-            max_cal,
-        )
-        .expect("valid conformal profile");
-        let mut conformal =
-            GraphMetricConformal::try_new(conf_identity, conf_profile).expect("valid calibrator");
-        for (idx, &sample) in cal_samples.iter().enumerate() {
-            control(GlaExecutionEvent::Work)?;
-            let finite = if sample.is_finite() { sample } else { 0.0 };
-            let _ = conformal.calibrate(SequencedMetricValue::new(
-                conf_identity,
-                conf_profile,
-                (idx as u64) + 1,
-                finite,
-            ));
-        }
-        let assessment = conformal
-            .assess(SequencedMetricValue::new(
-                conf_identity,
-                conf_profile,
-                total_window,
-                observed_residual,
-            ))
-            .expect("valid assessment envelope");
+        let assessment = assess_join_calibration(
+            self.edge_atoms.len() as u32,
+            candidate_strategy,
+            pinned_fallback,
+            observed_residual,
+            &calibration.calibration_residuals,
+            control,
+        )?;
 
         // Anytime-valid drift monitor via `fgdb-calibrate::eprocess`.
         // Here `One` denotes an anomalous sketch-drift event; rejecting the
         // stationary null (`p0 = 0.05`) signals regime shift and forces
         // conservative fallback!
-        let drift_obs: &[BinaryObservation] = if calibration.drift_observations.is_empty() {
-            if assessment.selection() == PolicySelection::CandidateDecision {
-                &[BinaryObservation::Zero]
-            } else {
-                &[BinaryObservation::One]
-            }
-        } else {
-            calibration.drift_observations.as_slice()
-        };
-        let ep_window =
-            EProcessWindow::try_new(1, drift_obs.len() as u64).expect("non-empty drift window");
+        // An empty history leaves the monitor unobserved at its neutral value
+        // of one. A conformal assessment is not a new drift observation.
+        let drift_obs = calibration.drift_observations.as_slice();
+        let ep_window = EProcessWindow::try_new(1, (drift_obs.len() as u64).max(1))
+            .expect("non-empty drift window");
         let drift_candidate_oid = derived_oid(b"fgdb:loom:drift-alert:v1\0", &[1]);
         let drift_null_oid = derived_oid(b"fgdb:loom:drift-stationary:v1\0", &[0]);
         let ep_identity = TrialIdentity::try_new(
@@ -1414,7 +1353,9 @@ impl CalibratedFreeJoin {
         let ep_evidence = ep_trial.evidence();
         let drift_rejected_null = ep_evidence.first_rejection_sequence().is_some();
 
-        let selected_strategy = if assessment.selection() == PolicySelection::CandidateDecision
+        let selected_strategy = if assessment
+            .as_ref()
+            .is_some_and(|evidence| evidence.selection() == PolicySelection::CandidateDecision)
             && !drift_rejected_null
         {
             candidate_strategy
@@ -1465,9 +1406,13 @@ impl CalibratedFreeJoin {
             candidate_strategy,
             pinned_fallback,
             selected_strategy,
-            conformal_conforming: assessment.conforming(),
-            conformal_threshold_bits: assessment.threshold_bits(),
-            nonconformity_score_bits: assessment.nonconformity_score_bits(),
+            conformal_conforming: assessment.as_ref().and_then(AssessmentEvidence::conforming),
+            conformal_threshold_bits: assessment
+                .as_ref()
+                .and_then(AssessmentEvidence::threshold_bits),
+            nonconformity_score_bits: assessment
+                .as_ref()
+                .and_then(AssessmentEvidence::nonconformity_score_bits),
             drift_e_value_bits: ep_evidence.e_value_bits(),
             drift_rejected_null,
             variable_order: physical.variables().to_vec(),
@@ -1475,6 +1420,102 @@ impl CalibratedFreeJoin {
         };
         Ok((card, physical))
     }
+}
+
+/// Assess only the supplied history. Unavailable/invalid calibration is a
+/// physical-policy fallback, while resource refusal remains terminal.
+fn assess_join_calibration<M, Err>(
+    edge_atom_count: u32,
+    candidate: JoinStrategy,
+    fallback: JoinStrategy,
+    observed_residual: f64,
+    samples: &[f64],
+    control: &mut M,
+) -> Result<Option<AssessmentEvidence>, Err>
+where
+    M: FnMut(GlaExecutionEvent) -> Result<(), Err>,
+{
+    control(GlaExecutionEvent::Work)?;
+    if samples.len() > MAX_CALIBRATION_SAMPLES
+        || !observed_residual.is_finite()
+        || observed_residual < 0.0
+    {
+        return Ok(None);
+    }
+    // A window can reserve calibration capacity without inventing any
+    // observations. Assessment follows the actual accepted sample prefix.
+    let maximum = samples.len().max(MIN_JOIN_CALIBRATION_SAMPLES);
+    let window_last = maximum as u64 + 1;
+    let Ok(window) = ConformalWindow::try_new(1, window_last) else {
+        return Ok(None);
+    };
+    let Ok(identity) = GraphMetricIdentity::try_new(
+        derived_oid(b"fgdb:loom:hll-residual-metric:v1\0", &[]),
+        derived_oid(
+            b"fgdb:loom:join-population:v1\0",
+            &edge_atom_count.to_le_bytes(),
+        ),
+        derived_oid(b"fgdb:loom:join-selection:v1\0", &[]),
+        derived_oid(b"fgdb:loom:join-window:v1\0", &window_last.to_le_bytes()),
+        window,
+        JOIN_DECISION_POLICY_EPOCH,
+        candidate.policy_oid(),
+        fallback.policy_oid(),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(profile) = ConformalProfile::try_new(
+        derived_oid(b"fgdb:loom:conformal-profile:v2\0", &[]),
+        DEFAULT_CONFORMAL_ALPHA,
+        MetricThresholdMode::Upper,
+        MIN_JOIN_CALIBRATION_SAMPLES,
+        maximum,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(mut conformal) = GraphMetricConformal::try_new(identity, profile) else {
+        return Ok(None);
+    };
+    for (index, &sample) in samples.iter().enumerate() {
+        control(GlaExecutionEvent::Work)?;
+        if !sample.is_finite() || sample < 0.0 {
+            return Ok(None);
+        }
+        control(GlaExecutionEvent::ScratchEntry)?;
+        if conformal
+            .calibrate(SequencedMetricValue::new(
+                identity,
+                profile,
+                index as u64 + 1,
+                sample,
+            ))
+            .is_err()
+        {
+            return Ok(None);
+        }
+    }
+    if samples.len() >= MIN_JOIN_CALIBRATION_SAMPLES {
+        // The foundation clones its sample vector and uses a stable sort for
+        // the quantile. Admit that copy and its sort workspace before assess;
+        // its input size is also capped by MAX_CALIBRATION_SAMPLES above.
+        for _ in samples {
+            control(GlaExecutionEvent::ScratchEntry)?;
+            control(GlaExecutionEvent::ScratchEntry)?;
+        }
+        let sort_work = samples.len() * (samples.len().ilog2() as usize + 1);
+        for _ in 0..sort_work {
+            control(GlaExecutionEvent::Work)?;
+        }
+    }
+    control(GlaExecutionEvent::Work)?;
+    Ok(conformal
+        .assess(SequencedMetricValue::new(
+            identity,
+            profile,
+            samples.len() as u64 + 1,
+            observed_residual,
+        ))
+        .ok())
 }
 
 fn checkpoint_after_settle<E, C, K: GovernedCheckpoint<C>>(
@@ -2062,5 +2103,132 @@ mod tests {
         let mut retry = original;
         sort_unique_vids(&mut retry, &mut |_| Ok::<_, Infallible>(())).unwrap();
         assert_eq!(retry, [VId(1)]);
+    }
+
+    #[test]
+    fn absent_and_short_calibration_histories_never_gain_synthetic_observations() {
+        let default = ConformalJoinCalibration::default();
+        assert!(default.calibration_residuals.is_empty());
+        assert!(default.drift_observations.is_empty());
+        assert_eq!(default.observed_residual_override, None);
+
+        for length in 0..MIN_JOIN_CALIBRATION_SAMPLES {
+            let supplied: Vec<_> = (0..length).map(|n| (n + 1) as f64 / 100.0).collect();
+            let evidence = assess_join_calibration(
+                3,
+                JoinStrategy::FactorizedFreeJoin,
+                JoinStrategy::WorstCaseOptimalGeneric,
+                0.0,
+                &supplied,
+                &mut |_| Ok::<_, Infallible>(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(evidence.calibration_samples(), length);
+            assert_eq!(evidence.selection(), PolicySelection::PinnedFallback);
+            assert_eq!(evidence.conforming(), None);
+            assert_eq!(evidence.threshold_bits(), None);
+            assert_eq!(evidence.nonconformity_score_bits(), None);
+        }
+    }
+
+    #[test]
+    fn supplied_calibration_has_a_finite_threshold_and_propagates_resource_refusals() {
+        // Explicit assessment-contract fixture: these are caller inputs, not
+        // an implicit production prior or a claim of population coverage.
+        let supplied = [0.01, 0.03, 0.05, 0.07, 0.09, 0.10];
+        let mut events = Vec::new();
+        let evidence = assess_join_calibration(
+            3,
+            JoinStrategy::FactorizedFreeJoin,
+            JoinStrategy::WorstCaseOptimalGeneric,
+            0.05,
+            &supplied,
+            &mut |event| {
+                events.push(event);
+                Ok::<_, Infallible>(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(evidence.calibration_samples(), supplied.len());
+        assert_eq!(evidence.selection(), PolicySelection::CandidateDecision);
+        assert_eq!(evidence.conforming(), Some(true));
+        assert_eq!(evidence.threshold_bits(), Some(0.10_f64.to_bits()));
+        assert!(
+            events
+                .iter()
+                .filter(|&&event| event == GlaExecutionEvent::ScratchEntry)
+                .count()
+                >= supplied.len() * 2,
+            "the retained observations and quantile copy both need admission"
+        );
+        for stop in 0..events.len() {
+            let mut visited = 0;
+            let result = assess_join_calibration(
+                3,
+                JoinStrategy::FactorizedFreeJoin,
+                JoinStrategy::WorstCaseOptimalGeneric,
+                0.05,
+                &supplied,
+                &mut |_| {
+                    let at = visited;
+                    visited += 1;
+                    if at == stop { Err(stop) } else { Ok(()) }
+                },
+            );
+            assert_eq!(result, Err(stop));
+            assert_eq!(visited, stop + 1);
+        }
+        let outside = assess_join_calibration(
+            3,
+            JoinStrategy::FactorizedFreeJoin,
+            JoinStrategy::WorstCaseOptimalGeneric,
+            0.95,
+            &supplied,
+            &mut |_| Ok::<_, Infallible>(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outside.selection(), PolicySelection::PinnedFallback);
+        assert_eq!(outside.conforming(), Some(false));
+    }
+
+    #[test]
+    fn invalid_and_oversized_calibration_is_unavailable_instead_of_repaired_or_panicked() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+            for (samples, observed) in [
+                (vec![invalid; MIN_JOIN_CALIBRATION_SAMPLES], 0.0),
+                (vec![0.1; MIN_JOIN_CALIBRATION_SAMPLES], invalid),
+            ] {
+                let evidence = assess_join_calibration(
+                    3,
+                    JoinStrategy::FactorizedFreeJoin,
+                    JoinStrategy::WorstCaseOptimalGeneric,
+                    observed,
+                    &samples,
+                    &mut |_| Ok::<_, Infallible>(()),
+                )
+                .unwrap();
+                assert!(evidence.is_none());
+            }
+        }
+
+        let oversized = vec![0.1; MAX_CALIBRATION_SAMPLES + 1];
+        let mut events = Vec::new();
+        let evidence = assess_join_calibration(
+            3,
+            JoinStrategy::FactorizedFreeJoin,
+            JoinStrategy::WorstCaseOptimalGeneric,
+            0.0,
+            &oversized,
+            &mut |event| {
+                events.push(event);
+                Ok::<_, Infallible>(())
+            },
+        )
+        .unwrap();
+        assert!(evidence.is_none());
+        assert_eq!(events, [GlaExecutionEvent::Work]);
     }
 }

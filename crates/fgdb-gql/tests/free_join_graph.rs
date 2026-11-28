@@ -311,10 +311,143 @@ mod calibrated_factorized_pages {
         GqlQueryPolicy::new(10_000, 10_000, 250_000, 250_000)
     }
 
+    fn measured_calibration() -> ConformalJoinCalibration {
+        // Learn only from observed cards for six declared star populations.
+        // The unary predicate rejects output rows after the raw-relation
+        // summaries have been measured; no Cartesian bag is materialized.
+        static RESIDUALS: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+        let residuals = RESIDUALS.get_or_init(|| {
+            let query = prepare("WHERE a.score IS NOT NULL RETURN a");
+            let plan = query.plan();
+            let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
+            [17_u128, 33, 65, 129, 257, 513]
+                .into_iter()
+                .map(|endpoint_count| {
+                    let (execution, card) = physical
+                        .execute_governed_with_calibration(
+                            plan,
+                            (endpoint_count * 2 - 1) as u64,
+                            (1..=endpoint_count).map(VId),
+                            (2..=endpoint_count).map(|target| {
+                                (EId(target - 1), VId(1), RelationId(1), VId(target))
+                            }),
+                            |_, _| Ok::<_, Infallible>(false),
+                            |_, _| Ok(None),
+                            &ConformalJoinCalibration::default(),
+                            policy(),
+                            || Ok::<_, Infallible>(()),
+                        )
+                        .unwrap();
+                    assert!(execution.value.is_empty());
+                    assert_eq!(card.selected_strategy, card.pinned_fallback);
+                    assert!(card.relation_sketches.iter().all(|summary| {
+                        summary.exact_distinct_endpoints == endpoint_count as u64
+                    }));
+                    card.relation_sketches
+                        .iter()
+                        .map(|summary| summary.hll_relative_residual_ppm)
+                        .max()
+                        .unwrap() as f64
+                        / 1_000_000.0
+                })
+                .collect()
+        });
+        ConformalJoinCalibration {
+            calibration_residuals: residuals.clone(),
+            ..ConformalJoinCalibration::default()
+        }
+    }
+
     fn fallback() -> ConformalJoinCalibration {
         ConformalJoinCalibration {
             observed_residual_override: Some(0.95),
-            ..ConformalJoinCalibration::default()
+            ..measured_calibration()
+        }
+    }
+
+    fn strategy_cases() -> [(ConformalJoinCalibration, JoinStrategy); 3] {
+        [
+            (measured_calibration(), JoinStrategy::FactorizedFreeJoin),
+            (
+                ConformalJoinCalibration::default(),
+                JoinStrategy::WorstCaseOptimalGeneric,
+            ),
+            (fallback(), JoinStrategy::WorstCaseOptimalGeneric),
+        ]
+    }
+
+    #[test]
+    fn unavailable_calibration_preserves_fallback_rows_and_replay_without_evidence() {
+        let input = edges([2, 3]);
+        let query = prepare("RETURN ALL x, y, z ORDER BY x, y, z");
+        let plan = query.plan();
+        let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
+        let measured = measured_calibration();
+        let execute = |calibration: &ConformalJoinCalibration| {
+            physical
+                .execute_governed_with_calibration(
+                    plan,
+                    input.len() as u64,
+                    [VId(1), VId(2), VId(3)],
+                    input.iter().copied(),
+                    |_, _| Ok::<_, Infallible>(true),
+                    |_, _| Ok(None),
+                    calibration,
+                    policy(),
+                    || Ok::<_, Infallible>(()),
+                )
+                .unwrap()
+        };
+        let (candidate, candidate_card) = execute(&measured);
+        assert_eq!(
+            candidate_card.selected_strategy,
+            JoinStrategy::FactorizedFreeJoin
+        );
+        assert_eq!(candidate_card.conformal_conforming, Some(true));
+        assert_eq!(candidate_card.drift_e_value_bits, 1.0_f64.to_bits());
+
+        let mut replay_bytes = None;
+        for unavailable in [
+            ConformalJoinCalibration::default(),
+            ConformalJoinCalibration {
+                observed_residual_override: Some(0.0),
+                ..ConformalJoinCalibration::default()
+            },
+            ConformalJoinCalibration {
+                calibration_residuals: measured.calibration_residuals[..5].to_vec(),
+                ..ConformalJoinCalibration::default()
+            },
+            ConformalJoinCalibration {
+                calibration_residuals: vec![f64::NAN; 6],
+                ..ConformalJoinCalibration::default()
+            },
+            ConformalJoinCalibration {
+                calibration_residuals: vec![f64::INFINITY; 6],
+                ..ConformalJoinCalibration::default()
+            },
+            ConformalJoinCalibration {
+                observed_residual_override: Some(f64::NAN),
+                ..measured.clone()
+            },
+        ] {
+            let (actual, card) = execute(&unavailable);
+            assert_eq!(actual.value, candidate.value);
+            assert_eq!(card.selected_strategy, card.pinned_fallback);
+            assert_eq!(
+                card.selected_strategy,
+                JoinStrategy::WorstCaseOptimalGeneric
+            );
+            assert_eq!(card.conformal_conforming, None);
+            assert_eq!(card.conformal_threshold_bits, None);
+            assert_eq!(card.nonconformity_score_bits, None);
+            assert_eq!(card.drift_e_value_bits, 1.0_f64.to_bits());
+            assert!(!card.drift_rejected_null);
+            let bytes = card.canonical_bytes();
+            if let Some(previous) = &replay_bytes {
+                assert_eq!(&bytes, previous);
+            } else {
+                replay_bytes = Some(bytes);
+            }
         }
     }
 
@@ -345,13 +478,7 @@ mod calibrated_factorized_pages {
                     || Ok::<_, Infallible>(()),
                 )
                 .unwrap();
-            for (calibration, strategy) in [
-                (
-                    ConformalJoinCalibration::default(),
-                    JoinStrategy::FactorizedFreeJoin,
-                ),
-                (fallback(), JoinStrategy::WorstCaseOptimalGeneric),
-            ] {
+            for (calibration, strategy) in strategy_cases() {
                 let (actual, card) = physical
                     .execute_governed_with_calibration(
                         plan,
@@ -409,13 +536,7 @@ mod calibrated_factorized_pages {
                 )
                 .unwrap();
             assert_eq!(baseline.value, expected, "{tail}");
-            for (calibration, strategy) in [
-                (
-                    ConformalJoinCalibration::default(),
-                    JoinStrategy::FactorizedFreeJoin,
-                ),
-                (fallback(), JoinStrategy::WorstCaseOptimalGeneric),
-            ] {
+            for (calibration, strategy) in strategy_cases() {
                 let (actual, card) = physical
                     .execute_governed_with_calibration(
                         plan,
@@ -453,13 +574,7 @@ mod calibrated_factorized_pages {
             let plan = query.plan();
             let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
             let mut results = Vec::new();
-            for (calibration, strategy) in [
-                (
-                    ConformalJoinCalibration::default(),
-                    JoinStrategy::FactorizedFreeJoin,
-                ),
-                (fallback(), JoinStrategy::WorstCaseOptimalGeneric),
-            ] {
+            for (calibration, strategy) in strategy_cases() {
                 let (actual, card) = physical
                     .execute_governed_with_calibration(
                         plan,
@@ -478,6 +593,7 @@ mod calibrated_factorized_pages {
                 results.push(actual.value);
             }
             assert_eq!(results[0], results[1], "{tail}");
+            assert_eq!(results[0], results[2], "{tail}");
         }
     }
 
@@ -494,7 +610,7 @@ mod calibrated_factorized_pages {
             let query = prepare(tail);
             let plan = query.plan();
             let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
-            for calibration in [ConformalJoinCalibration::default(), fallback()] {
+            for (calibration, _) in strategy_cases() {
                 let successful_reads = Cell::new(0);
                 let result = physical.execute_governed_with_calibration(
                     plan,
@@ -544,13 +660,7 @@ mod calibrated_factorized_pages {
         let plan = query.plan();
         let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
         let input = edges([2, 3]);
-        for (calibration, strategy) in [
-            (
-                ConformalJoinCalibration::default(),
-                JoinStrategy::FactorizedFreeJoin,
-            ),
-            (fallback(), JoinStrategy::WorstCaseOptimalGeneric),
-        ] {
+        for (calibration, strategy) in strategy_cases() {
             let (actual, card) = physical
                 .execute_governed_with_calibration(
                     plan,
