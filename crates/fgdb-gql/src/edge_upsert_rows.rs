@@ -196,7 +196,12 @@ impl PreparedGraphEdgeUpsertRows {
         merge: PreparedGraphEdgeMerge,
         actions: GraphEdgeMergeRowActions,
     ) -> Result<Self, GraphEdgeUpsertBuildError> {
-        let types = merge.input_column_types();
+        let mut types = merge.input_column_types();
+        // The native owner validates endpoint identities before any branch
+        // runs. Refine their action domain without changing the MERGE input
+        // relation or the reader's original-column provenance.
+        types[merge.source_column()] = GraphSetColumnType::Vertex;
+        types[merge.destination_column()] = GraphSetColumnType::Vertex;
         let new_endpoints: Vec<_> = merge.unbound_columns().collect();
         for (branch, selected) in [
             (GraphEdgeUpsertBranch::Match, &actions.on_match),
@@ -1572,6 +1577,202 @@ mod tests {
             .unwrap()
             .bind_parameters(&GqlParameters::new())
             .unwrap()
+    }
+
+    /// Read independently supplied properties through the public value VM,
+    /// rather than checking the compiler's chosen expression representation.
+    #[derive(Default)]
+    struct ActionReader {
+        properties: Vec<(ElementId, PropertyKeyId)>,
+        metadata: Vec<ElementId>,
+    }
+
+    impl crate::GraphElementReader<u8> for ActionReader {
+        fn element_property(
+            &mut self,
+            element: ElementId,
+            key: PropertyKeyId,
+        ) -> Result<Option<CanonicalPropertyValue>, u8> {
+            self.properties.push((element, key));
+            let ElementId::Vertex(vertex) = element else {
+                panic!("only carried endpoints are read by this fixture");
+            };
+            Ok(Some(
+                CanonicalScalar::Int(
+                    i64::try_from(vertex.0).unwrap() * 10 + i64::try_from(key.0).unwrap() - 1,
+                )
+                .into(),
+            ))
+        }
+
+        fn element_metadata(
+            &mut self,
+            element: ElementId,
+            kind: crate::GraphElementMetadata,
+            _catalog: &crate::ReverseSymbolCatalog,
+            control: &mut dyn FnMut(crate::GlaExecutionEvent) -> Result<(), ()>,
+        ) -> Option<Result<Option<GraphValue>, crate::GraphElementMetadataError<u8>>> {
+            Some((|| {
+                control(crate::GlaExecutionEvent::Work)
+                    .map_err(|()| crate::GraphElementMetadataError::Interrupted)?;
+                self.metadata.push(element);
+                assert_eq!(kind, crate::GraphElementMetadata::Properties);
+                let ElementId::Vertex(vertex) = element else {
+                    panic!("only carried endpoints are read by this fixture");
+                };
+                let p = i64::try_from(vertex.0).unwrap() * 10;
+                Ok(Some(
+                    GraphValue::map(vec![
+                        ("p".into(), scalar(p)),
+                        ("q".into(), scalar(p + 1)),
+                        ("secret".into(), scalar(p + 2)),
+                    ])
+                    .unwrap(),
+                ))
+            })())
+        }
+    }
+
+    #[test]
+    fn computed_endpoint_action_maps_read_validated_vertices() {
+        for endpoints in [
+            "WITH ns[0] AS a,ns[1] AS b",
+            "WITH head(ns) AS a,last(ns) AS b",
+            "UNWIND ns AS a WITH a,a AS b",
+        ] {
+            for (source, expected) in [
+                ("a", vec![("p", 10), ("q", 11), ("secret", 12)]),
+                ("a{.*,q:$bump}", vec![("p", 10), ("q", 91), ("secret", 12)]),
+                ("a{.p,q:b.p}", vec![("p", 10), ("q", 20)]),
+            ] {
+                let text = format!(
+                    "MATCH (n:A) WITH collect(n) AS ns {endpoints} \
+                     MERGE (a)-[r:R]->(b) ON CREATE SET r={source} ON MATCH SET r+=b"
+                );
+                let parameters = if source.contains("$bump") {
+                    GqlParameters::new().with_int64("bump", 91).unwrap()
+                } else {
+                    GqlParameters::new()
+                };
+                let program = PreparedGraphWriteChainText::prepare(&text, R, Catalog)
+                    .unwrap_or_else(|error| panic!("{text}: {error}"))
+                    .bind_parameters(&parameters)
+                    .unwrap();
+                let upsert = definition(program.steps().last().unwrap());
+                let merge = upsert.merge();
+                let types = merge.input_column_types();
+                assert_eq!(types[merge.source_column()], GraphSetColumnType::Any);
+                assert_eq!(types[merge.destination_column()], GraphSetColumnType::Any);
+                let mut values = vec![GraphValue::Scalar(CanonicalScalar::Null); types.len()];
+                values[merge.source_column()] = GraphValue::Vertex(VId(1));
+                values[merge.destination_column()] = GraphValue::Vertex(VId(2));
+                let row = GraphValueRow::from_owned_values(values);
+                for (action, expected, replace) in [
+                    (&upsert.actions().on_create[0], expected, true),
+                    (
+                        &upsert.actions().on_match[0],
+                        vec![("p", 20), ("q", 21), ("secret", 22)],
+                        false,
+                    ),
+                ] {
+                    let GraphEdgeMergeRowAction::Properties {
+                        value,
+                        replace: actual,
+                        ..
+                    } = action
+                    else {
+                        panic!("a copied map uses the native row-value owner");
+                    };
+                    assert_eq!(*actual, replace);
+                    let mut reader = ActionReader::default();
+                    let actual = value
+                        .value_with_elements(&row, &mut |_| Ok::<_, u8>(()), &mut reader)
+                        .unwrap();
+                    assert_eq!(
+                        actual,
+                        GraphValue::map(
+                            expected
+                                .into_iter()
+                                .map(|(name, value)| (name.into(), scalar(value)))
+                                .collect()
+                        )
+                        .unwrap(),
+                        "{text}"
+                    );
+                    assert!(!reader.metadata.is_empty() || !reader.properties.is_empty());
+                    assert!(matches!(
+                        value.value_with_elements(&row, &mut |_| Err(17_u8), &mut reader),
+                        Err(crate::GraphIntegerEvaluationError::Control(17))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn computed_endpoint_action_frames_keep_identity_coordinates_and_open_columns() {
+        let program = bound_with_catalog(
+            "MATCH (n:A) WITH collect(n) AS ns \
+             WITH head(ns) AS a,last(ns) AS b,ns[2] AS spare \
+             MERGE (a)-[r:R]->(b) \
+             ON CREATE SET a.q=properties(b).p+r.p,b.q=a.p+r.p,a.p=properties(b)['q']+r.p \
+             ON MATCH SET r=spare",
+        );
+        let upsert = definition(program.steps().last().unwrap());
+        let types = upsert.merge().input_column_types();
+        assert_eq!(&types[..3], &[GraphSetColumnType::Any; 3]);
+        let mut values = vec![GraphValue::Scalar(CanonicalScalar::Null); types.len()];
+        values[0] = GraphValue::Vertex(VId(1));
+        values[1] = GraphValue::Vertex(VId(2));
+        values[2] = GraphValue::Vertex(VId(3));
+        let row = GraphValueRow::from_owned_values(values);
+        for (action, expected, target) in [
+            (&upsert.actions().on_create[0], 27, 0),
+            (&upsert.actions().on_create[1], 17, 1),
+            (&upsert.actions().on_create[2], 28, 0),
+        ] {
+            let GraphEdgeMergeRowAction::RowVertex {
+                column,
+                inputs: Some(inputs),
+                value,
+                ..
+            } = action
+            else {
+                panic!("mixed endpoint and relationship reads require an explicit frame");
+            };
+            assert_eq!(*column, target);
+            let frame = GraphValueRow::from_owned_values(
+                inputs
+                    .iter()
+                    .map(|input| match input {
+                        GraphVertexMergeRowInput::Column(column) => row.values()[*column].clone(),
+                        GraphVertexMergeRowInput::Property(key) => {
+                            assert_eq!(*key, P);
+                            scalar(7)
+                        }
+                    })
+                    .collect(),
+            );
+            let mut reader = ActionReader::default();
+            assert_eq!(
+                value
+                    .written_with_elements(&frame, &mut |_| Ok::<_, u8>(()), &mut reader)
+                    .unwrap(),
+                Some(CanonicalScalar::Int(expected).into())
+            );
+        }
+        let GraphEdgeMergeRowAction::Properties { value, .. } = &upsert.actions().on_match[0]
+        else {
+            panic!("the unrelated open column retains ordinary map semantics");
+        };
+        let mut reader = ActionReader::default();
+        assert_eq!(
+            value
+                .value_with_elements(&row, &mut |_| Ok::<_, u8>(()), &mut reader)
+                .unwrap(),
+            GraphValue::Vertex(VId(3))
+        );
+        assert!(reader.properties.is_empty() && reader.metadata.is_empty());
     }
 
     #[test]

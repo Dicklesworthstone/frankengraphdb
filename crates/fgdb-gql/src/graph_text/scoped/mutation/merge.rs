@@ -930,18 +930,39 @@ impl<'a> Parser<'a> {
         // Otherwise the shared value reader may dereference a carried map.
         let column = match row {
             Some(row) if word != variable.text => {
-                let column = self.merge_row_column(row)?;
+                // The value VM can read an element in a mixed target/row
+                // expression through the same original-column reader. Keep
+                // its identity in the frame for properties(x) and dynamic
+                // fields; it is not itself a stored value.
+                let element_reads = mixed && (self.read_elements || self.call_element_reads);
+                let element = if element_reads {
+                    self.row_bare_column(Some(row), |kind| {
+                        matches!(kind, GraphSetColumnType::Vertex | GraphSetColumnType::Edge)
+                    })?
+                } else {
+                    None
+                };
+                let column = if element.is_some() {
+                    self.advance()?;
+                    element
+                } else {
+                    self.merge_row_column(row)?
+                };
                 if column.is_none() && mixed && matches!(next, TokenKind::Punct(b'.')) {
                     let visible = self.visible_width(row);
                     let column = row[..visible].iter().position(|(name, kind)| {
                         name.text == word
-                            && matches!(
+                            && (matches!(
                                 kind,
                                 GraphSetColumnType::Scalar
                                     | GraphSetColumnType::Stored
                                     | GraphSetColumnType::List
                                     | GraphSetColumnType::Any
-                            )
+                            ) || (element_reads
+                                && matches!(
+                                    kind,
+                                    GraphSetColumnType::Vertex | GraphSetColumnType::Edge
+                                )))
                     });
                     if column.is_some() {
                         self.advance()?;
