@@ -653,6 +653,10 @@ pub struct NativeSpoolCursor<'a, F> {
     state: ScanState,
 }
 impl<F> NativeSpoolCursor<'_, F> {
+    pub(crate) fn remaining_rows(&self) -> u64 {
+        self.remaining
+    }
+
     pub fn state(&self) -> ScanState {
         self.state
     }

@@ -4573,6 +4573,8 @@ fn scrub_rebuilds_derived_data_only_after_authenticating_the_retained_history() 
     // Full replay must fail before the damaged derived bytes are replaced.
     std::fs::write(&target, &damaged).unwrap();
     let capsule = capsule_files(&db).into_iter().next().unwrap();
+    let backup = capsule.with_extension("backup");
+    std::fs::copy(&capsule, &backup).unwrap();
     let truncated = &std::fs::read(&capsule).unwrap()[..16];
     std::fs::write(&capsule, truncated).unwrap();
     let refused = db.command("scrub", &["--rebuild-derived"]);
@@ -4581,6 +4583,30 @@ fn scrub_rebuilds_derived_data_only_after_authenticating_the_retained_history() 
     assert_eq!(std::fs::read(&target).unwrap(), damaged);
     assert_eq!(std::fs::read(&root_path).unwrap(), root_before);
     assert_eq!(std::fs::read(&capsule).unwrap(), truncated);
+
+    let combined = [
+        "--rebuild-derived",
+        "--restore-capsule",
+        capsule.file_stem().unwrap().to_str().unwrap(),
+        backup.to_str().unwrap(),
+    ];
+    // Even a valid backup may not replace the local capsule when the
+    // selected root cannot establish its binding to the committed chain.
+    std::fs::write(&root_path, b"incomplete root").unwrap();
+    let refused = db.command("scrub", &combined);
+    assert!(matches!(refused.code, 4 | 5), "{}", refused.stdout);
+    assert_eq!(std::fs::read(&target).unwrap(), damaged);
+    assert_eq!(std::fs::read(&capsule).unwrap(), truncated);
+    std::fs::write(&root_path, &root_before).unwrap();
+
+    for _ in 0..2 {
+        let recovered = db.command("scrub", &combined);
+        assert_eq!(recovered.sequence("scrubbed"), seq);
+        assert_eq!(recovered.events[1].get("state").string(), "backup_verified");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert_eq!(std::fs::read(&root_path).unwrap(), root_before);
+        assert_eq!(db.command("query", &[query]).stdout, before.stdout);
+    }
 }
 
 /// (seq, column names, rows as (type, value) pairs; value is empty for null)

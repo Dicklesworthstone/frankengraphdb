@@ -432,6 +432,10 @@ pub(super) async fn run<V: Vfs + Clone>(
 /// loading thread, once in each of a load's three passes over its source,
 /// was about a twelfth of a road-ny load (fgdb-load-beats-memgraph-xf2n8).
 const PARSE_BATCH: usize = 16_384;
+/// Maximum source text retained by one decoder refill. The sealed reader
+/// knows a record's actual size only after reading it, so keep room for one
+/// complete record before advancing the cursor.
+const PARSE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// At most this many threads parse one batch; fewer lines parse inline.
 const PARSE_WORKERS: usize = 8;
@@ -512,14 +516,18 @@ impl<'a> Rows<'a> {
     ) {
         let mut lines = Vec::new();
         let mut after = After::More;
-        while lines.len() < PARSE_BATCH {
+        let mut bytes = 0;
+        while lines.len() < PARSE_BATCH && bytes <= PARSE_BATCH_BYTES - input::MAX_RECORD_BYTES {
             let line = self.reader.line();
             match self.reader.next_line(self.cx) {
                 Ok(None) => {
                     after = After::End;
                     break;
                 }
-                Ok(Some(text)) => lines.push((line, text)),
+                Ok(Some(text)) => {
+                    bytes += text.len();
+                    lines.push((line, text));
+                }
                 Err(error) => {
                     after = After::Read {
                         line,
@@ -1677,6 +1685,14 @@ mod parse_tests {
     }
 
     fn input(source: &[(usize, String)], cx: &fgdb_types::QueryCx) -> input::Input {
+        framed_input(source, cx, false)
+    }
+
+    fn framed_input(
+        source: &[(usize, String)],
+        cx: &fgdb_types::QueryCx,
+        array: bool,
+    ) -> input::Input {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "fgdb-parse-control-{}-{}",
@@ -1688,11 +1704,56 @@ mod parse_tests {
             .create_new(true)
             .open(&path)
             .unwrap();
-        for (_, text) in source {
+        if array {
+            writeln!(file, "[").unwrap();
+        }
+        for (index, (_, text)) in source.iter().enumerate() {
+            if array && index != 0 {
+                writeln!(file, ",").unwrap();
+            }
             writeln!(file, "{text}").unwrap();
+        }
+        if array {
+            writeln!(file, "]").unwrap();
         }
         drop(file);
         input::Input::open(cx, &path, b"parse control", source.len()).unwrap()
+    }
+
+    #[test]
+    fn large_records_cross_refills_without_losing_replay_position_or_errors() {
+        let runtime = fgdb::runtime_builder().build().unwrap();
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let options = options();
+        let per_refill = PARSE_BATCH_BYTES / input::MAX_RECORD_BYTES;
+        let mut source = lines(per_refill + 3);
+        for (_, text) in &mut source[..per_refill] {
+            text.insert_str(1, &" ".repeat(input::MAX_RECORD_BYTES - text.len()));
+        }
+        let last = source.len() - 1;
+        source[last].1 = r#"{"kind":"vertex","key":"bad","labels":["missing"]}"#.to_owned();
+        for array in [false, true] {
+            let input = framed_input(&source, &cx, array);
+            let mut rows = Rows::new(input.reader(), &cx, &options, None);
+            rows.refill();
+            assert_eq!(rows.ready.len(), per_refill);
+            assert_eq!(rows.reader.line(), per_refill + 1);
+            assert!(matches!(rows.after, After::More));
+            let replay = rows.clone();
+            for mut pass in [rows, replay] {
+                for (_, text) in &source[..last] {
+                    assert_eq!(
+                        captured(Ok(pass.next().unwrap().unwrap())),
+                        captured(parse_row(text, &options, None))
+                    );
+                }
+                let error = pass.next().unwrap().unwrap_err();
+                assert_eq!(error.line, last + 1);
+                assert_eq!(error.to_string(), "UnknownBinding: label missing");
+                assert!(pass.next().is_none());
+            }
+        }
     }
 
     #[test]

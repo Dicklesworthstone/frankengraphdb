@@ -152,7 +152,12 @@ impl PreparedGraphEdgeMergeQuery {
                 observed: bindings.len(),
             });
         }
-        let selection = merge.input_column_types();
+        // These are the successful MERGE output rows, after its endpoint
+        // checks. Computed input columns may be Any, but the two endpoints
+        // must now be vertices. Keep every other carried column's domain.
+        let mut selection = merge.input_column_types();
+        selection[merge.source_column()] = GraphSetColumnType::Vertex;
+        selection[merge.destination_column()] = GraphSetColumnType::Vertex;
         let mut input_types = Vec::with_capacity(bindings.len());
         for (at, binding) in bindings.iter().enumerate() {
             input_types.push(match *binding {

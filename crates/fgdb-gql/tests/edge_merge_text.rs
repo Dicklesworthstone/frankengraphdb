@@ -18,6 +18,73 @@ fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
 }
 
 #[test]
+fn computed_merge_endpoints_refine_only_the_successful_output_scope() {
+    use fgdb_gql::{
+        GraphSetColumnType, PreparedGraphEdgeMergeQueryText, PreparedGraphWriteChainText,
+    };
+
+    let text = "MATCH (n) WITH collect(n) AS ns \
+        WITH head(ns) AS x,last(ns) AS y,ns[2] AS spare \
+        MERGE (x)-[r:R]->(y) \
+        RETURN x,y,spare,x.p AS value,properties(x) AS properties,x{.*} AS projected";
+    let query = PreparedGraphEdgeMergeQueryText::prepare(text, R, symbols)
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+    let input = query.merge().input_column_types();
+    assert_eq!(
+        input[query.merge().source_column()],
+        GraphSetColumnType::Any
+    );
+    assert_eq!(
+        input[query.merge().destination_column()],
+        GraphSetColumnType::Any
+    );
+    assert_eq!(
+        &query.column_types()[..3],
+        &[
+            GraphSetColumnType::Vertex,
+            GraphSetColumnType::Vertex,
+            GraphSetColumnType::Any,
+        ]
+    );
+
+    // The same proof belongs to a self-loop and to each ordinary continuation,
+    // including aliases and an aggregate that carries the endpoint identity.
+    for tail in [
+        "RETURN x{.*,value:x.p} AS projected",
+        "WITH x AS saved RETURN saved.p AS value,properties(saved) AS properties",
+        "WITH x AS saved,count(*) AS occurrences RETURN saved{.*} AS projected,occurrences",
+        "WITH x AS saved CREATE (copy {p:saved.p}) RETURN copy.p AS value",
+        "CREATE (copy {p:x.p}) RETURN copy.p AS value",
+    ] {
+        let statement = format!(
+            "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x \
+             MERGE (x)-[r:R]->(x) ON CREATE SET x.p=7 {tail}"
+        );
+        PreparedGraphWriteChainText::prepare(&statement, R, symbols)
+            .unwrap_or_else(|error| panic!("{statement}: {error}"))
+            .bind_parameters(&GqlParameters::new())
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    // A different open column has not been checked as a MERGE endpoint.
+    // Its map source must keep the existing refusal before catalog access.
+    let invalid = "MATCH (n) WITH collect(n) AS ns \
+        WITH head(ns) AS x,last(ns) AS y,ns[2] AS spare \
+        MERGE (x)-[r:R]->(y) RETURN spare{.*} AS projected";
+    let calls = Cell::new(0);
+    assert!(
+        PreparedGraphEdgeMergeQueryText::prepare(invalid, R, |kind, name: &str| {
+            calls.set(calls.get() + 1);
+            symbols(kind, name)
+        })
+        .is_err()
+    );
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
 fn relationship_merge_final_tails_bind_and_read_computed_identities() {
     use fgdb_delta_types::ElementId;
     use fgdb_gql::algebra::{GraphPath, GraphPathFunction, GraphValue, GraphValueRow};

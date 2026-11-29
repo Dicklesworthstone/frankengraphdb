@@ -120,6 +120,18 @@ impl VertexScanRead {
             | DeltaRow::Property {
                 elem: ElementId::Vertex(vid),
                 ..
+            }
+            | DeltaRow::ValidTime {
+                elem: ElementId::Vertex(vid),
+                ..
+            }
+            | DeltaRow::Counter {
+                elem: ElementId::Vertex(vid),
+                ..
+            }
+            | DeltaRow::Escrow {
+                subject: ElementId::Vertex(vid),
+                ..
             } => Some(*vid),
             _ => None,
         }
@@ -134,8 +146,15 @@ impl VertexScanRead {
         use fgdb_gql::algebra::{GlaOperator, VertexPredicate};
         if matches!(
             row,
-            DeltaRow::CreateVertex { .. } | DeltaRow::DeleteVertex { .. }
+            DeltaRow::CreateVertex { .. }
+                | DeltaRow::DeleteVertex { .. }
+                | DeltaRow::ValidTime { .. }
+                | DeltaRow::Counter { .. }
+                | DeltaRow::Escrow { .. }
         ) {
+            // Typed updates may change membership without going through a
+            // Property row or the present resident projection. Never infer
+            // that a Boolean predicate is unaffected from the row's family.
             return Ok(true);
         }
         if let Some((key, _)) = &self.property_seeds
@@ -348,6 +367,16 @@ impl PointReads {
         let Some(vid) = VertexScanRead::target(row) else {
             return Ok(None);
         };
+        // These typed mutations have no assured resident before/after
+        // predicate projection. For each affected vertex, conservatively
+        // retain the scanned label domain instead of treating an unchanged
+        // materialized row as proof that its predicate cannot change.
+        let opaque_element_change = matches!(
+            row,
+            fgdb_delta_types::DeltaRow::ValidTime { .. }
+                | fgdb_delta_types::DeltaRow::Counter { .. }
+                | fgdb_delta_types::DeltaRow::Escrow { .. }
+        );
         let mut images = None;
         for scan in &self.2 {
             checkpoint()?;
@@ -374,10 +403,10 @@ impl PointReads {
                 images = Some((before, after));
             }
             let (before, after) = images.expect("historical images selected above");
-            let hit = if scan.complete {
-                scan.matches(before, checkpoint)? || scan.matches(after, checkpoint)?
-            } else {
+            let hit = if !scan.complete || opaque_element_change {
                 scan.matches_labels(before) || scan.matches_labels(after)
+            } else {
+                scan.matches(before, checkpoint)? || scan.matches(after, checkpoint)?
             };
             if hit
                 && let Some((relation, direction)) = &scan.endpoint

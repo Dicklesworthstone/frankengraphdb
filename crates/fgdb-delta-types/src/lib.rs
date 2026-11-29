@@ -201,6 +201,54 @@ pub enum DeltaRow {
 }
 
 impl DeltaRow {
+    /// Visit every graph element whose version this delta changes. This single
+    /// vocabulary is shared by FCW, transaction dependency validation and the
+    /// durable version-head fold; all three must observe the same typed rows.
+    ///
+    /// The vertex-deletion cascade is visited element by element so callers
+    /// can enforce cancellation and work budgets without allocating an
+    /// intermediate set. Creating an edge touches its EId; endpoint insertion
+    /// gaps are separate adjacency witnesses. Schema, constraint and sketch
+    /// transitions have no individual element and require their own validators.
+    pub fn visit_touched_elements<E>(
+        &self,
+        visit: &mut impl FnMut(ElementId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::CreateVertex { vid, .. }
+            | Self::DeleteVertex {
+                vid,
+                sorted_retired_incident_edges: _,
+                ..
+            }
+            | Self::LabelMembership { vid, .. } => {
+                visit(ElementId::Vertex(*vid))?;
+                if let Self::DeleteVertex {
+                    sorted_retired_incident_edges,
+                    ..
+                } = self
+                {
+                    for eid in sorted_retired_incident_edges {
+                        visit(ElementId::Edge(*eid))?;
+                    }
+                }
+            }
+            Self::CreateEdge { eid, .. } | Self::DeleteEdge { eid, .. } => {
+                visit(ElementId::Edge(*eid))?;
+            }
+            Self::Property { elem, .. }
+            | Self::ValidTime { elem, .. }
+            | Self::Counter { elem, .. } => {
+                visit(*elem)?;
+            }
+            Self::Escrow { subject, .. } => {
+                visit(*subject)?;
+            }
+            Self::Sketch { .. } | Self::Schema { .. } | Self::Constraint { .. } => {}
+        }
+        Ok(())
+    }
+
     /// The named family (bead vocabulary) this row belongs to.
     pub fn family(&self) -> DeltaFamily {
         match self {
@@ -825,6 +873,55 @@ mod tests {
                 after_constraint_root: ObjectId([15; 32]),
             },
         ]
+    }
+
+    #[test]
+    fn every_typed_row_uses_one_cancellable_element_witness_vocabulary() {
+        let rows = one_row_of_each_family();
+        let expected = [
+            vec![ElementId::Vertex(VId(1))],
+            vec![ElementId::Edge(EId(1))],
+            vec![
+                ElementId::Vertex(VId(9)),
+                ElementId::Edge(EId(4)),
+                ElementId::Edge(EId(7)),
+            ],
+            vec![ElementId::Edge(EId(4))],
+            vec![ElementId::Vertex(VId(1))],
+            vec![ElementId::Vertex(VId(1))],
+            vec![ElementId::Edge(EId(1))],
+            vec![ElementId::Vertex(VId(1))],
+            vec![ElementId::Vertex(VId(1))],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for (row, expected) in rows.iter().zip(expected) {
+            let mut observed = Vec::new();
+            row.visit_touched_elements(&mut |element| {
+                observed.push(element);
+                Ok::<(), core::convert::Infallible>(())
+            })
+            .unwrap();
+            assert_eq!(observed, expected, "family {:?}", row.family());
+        }
+
+        // A wide delete must never hide its cascade from a cancelling
+        // validator, even when no user-visible vertex row survives.
+        for stop in 0..3 {
+            let mut observed = Vec::new();
+            let refused = rows[2].visit_touched_elements(&mut |element| {
+                observed.push(element);
+                if observed.len() == stop + 1 {
+                    Err(stop)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(refused, Err(stop));
+            assert_eq!(observed.len(), stop + 1);
+        }
     }
 
     /// The reference uses the public borrowed canonicalizer and constructs

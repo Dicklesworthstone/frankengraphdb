@@ -1185,6 +1185,14 @@ impl PreparedGraphEdgeMergeText {
             )
             .into());
         }
+        // MERGE validates both endpoint values before evaluating its actions
+        // or producing a row. Only these columns are therefore vertices when
+        // head(ns), ns[i] or UNWIND gave the input an open type. Pattern keys
+        // above retain their original domains; the native action reader still
+        // owns the frozen carried-row cut and newly bound endpoint provenance.
+        parsed.row[source].1 = GraphSetColumnType::Vertex;
+        parsed.row[destination].1 = GraphSetColumnType::Vertex;
+        let schema = parsed.row.as_slice();
         // A chained ON/SET clause belongs to this occurrence-preserving
         // MERGE. A plain SET on a different carried element remains the
         // existing terminal mutation step. An anonymous relationship's ON
@@ -1199,10 +1207,14 @@ impl PreparedGraphEdgeMergeText {
             // New bindings have no input preimage. Their property accesses
             // compile to the native column-aware reader, which selects the
             // occurrence's live cut while carried columns keep the frozen cut.
-            let reads = parser.call_element_reads;
+            let reads = (parser.read_elements, parser.call_element_reads);
+            // Computed endpoints have no hoisted property cells. Allow the
+            // native reader to supply their properties and complete maps,
+            // while retaining existing boundary cells for carried bindings.
+            parser.read_elements = true;
             parser.call_element_reads |= !parsed.unbound.is_empty();
             let actions = parser.edge_row_actions(relationship, schema);
-            parser.call_element_reads = reads;
+            (parser.read_elements, parser.call_element_reads) = reads;
             parsed.actions = Some(actions?);
         }
         let continues = parser.chain_write && parser.at_chained_write()?;

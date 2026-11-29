@@ -9180,7 +9180,7 @@ reference_semantics = "strong"
 target_schema_id = "SchemaCatalog"
 construction_order = 35
 role_predicate = "true"
-retention_and_cut_rule = "FGSM-v4 per-record optional selected catalog: tag0 followed by forty zero bytes means unnamed epoch0; tag1 carries catalog OID32 and epoch u64. Retained with every live or historical manifest. V2/V3 decode absent; catalog-free encodings retain exact V3 bytes"
+retention_and_cut_rule = "FGSM-v4/v5 per-record optional selected catalog: tag0 followed by forty zero bytes means unnamed epoch0; tag1 carries catalog OID32 and epoch u64. Retained with every live or historical manifest. V2/V3 decode absent; encodings without a catalog or identity reservation retain exact V3 bytes"
 version_status = "active"
 max_size_bytes = 33
 
@@ -9194,7 +9194,35 @@ identity_class = "scalar"
 reference_semantics = "none"
 construction_order = 35
 role_predicate = "true"
-retention_and_cut_rule = "FGSM-v4 nonzero epoch exactly matching schema_root; mixed manifests use fixed145-byte records. Maximum frame is10+1048576*145=152043530 bytes; catalog-free V4 is noncanonical"
+retention_and_cut_rule = "FGSM-v4/v5 nonzero epoch exactly matching schema_root; mixed manifests use fixed145-byte records. Maximum V5 frame is26+1048576*145=152043546 bytes, including the16-byte reservation header. Catalog-free V4 is noncanonical; catalog-free V5 is canonical with a nonzero identity reservation"
+version_status = "active"
+max_size_bytes = 8
+
+[[field]]
+containing_schema = "PartitionManifest"
+field_tag = 0x0008
+stable_name = "reserved_vertex_counter"
+exact_wire_type = "u64"
+cardinality = "optional"
+identity_class = "scalar"
+reference_semantics = "none"
+construction_order = 35
+role_predicate = "true"
+retention_and_cut_rule = "FGSM-v5 fixed-header big-endian upper bound shared by all records, independent of graph commits and live vertex counts. Absent in V2/V3/V4; present with reserved_edge_counter in V5, and the pair cannot be all zero. Retain through every manifest replacement; recover before graph replay. Unissued capacity is permanently spent on writer reopen; new capacity is usable only after both root slots durably retain the bound"
+version_status = "active"
+max_size_bytes = 8
+
+[[field]]
+containing_schema = "PartitionManifest"
+field_tag = 0x0009
+stable_name = "reserved_edge_counter"
+exact_wire_type = "u64"
+cardinality = "optional"
+identity_class = "scalar"
+reference_semantics = "none"
+construction_order = 35
+role_predicate = "true"
+retention_and_cut_rule = "FGSM-v5 fixed-header big-endian upper bound shared by all records, independent of graph commits and live edge counts. Absent in V2/V3/V4; present with reserved_vertex_counter in V5, and the pair cannot be all zero. Retain through every manifest replacement; recover before graph replay. Unissued capacity is permanently spent on writer reopen; new capacity is usable only after both root slots durably retain the bound"
 version_status = "active"
 max_size_bytes = 8
 

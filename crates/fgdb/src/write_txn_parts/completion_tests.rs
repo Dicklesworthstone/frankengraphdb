@@ -100,6 +100,60 @@ fn every_validation_checkpoint_refuses_before_acceptance_and_releases_pin() {
 }
 
 #[test]
+fn catalog_transition_refuses_stale_read_and_write_transactions_before_publication() {
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+
+    let ((), report) = run_async_under_lab(0xf171_0104, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        let txcx = contexts.txn();
+        for writing in [false, true] {
+            let (mut database, mut transaction) = fixture(&cx, &txcx, writing).await;
+            let basis = transaction.basis();
+            let mut bindings = SymbolCatalog::default();
+            bindings
+                .bind("NewLabel", CatalogSymbol::Label(LabelId(900)))
+                .unwrap();
+            let catalog_seq = database.register_symbols(&cx, &bindings).await.unwrap();
+            assert!(catalog_seq.0 > basis.0);
+            let result = transaction.finish(&mut database, &cx).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(WriteTxnError::Write(WriteError::FirstCommitterWins {
+                        law: "FG-LAW-FCW-READ-01",
+                        ..
+                    }))
+                ),
+                "stale catalog basis must refuse, writing={writing}: {result:?}"
+            );
+            assert_eq!(database.frontier().unwrap(), catalog_seq);
+            assert!(database.vertex(VId(99)).unwrap().is_none());
+            assert_eq!(transaction.state(), EmbeddedTxnState::Aborted);
+            assert_eq!(txcx.outstanding_obligations(), 0);
+        }
+
+        // An entirely unobserved read-only workspace claims no schema or
+        // graph observations. Its close may retain its original basis.
+        let mut database = Database::open_memory(&cx, keys()).await.unwrap();
+        let mut empty = database.begin(&txcx).unwrap();
+        let basis = empty.basis();
+        let mut names = SymbolCatalog::default();
+        names
+            .bind("NewLabel", CatalogSymbol::Label(LabelId(900)))
+            .unwrap();
+        database.register_symbols(&cx, &names).await.unwrap();
+        assert!(matches!(
+            empty.finish(&mut database, &cx).await,
+            Ok(EmbeddedTxnCompletion::ReadClosed { snapshot_seq, .. })
+                if snapshot_seq == basis
+        ));
+        assert_eq!(txcx.outstanding_obligations(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn unwinding_completion_releases_the_pin_without_dropping_the_transaction() {
     let ((), report) = run_async_under_lab(0xf171_0102, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

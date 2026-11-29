@@ -413,6 +413,71 @@ fn terminal_rows_are_charged_on_delivery_and_child_budget_errors_stay_typed() {
 }
 
 #[test]
+fn complete_aggregate_admission_uses_final_groups_after_paging() {
+    let ((), report) = run_async_under_lab(0x860a_0009, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = database(&contexts.commit()).await;
+        let issuer = authority();
+        let mut scope = grant();
+        scope.limits.max_rows = 1;
+        let token = issuer.issue_at(&scope, 100).unwrap();
+        let pool = MemoryPool::new(262_144, 0).unwrap();
+        let params = GqlParameters::new();
+        let (mut ordered, _, _) = session(&db, &cx, &issuer, &token, &pool, || 100, limits()).await;
+        let grouped = ordered
+            .prepare(
+                &cx,
+                "MATCH (n:L) RETURN n.p AS p,COUNT(*) AS rows GROUP BY n.p ORDER BY p",
+                &params,
+            )
+            .unwrap();
+        let mut cursor = ordered
+            .execute_ordered_aggregate(&cx, &grouped, &params)
+            .unwrap()
+            .await
+            .unwrap();
+        refusal(
+            cursor.admit_remaining_rows(),
+            AuthorizationError::LimitExceeded(LimitDimension::Rows),
+        );
+        assert_eq!(cursor.state(), ScanState::Failed);
+        assert!(cursor.next_row().await.unwrap().is_none());
+        drop(cursor);
+        assert!(!ordered.is_closed());
+        assert_eq!(pool.used(), 0);
+
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN COUNT(*) AS rows",
+                vec![vec![Count(5)]],
+            ),
+            (
+                "MATCH (n:L) RETURN n.p AS p,COUNT(*) AS rows GROUP BY n.p ORDER BY p SKIP 1 LIMIT 1",
+                vec![vec![Value(scalar(1)), Count(1)]],
+            ),
+            (
+                "MATCH (n:L) RETURN n.p AS p,COUNT(*) AS rows GROUP BY n.p ORDER BY p LIMIT 0",
+                vec![],
+            ),
+        ] {
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            let mut cursor = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            cursor.admit_remaining_rows().unwrap();
+            cursor.admit_remaining_rows().unwrap();
+            assert_eq!(aggregate_values(&mut cursor).await, expected, "{text}");
+            drop(cursor);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn typed_rows_hold_memory_and_pending_read_drop_fuses_only_the_cursor() {
     let ((), report) = run_async_under_lab(0x860a_0007, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

@@ -284,6 +284,20 @@ workspace keeps the result and baseline you were exploring.
 
 ### Prism and Beacon: use native capabilities
 
+To run analysis on a database that is receiving writes, open **Analyze this graph**
+in the sidebar after a live graph read. **Run PageRank** and **Find connected
+components** rerun the displayed graph's statement with its original parameters
+and run the selected Prism procedure in one authorized read batch. Both reads
+share the pinned database generation and the signed row and work allowances.
+An explicitly historical graph read may select an earlier cut. Studio checks the
+two reported sequences before publishing the overlay.
+
+On success the refreshed graph becomes baseline A. The canvas shows the
+analytics overlay, the table and CSV contain the procedure rows, and the JSON
+view and export retain the original two-result batch envelope. The editor keeps
+your draft. A refused or cancelled batch leaves the previous results in place.
+An authorization refusal clears the session and its results.
+
 Query lenses include native PageRank and connected-components calls through
 Prism, plus Beacon graph-neighborhood retrieval with `graph_access => 'demand'`.
 They load editor contents; they do not fabricate algorithm results. Replace sample

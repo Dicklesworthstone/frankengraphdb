@@ -7,6 +7,89 @@ fn int(value: i64) -> GraphValue {
 }
 
 #[test]
+fn singleton_coalesce_preserves_the_whole_collection_argument() {
+    use fgdb_gql::GqlQueryPolicy;
+
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    let list = |values: Vec<GraphValue>| GraphValue::List(values.into_boxed_slice());
+    let map = GraphValue::map(vec![("a".into(), int(1))]).unwrap();
+    for (expression, expected) in [
+        ("coalesce([])", list(vec![])),
+        ("coalesce([1,2])", list(vec![int(1), int(2)])),
+        ("coalesce([NULL])", list(vec![null.clone()])),
+        ("coalesce([NULL,2])", list(vec![null.clone(), int(2)])),
+        (
+            "coalesce([[],[1]])",
+            list(vec![list(vec![]), list(vec![int(1)])]),
+        ),
+        ("coalesce([{a:1}])", list(vec![map.clone()])),
+        ("coalesce({a:1})", map),
+        ("coalesce(7)", int(7)),
+        ("coalesce(NULL)", null),
+        ("coalesce(coalesce([1,2]))", list(vec![int(1), int(2)])),
+        ("coalesce(reverse([1,2]))", list(vec![int(2), int(1)])),
+        ("coalesce([1,2], [1/0])", list(vec![int(1), int(2)])),
+        ("coalesce(NULL, [1,2], [1/0])", list(vec![int(1), int(2)])),
+    ] {
+        let statement = format!("RETURN {expression} AS value");
+        let result = execute(&statement, GqlQueryPolicy::new(100, 1000, 100_000, 100_000))
+            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(result.value.len(), 1, "{statement}");
+        assert_eq!(result.value[0].values(), &[expected], "{statement}");
+    }
+}
+
+#[test]
+fn singleton_coalesce_rebinds_lists_without_changing_the_template() {
+    use fgdb_gql::{GqlParameterType, GqlParameters, GqlQueryPolicy, PreparedGraphSetText};
+
+    for statement in [
+        "RETURN coalesce($xs) AS value",
+        "WITH $xs AS xs RETURN coalesce(xs) AS value",
+    ] {
+        let prepared = PreparedGraphSetText::prepare_with_parameter_types(
+            statement,
+            &[("xs", GqlParameterType::List)],
+            |_, _| None,
+        )
+        .unwrap();
+        let template = prepared.canonical_template_bytes();
+        for values in [
+            vec![],
+            vec![GraphValue::Scalar(CanonicalScalar::Null)],
+            vec![int(1), int(2)],
+            vec![GraphValue::List(vec![int(3)].into_boxed_slice())],
+        ] {
+            let arguments = GqlParameters::new()
+                .with_list("xs", values.clone())
+                .unwrap();
+            let result = prepared
+                .bind_parameters(&arguments)
+                .unwrap()
+                .execute_governed(
+                    GqlQueryPolicy::new(100, 1000, 100_000, 100_000),
+                    |_,
+                     _|
+                     -> Result<
+                        fgdb_gql::GqlQueryExecution<Vec<fgdb_gql::algebra::GraphValueRow>>,
+                        (),
+                    > {
+                        panic!("a parameter-only expression must not read a graph")
+                    },
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap();
+            assert_eq!(result.value.len(), 1);
+            assert_eq!(
+                result.value[0].values(),
+                &[GraphValue::List(values.into_boxed_slice())]
+            );
+            assert_eq!(prepared.canonical_template_bytes(), template);
+        }
+    }
+}
+
+#[test]
 fn nested_list_encoding_preserves_order_nulls_and_boundaries() {
     let list = GraphValue::List(
         vec![

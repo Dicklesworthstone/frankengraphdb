@@ -203,6 +203,10 @@ pub struct NativeAggregateSpoolCursor<'a, F> {
     failed: bool,
 }
 impl<F> NativeAggregateSpoolCursor<'_, F> {
+    pub(crate) fn remaining_rows(&self) -> u64 {
+        self.inner.remaining_rows()
+    }
+
     pub fn state(&self) -> ScanState {
         if self.failed {
             ScanState::Failed

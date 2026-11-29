@@ -1158,8 +1158,12 @@ struct Parser<'a> {
     /// (fgdb-20foe). An element name shadows every row or graph name.
     elements: Vec<&'a str>,
     /// Lexical element slots whose source contains only values that cannot
-    /// be multiplied, divided or raised to a power. Names may be shadowed.
+    /// be numeric operands, apart from NULL. Names may be shadowed.
     nonnumeric_elements: Vec<usize>,
+    /// Homogeneous literal-list element domains. NULL members do not widen a
+    /// known domain; mixed or computed members remain dynamic. These hints
+    /// validate scalar programs without replacing their runtime local reads.
+    scalar_elements: Vec<(usize, fgdb_types::CanonicalScalarKind)>,
     /// The byte offsets of WITH aliases known to hold maps: literals, map
     /// projections, declared map parameters and aliases of those bindings.
     /// Such a binding is a map, never a node, although its column type is the
@@ -1399,6 +1403,7 @@ impl<'a> Parser<'a> {
             read_elements: false,
             elements: Vec::new(),
             nonnumeric_elements: Vec::new(),
+            scalar_elements: Vec::new(),
             map_aliases: Vec::new(),
             lets: None,
             let_base: 0,

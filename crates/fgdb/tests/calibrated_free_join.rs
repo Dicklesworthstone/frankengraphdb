@@ -20,14 +20,15 @@
 //!    e-process drift fallback, and `EXPLAIN` / `EXPLAIN (CERTIFICATE)`
 //!    `JoinDecisionCard` rows.
 
+use core::convert::Infallible;
 use std::sync::Arc;
 
 use asupersync::lab::run_async_under_lab;
 use fgdb::{Database, DatabaseKeys, MemVfs, QueryResult, WriteBatch};
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
 use fgdb_gql::free_join::{
-    AgmExponent, BinaryObservation, ConformalJoinCalibration, JOIN_DECISION_POLICY_EPOCH,
-    JoinStrategy,
+    AgmExponent, BinaryObservation, CalibratedFreeJoin, ConformalJoinCalibration,
+    JOIN_DECISION_POLICY_EPOCH, JoinStrategy,
 };
 use fgdb_gql::{
     GqlParameters, GqlQueryError, GqlQueryPolicy, GraphSymbol, GraphSymbolKind, PreparedGraphText,
@@ -67,6 +68,61 @@ fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
 
 fn generous_policy() -> GqlQueryPolicy {
     GqlQueryPolicy::new(500_000, 500_000, 50_000_000, 50_000_000)
+}
+
+fn measured_calibration() -> ConformalJoinCalibration {
+    // These are six separate, declared star populations spanning the endpoint
+    // cardinalities used below. Their actual sketch errors are observations,
+    // not an implicit prior or a claim of population-wide statistical coverage.
+    // A rejecting unary predicate avoids materializing the star's output bag
+    // while retaining the raw-relation sketches measured before filtering.
+    static RESIDUALS: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    let residuals =
+        RESIDUALS.get_or_init(|| {
+            let query = PreparedGraphText::prepare_with_resolver(
+            "MATCH REPEATABLE ELEMENTS (a:Admin)-[:R]->(x), (a)-[:R]->(y), (a)-[:R]->(z) RETURN a",
+            symbols,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+            let plan = query.plan();
+            let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
+            [251_u128, 501, 1_001, 2_001, 4_001, 8_001]
+                .into_iter()
+                .map(|endpoint_count| {
+                    let (execution, card) = physical
+                        .execute_governed_with_calibration(
+                            plan,
+                            (endpoint_count * 2 - 1) as u64,
+                            (1..=endpoint_count).map(VId),
+                            (2..=endpoint_count)
+                                .map(|target| (EId(target - 1), VId(1), R, VId(target))),
+                            |_, _| Ok::<_, Infallible>(false),
+                            |_, _| Ok(None),
+                            &ConformalJoinCalibration::default(),
+                            generous_policy(),
+                            || Ok::<_, Infallible>(()),
+                        )
+                        .unwrap();
+                    assert!(execution.value.is_empty());
+                    assert_eq!(card.selected_strategy, card.pinned_fallback);
+                    assert!(card.relation_sketches.iter().all(|summary| {
+                        summary.exact_distinct_endpoints == endpoint_count as u64
+                    }));
+                    card.relation_sketches
+                        .iter()
+                        .map(|summary| summary.hll_relative_residual_ppm)
+                        .max()
+                        .unwrap() as f64
+                        / 1_000_000.0
+                })
+                .collect()
+        });
+    ConformalJoinCalibration {
+        calibration_residuals: residuals.clone(),
+        ..ConformalJoinCalibration::default()
+    }
 }
 
 async fn seed_rich_multiway_graph(cx: &CommitCx) -> Database<MemVfs> {
@@ -164,6 +220,12 @@ fn calibrated_free_join_matches_baseline_gla_oracle_across_cyclic_and_filtered_p
                 panic!("expected multiway pattern to compile to CalibratedFreeJoin: {text}")
             });
             assert_eq!(card.policy_epoch, JOIN_DECISION_POLICY_EPOCH);
+            assert_eq!(card.selected_strategy, card.pinned_fallback);
+            assert_eq!(card.conformal_conforming, None);
+            assert_eq!(card.conformal_threshold_bits, None);
+            assert_eq!(card.nonconformity_score_bits, None);
+            assert_eq!(card.drift_e_value_bits, 1.0_f64.to_bits());
+            assert!(!card.drift_rejected_null);
 
             // Baseline reference evaluation directly on GlaPlan without CalibratedFreeJoin
             let vertex_ids = raw_vertices.iter().map(|row| row.vid);
@@ -262,10 +324,24 @@ fn calibrated_free_join_matches_baseline_gla_oracle_across_cyclic_and_filtered_p
         assert!(claw_card.has_factorizable_suffix, "{claw_card:?}");
         assert_eq!(
             claw_card.selected_strategy,
-            JoinStrategy::FactorizedFreeJoin
+            JoinStrategy::WorstCaseOptimalGeneric
         );
         // Hub VId(1) has 3 S-neighbors {4, 5, 6} -> 3^3 = 27 combinations!
         assert_eq!(claw_exec.value.len(), 27);
+        let (adaptive_claw, adaptive_card) = db
+            .execute_graph_pattern_calibrated_at(
+                &query_cx,
+                &claw,
+                as_of,
+                &measured_calibration(),
+                generous_policy(),
+            )
+            .unwrap();
+        assert_eq!(
+            adaptive_card.unwrap().selected_strategy,
+            JoinStrategy::FactorizedFreeJoin
+        );
+        assert_eq!(adaptive_claw.value, claw_exec.value);
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
@@ -283,6 +359,7 @@ fn skewed_star_triangle_achieves_linear_wco_work_scaling_without_quadratic_blowu
         // exactly ONE directed triangle (1 -> 2 -> N+2 -> 1).
         // A binary join on `(c)-[:R]->(a)-[:R]->(b)` materializes N * N intermediates
         // (1,000,000 at N=1000), whereas WCO Generic Join intersects in O(N) work!
+        let calibration = measured_calibration();
         let mut observed_work = Vec::new();
         for n in [250_u128, 500, 1_000] {
             let mut db = Database::open_memory(&commit, keys()).await.unwrap();
@@ -314,7 +391,7 @@ fn skewed_star_triangle_achieves_linear_wco_work_scaling_without_quadratic_blowu
                     &query_cx,
                     &prepared,
                     db.frontier().unwrap(),
-                    &ConformalJoinCalibration::default(),
+                    &calibration,
                     generous_policy(),
                 )
                 .unwrap();
@@ -418,13 +495,51 @@ fn decision_card_replay_conformal_fallback_cancellation_and_explain_surface() {
         assert_eq!(card1.canonical_bytes(), card2.canonical_bytes());
         assert_eq!(card1.digest(), card2.digest());
         assert_eq!(card1.candidate_strategy, JoinStrategy::FactorizedFreeJoin);
-        assert_eq!(card1.selected_strategy, JoinStrategy::FactorizedFreeJoin);
+        assert_eq!(
+            card1.selected_strategy,
+            JoinStrategy::WorstCaseOptimalGeneric
+        );
         assert_eq!(card1.pinned_fallback, JoinStrategy::WorstCaseOptimalGeneric);
+        assert_eq!(card1.conformal_conforming, None);
+        assert_eq!(card1.conformal_threshold_bits, None);
+        assert_eq!(card1.nonconformity_score_bits, None);
+        assert_eq!(card1.drift_e_value_bits, 1.0_f64.to_bits());
+        assert!(!card1.drift_rejected_null);
+
+        let calibration = measured_calibration();
+        let (adaptive_exec, adaptive_card) = db
+            .execute_graph_pattern_calibrated_at(
+                &query_cx,
+                &prepared,
+                as_of,
+                &calibration,
+                generous_policy(),
+            )
+            .unwrap();
+        let (adaptive_replay, adaptive_replay_card) = db
+            .execute_graph_pattern_calibrated_at(
+                &query_cx,
+                &prepared,
+                as_of,
+                &calibration,
+                generous_policy(),
+            )
+            .unwrap();
+        let adaptive_card = adaptive_card.unwrap();
+        assert_eq!(
+            adaptive_card.selected_strategy,
+            JoinStrategy::FactorizedFreeJoin
+        );
+        assert_eq!(adaptive_card.conformal_conforming, Some(true));
+        assert_eq!(adaptive_card.drift_e_value_bits, 1.0_f64.to_bits());
+        assert_eq!(adaptive_card, adaptive_replay_card.unwrap());
+        assert_eq!(adaptive_exec.value, adaptive_replay.value);
+        assert_eq!(adaptive_exec.value, exec1.value);
 
         // 2. Conformal nonconformity fallback -> selects pinned_fallback while preserving exact rows!
         let nonconforming = ConformalJoinCalibration {
             observed_residual_override: Some(0.95),
-            ..ConformalJoinCalibration::default()
+            ..calibration.clone()
         };
         let (fallback_exec, fallback_card) = db
             .execute_graph_pattern_calibrated_at(
@@ -446,7 +561,7 @@ fn decision_card_replay_conformal_fallback_cancellation_and_explain_surface() {
         // 3. E-process drift rejection fallback -> selects pinned_fallback while preserving exact rows!
         let drifted = ConformalJoinCalibration {
             drift_observations: vec![BinaryObservation::One; 12],
-            ..ConformalJoinCalibration::default()
+            ..calibration
         };
         let (drift_exec, drift_card) = db
             .execute_graph_pattern_calibrated_at(
@@ -458,6 +573,7 @@ fn decision_card_replay_conformal_fallback_cancellation_and_explain_surface() {
             )
             .unwrap();
         let drift_card = drift_card.unwrap();
+        assert_eq!(drift_card.conformal_conforming, Some(true));
         assert!(drift_card.drift_rejected_null);
         assert_eq!(
             drift_card.selected_strategy,

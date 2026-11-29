@@ -121,11 +121,11 @@
 
 mod buffered_read;
 pub use buffered_read::{
-    BufferLimits, BufferStats, BufferedEdge, BufferedOpenError, BufferedProjectionCursor,
-    BufferedProjectionError, BufferedProjectionOutputGuard, BufferedProjectionRow,
-    BufferedQueryCursor, BufferedQueryError, BufferedQueryRow, BufferedReadError,
-    BufferedReadLimits, BufferedReadPublication, BufferedReadView, BufferedValue, MemoryError,
-    MemoryPool,
+    BufferLimits, BufferStats, BufferedEdge, BufferedHistoryCounts, BufferedOpenError,
+    BufferedProjectionCursor, BufferedProjectionError, BufferedProjectionOutputGuard,
+    BufferedProjectionRow, BufferedQueryCursor, BufferedQueryError, BufferedQueryRow,
+    BufferedReadError, BufferedReadLimits, BufferedReadPublication, BufferedReadView,
+    BufferedValue, MemoryError, MemoryPool,
 };
 
 mod bulk_load;
@@ -3566,14 +3566,8 @@ impl<V: Vfs + Clone> Database<V> {
                 // Validate the selected metadata and its independent chain
                 // binding BEFORE replacing any data. This does not admit
                 // damaged payloads or let a foreign root authorize repair.
-                select_checkpoint(cx, coordinator.chain(), &store, &probe, &keys, path)
-                    .await?
-                    .ok_or_else(|| {
-                        OpenError::Slot(SlotStoreError::Io(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "derived-data repair requires an authenticated selected root",
-                        )))
-                    })?;
+                require_repair_checkpoint(cx, coordinator.chain(), &store, &probe, &keys, path)
+                    .await?;
                 None
             }
         };
@@ -6405,35 +6399,13 @@ pub(crate) fn adjacency_endpoints(
 /// Add every element `row` mutates to `touched`: a set, or a vector the caller
 /// sorts and deduplicates once per commit.
 fn touched_elements(row: &DeltaRow, touched: &mut impl Extend<ElementId>) {
-    match row {
-        DeltaRow::CreateVertex { vid, .. } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-        }
-        DeltaRow::CreateEdge { eid, .. } => {
-            touched.extend([ElementId::Edge(*eid)]);
-        }
-        DeltaRow::DeleteVertex {
-            vid,
-            sorted_retired_incident_edges,
-            ..
-        } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-            touched.extend(
-                sorted_retired_incident_edges
-                    .iter()
-                    .map(|eid| ElementId::Edge(*eid)),
-            );
-        }
-        DeltaRow::DeleteEdge { eid, .. } => {
-            touched.extend([ElementId::Edge(*eid)]);
-        }
-        DeltaRow::LabelMembership { vid, .. } => {
-            touched.extend([ElementId::Vertex(*vid)]);
-        }
-        DeltaRow::Property { elem, .. } => {
-            touched.extend([*elem]);
-        }
-        _ => {}
+    let result = row.visit_touched_elements(&mut |element| {
+        touched.extend([element]);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
     }
 }
 
@@ -6951,6 +6923,27 @@ async fn require_database_dir<V: Vfs>(
         }
         Err(error) => Err(OpenError::Io(error)),
     }
+}
+
+/// Both capsule replacement and derived publication require this independent
+/// checkpoint/chain binding during a combined repair.
+async fn require_repair_checkpoint<V: Vfs>(
+    cx: &CommitCx,
+    chain: &fgdb_chronicle::MarkerChain,
+    store: &BlockStore<V>,
+    root: &RootStore<V>,
+    keys: &DatabaseKeys,
+    path: &Path,
+) -> Result<(), OpenError> {
+    select_checkpoint(cx, chain, store, root, keys, path)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| {
+            OpenError::Slot(SlotStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "derived-data repair requires an authenticated selected root",
+            )))
+        })
 }
 
 /// Authenticate the selected opener before reading or repairing its storage.

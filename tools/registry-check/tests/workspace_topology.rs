@@ -71,8 +71,9 @@ const ID_TABLE_PIN: &str = "fnv1a64:038e596f60f3489a";
 // live (9fcb6c08eb39d100 -> 714ca6dea8bd6d6b), and 9bea2ebe activated
 // fgdb-bolt (714ca6dea8bd6d6b -> fcb90ac21a190481). fgdb-bccws then changes
 // only the Asupersync pin to its reactor-succession repair in 0.6.0
-// (fcb90ac21a190481 -> 6ee5f6696b1fd10a). This constant follows.
-const SEMANTIC_CONTRACT_PIN: &str = "fnv1a64:6ee5f6696b1fd10a";
+// (fcb90ac21a190481 -> 6ee5f6696b1fd10a). The 0.7.0 release pin for #6
+// moves the contract to 1511be62b2861c34.
+const SEMANTIC_CONTRACT_PIN: &str = "fnv1a64:1511be62b2861c34";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -597,7 +598,7 @@ fn topology_neg_live_crate_declared_planned() {
 #[test]
 fn topology_neg_foundation_revision_drift() {
     let codes = codes_after(
-        "pinned_rev = \"3d0151aecae2443a735388e6ae4fbd387e78db2c\"",
+        "pinned_rev = \"d6364ac476b51b5dea9abeb10d7897d96ac8fba3\"",
         "pinned_rev = \"0000000000000000000000000000000000000000\"",
     );
     assert_reports(&codes, "foundation_rev_drift");

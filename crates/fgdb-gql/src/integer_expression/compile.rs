@@ -167,7 +167,9 @@ fn prepare_root(
                 }
                 continue;
             }
-            if matches!(op, Op::Numeric(_)) || (matches!(op, Op::RoundTo) && position == 0) {
+            if matches!(op, Op::Numeric(_) | Op::Power | Op::Atan2)
+                || (matches!(op, Op::RoundTo) && position == 0)
+            {
                 if !matches!(
                     nodes[child].kind,
                     Kind::Null | Kind::Integer | Kind::Float | Kind::Dynamic
@@ -728,6 +730,93 @@ mod tests {
             .unwrap()
             .evaluate_scalar_with_control(row, &mut |_| Ok::<_, ()>(()))
             .unwrap()
+    }
+
+    #[test]
+    fn binary_float_functions_validate_both_operand_domains() {
+        let text = Op::Scalar(
+            ScalarPredicate::new(
+                CanonicalScalar::ucs_basic_text("2").unwrap(),
+                IntegerComparison::Equal,
+            )
+            .unwrap(),
+        );
+        let decimal = Op::Scalar(
+            ScalarPredicate::new(
+                CanonicalScalar::Decimal(fgdb_types::CanonicalDecimal::default()),
+                IntegerComparison::Equal,
+            )
+            .unwrap(),
+        );
+        for op in [Op::Power, Op::Atan2] {
+            for invalid in [Op::Truth(Some(true)), text.clone(), decimal.clone()] {
+                for other in [Op::Literal(Some(2)), Op::Literal(None), Op::Local(0)] {
+                    for operands in [
+                        [invalid.clone(), other.clone()],
+                        [other.clone(), invalid.clone()],
+                    ] {
+                        assert!(matches!(
+                            prepare_scalar(&[operands[0].clone(), operands[1].clone(), op.clone()]),
+                            Err(GraphIntegerBuildError::OperandType { instruction: 2 }),
+                        ));
+                    }
+                }
+            }
+            // Known numeric/NULL inputs and unknown row/lexical inputs retain
+            // admission. Fractional exponent and finite-range checks remain
+            // value-dependent runtime errors, not preparation-time evaluation.
+            for operand in [
+                Op::Literal(Some(2)),
+                floating(2.0),
+                Op::Literal(None),
+                Op::ScalarColumn(0),
+                Op::Local(0),
+            ] {
+                for operands in [
+                    [operand.clone(), Op::Literal(Some(2))],
+                    [Op::Literal(Some(2)), operand],
+                ] {
+                    assert!(
+                        prepare_scalar(&[operands[0].clone(), operands[1].clone(), op.clone()])
+                            .is_ok(),
+                    );
+                }
+            }
+            for operands in [
+                [Op::Literal(None), Op::Literal(Some(2))],
+                [Op::Literal(Some(2)), Op::Literal(None)],
+            ] {
+                assert_eq!(
+                    scalar_value(&[operands[0].clone(), operands[1].clone(), op.clone()], &[]),
+                    CanonicalScalar::Null,
+                );
+            }
+        }
+        assert_eq!(
+            scalar_value(
+                &[Op::Literal(Some(2)), Op::Literal(Some(3)), Op::Power],
+                &[]
+            ),
+            CanonicalScalar::Float(fgdb_types::CanonicalF64::new(8.0)),
+        );
+        assert_eq!(
+            scalar_value(
+                &[Op::Literal(Some(0)), Op::Literal(Some(1)), Op::Atan2],
+                &[]
+            ),
+            CanonicalScalar::Float(fgdb_types::CanonicalF64::new(0.0)),
+        );
+        let dynamic = prepare_scalar(&[Op::Local(0), Op::Literal(Some(2)), Op::Power]).unwrap();
+        assert!(matches!(
+            dynamic.evaluate_scalar_with_control(
+                &[GraphValue::Scalar(CanonicalScalar::Bool(true))],
+                &mut |_| Ok::<_, ()>(()),
+            ),
+            Err(GraphIntegerEvaluationError::Value(GraphIntegerError {
+                kind: GraphIntegerErrorKind::IncompatibleOperands,
+                ..
+            })),
+        ));
     }
 
     #[test]

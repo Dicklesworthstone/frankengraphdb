@@ -4,7 +4,9 @@
 
 use super::*;
 use fgdb_delta_types::PropertyKeyId;
-pub use fgdb_strata::store::{BufferedEdge, BufferedReadError, BufferedReadLimits, BufferedValue};
+pub use fgdb_strata::store::{
+    BufferedEdge, BufferedHistoryCounts, BufferedReadError, BufferedReadLimits, BufferedValue,
+};
 use fgdb_strata::store::{BufferedPartition, BufferedRootAdmission, BufferedRootSelection};
 pub use fgdb_strata::tiered::buffer::{BufferLimits, BufferStats};
 use fgdb_strata::tiered::edge_scan::{BufferedEdgeDirection, BufferedEdgeIncidenceScan};
@@ -168,31 +170,44 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
         self,
         cx: &CommitCx,
     ) -> Result<BufferedReadView<V>, BufferedOpenError> {
-        self.into_read_view_with_history_counts(cx, 0).await
+        self.into_read_view_with_history_policy(cx, BufferedHistoryCounts::Automatic)
+            .await
     }
 
-    /// Admit this same publication with a bounded EId counting prepass for
-    /// overlapping V6 block ranges. Zero uses ordinary cold admission. A
+    /// Admit this same publication with bounded identity counting for
+    /// overlapping V6 edge and vertex ranges. Zero disables counting. A
     /// positive allowance of at least 32 bytes is drawn from the source pool.
-    /// Every extra block visit spends the same source-byte and work budgets.
+    /// Every extra visit spends the same source-byte and work budgets. The
+    /// ordinary `into_read_view` selects the counting allowance automatically.
     pub async fn into_read_view_with_history_counts(
         self,
         cx: &CommitCx,
         bytes: usize,
     ) -> Result<BufferedReadView<V>, BufferedOpenError> {
+        self.into_read_view_with_history_policy(cx, bytes.into())
+            .await
+    }
+
+    /// Admit this publication with automatic, disabled or byte-bounded history
+    /// counting, retaining its original resource limits and selected revision.
+    pub async fn into_read_view_with_history_policy(
+        self,
+        cx: &CommitCx,
+        counts: BufferedHistoryCounts,
+    ) -> Result<BufferedReadView<V>, BufferedOpenError> {
         let published = self.published;
         let admission: crate::SendFuture<'_, _> = match self.source {
             BufferedReadSource::Selected(selection) => {
-                Box::pin(selection.into_partition_with_history_counts(cx, bytes))
+                Box::pin(selection.into_partition_with_history_policy(cx, counts))
             }
             BufferedReadSource::Deferred { pool, limits } => {
-                Box::pin(published.store.open_buffered_root_with_admission(
+                Box::pin(published.store.open_buffered_root_with_admission_policy(
                     cx,
                     published.root_id,
                     self.admission,
                     pool,
                     limits,
-                    bytes,
+                    counts,
                 ))
             }
         };

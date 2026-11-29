@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+nightly-arena = ["fgdb/nightly-arena"]
+nightly-simd = ["fgdb/nightly-simd"]
+
 [dependencies]
 # The composition-layer engine (fgdb-j0vu, then fgdb-khec).
 #
@@ -22,7 +26,7 @@ workspace = true
 # one place the plan says both may be visible. Layer direction permits it:
 # composition is 13, verification is 14.
 fgdb = { path = "../fgdb" }
-asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "3d0151aecae2443a735388e6ae4fbd387e78db2c", version = "=0.6.0", default-features = false }
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3", version = "=0.7.0", default-features = false }
 fgdb-calibrate = { path = "../fgdb-calibrate" }
 fgdb-chronicle = { path = "../fgdb-chronicle" }
 fgdb-crypto = { path = "../fgdb-crypto" }

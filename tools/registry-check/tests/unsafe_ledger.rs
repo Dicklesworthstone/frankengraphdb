@@ -810,11 +810,11 @@ fn the_real_workspace_passes_its_own_boundary_check() {
     );
     assert_eq!(report.verification_lanes, 3);
     assert_eq!(
-        report.verification_cells, 21,
-        "seven ledger sites x three tools must be a complete matrix"
+        report.verification_cells, 39,
+        "thirteen ledger sites x three tools must be a complete matrix"
     );
-    assert_eq!(report.checked_cells, 2);
-    assert_eq!(report.candidate_cells, 14);
+    assert_eq!(report.checked_cells, 8);
+    assert_eq!(report.candidate_cells, 26);
     assert_eq!(report.excluded_cells, 5);
 }
 
@@ -1313,6 +1313,9 @@ fn allocator_pointer_and_parameterized_vec_exports_turn_the_api_red() {
         "pub fn leak_non_null() -> NonNull<u8> { todo!() }",
         "pub fn leak_allocator<A: core::alloc::Allocator>(value: A) { let _ = value; }",
         "pub type LeakVec = Vec<u8, PrivateRegionAllocator<'static>>;",
+        "pub use self::stable::StableBuffer;",
+        "pub struct StableBuffer;",
+        "pub fn bypass_query_context() -> StableBuffer<'static, u8> { todo!() }",
         "pub fn leak_raw(pointer: *mut u8) { let _ = pointer; }",
         "pub unsafe fn leak_unsafe() {}",
         "unsafe impl Marker for RegionScope {}",
@@ -1328,7 +1331,11 @@ fn allocator_pointer_and_parameterized_vec_exports_turn_the_api_red() {
 
 #[test]
 fn broadening_the_allocator_self_type_or_method_set_turns_the_contract_red() {
-    let broadened = REGION_VEC_SOURCE.replacen("PrivateRegionAllocator<'_> {", "RegionScope {", 1);
+    let broadened = REGION_VEC_SOURCE.replacen(
+        "Allocator for PrivateRegionAllocator<'_> {",
+        "Allocator for RegionScope {",
+        1,
+    );
     assert_ne!(broadened, REGION_VEC_SOURCE);
     assert!(
         region_vec_contract_violations(&broadened).contains(&"allocator_impl_contract_changed"),
@@ -1355,6 +1362,24 @@ fn broadening_the_allocator_self_type_or_method_set_turns_the_contract_red() {
 
 #[test]
 fn allocator_pointer_provenance_regressions_turn_the_contract_red() {
+    for (call, replacement) in [
+        (
+            "self.allocate_block(layout)",
+            "self.unchecked_allocate(layout)",
+        ),
+        (
+            "self.release_block(ptr, layout)",
+            "self.unchecked_release(ptr, layout)",
+        ),
+    ] {
+        let bypass = REGION_VEC_SOURCE.replacen(call, replacement, 1);
+        assert_ne!(bypass, REGION_VEC_SOURCE);
+        assert!(
+            region_vec_contract_violations(&bypass)
+                .contains(&"allocator_callback_delegation_changed"),
+            "unchecked callback escaped the shared allocation contract: {call}"
+        );
+    }
     let whole_chunk_retag = REGION_VEC_SOURCE.replacen(
         "            .as_mut_ptr()\n            .wrapping_add(slot.start);",
         "            .as_mut_slice()\n            .as_mut_ptr()\n            .wrapping_add(slot.start);",

@@ -3614,8 +3614,9 @@ where
 }
 
 /// openCypher coalesce over a composite argument: each argument in order
-/// until one is not NULL, which is the answer; no later argument runs. A call
-/// with one argument holds it directly, more hold the list of them.
+/// until one is not NULL, which is the answer; no later argument runs. Native
+/// calls always wrap the argument definitions in a List, even for one list
+/// value. Direct non-list definitions from the typed builder remain unary.
 $($asyncness)* fn coalesce_value<R, C, M, G>(
     arguments: &GraphSetValue,
     row: &GraphValueRow,

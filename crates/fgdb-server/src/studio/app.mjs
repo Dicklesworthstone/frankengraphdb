@@ -1,7 +1,7 @@
 import { colorIndex, graphQuery, queryBody, parseResponse, boundedText, extractGraph, filterGraph, cellText, csv, typedProperties } from './model.mjs';
 import { demoResult, atlasResult } from './demo.mjs';
 import { GraphCanvas } from './graph.mjs';
-import { RECIPES, temporalQuery, compareResults, compareProperties, differenceBody, inspectDifference, tracePath, analyticsOverlay, focusComponent, capabilityOrigin } from './experience.mjs';
+import { RECIPES, temporalQuery, compareResults, compareProperties, differenceBody, inspectDifference, tracePath, analyticsOverlay, analyzeReadBatch, focusComponent, capabilityOrigin } from './experience.mjs';
 
 const $=id=>document.getElementById(id);
 const paths={graph:'M5 5l14 7L5 19V5Zm-2 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0m14 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 19a2 2 0 1 0 4 0 2 2 0 1 0-4 0',layers:'m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5',clock:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2',code:'m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16',spark:'m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z',shield:'m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Zm-4 9 3 3 5-6',sun:'M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',moon:'M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10Z',help:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m6-3a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3h.01',search:'M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0m12 5 6 6',chevron:'m7 10 5 5 5-5',download:'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',table:'M3 4h18v16H3V4Zm0 5h18M3 14h18M9 4v16',type:'M4 5h16M12 5v15m-4 0h8M4 5v3m16-3v3',panel:'M3 4h18v16H3V4Zm12 0v16',plus:'M12 5v14M5 12h14',minus:'M5 12h14',fit:'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M8 8h8v8H8V8Z',play:'m8 4 12 8-12 8V4Z',close:'m6 6 12 12M6 18 18 6',terminal:'m5 6 6 6-6 6m9 0h5',database:'M3 6c0-4 18-4 18 0s-18 4-18 0Zm0 0v12c0 4 18 4 18 0V6M3 12c0 4 18 4 18 0',pin:'m8 3 8 0-1 6 4 5H5l4-5-1-6Zm4 11v8',menu:'M4 6h16M4 12h16M4 18h16',link:'m9 15 6-6M8 16l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 10a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-1 1',sliders:'M5 3v18M12 3v18M19 3v18M2 8h6m1 8h6m1-10h6',arrow:'M4 12h16m-6-6 6 6-6 6',node:'M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 2v3m0 14v3M2 12h3m14 0h3'};
@@ -50,8 +50,48 @@ $('query-editor').oninput=highlight;$('query-editor').onscroll=syncScroll;
 $('parameters-toggle').onclick=()=>{const open=$('parameters-panel').hidden;$('parameters-panel').hidden=!open;$('parameters-toggle').setAttribute('aria-expanded',String(open));if(open)$('query-parameters').focus();};
 function loadRecipe(recipe){activeRecipe=recipe.id;$('query-editor').value=recipe.query();$('query-parameters').value=recipe.parameters||'{}';highlight();showPage('explore');renderRecipes();toast(recipe.description);}
 function renderRecipes(){$('recipe-list').replaceChildren(...RECIPES.map(recipe=>{const glyph={GQL:'graph',Chronicle:'clock',Prism:'spark',Beacon:'search'}[recipe.family],b=button(recipe.title,()=>loadRecipe(recipe),'recipe'+(activeRecipe===recipe.id?' active':''),glyph);b.title=recipe.description;b.append(el('small',recipe.family,'family'));return b;}));}
+
+function updatePrismActions() {
+  const available = session && current && shown.nodes.length && !comparison;
+  $('prism-analysis').hidden = !available;
+  for (const id of ['prism-rank', 'prism-components']) $(id).disabled = !available || Boolean(controller);
+}
+
+async function runPrism(recipeId) {
+  const source = analysis ? baseline : current;
+  if (!session || !source || controller || comparison) return;
+  const recipe = RECIPES.find(item => item.id === recipeId);
+  const statement = recipe.query();
+  const body = '{"statements":[' + queryBody(source.statement, source.parameters) + ',' + queryBody(statement) + ']}';
+  const active = session, { ticket, signal } = begin();
+  busy(true);
+  status('Reading topology and running Prism on one database generation…');
+  const started = performance.now();
+  try {
+    const { data, raw } = await api(`/v1/databases/${encodeURIComponent(active.name)}/query-batch`, active.token, body, signal);
+    if (ticket !== requestId || session !== active) return;
+    const { topology, metrics, overlay } = analyzeReadBatch(data);
+    const elapsed = performance.now() - started;
+    const pin = { statement: source.statement, parameters: source.parameters, data: topology, sample: false };
+    publish(metrics, raw, statement, '{}', elapsed, false, { pin, overlay });
+    history.unshift({ statement, parameters: '{}', seq: metrics.seq, rows: metrics.rows.length, elapsed });
+    history = history.slice(0, 30);
+    renderHistory();
+    showView('graph');
+    status(`${overlay.analytics.matched} vertices mapped · snapshot ${metrics.seq} · ${elapsed.toFixed(1)} ms for both reads`);
+  } catch (error) {
+    if (ticket !== requestId || session !== active) return;
+    if ([401, 403, 404].includes(error.status)) clearSession();
+    status(error.message, true);
+    toast(error.message);
+  } finally {
+    finish(ticket);
+  }
+}
+$('prism-rank').onclick = () => runPrism('rank');
+$('prism-components').onclick = () => runPrism('components');
 function status(message,error=false){$('query-status').textContent=message;$('query-status').className=error?'error':'';}
-function busy(value){$('difference-open').disabled=value||!session;$('run-query').disabled=value;$('cancel-query').hidden=!value;$('run-label').textContent=value?'Running…':session?'Run query':'Connect to run';}
+function busy(value){updatePrismActions();$('difference-open').disabled=value||!session;$('run-query').disabled=value;$('cancel-query').hidden=!value;$('run-label').textContent=value?'Running…':session?'Run query':'Connect to run';}
 function cancel(notify=true){if(differenceTicket!==null){differenceTicket=null;$('difference-run').disabled=false;$('difference-status').textContent='Historical comparison interrupted.';}requestId++;controller?.abort();controller=null;clearTimeout(timeout);timeout=null;connecting=false;$('connect-submit').disabled=false;busy(false);if(notify){status('Browser request cancelled. Server-side cancellation is not guaranteed.');toast('Cancelled in this browser.');}}
 function finish(ticket){if(ticket!==requestId)return;clearTimeout(timeout);timeout=null;controller=null;busy(false);}
 function begin(){cancel(false);const ticket=requestId;controller=new AbortController();const signal=controller.signal;timeout=setTimeout(()=>{if(ticket===requestId){cancel(false);status('Browser request timed out after 30 seconds.',true);if($('difference-dialog').open)$('difference-status').textContent='Comparison timed out after 30 seconds.';if($('connect-dialog').open){$('connection-error').hidden=false;$('connection-error').textContent='Connection timed out.';}}},30000);return{ticket,signal};}
@@ -82,10 +122,10 @@ async function execute(){if(!session){showConnection();return;}const statement=$
   }catch(error){if(ticket!==requestId)return;if([401,403,404].includes(error.status))clearSession();else clearCurrent();status(error.message,true);toast(error.message);}finally{finish(ticket);}
 }
 $('run-query').onclick=execute;$('cancel-query').onclick=()=>cancel();$('disconnect-button').onclick=()=>{clearSession();status('Disconnected. Tab-local results and baseline cleared.');};
-function publish(data,raw,statement,parameters,elapsed,isSample){const mapped=extractGraph(data);comparisonResult=null;analysisResult=null;componentFocus='';current={data,raw,statement,parameters,elapsed,sample:isSample};graph=mapped;sample=isSample;analysis=false;selection=null;traceStart=null;hiddenLabels=new Set();tablePage=0;tableSort=null;sortAscending=true;$('node-search').value='';$('table-filter').value='';renderer.pathNodes=null;renderer.pathEdges=null;renderer.focus=false;refreshGraph(true);renderResult();}
+function publish(data,raw,statement,parameters,elapsed,isSample,pair=null){const mapped=extractGraph(data);comparisonResult=null;analysisResult=pair?.overlay??null;componentFocus='';current={data,raw,statement,parameters,elapsed,sample:isSample};graph=mapped;sample=isSample;analysis=Boolean(pair);if(pair){baseline=pair.pin;comparison=false;}selection=null;traceStart=null;hiddenLabels=new Set();tablePage=0;tableSort=null;sortAscending=true;$('node-search').value='';$('table-filter').value='';renderer.pathNodes=null;renderer.pathEdges=null;renderer.focus=false;refreshGraph(true);renderResult();}
 function loadSample(kind='classic',cut=104,retain=false){if(!retain)clearSession();else cancel(false);sampleKind=kind;sampleCut=cut;sample=true;const data=kind==='atlas'?atlasResult(cut):demoResult();const query=graphQuery();$('query-editor').value=query;$('query-parameters').value='{}';highlight();publish(data,JSON.stringify(data,null,2),query,'{}',null,true);updateConnection();showPage('explore');status('Illustrative sample · connect to execute the editor');}
 $('load-sample').onclick=()=>loadSample();$('load-atlas').onclick=()=>loadSample('atlas');
-function refreshGraph(restart=false){if(restart)resetTrace();shown=analysis&&baseline&&current?focusComponent(analyticsView(),componentFocus):comparison&&baseline&&current?(comparisonResult??=compareResults(baseline.data,current.data)):graph;const filtered=filterGraph(shown,hiddenLabels,$('node-search').value);if(restart)renderer.setData(shown,{preserve:true});renderer.setVisible(filtered);$('metric-nodes').textContent=current?String(filtered.nodes.length):'—';$('metric-edges').textContent=current?String(filtered.edges.length):'—';$('graph-empty').hidden=filtered.nodes.length!==0;renderLabels();renderNodes();renderInspector();renderComparison();const warnings=[...new Set(shown.warnings||[])];$('graph-notice').hidden=!warnings.length;$('graph-notice').textContent=warnings.join(' ');}
+function refreshGraph(restart=false){if(restart)resetTrace();shown=analysis&&baseline&&current?focusComponent(analyticsView(),componentFocus):comparison&&baseline&&current?(comparisonResult??=compareResults(baseline.data,current.data)):graph;updatePrismActions();const filtered=filterGraph(shown,hiddenLabels,$('node-search').value);if(restart)renderer.setData(shown,{preserve:true});renderer.setVisible(filtered);$('metric-nodes').textContent=current?String(filtered.nodes.length):'—';$('metric-edges').textContent=current?String(filtered.edges.length):'—';$('graph-empty').hidden=filtered.nodes.length!==0;renderLabels();renderNodes();renderInspector();renderComparison();const warnings=[...new Set(shown.warnings||[])];$('graph-notice').hidden=!warnings.length;$('graph-notice').textContent=warnings.join(' ');}
 function renderResult(){$('export-button').disabled=!current;$('pin-baseline').disabled=!current;$('snapshot-status').textContent=current?`snapshot ${current.data.seq??'not supplied'}`:'No result';$('canvas-sequence').textContent=current?`SEQ ${current.data.seq??'—'}`:'NO RESULT';refreshGraph();renderChronicle();if(view==='table')renderTable();if(view==='json')renderJSON();}
 function renderLabels(){const counts=new Map();for(const n of shown.nodes)counts.set(n.group,(counts.get(n.group)||0)+1);$('label-count').textContent=String(counts.size);$('label-filters').replaceChildren(...[...counts].sort((a,b)=>b[1]-a[1]).map(([label,count])=>{const b=button('',()=>{hiddenLabels.has(label)?hiddenLabels.delete(label):hiddenLabels.add(label);resetTrace();refreshGraph();},'label-button'+(hiddenLabels.has(label)?' off':''));b.setAttribute('aria-pressed',String(!hiddenLabels.has(label)));b.replaceChildren();const name=el('span');name.append(swatch(label),document.createTextNode(label));b.append(name,el('code',String(count)));return b;}));}
 function renderNodes(){const visible=filterGraph(shown,hiddenLabels,$('node-search').value),nodes=visible.nodes.filter(n=>visible.matches.has(n.id)).sort((a,b)=>b.degree-a.degree||a.title.localeCompare(b.title));$('node-list-count').textContent=String(nodes.length);$('node-list').replaceChildren(...nodes.slice(0,150).map(n=>{const b=button('',()=>renderer.select({kind:'node',id:n.id},true),'node-option'+(selection?.kind==='node'&&selection.id===n.id?' selected':''));b.replaceChildren(swatch(n.group),el('span',n.title),el('small',String(n.degree)));b.title=`${n.title} · ${n.id}`;return b;}));if(nodes.length>150)$('node-list').append(el('p','Showing the first 150 matches. Refine your search.','muted'));}

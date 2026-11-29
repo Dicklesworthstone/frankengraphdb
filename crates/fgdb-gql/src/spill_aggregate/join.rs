@@ -17,8 +17,10 @@ use fgdb_types::CommitSeq;
 
 /// A complete native numeric definition sealed with its fixed-hop input plan.
 /// Private input may omit the identity prefix required by directly delivered
-/// join rows. The existing compiler still refuses child DISTINCT/pagination,
-/// probes, OPTIONAL, variable-length expansion and unsupported projections.
+/// join rows. Correlated probes and one terminal correlated fixed-hop OPTIONAL
+/// share the ordinary join driver. Child DISTINCT/pagination, independent or
+/// nested OPTIONAL scopes, variable-length expansion and unproved projections
+/// still refuse before source construction.
 #[derive(Clone, Debug)]
 pub struct AsyncEdgeJoinSpillAggregatePlan {
     input: AsyncEdgeJoinPlan,

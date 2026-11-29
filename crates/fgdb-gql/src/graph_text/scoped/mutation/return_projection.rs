@@ -123,27 +123,198 @@ fn expression_error(source: GraphMutationTextError) -> GraphSetTextError {
     }
 }
 
-/// A literal's domain cannot change when a row arrives. Reject impossible
-/// metadata operands during preparation, including behind an empty source or
-/// LIMIT 0. Computed values, nullable map projections and row/local references
-/// keep their ordinary runtime checks; literal NULL propagates for every kind.
-fn admit_metadata_literal(
+/// Possible successful result domains proved by an expression's constructors.
+/// This is separate from relational column types: Any can describe a known
+/// map, while scalar bytecode can carry a composite local. NULL is retained
+/// so null-only operands preserve the functions' propagation law.
+#[derive(Clone, Copy)]
+struct KnownValueShape(u8);
+
+impl KnownValueShape {
+    const NULL: Self = Self(1);
+    const SCALAR: Self = Self(2);
+    const LIST: Self = Self(4);
+    const MAP: Self = Self(8);
+    const VERTEX: Self = Self(16);
+    const EDGE: Self = Self(32);
+
+    fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn disjoint_nonnull(self, accepted: Self) -> bool {
+        self.0 & !Self::NULL.0 != 0 && self.0 & accepted.0 == 0
+    }
+}
+
+fn known_null(value: &ReadValueTemplate) -> bool {
+    known_value_shape(value).is_some_and(|shape| shape.0 == KnownValueShape::NULL.0)
+}
+
+/// Inspect definitions only. No conditions, lazy branches, parameters or
+/// graph reads execute to discover a type. Missing evidence remains unknown.
+fn known_value_shape(value: &ReadValueTemplate) -> Option<KnownValueShape> {
+    use crate::{GraphElementMetadata as Metadata, GraphValueFunction as Function};
+    use KnownValueShape as Shape;
+    use ReadValueTemplate as Value;
+
+    let nullable = |shape: Shape| shape.union(Shape::NULL);
+    let propagating = |input: &Value, shape: Shape| {
+        if known_null(input) {
+            Shape::NULL
+        } else {
+            nullable(shape)
+        }
+    };
+    Some(match value {
+        Value::Literal(value) => match value.value() {
+            CanonicalScalar::Null => Shape::NULL,
+            _ => Shape::SCALAR,
+        },
+        Value::List(_) => Shape::LIST,
+        Value::MapLiteral { guard, .. } => match guard.as_deref() {
+            Some(guard) => propagating(guard, Shape::MAP),
+            None => Shape::MAP,
+        },
+        Value::MapOverlay { base, .. } => propagating(base, Shape::MAP),
+        Value::Comprehension { list, .. } => propagating(list, Shape::LIST),
+        Value::Slice { list, from, to } => {
+            if [Some(list.as_ref()), from.as_deref(), to.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(known_null)
+            {
+                Shape::NULL
+            } else {
+                nullable(Shape::LIST)
+            }
+        }
+        Value::Range { start, end, step } => {
+            if [Some(start.as_ref()), Some(end.as_ref()), step.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(known_null)
+            {
+                Shape::NULL
+            } else {
+                nullable(Shape::LIST)
+            }
+        }
+        Value::Size(input) => propagating(input, Shape::SCALAR),
+        Value::Quantifier { list, .. } | Value::In { list, .. } => propagating(list, Shape::SCALAR),
+        Value::Equal { left, right } | Value::Ordered { left, right, .. } => {
+            if known_null(left) || known_null(right) {
+                Shape::NULL
+            } else {
+                nullable(Shape::SCALAR)
+            }
+        }
+        Value::Keys(input) => propagating(input, Shape::LIST),
+        Value::ElementMetadata { kind, value, .. } => propagating(
+            value,
+            match kind {
+                Metadata::Labels | Metadata::Keys => Shape::LIST,
+                Metadata::Type => Shape::SCALAR,
+                Metadata::Properties => Shape::MAP,
+                Metadata::StartNode | Metadata::EndNode => Shape::VERTEX,
+            },
+        ),
+        Value::Temporal { argument, .. } => propagating(argument, Shape::SCALAR),
+        Value::Random { .. } => Shape::SCALAR,
+        Value::Function { function, argument } => match function {
+            Function::PathNodes | Function::PathRelationships => propagating(argument, Shape::LIST),
+            Function::Split => {
+                if let Value::List(arguments) = argument.as_ref()
+                    && arguments.iter().any(known_null)
+                {
+                    Shape::NULL
+                } else {
+                    nullable(Shape::LIST)
+                }
+            }
+            Function::Reverse => propagating(argument, Shape::LIST.union(Shape::SCALAR)),
+            Function::Add | Function::Subtract => {
+                if let Value::List(arguments) = argument.as_ref()
+                    && arguments.iter().any(known_null)
+                {
+                    Shape::NULL
+                } else if matches!(function, Function::Add) {
+                    nullable(Shape::LIST.union(Shape::SCALAR))
+                } else {
+                    nullable(Shape::SCALAR)
+                }
+            }
+            Function::PercentileDisc
+            | Function::PercentileCont
+            | Function::StDev
+            | Function::StDevP => nullable(Shape::SCALAR),
+            Function::Coalesce => {
+                let Value::List(values) = argument.as_ref() else {
+                    return None;
+                };
+                let mut shape = Shape::NULL;
+                for value in values {
+                    shape = shape.union(known_value_shape(value)?);
+                }
+                shape
+            }
+        },
+        Value::Case { arms, otherwise } => {
+            let mut shape = Shape::NULL;
+            for (_, value) in arms {
+                shape = shape.union(known_value_shape(value)?);
+            }
+            if let Some(value) = otherwise {
+                shape = shape.union(known_value_shape(value)?);
+            }
+            shape
+        }
+        Value::Let { body, .. } => known_value_shape(body)?,
+        Value::Column(_)
+        | Value::Local(_)
+        | Value::Parameter { .. }
+        | Value::Integer { .. }
+        | Value::Index { .. }
+        | Value::MapGet { .. }
+        | Value::Reduce { .. } => return None,
+    })
+}
+
+pub(super) fn known_nonlist(value: &ReadValueTemplate) -> bool {
+    known_value_shape(value).is_some_and(|shape| shape.disjoint_nonnull(KnownValueShape::LIST))
+}
+
+fn admit_list_operand(value: &ReadValueTemplate, at: usize) -> Result<(), GraphSetTextError> {
+    if known_nonlist(value) {
+        return Err(GraphSetTextError {
+            offset: at,
+            kind: GraphSetTextErrorKind::Pattern(GraphPatternTextErrorKind::InvalidArgumentType(
+                "a list or NULL",
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Reject a proved-incompatible domain before catalog access, even when the
+/// source is empty or LIMIT is zero. Mixed and unknown domains stay dynamic.
+fn admit_metadata_operand(
     kind: crate::GraphElementMetadata,
     value: &ReadValueTemplate,
     at: usize,
 ) -> Result<(), GraphSetTextError> {
     use crate::GraphElementMetadata;
 
-    let invalid = match value {
-        ReadValueTemplate::Literal(value) => !matches!(value.value(), CanonicalScalar::Null),
-        ReadValueTemplate::List(_) => true,
-        ReadValueTemplate::MapLiteral { guard: None, .. } => !matches!(
-            kind,
-            GraphElementMetadata::Properties | GraphElementMetadata::Keys
-        ),
-        _ => false,
+    let accepted = match kind {
+        GraphElementMetadata::Labels => KnownValueShape::VERTEX,
+        GraphElementMetadata::Type
+        | GraphElementMetadata::StartNode
+        | GraphElementMetadata::EndNode => KnownValueShape::EDGE,
+        GraphElementMetadata::Properties | GraphElementMetadata::Keys => KnownValueShape::VERTEX
+            .union(KnownValueShape::EDGE)
+            .union(KnownValueShape::MAP),
     };
-    if invalid {
+    if known_value_shape(value).is_some_and(|shape| shape.disjoint_nonnull(accepted)) {
         let expected = match kind {
             GraphElementMetadata::Labels => "a vertex or NULL",
             GraphElementMetadata::Type
@@ -3600,7 +3771,7 @@ impl<'a> Parser<'a> {
             let value =
                 self.read_recursive_value(inputs.as_deref_mut(), schema, resolve, depth + 1)?;
             self.punct(b')', ")")?;
-            admit_metadata_literal(kind, &value, argument_at)?;
+            admit_metadata_operand(kind, &value, argument_at)?;
             ReadValueTemplate::ElementMetadata {
                 kind,
                 value: Box::new(value),
@@ -4060,7 +4231,7 @@ impl<'a> Parser<'a> {
                 )
             };
             self.punct(b')', ")")?;
-            admit_metadata_literal(
+            admit_metadata_operand(
                 if keys {
                     crate::GraphElementMetadata::Keys
                 } else {
@@ -4568,6 +4739,14 @@ impl<'a> Parser<'a> {
                 first = false;
                 match token.kind {
                     TokenKind::Punct(b'[' | b'{') => return Ok(true),
+                    TokenKind::Parameter(name)
+                        if matches!(
+                            self.parameter_types.get(name),
+                            Some(GqlParameterType::List | GqlParameterType::Map)
+                        ) =>
+                    {
+                        return Ok(true);
+                    }
                     TokenKind::Word(word) => {
                         let next = lexer.clone().next()?.kind;
                         // A named subscript (including a later .property)
@@ -4622,8 +4801,9 @@ impl<'a> Parser<'a> {
     }
 
     /// The arguments and closing parenthesis of a value function call, after
-    /// its `(`: one argument is the value, more are the list of them. Out of
-    /// line, so the value reader's recursive frame stays as narrow as before.
+    /// its `(`: a fixed unary function takes its value directly. COALESCE
+    /// always keeps an argument vector, so one list value cannot be mistaken
+    /// for several arguments. Out of line to keep the recursive frame narrow.
     #[inline(never)]
     fn value_function_call(
         &mut self,
@@ -4648,7 +4828,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.punct(b')', ")")?;
-        let argument = if arguments.len() == 1 {
+        let argument = if arguments.len() == 1 && function != crate::GraphValueFunction::Coalesce {
             arguments.pop().expect("one argument")
         } else {
             ReadValueTemplate::List(arguments)
@@ -4707,7 +4887,9 @@ impl<'a> Parser<'a> {
         Ok(match function {
             ListFunction::Head | ListFunction::Last | ListFunction::Tail => {
                 self.infer_collection_parameter(GqlParameterType::List, schema)?;
+                let list_at = self.current.at;
                 let list = Box::new(next(self, inputs, resolve)?);
+                admit_list_operand(&list, list_at)?;
                 match function {
                     ListFunction::Head => ReadValueTemplate::Index {
                         list,
@@ -4743,12 +4925,19 @@ impl<'a> Parser<'a> {
                 let element = self.name()?;
                 self.word("IN")?;
                 self.infer_collection_parameter(GqlParameterType::List, schema)?;
+                let list_at = self.current.at;
                 let list = Box::new(next(self, inputs.as_deref_mut(), resolve)?);
+                admit_list_operand(&list, list_at)?;
                 self.punct(b'|', "|")?;
                 self.elements.push(accumulator.text);
+                let scalar_types = self.scalar_elements.len();
+                let nonnumeric_types = self.nonnumeric_elements.len();
+                self.record_element_type(&list);
                 self.elements.push(element.text);
                 let expr = next(self, inputs, resolve);
                 self.elements.truncate(self.elements.len() - 2);
+                self.scalar_elements.truncate(scalar_types);
+                self.nonnumeric_elements.truncate(nonnumeric_types);
                 ReadValueTemplate::Reduce {
                     init,
                     list,
@@ -4779,28 +4968,68 @@ impl<'a> Parser<'a> {
         let element = self.name()?;
         self.word("IN")?;
         self.infer_collection_parameter(GqlParameterType::List, schema)?;
+        let list_at = self.current.at;
         let list = self.read_recursive_value(inputs.as_deref_mut(), schema, resolve, depth + 1)?;
-        // Refine an element only when every member is known to be
-        // incompatible. Mixed and computed sources keep their runtime checks.
-        let nonnumeric = matches!(&list, ReadValueTemplate::List(items)
-        if !items.is_empty() && items.iter().all(|item| match item {
-            ReadValueTemplate::Literal(value) => matches!(
-                value.value(), CanonicalScalar::Text(_) | CanonicalScalar::Bool(_)
-            ),
-            ReadValueTemplate::List(_) | ReadValueTemplate::MapLiteral { guard: None, .. } => true,
-            _ => false,
-        }));
-        if nonnumeric {
-            self.nonnumeric_elements.push(self.elements.len());
-        }
+        admit_list_operand(&list, list_at)?;
+        let scalar_types = self.scalar_elements.len();
+        let nonnumeric_types = self.nonnumeric_elements.len();
+        self.record_element_type(&list);
         self.elements.push(element.text);
         let parts = self.element_parts(inputs, schema, resolve, depth, projection);
         self.elements.pop();
-        if nonnumeric {
-            self.nonnumeric_elements.pop();
-        }
+        self.scalar_elements.truncate(scalar_types);
+        self.nonnumeric_elements.truncate(nonnumeric_types);
         let (filter, map) = parts?;
         Ok((list, filter, map))
+    }
+
+    /// Retain a literal collection's element domain at its lexical binding,
+    /// never at its spelling. NULL members are compatible with a known scalar
+    /// domain; an all-NULL list has the NULL domain. Empty, heterogeneous and
+    /// computed collections keep dynamic scalar admission. The separate
+    /// nonnumeric proof also covers mixtures of text, Boolean, list and map
+    /// values without pretending those mixtures have one scalar type.
+    fn record_element_type(&mut self, list: &ReadValueTemplate) {
+        use fgdb_types::CanonicalScalarKind as Kind;
+
+        let ReadValueTemplate::List(items) = list else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let mut kind = Some(Kind::Null);
+        let mut nonnumeric = true;
+        let mut nonnull = false;
+        for item in items {
+            let literal = match item {
+                ReadValueTemplate::Literal(value) => Some(value.kind()),
+                _ => None,
+            };
+            kind = match (kind, literal) {
+                (Some(previous), Some(Kind::Null)) => Some(previous),
+                (Some(Kind::Null), Some(next)) => Some(next),
+                (Some(previous), Some(next)) if previous == next => Some(previous),
+                _ => None,
+            };
+            match item {
+                ReadValueTemplate::Literal(value) => match value.value() {
+                    CanonicalScalar::Null => {}
+                    CanonicalScalar::Text(_) | CanonicalScalar::Bool(_) => nonnull = true,
+                    _ => nonnumeric = false,
+                },
+                ReadValueTemplate::List(_) | ReadValueTemplate::MapLiteral { guard: None, .. } => {
+                    nonnull = true
+                }
+                _ => nonnumeric = false,
+            }
+        }
+        if let Some(kind) = kind {
+            self.scalar_elements.push((self.elements.len(), kind));
+        }
+        if nonnumeric && nonnull {
+            self.nonnumeric_elements.push(self.elements.len());
+        }
     }
 
     #[allow(clippy::type_complexity)]

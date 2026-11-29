@@ -82,6 +82,111 @@ fn metadata_row_domains_do_not_revive_shadowed_graph_bindings() {
     }
 }
 
+#[test]
+fn composite_operand_domains_are_rejected_before_empty_inputs_or_catalog_reads() {
+    for expression in [
+        "properties(range(1,2))",
+        "properties([x IN [1] | x])",
+        "properties(tail([1,2]))",
+        "properties(split('a,b',','))",
+        "properties(keys({a:1}))",
+        "properties(reverse([1,2]))",
+        "labels(properties({a:1}))",
+        "type(properties({a:1}))",
+        "labels(CASE WHEN true THEN {a:1} ELSE NULL END)",
+        "properties(coalesce(NULL, [1,2]))",
+        "properties(coalesce([NULL]))",
+        "head({a:1})",
+        "last({a:1})",
+        "tail(1)",
+        "[x IN {a:1} | x]",
+        "any(x IN true WHERE true)",
+        "reduce(s=0, x IN {a:1} | s)",
+        "1 IN properties({a:1})",
+        "1 IN CASE WHEN true THEN {a:1} ELSE {b:2} END",
+    ] {
+        for prefix in [
+            "RETURN ",
+            "MATCH (n) RETURN ",
+            "UNWIND [] AS unused RETURN ",
+        ] {
+            for suffix in ["", " LIMIT 0"] {
+                let statement = format!("{prefix}{expression} AS value{suffix}");
+                let calls = Cell::new(0);
+                let refusal = PreparedGraphSetText::prepare(&statement, |kind, name| {
+                    calls.set(calls.get() + 1);
+                    Catalog("p").resolve_symbol(kind, name)
+                })
+                .map(|_| ())
+                .expect_err(&statement);
+                assert!(
+                    matches!(
+                        refusal.kind,
+                        fgdb_gql::GraphSetTextErrorKind::Pattern(
+                            fgdb_gql::GraphPatternTextErrorKind::InvalidArgumentType(_)
+                        )
+                    ),
+                    "{statement}: {refusal:?}"
+                );
+                assert_eq!(calls.get(), 0, "{statement}");
+            }
+        }
+    }
+}
+
+#[test]
+fn composite_admission_preserves_null_maps_subscripts_and_dynamic_inputs() {
+    let source = metadata_fixture();
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    let list = |values: Vec<GraphValue>| GraphValue::List(values.into_boxed_slice());
+    for (expression, expected) in [
+        ("properties(NULL)", null.clone()),
+        ("properties(tail(NULL))", null.clone()),
+        ("properties(split(NULL, ','))", null.clone()),
+        ("properties([1][NULL..])", null.clone()),
+        ("properties([1] + NULL)", null.clone()),
+        ("properties([] = NULL)", null.clone()),
+        ("properties([] < NULL)", null.clone()),
+        ("properties(1 IN NULL)", null.clone()),
+        ("properties(coalesce(NULL))", null.clone()),
+        ("head(NULL)", null.clone()),
+        ("any(x IN NULL WHERE true)", null.clone()),
+        ("reduce(s=0, x IN NULL | s)", null.clone()),
+        ("1 IN NULL", null),
+        ("properties({a:1})", map(&[("a", integer(1))])),
+        (
+            "properties(CASE WHEN true THEN {a:1} ELSE NULL END)",
+            map(&[("a", integer(1))]),
+        ),
+        (
+            "properties(coalesce(NULL, {a:1}))",
+            map(&[("a", integer(1))]),
+        ),
+        ("{a:1}['a']", integer(1)),
+        ("size('abc')", integer(3)),
+        ("head([1,2])", integer(1)),
+        ("tail([1,2])", list(vec![integer(2)])),
+    ] {
+        let statement = format!("RETURN {expression} AS value");
+        let result = source
+            .dynamic(&statement, &Cell::new(0))
+            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(result, vec![vec![expected]], "{statement}");
+    }
+    // Indexed elements remain unknown to the constructor proof; the ordinary
+    // reader still owns and authorizes their metadata.
+    let expected = source
+        .dynamic("MATCH (n) RETURN properties(n) AS value", &Cell::new(0))
+        .unwrap();
+    let indexed = source
+        .dynamic(
+            "MATCH (n) RETURN properties(head([n])) AS value",
+            &Cell::new(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, expected);
+}
+
 enum FixtureRead<'a> {
     Property(PropertyKeyId),
     Metadata {
@@ -897,6 +1002,172 @@ fn property_names_bind_both_template_and_plan_identity_only_when_maps_are_read()
             );
         }
     }
+}
+
+#[test]
+fn literal_collection_locals_are_typechecked_before_source_cardinality() {
+    for expression in [
+        "any(x IN ['bad', NULL] WHERE x % 2 = 0)",
+        "all(x IN [NULL, true] WHERE -x < 0)",
+        "none(x IN [false, NULL] WHERE +x > 0)",
+        "single(x IN ['bad', NULL] WHERE x - 1 = 0)",
+        "any(x IN [true, NULL] WHERE 1 - x = 0)",
+        "all(x IN ['bad', NULL] WHERE abs(x) = 0)",
+        "all(x IN ['bad', NULL] WHERE sqrt(x) = 0)",
+        "all(x IN [true, NULL] WHERE round(x, 1) = 0)",
+        "all(x IN ['bad', NULL] WHERE round(1, x) = 0)",
+        "all(x IN ['bad', NULL] WHERE atan2(x, 1) = 0)",
+        "all(x IN ['bad', NULL] WHERE atan2(1, x) = 0)",
+        "all(x IN [1, NULL] WHERE atan2(toBoolean(x), 1) = 0)",
+        "all(x IN [1, NULL] WHERE atan2(1, toString(x)) = 0)",
+        "any(x IN [1, NULL] WHERE 2 ^ (x = 1) = 1)",
+        "any(x IN [1, NULL] WHERE (x = 1) ^ 2 = 1)",
+        "all(x IN [true, NULL] WHERE toUpper(x) = '')",
+        "any(x IN [1, NULL] WHERE NOT x)",
+        "all(x IN [[1], {}, NULL] WHERE abs(x) = 0)",
+        "[x IN ['bad', NULL] | -x]",
+        "[x IN ['bad', NULL] WHERE x - 1 = 0 | x]",
+        "reduce(total = 0, x IN ['bad', NULL] | total - x)",
+        "reduce(total = 0, x IN [true, NULL] | abs(x))",
+        "all(x IN [1] WHERE any(x IN ['bad', NULL] WHERE x % 2 = 0))",
+    ] {
+        for prefix in [
+            "RETURN ",
+            "MATCH (n:L) RETURN ",
+            "UNWIND [] AS unused RETURN ",
+            "UNWIND [1] AS unused RETURN ",
+        ] {
+            for suffix in ["", " LIMIT 0"] {
+                let text = format!("{prefix}{expression} AS result{suffix}");
+                let mut calls = 0;
+                let error = PreparedGraphSetText::prepare(&text, |_, _: &str| {
+                    calls += 1;
+                    None
+                })
+                .map(|_| ())
+                .expect_err("known-invalid local domains cannot be hidden by an empty source");
+                assert_eq!(error.class(), fgdb_gql::GqlRefusalClass::Syntax, "{text}");
+                assert!(
+                    matches!(
+                        error.kind,
+                        fgdb_gql::GraphSetTextErrorKind::Pattern(
+                            fgdb_gql::GraphPatternTextErrorKind::InvalidArgumentType(_)
+                        ) | fgdb_gql::GraphSetTextErrorKind::IntegerExpression(
+                            fgdb_gql::GraphIntegerBuildError::OperandType { .. }
+                        )
+                    ),
+                    "the refusal must establish an operand-domain error: {text}: {error:?}",
+                );
+                assert!(error.offset >= prefix.len(), "{text}: {error:?}");
+                assert!(
+                    error.offset < prefix.len() + expression.len(),
+                    "{text}: {error:?}"
+                );
+                assert_eq!(
+                    calls, 0,
+                    "type admission precedes catalog resolution: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lexical_type_witnesses_preserve_nulls_shadowing_conversions_and_dynamic_values() {
+    let source = metadata_fixture();
+    let reads = Cell::new(0);
+    let boolean = |value| GraphValue::Scalar(CanonicalScalar::Bool(value));
+    let list = |values: Vec<GraphValue>| GraphValue::List(values.into_boxed_slice());
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    for (expression, expected) in [
+        ("any(x IN [2, NULL] WHERE x % 2 = 0)", boolean(true)),
+        ("all(x IN [2, NULL] WHERE x % 2 = 0)", null.clone()),
+        ("all(x IN [NULL] WHERE abs(x) > 0)", null.clone()),
+        ("none(x IN [] WHERE -x > 0)", boolean(true)),
+        ("any(x IN ['a', NULL] WHERE x + x = 'aa')", boolean(true)),
+        ("all(x IN ['a', NULL] WHERE toUpper(x) = 'A')", null.clone()),
+        ("all(x IN ['2'] WHERE toFloat(x) * 2 = 4)", boolean(true)),
+        ("all(x IN ['2'] WHERE toInteger(x) * 2 = 4)", boolean(true)),
+        ("all(x IN [2] WHERE x ^ 3 = 8)", boolean(true)),
+        ("all(x IN [0] WHERE atan2(x, 1) = 0)", boolean(true)),
+        ("any(x IN [2, 'later'] WHERE x = 2)", boolean(true)),
+        ("all(x IN [true, NULL] WHERE x OR true)", boolean(true)),
+        (
+            "all(x IN ['outer'] WHERE all(x IN [2, NULL] WHERE coalesce(x, 2) % 2 = 0))",
+            boolean(true),
+        ),
+        (
+            "all(x IN ['outer'] WHERE reduce(x = 0, n IN [1,2] | x + n) = 3)",
+            boolean(true),
+        ),
+        ("reduce(total = 0, x IN [1,2,3] | total + x)", integer(6)),
+        (
+            "reduce(total = '', x IN ['a','b'] | total + x)",
+            GraphValue::Scalar(CanonicalScalar::ucs_basic_text("ab").unwrap()),
+        ),
+        (
+            "[x IN [1,2,3] | -x]",
+            GraphValue::List(vec![integer(-1), integer(-2), integer(-3)].into_boxed_slice()),
+        ),
+        (
+            "[x IN [[1], NULL] | size(x)]",
+            GraphValue::List(vec![integer(1), null.clone()].into_boxed_slice()),
+        ),
+        (
+            "all(x IN ['outer'] WHERE [y IN [1] | y][0] % 1 = 0)",
+            boolean(true),
+        ),
+        (
+            "all(x IN ['outer'] WHERE any(x IN [2] WHERE x % 2 = 0) AND x + x = 'outerouter')",
+            boolean(true),
+        ),
+        (
+            "[x IN ['a'] | [y IN [[1]] | x + y]]",
+            list(vec![list(vec![list(vec![
+                GraphValue::Scalar(CanonicalScalar::ucs_basic_text("a").unwrap()),
+                integer(1),
+            ])])]),
+        ),
+    ] {
+        let text = format!("RETURN {expression} AS result");
+        assert_eq!(
+            source.dynamic(&text, &reads).unwrap(),
+            vec![vec![expected]],
+            "{text}"
+        );
+    }
+    assert_eq!(reads.get(), 0, "type witnesses never become graph reads");
+    assert_eq!(
+        source
+            .dynamic(
+                "UNWIND [[1]] AS ys RETURN [x IN ['a'] | x + ys] AS result",
+                &reads
+            )
+            .unwrap(),
+        vec![vec![list(vec![list(vec![
+            GraphValue::Scalar(CanonicalScalar::ucs_basic_text("a").unwrap()),
+            integer(1),
+        ])])]],
+    );
+    for text in [
+        "UNWIND ['bad'] AS item RETURN all(x IN [item] WHERE abs(x) = 0) AS result",
+        "UNWIND [true] AS item RETURN reduce(total = 0, x IN [item] | total - x) AS result",
+    ] {
+        assert!(
+            matches!(source.dynamic(text, &reads), Err(GqlQueryError::Source(_))),
+            "unknown element domains retain the runtime refusal: {text}",
+        );
+    }
+    assert_eq!(
+        source
+            .dynamic(
+                "UNWIND ['bad'] AS item RETURN \
+                 [x IN [item] | CASE WHEN false THEN abs(x) ELSE 7 END] AS result",
+                &reads,
+            )
+            .unwrap(),
+        vec![vec![GraphValue::List(vec![integer(7)].into_boxed_slice())]],
+    );
 }
 
 fn metadata_fixture() -> Fixture {

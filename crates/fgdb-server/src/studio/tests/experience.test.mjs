@@ -1,5 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { analyzeReadBatch } from '../experience.mjs';
+
+test('paired Prism reads require both results, the same exact cut and a combined row budget', () => {
+  const seq = '18446744073709551615';
+  const member = { type: 'vertex', value: '340282366920938463463374607431768211455' };
+  const topology = { columns: ['node'], rows: [[member]], seq };
+  const metrics = { columns: ['vertex', 'component'], rows: [[member, member]], seq };
+  const batch = (...results) => ({ v: 1, results });
+  const { overlay } = analyzeReadBatch(batch(topology, metrics));
+  assert.equal(overlay.analytics.matched, 1);
+  assert.equal(overlay.nodes[0].component.id, member.value);
+  assert.throws(() => analyzeReadBatch(batch(topology)), /one read batch/);
+  assert.throws(() => analyzeReadBatch(batch(topology, { ...metrics, seq: '18446744073709551614' })), /snapshot/);
+  assert.throws(() => analyzeReadBatch(batch(topology, { ...metrics, rows: [[]] })));
+  assert.throws(() => analyzeReadBatch(batch(topology, { ...metrics, rows: Array(10000).fill(metrics.rows[0]) })), /combined result/);
+});
 import { sequence,temporalQuery,compareResults,compareProperties,tracePath,scoreOverlay,analyticsOverlay,componentOverlay,focusComponent,RECIPES,capabilityOrigin } from '../experience.mjs';
 import { atlasResult } from '../demo.mjs';
 import { extractGraph,LIMITS } from '../model.mjs';

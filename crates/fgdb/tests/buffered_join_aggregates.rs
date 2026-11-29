@@ -306,6 +306,181 @@ async fn assert_bounded_summary(
 }
 
 #[test]
+fn cold_optional_numeric_aggregates_keep_witnesses_null_extensions_and_history() {
+    let ((), report) = run_async_under_lab(0xc01d_a014, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let vfs = fixture(&commit).await;
+        let writer = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let resident = writer.read_session().unwrap();
+        drop(writer);
+
+        // Each of r=1,2,3 ends at vertex 2 and has two OPTIONAL witnesses.
+        // At cuts 1/2, r=4 has one witness and r=5 has one NULL extension.
+        // Retiring vertex 4 removes r=5 and makes r=4 the NULL extension.
+        // Changing r=1's property affects every duplicated outer occurrence.
+        for (cut, rows, matches, sum, outer_sum) in
+            [(1, 8, 7, 68, 69), (2, 8, 7, 68, 89), (3, 7, 6, 57, 78)]
+        {
+            let text = format!(
+                "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) \
+                 FOR SYSTEM_TIME AS OF SEQ {cut} \
+                 RETURN COUNT(*) AS rows,COUNT(r) AS outer_rows,COUNT(s) AS matches, \
+                 SUM(s.p) AS total,SUM(r.p) AS outer_total,AVG(s.p) AS average"
+            );
+            assert_bounded_summary(
+                &commit,
+                &cx,
+                &vfs,
+                &resident,
+                &text,
+                cut,
+                vec![(
+                    vec![],
+                    vec![
+                        GraphAggregateValue::Count(rows),
+                        GraphAggregateValue::Count(rows),
+                        GraphAggregateValue::Count(matches),
+                        GraphAggregateValue::Integer(sum),
+                        GraphAggregateValue::Integer(outer_sum),
+                        GraphAggregateValue::Average(
+                            fgdb_gql::GraphExactAverage::new(sum, matches).unwrap(),
+                        ),
+                    ],
+                )],
+            )
+            .await;
+
+            // The optional predicate filters witnesses before deciding
+            // absence. At cut 2 the 3->4 edge fails the changed endpoint
+            // comparison, but its root still contributes a NULL extension.
+            let text = format!(
+                "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) WHERE c.p>b.p \
+                 FOR SYSTEM_TIME AS OF SEQ {cut} RETURN COUNT(*) AS rows, \
+                 COUNT(s) AS matches,SUM(s.p) AS total"
+            );
+            assert_bounded_summary(
+                &commit,
+                &cx,
+                &vfs,
+                &resident,
+                &text,
+                cut,
+                vec![(
+                    vec![],
+                    vec![
+                        GraphAggregateValue::Count(if cut == 3 { 4 } else { 5 }),
+                        GraphAggregateValue::Count(if cut == 1 { 4 } else { 3 }),
+                        GraphAggregateValue::Integer(if cut == 1 { 41 } else { 30 }),
+                    ],
+                )],
+            )
+            .await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_optional_groups_spill_null_keys_and_preserve_empty_and_copy_only_inputs() {
+    let ((), report) = run_async_under_lab(0xc01d_a015, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let vfs = fixture(&commit).await;
+        let writer = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let resident = writer.read_session().unwrap();
+        drop(writer);
+        let null = GraphValue::Scalar(CanonicalScalar::Null);
+        let int = |value| GraphValue::Scalar(CanonicalScalar::Int(value));
+        for cut in 1..=3 {
+            let text = format!(
+                "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) \
+                 FOR SYSTEM_TIME AS OF SEQ {cut} RETURN c.p AS destination, \
+                 COUNT(*) AS rows,COUNT(s.p) AS matches,SUM(s.p) AS total \
+                 GROUP BY c.p ORDER BY destination NULLS LAST"
+            );
+            let group = |key, count, sum| {
+                (
+                    vec![int(key)],
+                    vec![
+                        GraphAggregateValue::Count(count),
+                        GraphAggregateValue::Count(count),
+                        GraphAggregateValue::Integer(sum),
+                    ],
+                )
+            };
+            let mut expected = if cut == 1 {
+                vec![group(2, 3, 27), group(3, 3, 30), group(4, 1, 11)]
+            } else if cut == 2 {
+                vec![group(2, 3, 27), group(4, 1, 11), group(13, 3, 30)]
+            } else {
+                vec![group(2, 3, 27), group(13, 3, 30)]
+            };
+            expected.push((
+                vec![null.clone()],
+                vec![
+                    GraphAggregateValue::Count(1),
+                    GraphAggregateValue::Count(0),
+                    GraphAggregateValue::Value(null.clone()),
+                ],
+            ));
+            // The shared helper permits only one resident group, forcing
+            // these nullable groups through the real external partitioner.
+            assert_bounded_summary(&commit, &cx, &vfs, &resident, &text, cut, expected).await;
+
+            let text = format!(
+                "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b) WHERE b.p<0 \
+                 FOR SYSTEM_TIME AS OF SEQ {cut} RETURN COUNT(*) AS rows,COUNT(b) AS retained"
+            );
+            let count = if cut == 3 { 4 } else { 5 };
+            assert_bounded_summary(
+                &commit,
+                &cx,
+                &vfs,
+                &resident,
+                &text,
+                cut,
+                vec![(
+                    vec![],
+                    vec![
+                        GraphAggregateValue::Count(count),
+                        GraphAggregateValue::Count(count),
+                    ],
+                )],
+            )
+            .await;
+        }
+        for (text, expected) in [
+            (
+                "MATCH (a)-[r:R]->(b) WHERE r.p<0 OPTIONAL MATCH (b)-[s:R]->(c) \
+                 RETURN COUNT(*) AS rows,SUM(s.p) AS total",
+                vec![(
+                    vec![],
+                    vec![
+                        GraphAggregateValue::Count(0),
+                        GraphAggregateValue::Value(null),
+                    ],
+                )],
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) \
+                 RETURN COUNT(*) AS rows,SUM(s.p) AS total LIMIT 0",
+                Vec::new(),
+            ),
+        ] {
+            assert_bounded_summary(&commit, &cx, &vfs, &resident, text, 3, expected).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn cold_bounded_path_modes_reduce_exact_bags_at_every_retained_cut() {
     let ((), report) = run_async_under_lab(0xc01d_a006, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

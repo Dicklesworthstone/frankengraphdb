@@ -103,10 +103,10 @@ deny = [
   { crate = "serde", wrappers = [
     "asupersync", "bincode-next", "fnx-algorithms", "fnx-cgse", "fnx-classes",
     "fnx-runtime", "franken-decision", "franken-evidence", "franken-kernel",
-    "rmp-serde", "semver", "serde_json",
+    "rmp-serde", "serde_json",
   ], reason = "doctrine #1: no serde in first-party code; foundation-transitive only" },
   { crate = "serde_derive", wrappers = ["serde", "serde_core"], reason = "doctrine #1: serde family, foundation-transitive only" },
-  { crate = "serde_core", wrappers = ["semver", "serde", "serde_json"], reason = "doctrine #1: serde family, foundation-transitive only" },
+  { crate = "serde_core", wrappers = ["serde", "serde_json"], reason = "doctrine #1: serde family, foundation-transitive only" },
   { crate = "serde_json", wrappers = ["asupersync", "fnx-cgse", "fnx-runtime", "franken-evidence"], reason = "doctrine #1: serde family, foundation-transitive only" },
 ]
 
