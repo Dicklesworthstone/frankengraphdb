@@ -2661,7 +2661,13 @@ fn cold_edge_and_vertex_history_reuse_the_same_admission_budget() {
             assert_eq!(pool.used(), 0);
             let small = MemoryPool::new(1_200_000, 0).unwrap();
             let opened = store
-                .open_buffered_root(&query, id, small.clone(), read)
+                .open_buffered_root_with_history_policy(
+                    &query,
+                    id,
+                    small.clone(),
+                    read,
+                    BufferedHistoryCounts::Disabled,
+                )
                 .await;
             if interleaved {
                 assert!(matches!(
@@ -2675,6 +2681,15 @@ fn cold_edge_and_vertex_history_reuse_the_same_admission_budget() {
                 assert_eq!(view.root(), &root);
                 drop(view);
             }
+            assert_eq!(small.used(), 0);
+            // Automatic can also handle the interleaved population by
+            // replacing the failed global map with exact range replays.
+            let view = store
+                .open_buffered_root(&query, id, small.clone(), read)
+                .await
+                .unwrap();
+            assert_eq!(view.root(), &root);
+            drop(view);
             assert_eq!(small.used(), 0);
 
             // With only vertex patches, a single locator/lifecycle entry per
@@ -2691,7 +2706,13 @@ fn cold_edge_and_vertex_history_reuse_the_same_admission_budget() {
             assert_eq!(pool.used(), 0);
             let small = MemoryPool::new(1_190_000, 0).unwrap();
             let opened = store
-                .open_buffered_root(&query, vertices, small.clone(), read)
+                .open_buffered_root_with_history_policy(
+                    &query,
+                    vertices,
+                    small.clone(),
+                    read,
+                    BufferedHistoryCounts::Disabled,
+                )
                 .await;
             if interleaved {
                 assert!(matches!(
@@ -2706,6 +2727,48 @@ fn cold_edge_and_vertex_history_reuse_the_same_admission_budget() {
                 drop(view);
             }
             assert_eq!(small.used(), 0);
+            let view = store
+                .open_buffered_root(&query, vertices, small.clone(), read)
+                .await
+                .unwrap();
+            assert_eq!(view.root(), &root);
+            drop(view);
+            assert_eq!(small.used(), 0);
+
+            if interleaved {
+                // The first three overlapping patches already overflow this
+                // pool. A forged final fence claims disjointness after that
+                // failure. Authenticate every descriptor before any replay is
+                // allowed to skip an identity range.
+                let mut bytes = store.get_root_bytes(&commit, vertices).await.unwrap();
+                const MEMBERSHIP: usize = 94 + 4 * 48;
+                const PATCHES: usize = MEMBERSHIP + 32;
+                const LAST: usize = PATCHES + 3 * 80;
+                assert_eq!(bytes.len(), PATCHES + 4 * 80);
+                bytes[LAST + 40..LAST + 56].copy_from_slice(&10_000u128.to_be_bytes());
+                bytes[LAST + 64..LAST + 80].copy_from_slice(&10_000u128.to_be_bytes());
+                let mut digest = fgdb_crypto::Hasher::new();
+                digest.update(b"fgdb.strata.root-logical-digest.v6");
+                digest.update(&bytes[MEMBERSHIP..PATCHES]);
+                digest.update(&bytes[PATCHES..]);
+                bytes[62..94].copy_from_slice(&digest.finalize().0);
+                assert!(fgdb_strata::root::decode_root_frame(&bytes).is_ok());
+                let forged = PartitionRootVersion(fgdb_strata::root::root_id(&KEY, NS, &bytes));
+                std::fs::write(store.path(forged.0), bytes).unwrap();
+                let error = store
+                    .open_buffered_root(&query, forged, small.clone(), read)
+                    .await
+                    .err()
+                    .expect("a late descriptor lie cannot authorize history replay");
+                assert!(
+                    matches!(&error, BufferedReadError::Store(error)
+                        if matches!(**error, StoreError::MalformedRoot(
+                            fgdb_strata::root::RootError::InvalidDescriptor
+                        ))),
+                    "{error:?}"
+                );
+                assert_eq!(small.used(), 0);
+            }
         }
     });
 }
@@ -3240,6 +3303,185 @@ fn vertex_restatements_bound_residency_and_meter_every_authenticated_birth_refau
             ))
         ));
         assert_eq!(starved.used(), 0);
+    });
+}
+
+#[test]
+fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool() {
+    run(|contexts, dir| async move {
+        use fgdb_types::context::SimulationCheckpointProbe;
+        use std::sync::Arc;
+
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+        for full_width in [false, true] {
+            let identity = |ordinal: u128| {
+                if full_width {
+                    (1u128 << 127) | (ordinal << 72) | ordinal
+                } else {
+                    ordinal
+                }
+            };
+            let mut patches = Vec::new();
+            let mut source_bytes = 0usize;
+            // Every identity has two versions, so no counting filter can omit
+            // its exact history. Striding makes all patch fences overlap.
+            // The low-ID case also prevents a full-domain prefix walk from
+            // spending dozens of passes on empty high bits.
+            for created in 1..=2u64 {
+                for group in 0..64u128 {
+                    let rows: Vec<_> = (0..128u128)
+                        .map(|row| {
+                            let ordinal = 1 + row * 64 + group;
+                            scan_vertex(
+                                identity(ordinal),
+                                created,
+                                (created == 1).then_some(2),
+                                ordinal as i64 + if created == 1 { 0 } else { 100_000 },
+                            )
+                        })
+                        .collect();
+                    let bytes = encode_patch(&rows).unwrap();
+                    source_bytes += bytes.len();
+                    let patch = store.put_patch(&commit, &bytes).await.unwrap();
+                    patches.push(PatchRef {
+                        patch_id: patch.0,
+                        first_seq: CommitSeq(created),
+                        last_seq: CommitSeq(2),
+                    });
+                }
+            }
+            let root = store
+                .put_root(
+                    &commit,
+                    &PartitionRoot {
+                        graph: GraphId(1),
+                        branch: BranchId(2),
+                        partition: 0,
+                        published_at: CommitSeq(2),
+                        blocks: Vec::new(),
+                        vertex_patches: patches,
+                    },
+                )
+                .await
+                .unwrap();
+            let bounded = BufferedReadLimits {
+                max_root_bytes: 64 * 1024,
+                max_vertex_patches: 128,
+                max_source_bytes: 32 * source_bytes,
+                max_work: 2_000_000,
+                ..limits()
+            };
+            let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
+            // 16,384 exact version entries require 4 MiB by themselves.
+            // Both single-pass policies must refuse this 3 MiB pool, even
+            // with the same counter capacity selected by Automatic.
+            for policy in [
+                BufferedHistoryCounts::Disabled,
+                BufferedHistoryCounts::Bytes(64 * 1024),
+            ] {
+                assert!(matches!(
+                    store
+                        .open_buffered_root_with_history_policy(
+                            &query,
+                            root,
+                            pool.clone(),
+                            bounded,
+                            policy,
+                        )
+                        .await,
+                    Err(BufferedReadError::Memory(
+                        MemoryError::ResourceExhausted { .. }
+                    ))
+                ));
+                assert_eq!(pool.used(), 0);
+            }
+            let roomy = MemoryPool::new(8 * 1024 * 1024, 0).unwrap();
+            let mut oracle = store
+                .open_buffered_root_with_history_policy(
+                    &query,
+                    root,
+                    roomy.clone(),
+                    bounded,
+                    BufferedHistoryCounts::Disabled,
+                )
+                .await
+                .unwrap();
+            let probe = Arc::new(SimulationCheckpointProbe::new(None));
+            let observed = query.with_checkpoint_probe(Arc::clone(&probe));
+            let mut view = store
+                .open_buffered_root(&observed, root, pool.clone(), bounded)
+                .await
+                .expect("repeated histories fit after exact identity-range replay");
+            let checkpoints = probe.calls();
+            for ordinal in [1, 2048, 4096, 4097, 8192] {
+                for (cut, retired, value) in [
+                    (1, Some(2), ordinal as i64),
+                    (2, None, ordinal as i64 + 100_000),
+                ] {
+                    let vid = identity(ordinal);
+                    let expected = scan_vertex(vid, cut, retired, value);
+                    let actual = view
+                        .vertex_at(&query, VId(vid), CommitSeq(cut))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let canonical = oracle
+                        .vertex_at(&query, VId(vid), CommitSeq(cut))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(actual.as_ref(), &expected);
+                    assert_eq!(canonical.as_ref(), &expected);
+                }
+            }
+            drop(view);
+            drop(oracle);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(roomy.used(), 0);
+
+            // Counting and the complete descriptor-authentication walk spend
+            // two payload passes. Replays must consume the same remaining
+            // budget rather than resetting it after a failed map.
+            let short = BufferedReadLimits {
+                max_source_bytes: 2 * source_bytes,
+                ..bounded
+            };
+            assert!(matches!(
+                store
+                    .open_buffered_root(&query, root, pool.clone(), short)
+                    .await,
+                Err(BufferedReadError::Limit {
+                    resource: "buffered source bytes",
+                    requested,
+                    limit,
+                }) if requested > limit && limit == 2 * source_bytes
+            ));
+            assert_eq!(pool.used(), 0);
+            if full_width {
+                assert!(checkpoints > 2);
+                for stop in [checkpoints / 2, checkpoints] {
+                    let probe = Arc::new(SimulationCheckpointProbe::new(Some(stop)));
+                    let interrupted = query.with_checkpoint_probe(Arc::clone(&probe));
+                    assert!(
+                        store
+                            .open_buffered_root(&interrupted, root, pool.clone(), bounded)
+                            .await
+                            .is_err(),
+                        "partitioned vertex open must stop at checkpoint {stop}"
+                    );
+                    assert_eq!(probe.calls(), stop);
+                    assert_eq!(pool.used(), 0);
+                }
+                let retried = store
+                    .open_buffered_root(&query, root, pool.clone(), bounded)
+                    .await
+                    .unwrap();
+                drop(retried);
+                assert_eq!(pool.used(), 0);
+            }
+        }
     });
 }
 
@@ -3864,6 +4106,508 @@ fn vertex_topology_refusal_at_each_work_boundary_fuses_and_refunds() {
     });
 }
 
+// These helpers construct deliberately untrusted V6 roots for cold admission.
+// Payloads and each root frame remain key-valid; only the named cross-object
+// history law (or the explicitly changed descriptor) is false.
+fn edge_history_descriptor(bytes: &[u8], entries: &[AdjacencyEntry]) -> [u8; 205] {
+    let mut descriptor = [0; 205];
+    let first = entries.iter().map(|row| (row.eid, row.created_at)).min().unwrap();
+    let last = entries.iter().map(|row| row.eid).max().unwrap();
+    descriptor[..4].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    descriptor[4..36].copy_from_slice(&fgdb_strata::tiered::buffer::extent_checksum(bytes));
+    descriptor[36..40].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+    descriptor[40..56].copy_from_slice(&first.0.0.to_be_bytes());
+    descriptor[56..64].copy_from_slice(&first.1.0.to_be_bytes());
+    descriptor[64..80].copy_from_slice(&last.0.to_be_bytes());
+    descriptor[80..96].copy_from_slice(&entries[0].src.0.to_be_bytes());
+    descriptor[96..104].copy_from_slice(&entries[0].relation.0.to_be_bytes());
+    descriptor[104..120].copy_from_slice(&entries[0].dst.0.to_be_bytes());
+    descriptor[120..136].copy_from_slice(&entries.last().unwrap().dst.0.to_be_bytes());
+    // The remaining 69 bytes declare no hosted property patch.
+    descriptor
+}
+
+fn edge_history_test_root(
+    root: &PartitionRoot,
+    descriptors: &[u8],
+) -> (PartitionRootVersion, Vec<u8>) {
+    assert!(root.vertex_patches.is_empty());
+    assert!(root.blocks.len() < fgdb_strata::root_segment::SEGMENT_REFS);
+    assert_eq!(descriptors.len(), root.blocks.len() * 205);
+    let encoded = fgdb_strata::root::encode_root_v5(
+        root,
+        &KEY,
+        NS,
+        &mut fgdb_strata::root::SegmentCache::default(),
+    )
+    .unwrap();
+    assert!(encoded.new_segments.is_empty());
+    assert!(encoded.new_index_segments.is_empty());
+    let mut bytes = encoded.bytes;
+    let membership: [u8; 32] = bytes[62..94].try_into().unwrap();
+    bytes[4..6].copy_from_slice(&fgdb_strata::root::ROOT_FORMAT_V6.to_be_bytes());
+    bytes.extend_from_slice(&membership);
+    bytes.extend_from_slice(descriptors);
+    let mut digest = fgdb_crypto::Hasher::new();
+    digest.update(b"fgdb.strata.root-logical-digest.v6");
+    digest.update(&membership);
+    digest.update(descriptors);
+    bytes[62..94].copy_from_slice(&digest.finalize().0);
+    assert!(fgdb_strata::root::decode_root_frame(&bytes).is_ok());
+    (
+        PartitionRootVersion(fgdb_strata::root::root_id(&KEY, NS, &bytes)),
+        bytes,
+    )
+}
+
+#[test]
+fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() {
+    run(|contexts, dir| async move {
+        const COUNT: u128 = 12_288;
+        for spread in [false, true] {
+            let dir = dir.join(if spread { "opposite-halves" } else { "shared-prefix" });
+            std::fs::create_dir(&dir).unwrap();
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+            let identity = |ordinal: u128| {
+                if spread {
+                    // Every low half is identical. Adjacent ordinals alternate
+                    // across the top bit, so partitioning must use all 128 bits.
+                    ((ordinal & 1) << 127) | ((ordinal / 2) << 64) | 7
+                } else {
+                    // An actual descriptor envelope avoids dozens of empty
+                    // bisections through the unused high identity space.
+                    (0x1234_5678_90ab_cdefu128 << 64) | ordinal
+                }
+            };
+            let mut blocks = Vec::new();
+            let mut descriptors = Vec::new();
+            let mut source_bytes = 0;
+            let mut previous = None;
+            for retired in [None, Some(3)] {
+                for group in 0..96u128 {
+                    let rows: Vec<_> = (0..128u128)
+                        .map(|row| {
+                            let ordinal = 1 + row * 96 + group;
+                            edge(identity(ordinal), 3, ordinal, 1, retired)
+                        })
+                        .collect();
+                    let bytes = encode_block(0, previous, &rows).unwrap();
+                    source_bytes += bytes.len();
+                    descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &rows));
+                    let block = store.put(&commit, &bytes).await.unwrap();
+                    blocks.push(BlockRef {
+                        block_id: block.0,
+                        first_seq: CommitSeq(1),
+                        last_seq: CommitSeq(retired.unwrap_or(1)),
+                    });
+                    previous = Some(block);
+                }
+            }
+            let before_tail = previous;
+            let tail_rows = [
+                edge(identity(1), 3, 1, 3, None),
+                edge(identity(COUNT), 3, COUNT, 3, None),
+            ];
+            let bytes = encode_block(0, previous, &tail_rows).unwrap();
+            source_bytes += bytes.len();
+            descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &tail_rows));
+            let tail = store.put(&commit, &bytes).await.unwrap();
+            blocks.push(BlockRef {
+                block_id: tail.0,
+                first_seq: CommitSeq(3),
+                last_seq: CommitSeq(3),
+            });
+            let root = PartitionRoot {
+                graph: GraphId(1),
+                branch: BranchId(2),
+                partition: 0,
+                published_at: CommitSeq(4),
+                blocks,
+                vertex_patches: Vec::new(),
+            };
+            let id = store.put_root(&commit, &root).await.unwrap();
+            let genuine = store.get_root_bytes(&commit, id).await.unwrap();
+            let (rebuilt, rebuilt_bytes) = edge_history_test_root(&root, &descriptors);
+            assert_eq!(rebuilt, id);
+            assert_eq!(rebuilt_bytes, genuine);
+            let bounded = BufferedReadLimits {
+                max_root_bytes: 64 * 1024,
+                max_blocks: root.blocks.len(),
+                max_source_bytes: 8 * source_bytes,
+                max_work: 1_000_000,
+                ..limits()
+            };
+            let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
+            for bytes in [0, 64 * 1024] {
+                // Counting cannot remove any repeated identity. Explicit
+                // policies retain their original single-map refusal.
+                assert!(matches!(
+                    store
+                        .open_buffered_root_with_history_counts(
+                            &query, id, pool.clone(), bounded, bytes,
+                        )
+                        .await,
+                    Err(BufferedReadError::Memory(MemoryError::ResourceExhausted { .. }))
+                ));
+                assert_eq!(pool.used(), 0);
+            }
+            let roomy = MemoryPool::new(8 * 1024 * 1024, 0).unwrap();
+            let mut oracle = store
+                .open_buffered_root_with_history_counts(
+                    &query, id, roomy.clone(), bounded, 0,
+                )
+                .await
+                .unwrap();
+            let mut partitioned = store
+                .open_buffered_root(&query, id, pool.clone(), bounded)
+                .await
+                .unwrap();
+            for ordinal in [1, 4096, 8193, COUNT] {
+                for cut in [1, 2, 3, 4] {
+                    let expected = if cut < 3 {
+                        Some(edge(identity(ordinal), 3, ordinal, 1, Some(3)))
+                    } else if ordinal == 1 || ordinal == COUNT {
+                        Some(edge(identity(ordinal), 3, ordinal, 3, None))
+                    } else {
+                        None
+                    };
+                    let actual = partitioned
+                        .edge_at(&query, EId(identity(ordinal)), CommitSeq(cut))
+                        .await
+                        .unwrap()
+                        .map(|row| row.entry);
+                    let reference = oracle
+                        .edge_at(&query, EId(identity(ordinal)), CommitSeq(cut))
+                        .await
+                        .unwrap()
+                        .map(|row| row.entry);
+                    assert_eq!(actual, expected, "spread={spread}, {ordinal}@{cut}");
+                    assert_eq!(reference, expected);
+                }
+            }
+            drop(partitioned);
+            drop(oracle);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(roomy.used(), 0);
+
+            // The counting pass and complete original walk already spend this
+            // allowance. A partition retry cannot reset the source meter.
+            let short_source = BufferedReadLimits {
+                max_source_bytes: 2 * source_bytes,
+                ..bounded
+            };
+            assert!(matches!(
+                store
+                    .open_buffered_root(&query, id, pool.clone(), short_source)
+                    .await,
+                Err(BufferedReadError::Limit { resource: "buffered source bytes", .. })
+            ));
+            assert_eq!(pool.used(), 0);
+            let short_work = BufferedReadLimits { max_work: 60_000, ..bounded };
+            let control = store
+                .open_buffered_root_with_history_counts(
+                    &query, id, roomy.clone(), short_work, 0,
+                )
+                .await
+                .unwrap();
+            drop(control);
+            assert_eq!(roomy.used(), 0);
+            assert!(matches!(
+                store
+                    .open_buffered_root(&query, id, pool.clone(), short_work)
+                    .await,
+                Err(BufferedReadError::Limit { resource: "buffered source work", .. })
+            ));
+            assert_eq!(pool.used(), 0);
+
+            if spread {
+                use fgdb_types::context::SimulationCheckpointProbe;
+                use std::sync::Arc;
+
+                let probe = Arc::new(SimulationCheckpointProbe::new(None));
+                let counted = query.with_checkpoint_probe(Arc::clone(&probe));
+                drop(store.open_buffered_root(&counted, id, pool.clone(), bounded).await.unwrap());
+                let checkpoints = probe.calls();
+                assert!(checkpoints > 4);
+                for stop in [1, checkpoints / 2, checkpoints - 1, checkpoints] {
+                    let probe = Arc::new(SimulationCheckpointProbe::new(Some(stop)));
+                    let interrupted = query.with_checkpoint_probe(Arc::clone(&probe));
+                    assert!(
+                        store
+                            .open_buffered_root(&interrupted, id, pool.clone(), bounded)
+                            .await
+                            .is_err(),
+                        "partitioned admission must stop at checkpoint {stop}"
+                    );
+                    assert_eq!(probe.calls(), stop);
+                    assert_eq!(pool.used(), 0);
+                }
+                drop(store.open_buffered_root(&query, id, pool.clone(), bounded).await.unwrap());
+                assert_eq!(pool.used(), 0);
+            }
+
+            // Each late contradiction lies beyond the exhausted first map.
+            // Publication rejects it independently; a key-valid V6 envelope
+            // must not allow the partitioned cold reader to miss it.
+            let cases = [
+                (
+                    "changed source",
+                    tail_rows.map(|row| AdjacencyEntry { src: VId(4), ..row }),
+                    None,
+                    0,
+                ),
+                (
+                    "changed relation",
+                    tail_rows.map(|row| AdjacencyEntry { relation: RelationId(6), ..row }),
+                    None,
+                    0,
+                ),
+                (
+                    "changed destination",
+                    [edge(identity(1), 3, 2, 3, None), tail_rows[1]],
+                    before_tail,
+                    0,
+                ),
+                (
+                    "gap",
+                    [edge(identity(1), 3, 1, 4, None), tail_rows[1]],
+                    before_tail,
+                    0,
+                ),
+                (
+                    "overlap",
+                    [edge(identity(1), 3, 1, 2, None), tail_rows[1]],
+                    before_tail,
+                    0,
+                ),
+                (
+                    "removed retirement",
+                    [edge(identity(1), 3, 1, 1, None), tail_rows[1]],
+                    before_tail,
+                    1,
+                ),
+                (
+                    "moved retirement",
+                    [edge(identity(1), 3, 1, 1, Some(4)), tail_rows[1]],
+                    before_tail,
+                    1,
+                ),
+                ("late predecessor", tail_rows, None, 2),
+            ];
+            for (name, rows, predecessor, kind) in cases {
+                let bytes = encode_block(0, predecessor, &rows).unwrap();
+                let block = store.put(&commit, &bytes).await.unwrap();
+                let mut bad = root.clone();
+                *bad.blocks.last_mut().unwrap() = BlockRef {
+                    block_id: block.0,
+                    first_seq: rows.iter().map(|row| row.created_at).min().unwrap(),
+                    last_seq: rows.iter()
+                        .map(|row| row.retired_at.unwrap_or(row.created_at))
+                        .max()
+                        .unwrap(),
+                };
+                assert!(store.put_root(&commit, &bad).await.is_err(), "{name}");
+                let mut described = descriptors.clone();
+                let at = (bad.blocks.len() - 1) * 205;
+                described[at..at + 205]
+                    .copy_from_slice(&edge_history_descriptor(&bytes, &rows));
+                let (forged, bytes) = edge_history_test_root(&bad, &described);
+                std::fs::write(store.path(forged.0), bytes).unwrap();
+                let error = store
+                    .open_buffered_root(&query, forged, pool.clone(), bounded)
+                    .await
+                    .err()
+                    .expect("late invalid history must refuse after deferring the map");
+                let BufferedReadError::Store(error) = error else {
+                    panic!("{name}: unexpected refusal {error:?}");
+                };
+                use fgdb_strata::root::RootError;
+                assert!(
+                    matches!(
+                        (kind, error.as_ref()),
+                        (0, StoreError::MalformedRoot(RootError::EdgeIdentityMismatch { .. }))
+                            | (1, StoreError::MalformedRoot(RootError::EdgeRetirementMismatch { .. }))
+                            | (2, StoreError::MalformedRoot(RootError::BlockChainMismatch { .. }))
+                    ),
+                    "{name}: {error:?}"
+                );
+                assert_eq!(pool.used(), 0);
+            }
+            let mut lie = descriptors;
+            let last = (root.blocks.len() - 1) * 205;
+            lie[last + 40..last + 56].copy_from_slice(&0u128.to_be_bytes());
+            lie[last + 64..last + 80].copy_from_slice(&0u128.to_be_bytes());
+            let (forged, bytes) = edge_history_test_root(&root, &lie);
+            std::fs::write(store.path(forged.0), bytes).unwrap();
+            assert!(matches!(
+                store.open_buffered_root(&query, forged, pool.clone(), bounded).await,
+                Err(BufferedReadError::Store(error))
+                    if matches!(*error, StoreError::MalformedRoot(
+                        fgdb_strata::root::RootError::InvalidDescriptor))
+            ));
+            assert_eq!(pool.used(), 0);
+
+            std::fs::copy(store.path(root.blocks[0].block_id), store.path(tail.0)).unwrap();
+            assert!(matches!(
+                store.open_buffered_root(&query, id, pool.clone(), bounded).await,
+                Err(BufferedReadError::Store(_))
+            ));
+            assert_eq!(pool.used(), 0);
+        }
+    });
+}
+
+#[test]
+fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
+    run(|contexts, dir| async move {
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+        let mut blocks = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut previous = None;
+        let mut source = 0;
+        for version in 1..=4 {
+            let count = if version == 4 { 128 } else { 256 };
+            let rows: Vec<_> = (1..=count)
+                .map(|id| {
+                    let retired = match version {
+                        1 | 2 => Some(version + 1),
+                        3 if id <= 128 => Some(4),
+                        _ => None,
+                    };
+                    edge(id, 3, id, version, retired)
+                })
+                .collect();
+            let bytes = encode_block(0, previous, &rows).unwrap();
+            source += bytes.len();
+            descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &rows));
+            let block = store.put(&commit, &bytes).await.unwrap();
+            blocks.push(BlockRef {
+                block_id: block.0,
+                first_seq: CommitSeq(version),
+                last_seq: CommitSeq(if version < 4 { version + 1 } else { 4 }),
+            });
+            previous = Some(block);
+        }
+        let isolated: Vec<_> = (0..256)
+            .map(|offset| edge(1000 + offset, 3, 1000 + offset, 1, None))
+            .collect();
+        let bytes = encode_block(0, previous, &isolated).unwrap();
+        source += bytes.len();
+        descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &isolated));
+        let block = store.put(&commit, &bytes).await.unwrap();
+        blocks.push(BlockRef {
+            block_id: block.0,
+            first_seq: CommitSeq(1),
+            last_seq: CommitSeq(1),
+        });
+        let mut root = PartitionRoot {
+            graph: GraphId(1),
+            branch: BranchId(2),
+            partition: 0,
+            published_at: CommitSeq(4),
+            blocks,
+            vertex_patches: Vec::new(),
+        };
+        let id = store.put_root(&commit, &root).await.unwrap();
+        let bounded = BufferedReadLimits {
+            max_source_bytes: 8 * source,
+            max_work: 100_000,
+            ..limits()
+        };
+        // Four versioned prefixes fit, but funding 256 new keys at once does
+        // not. The coarse block-count estimate does not build hints up front.
+        let pool = MemoryPool::new(1_670_000, 0).unwrap();
+        assert!(matches!(
+            store.open_buffered_root_with_history_counts(
+                &query, id, pool.clone(), bounded, 0,
+            ).await,
+            Err(BufferedReadError::Memory(MemoryError::ResourceExhausted { .. }))
+        ));
+        drop(store.open_buffered_root(&query, id, pool.clone(), bounded).await.unwrap());
+        assert_eq!(pool.used(), 0);
+
+        let mut invalid = isolated;
+        invalid.last_mut().unwrap().eid = EId(1000);
+        let bytes = encode_block(0, previous, &invalid).unwrap();
+        let block = store.put(&commit, &bytes).await.unwrap();
+        root.blocks.last_mut().unwrap().block_id = block.0;
+        assert!(store.put_root(&commit, &root).await.is_err());
+        let at = (root.blocks.len() - 1) * 205;
+        descriptors[at..at + 205]
+            .copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
+        let (forged, bytes) = edge_history_test_root(&root, &descriptors);
+        std::fs::write(store.path(forged.0), bytes).unwrap();
+        assert!(matches!(
+            store.open_buffered_root(&query, forged, pool.clone(), bounded).await,
+            Err(BufferedReadError::Store(error))
+                if matches!(*error, StoreError::MalformedRoot(
+                    fgdb_strata::root::RootError::EdgeIdentityMismatch { .. }))
+        ));
+        assert_eq!(pool.used(), 0);
+    });
+}
+
+#[test]
+fn a_single_edge_identity_that_exceeds_the_pool_keeps_the_original_refusal() {
+    run(|contexts, dir| async move {
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+        let mut blocks = Vec::new();
+        let mut previous = None;
+        let mut source = 0;
+        for version in 1..=160 {
+            let retired = (version < 160).then_some(version + 1);
+            let bytes = encode_block(
+                0,
+                previous,
+                &[edge(u128::MAX, 3, 7, version, retired)],
+            ).unwrap();
+            source += bytes.len();
+            let block = store.put(&commit, &bytes).await.unwrap();
+            blocks.push(BlockRef {
+                block_id: block.0,
+                first_seq: CommitSeq(version),
+                last_seq: CommitSeq(retired.unwrap_or(version)),
+            });
+            previous = Some(block);
+        }
+        let root = store.put_root(&commit, &PartitionRoot {
+            graph: GraphId(1),
+            branch: BranchId(2),
+            partition: 0,
+            published_at: CommitSeq(160),
+            blocks,
+            vertex_patches: Vec::new(),
+        }).await.unwrap();
+        let bounded = BufferedReadLimits {
+            max_blocks: 160,
+            max_root_bytes: 48 * 1024,
+            max_source_bytes: 100 * source,
+            max_work: 1_000_000,
+            ..limits()
+        };
+        let pool = MemoryPool::new(1_250_000, 0).unwrap();
+        let disabled = store.open_buffered_root_with_history_counts(
+            &query, root, pool.clone(), bounded, 0,
+        ).await.err().expect("the original exact history must exceed this pool");
+        let BufferedReadError::Memory(original) = disabled else {
+            panic!("unexpected original refusal: {disabled:?}");
+        };
+        assert!(matches!(original, MemoryError::ResourceExhausted { .. }));
+        assert_eq!(pool.used(), 0);
+        assert!(matches!(
+            store.open_buffered_root(&query, root, pool.clone(), bounded).await,
+            Err(BufferedReadError::Memory(actual)) if actual == original
+        ));
+        assert_eq!(pool.used(), 0);
+    });
+}
+
 #[test]
 fn counted_cold_open_admits_overlapping_ranges_and_rechecks_repeated_edge_history() {
     run(|contexts, dir| async move {
@@ -4079,9 +4823,10 @@ fn counted_cold_open_admits_overlapping_ranges_and_rechecks_repeated_edge_histor
                 store
                     .open_buffered_root(&cx, root, pool.clone(), short)
                     .await,
-                Err(BufferedReadError::Memory(
-                    MemoryError::ResourceExhausted { .. }
-                ))
+                Err(BufferedReadError::Limit {
+                    resource: "buffered source bytes",
+                    ..
+                })
             ));
             assert_eq!(pool.used(), 0);
             let tiny = store

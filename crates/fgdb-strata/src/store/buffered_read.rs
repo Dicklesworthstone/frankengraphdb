@@ -54,22 +54,23 @@ const HISTORY_ENTRY_BYTES: usize = 512;
 // root has only one statement.
 const INITIAL_EDGE_HISTORY_BYTES: usize = 4096;
 
-/// Bounded singleton counting before cold cross-block history admission.
-/// The filter never replaces validation of a repeated or ambiguous identity.
+/// Memory policy for exact cold cross-object history admission.
+/// Singleton counting and identity-range replay preserve the same history laws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BufferedHistoryCounts {
-    /// Use a fixed share of the remaining source pool only when the ordinary
-    /// history allowance may not fit. All additional reads spend the original
-    /// source-byte and work budgets. Descriptor estimates can rule out an
-    /// unaffordable counting pass, but data-dependent birth refaults and
-    /// collisions may still exhaust a budget. Use `Disabled` to retain a
-    /// single payload walk plus the necessary restatement refaults.
+    /// Use bounded singleton counting when the ordinary history may not fit.
+    /// If an exact history map still fills, authenticate the complete V6 root
+    /// before replaying smaller full-identity ranges in publication order.
+    /// Every pass spends the original source-byte, work and memory budgets.
+    /// A single identity, root metadata or required object images can still
+    /// exceed the pool. In particular, birth-image refusals are not map growth.
+    /// Use `Disabled` to retain one payload walk plus restatement refaults.
     #[default]
     Automatic,
-    /// Do not perform a counting pass.
+    /// Use ordinary exact history admission without counting or range replay.
     Disabled,
-    /// Use at most this many bytes from the source pool. Nonzero allowances
-    /// smaller than 32 bytes are rejected before storage access.
+    /// Use at most this many counter bytes, without automatic range replay.
+    /// Nonzero allowances smaller than 32 bytes are rejected before storage access.
     Bytes(usize),
 }
 
@@ -847,6 +848,103 @@ fn advance(work: &mut usize, amount: usize, maximum: usize) -> Result<(), Buffer
     Ok(())
 }
 
+/// Every statement of one complete identity stays in one history partition.
+/// Inclusive endpoints represent the entire u128 domain without a sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryRange {
+    first: u128,
+    last: u128,
+}
+
+impl HistoryRange {
+    const FULL: Self = Self {
+        first: 0,
+        last: u128::MAX,
+    };
+
+    fn contains(self, identity: u128) -> bool {
+        self.first <= identity && identity <= self.last
+    }
+
+    fn overlaps(self, first: u128, last: u128) -> bool {
+        self.first <= last && first <= self.last
+    }
+
+    fn split(self) -> Option<(Self, Self)> {
+        if self.first == self.last {
+            return None;
+        }
+        let middle = self.first + (self.last - self.first) / 2;
+        Some((
+            Self {
+                first: self.first,
+                last: middle,
+            },
+            Self {
+                first: middle + 1,
+                last: self.last,
+            },
+        ))
+    }
+}
+
+/// Depth-first bisection has at most 128 deferred siblings and one current
+/// range. Charge the fixed stack before constructing it; no spill authority
+/// or allocation proportional to the identity population is needed.
+struct HistoryPartitions {
+    pending: [HistoryRange; u128::BITS as usize + 1],
+    length: usize,
+    _charge: MemoryCharge,
+}
+
+impl HistoryPartitions {
+    fn new(
+        cx: &impl BufferedReadCx,
+        pool: &MemoryPool,
+        range: HistoryRange,
+    ) -> Result<Self, BufferedReadError> {
+        let charge = pool.reserve(cx, size_of::<Self>())?;
+        Ok(Self {
+            pending: [range; u128::BITS as usize + 1],
+            length: 1,
+            _charge: charge,
+        })
+    }
+
+    fn next(&mut self) -> Option<HistoryRange> {
+        self.length = self.length.checked_sub(1)?;
+        Some(self.pending[self.length])
+    }
+
+    fn split(&mut self, range: HistoryRange) -> Result<bool, BufferedReadError> {
+        let Some((left, right)) = range.split() else {
+            return Ok(false);
+        };
+        let slots = self
+            .pending
+            .get_mut(self.length..self.length + 2)
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        slots.copy_from_slice(&[right, left]);
+        self.length += 2;
+        Ok(true)
+    }
+}
+
+/// Replaying a history partition meters descriptor inspections as well as
+/// ordinary payload reads through one callback and one cumulative budget.
+enum HistoryReadEvent {
+    Inspect,
+    Read(RootReadEvent),
+}
+
+struct PartitionedVertexHistory<'a> {
+    root: &'a PartitionRoot,
+    patches: &'a [PatchDescriptor],
+    isolated: Option<&'a [bool]>,
+    counts: Option<&'a edge_counts::IdentityCounts>,
+    pool: &'a MemoryPool,
+}
+
 fn descriptor(id: fgdb_types::ids::ObjectId, bytes: &[u8]) -> Result<ExtentKey, BufferedReadError> {
     Ok(ExtentKey::new(id, 0, bytes.len(), extent_checksum(bytes))?)
 }
@@ -1100,8 +1198,9 @@ impl<V: Vfs + Clone> BlockStore<V> {
             .await
     }
 
-    /// Select an automatic or explicit singleton-counting policy for a cold
-    /// root. Counting never increases the caller's memory, work or source limits.
+    /// Select an automatic or explicit history policy for a cold root.
+    /// Automatic range replay handles exact maps that exceed the source pool;
+    /// counting and replay never increase memory, work or source limits.
     pub async fn open_buffered_root_with_history_policy(
         &self,
         cx: &impl BufferedReadCx,
@@ -1132,7 +1231,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             .await
     }
 
-    /// Reuse a matching live admission, selecting the supplied counting policy
+    /// Reuse a matching live admission, selecting the supplied history policy
     /// only if complete cold history validation is still required.
     pub async fn open_buffered_root_with_admission_policy(
         &self,
@@ -1296,6 +1395,101 @@ impl<V: Vfs + Clone> BlockStore<V> {
         Ok(counts)
     }
 
+    /// A failed global map can be replaced by exact per-identity-range maps.
+    /// This runs only after every vertex descriptor matched its authenticated
+    /// payload. Descriptor pruning therefore cannot hide a conflicting version.
+    async fn validate_partitioned_vertex_history(
+        &self,
+        cx: &impl BufferedReadCx,
+        input: PartitionedVertexHistory<'_>,
+        refusal: BufferedReadError,
+        observe: &mut impl FnMut(HistoryReadEvent) -> Result<(), BufferedReadError>,
+    ) -> Result<(), BufferedReadError> {
+        let PartitionedVertexHistory {
+            root, patches, isolated, counts, pool,
+        } = input;
+        if patches.len() != root.vertex_patches.len()
+            || isolated.is_some_and(|values| values.len() != patches.len())
+        {
+            return Err(
+                StoreError::MalformedRoot(crate::root::RootError::InvalidDescriptor).into(),
+            );
+        }
+        let mut envelope: Option<HistoryRange> = None;
+        for (at, patch) in patches.iter().enumerate() {
+            observe(HistoryReadEvent::Inspect)?;
+            if isolated.is_some_and(|values| values[at]) {
+                continue;
+            }
+            if let Some(((first, _), last)) = patch.first.zip(patch.last) {
+                envelope = Some(envelope.map_or(
+                    HistoryRange { first: first.0, last: last.0 },
+                    |range| HistoryRange {
+                        first: range.first.min(first.0),
+                        last: range.last.max(last.0),
+                    },
+                ));
+            }
+        }
+        let Some(range) = envelope else {
+            return Err(refusal);
+        };
+        let mut partitions = HistoryPartitions::new(cx, pool, range)?;
+        // The original whole-population pass already refused. Start with its
+        // two children, avoiding a redundant reread of the same failing map.
+        let initial = partitions.next().expect("one initial history range");
+        if !partitions.split(initial)? {
+            return Err(refusal);
+        }
+        while let Some(range) = partitions.next() {
+            observe(HistoryReadEvent::Inspect)?;
+            let mut history = admission::VertexAdmission::new(
+                cx, self, root, pool.clone(), counts, range,
+            )?;
+            let mut retry = None;
+            for (at, (reference, patch)) in
+                root.vertex_patches.iter().zip(patches).enumerate()
+            {
+                observe(HistoryReadEvent::Inspect)?;
+                if isolated.is_some_and(|values| values[at])
+                    || !patch.first.zip(patch.last).is_some_and(|((first, _), last)| {
+                        range.overlaps(first.0, last.0)
+                    })
+                {
+                    continue;
+                }
+                let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
+                let (rows, _encoded) = self
+                    .resolve_root_patch_observed(cx, at, reference, &mut |event| {
+                        observe(HistoryReadEvent::Read(event))
+                    })
+                    .await?;
+                match history
+                    .observe_patch(cx, at, &rows, &mut |event| {
+                        observe(HistoryReadEvent::Read(event))
+                    })
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(error) if history.map_exhausted() && history.can_partition() => {
+                        retry = Some(error);
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            // Partial maps and their charges must disappear before either
+            // child starts from the original publication order again.
+            drop(history);
+            if let Some(error) = retry
+                && !partitions.split(range)?
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     async fn open_buffered_root_inner(
         &self,
         cx: &impl BufferedReadCx,
@@ -1423,8 +1617,12 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 hints = Some(directory.history_hints(&blocks, cx, &pool, &mut control)?);
                 early_blocks = Some(directory);
             }
-            let mut edge_history =
-                edge_admission::EdgeAdmission::new(cx, &pool, !root.blocks.is_empty())?;
+            let mut edge_history = Some(edge_admission::EdgeAdmission::new(
+                cx,
+                &pool,
+                !root.blocks.is_empty(),
+            )?);
+            let mut edge_history_refusal = None;
             let history_count_bytes = match (history_counts, hints.as_ref()) {
                 (BufferedHistoryCounts::Automatic, Some(hints)) => {
                     let mut rows = 0usize;
@@ -1545,16 +1743,98 @@ impl<V: Vfs + Clone> BlockStore<V> {
                             .then(|| root.blocks[hint.previous].block_id),
                         isolated: hint.isolated,
                         counts: counts.as_ref(),
+                        range: None,
                     }
                 });
-                edge_history.observe_block(
-                    cx,
-                    at,
-                    reference.block_id,
-                    entries,
-                    *predecessor,
-                    routed,
-                )?;
+                if let Some(history) = edge_history.as_mut() {
+                    let result = history.observe_block(
+                        cx,
+                        at,
+                        reference.block_id,
+                        entries,
+                        *predecessor,
+                        routed,
+                    );
+                    match result {
+                        Err(BufferedReadError::Memory(error @ MemoryError::ResourceExhausted { .. }))
+                            if history_counts == BufferedHistoryCounts::Automatic
+                                && verify_published
+                                && blocks.len() == root.blocks.len()
+                                && history.map_exhausted() =>
+                        {
+                            edge_history_refusal = Some(error);
+                            drop(edge_history.take());
+                            if hints.is_none() {
+                                // A small initial row estimate can miss a long
+                                // content-version chain. Build routing only now,
+                                // after dropping its exhausted history. These
+                                // hints remain provisional until every payload
+                                // has matched its descriptor below.
+                                let mut control = || {
+                                    cx.buffered_checkpoint()
+                                        .map_err(BufferedReadError::Interrupted)?;
+                                    advance(&mut work, 1, limits.max_work)
+                                };
+                                let directory = block_directory::BlockDirectory::new(
+                                    &blocks,
+                                    cx,
+                                    &pool,
+                                    &mut control,
+                                )?;
+                                hints = Some(directory.history_hints(
+                                    &blocks,
+                                    cx,
+                                    &pool,
+                                    &mut control,
+                                )?);
+                                early_blocks = Some(directory);
+                                let hint = hints.as_ref().and_then(|hints| hints.get(at))
+                                    .ok_or_else(|| StoreError::MalformedRoot(
+                                        crate::root::RootError::InvalidDescriptor,
+                                    ))?;
+                                if hint.isolated {
+                                    // This block's ordinary map may have stopped
+                                    // before its final row. Replay will skip an
+                                    // isolated range, so complete its local law
+                                    // now and charge this additional row visit.
+                                    observe(
+                                        &mut work,
+                                        &mut source_bytes,
+                                        RootReadEvent::Incidences(entries.len()),
+                                    )?;
+                                }
+                                edge_admission::check_routed_block(
+                                    cx,
+                                    &pool,
+                                    at,
+                                    entries,
+                                    *predecessor,
+                                    &edge_admission::RoutedFamily {
+                                        descriptors: &blocks,
+                                        expected: (hint.previous != at)
+                                            .then(|| root.blocks[hint.previous].block_id),
+                                        isolated: hint.isolated,
+                                        counts: counts.as_ref(),
+                                        range: None,
+                                    },
+                                )?;
+                            }
+                        }
+                        result => result?,
+                    }
+                } else if let Some(route) = &routed {
+                    // A deferred map does not defer predecessor or isolated
+                    // block history checks. Nothing may be hidden by a range
+                    // until the complete initial payload walk has succeeded.
+                    edge_admission::check_routed_block(
+                        cx,
+                        &pool,
+                        at,
+                        entries,
+                        *predecessor,
+                        route,
+                    )?;
+                }
                 let actual = BlockDescriptor {
                     block: descriptor(reference.block_id, &read.bytes)?,
                     properties: read
@@ -1574,6 +1854,38 @@ impl<V: Vfs + Clone> BlockStore<V> {
             // Vertex history reads only vertex patches. Release the completed
             // edge validator, then its reservations, before this second walk.
             drop(edge_history);
+            if let Some(original_refusal) = edge_history_refusal {
+                if !descriptors_match {
+                    return Err(StoreError::MalformedRoot(
+                        crate::root::RootError::InvalidDescriptor,
+                    ).into());
+                }
+                let hints = hints.as_ref().ok_or_else(|| {
+                    StoreError::MalformedRoot(crate::root::RootError::InvalidDescriptor)
+                })?;
+                edge_admission::validate_partitioned(
+                    self,
+                    cx,
+                    edge_admission::PartitionedHistory {
+                        root: &root,
+                        descriptors: &blocks,
+                        hints,
+                        counts: counts.as_ref(),
+                    },
+                    &pool,
+                    original_refusal,
+                    &mut |event| match event {
+                        HistoryReadEvent::Inspect => {
+                            cx.buffered_checkpoint()
+                                .map_err(BufferedReadError::Interrupted)?;
+                            advance(&mut work, 1, limits.max_work)
+                        }
+                        HistoryReadEvent::Read(event) => {
+                            observe(&mut work, &mut source_bytes, event)
+                        }
+                    },
+                ).await?;
+            }
             drop(counts);
             drop(hints);
             // A root descriptor covers at most MAX_PATCH_ROWS. If even that
@@ -1647,13 +1959,15 @@ impl<V: Vfs + Clone> BlockStore<V> {
             } else {
                 None
             };
-            let mut vertex_history = admission::VertexAdmission::new(
+            let mut vertex_history = Some(admission::VertexAdmission::new(
                 cx,
                 self,
                 &root,
                 pool.clone(),
                 vertex_counts.as_ref(),
-            )?;
+                HistoryRange::FULL,
+            )?);
+            let mut vertex_replay = None;
             for (at, reference) in root.vertex_patches.iter().enumerate() {
                 let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
                 let (rows, bytes) = self
@@ -1665,15 +1979,32 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 // and contiguous lifetimes inside this patch. The disjointness
                 // proof becomes authoritative only after *every* descriptor has
                 // matched its decoded payload below.
-                if !isolated
-                    .as_ref()
-                    .is_some_and(|fences| fences.get(at) == Some(&true))
+                if let Some(history) = vertex_history.as_mut()
+                    && !isolated
+                        .as_ref()
+                        .is_some_and(|fences| fences.get(at) == Some(&true))
                 {
-                    vertex_history
+                    if let Err(error) = history
                         .observe_patch(cx, at, &rows, &mut |event| {
                             observe(&mut work, &mut source_bytes, event)
                         })
-                        .await?;
+                        .await
+                    {
+                        if history_counts == BufferedHistoryCounts::Automatic
+                            && verify_published
+                            && patches.len() == root.vertex_patches.len()
+                            && history.map_exhausted()
+                            && history.can_partition()
+                        {
+                            vertex_replay = Some(error);
+                            // Complete ordinary payload and descriptor checks
+                            // with the failed map released. No range may exclude
+                            // a row until that complete comparison succeeds.
+                            drop(vertex_history.take());
+                        } else {
+                            return Err(error);
+                        }
+                    }
                 }
                 let actual = PatchDescriptor {
                     extent: descriptor(reference.patch_id, &bytes)?,
@@ -1688,13 +2019,37 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 }
             }
             drop(vertex_history);
-            drop(vertex_counts);
             // Preserve the priority of a later source, quota or history error.
             if !descriptors_match {
                 return Err(
                     StoreError::MalformedRoot(crate::root::RootError::InvalidDescriptor).into(),
                 );
             }
+            if let Some(refusal) = vertex_replay {
+                self.validate_partitioned_vertex_history(
+                    cx,
+                    PartitionedVertexHistory {
+                        root: &root,
+                        patches: &patches,
+                        isolated: isolated.as_ref().map(|fences| fences.as_slice()),
+                        counts: vertex_counts.as_ref(),
+                        pool: &pool,
+                    },
+                    refusal,
+                    &mut |event| match event {
+                        HistoryReadEvent::Inspect => {
+                            cx.buffered_checkpoint()
+                                .map_err(BufferedReadError::Interrupted)?;
+                            advance(&mut work, 1, limits.max_work)
+                        }
+                        HistoryReadEvent::Read(event) => {
+                            observe(&mut work, &mut source_bytes, event)
+                        }
+                    },
+                )
+                .await?;
+            }
+            drop(vertex_counts);
         } else {
             for _ in 0..blocks.len().saturating_add(patches.len()) {
                 cx.buffered_checkpoint()
@@ -3161,6 +3516,123 @@ mod tests {
         BranchId, CanonicalPropertyValue, CanonicalScalar, DatabaseSecurityNamespaceId, GraphId,
         PurposeContexts,
     };
+
+    #[test]
+    fn history_ranges_cover_full_width_boundaries_without_gaps() {
+        let high = 1_u128 << 127;
+        let (left, right) = HistoryRange::FULL.split().unwrap();
+        assert_eq!(left, HistoryRange { first: 0, last: high - 1 });
+        assert_eq!(right, HistoryRange { first: high, last: u128::MAX });
+        assert!(!left.overlaps(right.first, right.last));
+        assert!(!right.overlaps(left.first, left.last));
+        assert!(left.overlaps(left.last, left.last));
+        assert!(right.overlaps(right.first, right.first));
+        for identity in [0, 1, high - 1, high, high + 1, u128::MAX - 1, u128::MAX] {
+            assert_ne!(left.contains(identity), right.contains(identity));
+        }
+
+        // Exhaust small closed domains at zero, across the high bit, and at
+        // MAX. Every identity must belong to exactly one child, with no
+        // additional identity admitted outside the original interval.
+        for base in [0, high - 4, u128::MAX - 8] {
+            for width in 0..=8_u128 {
+                let range = HistoryRange { first: base, last: base + width };
+                let Some((left, right)) = range.split() else {
+                    assert_eq!(width, 0);
+                    assert!(range.contains(base));
+                    continue;
+                };
+                assert!(width > 0);
+                assert_eq!(left.first, range.first);
+                assert_eq!(right.last, range.last);
+                assert_eq!(left.last.checked_add(1), Some(right.first));
+                assert!(!left.overlaps(right.first, right.last));
+                for identity in range.first..=range.last {
+                    assert_eq!(
+                        usize::from(left.contains(identity)) + usize::from(right.contains(identity)),
+                        1,
+                        "identity {identity} in {range:?}"
+                    );
+                }
+                for outside in [range.first.checked_sub(1), range.last.checked_add(1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(!left.contains(outside) && !right.contains(outside));
+                }
+            }
+        }
+        assert!(HistoryRange { first: 0, last: 0 }.split().is_none());
+        assert!(HistoryRange { first: u128::MAX, last: u128::MAX }.split().is_none());
+    }
+
+    #[test]
+    fn history_partition_stack_covers_deep_splits_and_refunds_only_its_charge() {
+        let ((), report) = run_async_under_lab(0xb0_31, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let query = contexts.query();
+            let bytes = size_of::<HistoryPartitions>();
+
+            let short = MemoryPool::new(bytes - 1, 0).unwrap();
+            assert!(matches!(
+                HistoryPartitions::new(&query, &short, HistoryRange::FULL),
+                Err(BufferedReadError::Memory(MemoryError::ResourceExhausted {
+                    requested,
+                    available,
+                    limit,
+                })) if requested == bytes && available == bytes - 1 && limit == bytes - 1
+            ));
+            assert_eq!(short.used(), 0);
+
+            let pool = MemoryPool::new(2 * bytes, 0).unwrap();
+            let child = pool.child(bytes, 0).unwrap();
+            let mut partitions = HistoryPartitions::new(&query, &child, HistoryRange::FULL).unwrap();
+            assert_eq!(child.used(), bytes);
+            assert_eq!(pool.used(), bytes);
+            // A failed child reservation must refund the ancestor's tentative
+            // acquisition without disturbing the first stack.
+            assert!(matches!(
+                HistoryPartitions::new(&query, &child, HistoryRange::FULL),
+                Err(BufferedReadError::Memory(MemoryError::ResourceExhausted { .. }))
+            ));
+            assert_eq!(child.used(), bytes);
+            assert_eq!(pool.used(), bytes);
+            let unrelated = pool.reserve(&query, bytes).unwrap();
+
+            // Repeatedly split the first range while deferring every sibling.
+            // The final two singleton children require all 129 pending slots.
+            let mut range = partitions.next().unwrap();
+            let mut peak = 0;
+            for _ in 0..u128::BITS {
+                assert!(partitions.split(range).unwrap());
+                peak = peak.max(partitions.length);
+                range = partitions.next().unwrap();
+            }
+            assert_eq!(peak, 129);
+            assert_eq!(range, HistoryRange { first: 0, last: 0 });
+            assert!(!partitions.split(range).unwrap());
+
+            let mut previous = 0_u128;
+            let mut deferred = 0;
+            while let Some(range) = partitions.next() {
+                assert_eq!(range.first, previous.checked_add(1).unwrap());
+                assert!(range.first <= range.last);
+                previous = range.last;
+                deferred += 1;
+            }
+            assert_eq!(deferred, 128);
+            assert_eq!(previous, u128::MAX);
+            assert!(partitions.next().is_none());
+            assert_eq!(child.used(), bytes);
+            assert_eq!(pool.used(), 2 * bytes);
+            drop(partitions);
+            assert_eq!(child.used(), 0);
+            assert_eq!(pool.used(), bytes);
+            drop(unrelated);
+            assert_eq!(pool.used(), 0);
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
 
     #[test]
     fn interleaved_vertex_images_reuse_only_their_own_scan_workspace() {
