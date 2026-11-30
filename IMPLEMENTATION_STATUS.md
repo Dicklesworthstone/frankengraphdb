@@ -12,6 +12,37 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Computed physical edge endpoints in cold projections — qualification pending
+
+Computed `startNode(edge)` and `endNode(edge)` now execute through native
+single-edge, fixed-hop join and typed one-hop walk projections. The metadata
+callback resolves the physical source/target from the exact edge record already
+retained by the cursor, including reverse and undirected traversal. It performs
+no additional graph lookup and uses the existing row VM, cancellation protocol
+and work/scratch charging.
+
+The projection proof carries endpoint origins separately from edge origins.
+Aliases selected through supported containers, CASE/coalesce, comprehensions
+and LET retain this provenance, so a later endpoint property read contributes
+to the endpoint field union rather than the edge field union. All lazy branches
+are proved before source admission, including LIMIT 0. Literal/unproved
+identities and native path collections retain their existing refusal; NULL and
+wrong-kind arguments retain the VM's normal evaluation behavior.
+
+Native regression sources cover physical direction, parallel edges and loops,
+full-width identities, lexical scope, separate field-demand bounds, hidden
+overflow, evaluation failures, every cancellation boundary, exact resource
+limits and retained/output ownership. Product regressions extend embedded
+historical reads, capability masking, independent large-output reservations,
+CLI delivery and direct/prepared FGP streams. Endpoint-derived fields use the
+same authorization and history adapters as explicit vertex bindings.
+
+Independent production and native/product regression source reviews completed.
+Compilation, Rust formatting, Clippy, UBS, runtime tests and exact-tree
+qualification for this addition remain unrun. Keep `fgdb-w5-executor-olp` and
+`fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result
+is claimed.
+
 ### Maintained directed acyclicity — qualification pending
 
 `CALL fnx.is_directed_acyclic_graph` now compiles into native standing queries
@@ -64,7 +95,7 @@ constructed maps, indexing, slicing, reversal, CASE/coalesce, comprehensions
 and LET. Nested extraction and the scalar VM's list concatenation retain
 transitive origins. Every lazy branch and private ranking cell contributes to
 the bounded edge/endpoint field union before capability masking and storage
-admission. Literal or otherwise unproved graph identities, metadata reads,
+admission. Literal or otherwise unproved graph identities, other metadata reads,
 changing reduction accumulators and unsupported physical sources retain their
 refusals. No additional graph lookup or storage evaluator was introduced.
 

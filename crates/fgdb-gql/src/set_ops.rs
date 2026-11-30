@@ -2217,8 +2217,10 @@ impl GraphSetRowPull {
         &self,
     ) -> Option<fgdb_delta_types::PropertySelection> {
         let mut keys = fgdb_delta_types::PropertySelection::EMPTY;
-        self.projection_properties(|column, key| {
-            if !matches!(column, ValueProjection::Vertex { slot } if slot.ordinal() == 0) {
+        self.projection_properties(|column, endpoint, key| {
+            if endpoint
+                || !matches!(column, ValueProjection::Vertex { slot } if slot.ordinal() == 0)
+            {
                 return None;
             }
             keys.insert(key).ok()
@@ -2237,8 +2239,12 @@ impl GraphSetRowPull {
             edge: fgdb_delta_types::PropertySelection::EMPTY,
             endpoints: fgdb_delta_types::PropertySelection::EMPTY,
         };
-        self.projection_properties(|column, key| match column {
-            ValueProjection::Vertex { .. } => selected.endpoints.insert(key).ok(),
+        self.projection_properties(|column, endpoint, key| match column {
+            ValueProjection::Vertex { .. } if !endpoint => selected.endpoints.insert(key).ok(),
+            ValueProjection::Path {
+                function: crate::algebra::GraphPathFunction::Edge,
+                ..
+            } if endpoint => selected.endpoints.insert(key).ok(),
             ValueProjection::Path {
                 function: crate::algebra::GraphPathFunction::Edge,
                 ..
@@ -2256,16 +2262,20 @@ impl GraphSetRowPull {
     // proof only; it never evaluates, folds or moves an expression.
     fn projection_properties(
         &self,
-        mut keys: impl FnMut(&ValueProjection, fgdb_delta_types::PropertyKeyId) -> Option<()>,
+        mut keys: impl FnMut(&ValueProjection, bool, fgdb_delta_types::PropertyKeyId) -> Option<()>,
     ) -> Option<()> {
         #[derive(Clone, Default)]
         struct Origins {
             columns: std::collections::BTreeSet<usize>,
+            // Stored endpoints of these retained edge columns. Keep this
+            // separate so a later field read requests endpoint, not edge, keys.
+            endpoints: std::collections::BTreeSet<usize>,
             unknown: bool,
         }
         impl Origins {
             fn include(&mut self, other: &Self) {
                 self.columns.extend(other.columns.iter().copied());
+                self.endpoints.extend(other.endpoints.iter().copied());
                 self.unknown |= other.unknown;
             }
         }
@@ -2278,6 +2288,7 @@ impl GraphSetRowPull {
             fn unknown() -> Self {
                 let origins = Origins {
                     columns: std::collections::BTreeSet::new(),
+                    endpoints: std::collections::BTreeSet::new(),
                     unknown: true,
                 };
                 Self {
@@ -2308,7 +2319,11 @@ impl GraphSetRowPull {
             value: &GraphSetValue,
             columns: &[ValueProjection],
             locals: &mut Vec<Provenance>,
-            keys: &mut impl FnMut(&ValueProjection, fgdb_delta_types::PropertyKeyId) -> Option<()>,
+            keys: &mut impl FnMut(
+                &ValueProjection,
+                bool,
+                fgdb_delta_types::PropertyKeyId,
+            ) -> Option<()>,
         ) -> Option<Provenance> {
             use GraphSetValue as V;
             let mut output = Provenance::default();
@@ -2370,6 +2385,30 @@ impl GraphSetRowPull {
                     let distance = offset.checked_add(1)?;
                     output = locals.get(locals.len().checked_sub(distance)?)?.clone();
                 }
+                V::ElementMetadata {
+                    kind: GraphElementMetadata::StartNode | GraphElementMetadata::EndNode,
+                    value,
+                    ..
+                } => {
+                    let receiver = include(value, columns, locals, keys)?;
+                    if receiver.direct.unknown {
+                        return None;
+                    }
+                    for column in receiver.direct.columns {
+                        if matches!(
+                            columns.get(column)?,
+                            ValueProjection::Path {
+                                function: crate::algebra::GraphPathFunction::Edge,
+                                ..
+                            }
+                        ) {
+                            output.direct.endpoints.insert(column);
+                        }
+                    }
+                    // NULL remains NULL. Stored values and retained vertices
+                    // retain the VM's type error before any metadata callback;
+                    // they cannot produce a successful endpoint identity.
+                }
                 V::ElementMetadata { .. } | V::Random { .. } => return None,
                 V::MapGet { map, property, .. } => {
                     let receiver = include(map, columns, locals, keys)?;
@@ -2378,7 +2417,10 @@ impl GraphSetRowPull {
                             return None;
                         }
                         for column in &receiver.direct.columns {
-                            keys(columns.get(*column)?, *key)?;
+                            keys(columns.get(*column)?, false, *key)?;
+                        }
+                        for column in &receiver.direct.endpoints {
+                            keys(columns.get(*column)?, true, *key)?;
                         }
                     }
                     // A graph field is a canonical stored value and contains
@@ -2601,12 +2643,28 @@ impl GraphSetRowPull {
         ) -> Result<Option<fgdb_types::CanonicalPropertyValue>, E>,
         arithmetic: impl FnOnce(usize, crate::GraphIntegerError) -> E,
     ) -> Result<GraphValueRow, E> {
+        self.project_with_elements(row, ordinal, control, read, arithmetic)
+    }
+
+    /// Project one source row with the host's admitted property and metadata
+    /// reader. Every callback retains the same cut, authority and live input
+    /// frame; this method adds no graph lookup or permission of its own.
+    /// Controlled metadata uses the same numbered VM and error propagation as
+    /// ordinary row execution, including skipped rows and private sort cells.
+    pub fn project_with_elements<E>(
+        &self,
+        row: &GraphValueRow,
+        ordinal: u64,
+        control: &mut impl FnMut(crate::GlaExecutionEvent) -> Result<(), E>,
+        read: &mut impl GraphElementReader<E>,
+        arithmetic: impl FnOnce(usize, crate::GraphIntegerError) -> E,
+    ) -> Result<GraphValueRow, E> {
         let projected = GraphSetProjection::evaluate_numbered_row_with_control(
             row,
             ordinal,
             &self.projection,
             control,
-            &mut |element, key| Some(read(element, key)),
+            &mut projection::HostElements(read),
             arithmetic,
         )?;
         Ok(match self.visible_columns {

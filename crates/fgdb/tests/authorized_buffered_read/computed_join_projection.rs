@@ -367,3 +367,77 @@ fn computed_walk_outputs_keep_independent_reservations_after_session_drop() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn computed_endpoint_aliases_keep_masked_fields_and_independent_payload_reservations() {
+    let ((), report) = run_async_under_lab(0xa6_0333, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, mut db, _, _) = fixed_join_fixture(&commit, true).await;
+        let payload = CanonicalScalar::bytes(vec![0x6b; 4096]).unwrap();
+        let mut edit = WriteBatch::new(R);
+        for vertex in [VId(1), VId(2), VId(3)] {
+            edit.set_vertex_property(vertex, P, Some(payload.clone()));
+        }
+        let at = db.write(&commit, edit).await.unwrap();
+        let pool = MemoryPool::new(64 * 1024 * 1024, 0).unwrap();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let mut reader = Database::open_buffered_publication_with_vfs(
+            &commit,
+            vfs.clone(),
+            vfs.memory.database_dir(),
+            keys(),
+            pool.clone(),
+            limits(),
+        )
+        .await
+        .unwrap()
+        .into_authorized_read_session(
+            &commit,
+            &cx,
+            &authority,
+            &token,
+            "main",
+            at,
+            GqlQueryPolicy::new(1000, 10, 1_000_000, 1_000_000),
+            || 100,
+        )
+        .await
+        .unwrap();
+        let args = GqlParameters::new();
+        let text = format!(
+            "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,[node IN [{}] | node.score] AS copies,startNode(r).secret AS masked LIMIT 2",
+            vec!["startNode(r),endNode(r),startNode(s),endNode(s)"; 16].join(",")
+        );
+        let prepared = reader.prepare(&cx, &text, &args).unwrap();
+        let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
+        let first = cursor.next().await.unwrap().unwrap();
+        let second = cursor.next().await.unwrap().unwrap();
+        for (row, child) in [(&first, EId(102)), (&second, EId(105))] {
+            assert_eq!(
+                row.values(),
+                &[
+                    GraphValue::Edge(EId(101)),
+                    GraphValue::Edge(child),
+                    GraphValue::List(
+                        vec![GraphValue::Scalar(payload.clone()); 64].into_boxed_slice()
+                    ),
+                    GraphValue::Scalar(CanonicalScalar::Null),
+                ]
+            );
+        }
+        cursor.close();
+        drop(cursor);
+        drop(reader);
+        let both = pool.used();
+        assert!(both >= 128 * 4096);
+        drop(first);
+        assert!(pool.used() < both);
+        assert!(pool.used() >= 64 * 4096);
+        drop(second);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

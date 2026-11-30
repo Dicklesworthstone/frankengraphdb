@@ -30,6 +30,9 @@ fn local_computed_joins_match_eager_history_hidden_keys_and_final_pages() {
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,head([r,s]).p+coalesce(NULL,s).p+head([a,c]).p+last([a,c]).p+$by AS cost ORDER BY r,s",
                 "MATCH (a)-[r:R]-(b)-[s:R]->(c) RETURN r,a,s,[edge IN [r,s] | edge.p+$by] AS weights,[node IN [a,b,c] | node.p] AS values ORDER BY r,a,s",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN {first:r,second:s,weights:[edge IN [r,s] | edge.p+$by],missing:head([c]).missing} AS doc ORDER BY r,s SKIP 1 LIMIT 1",
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,startNode(r),endNode(s),startNode(head([r,s])).p+endNode(last([r,s])).p+$by AS cost ORDER BY r,s",
+                "MATCH (a)<-[r:R]-(b)-[s:R]->(c) RETURN r,s,[edge IN [r,s] | [startNode(edge).p,endNode(edge).p+$by]] AS endpoints ORDER BY r,s",
+                "MATCH (a)-[r:R]-(b)-[s:R]->(c) RETURN r,a,s,[node IN [startNode(r),endNode(s)] | node.p+$by] AS endpoint_values ORDER BY r,a,s",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN $by AS repeated ORDER BY r,s",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,r.p+s.p+$by AS cost LIMIT 0",
             ] {

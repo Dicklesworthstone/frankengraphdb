@@ -21,8 +21,9 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 /// to finite edge/endpoint property unions before source authorization.
 /// Current-binding element columns and aliases whose origins are completely
 /// proved may read those fields. Native path/vertex/edge collections cannot
-/// supply field receivers. Unproved origins, metadata, additional atoms,
-/// OPTIONAL, shortest breadth searches and unproved order refuse. Lists, maps
+/// supply field receivers. Retained single-edge captures expose their stored
+/// endpoints. Unproved origins, catalog metadata, additional atoms, OPTIONAL,
+/// shortest breadth searches and unproved order refuse. Lists, maps
 /// and lazy expressions keep their ordinary VM semantics without collecting
 /// all matching paths.
 #[derive(Clone)]
@@ -217,44 +218,54 @@ impl<S: AsyncGraphWalkSource, F> AsyncGraphWalkProjectionCursor<S, F> {
                         GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(error)))
                     })
                 };
-                self.pull.project_with_properties(
+                self.pull.project_with_elements(
                     &row,
                     ordinal,
                     &mut |event| charge(event),
-                    &mut |element, key| {
-                        let properties = match element {
-                            ElementId::Edge(eid) => {
-                                flatten_read(local.edge(eid, &mut |event| charge(event)))?
-                                    .ok_or_else(|| {
-                                        GqlQueryError::Source(ScanError::Edge(
-                                            EdgeScanError::BoundEdgeUnavailable,
-                                        ))
-                                    })?
-                                    .properties
+                    &mut crate::with_element_metadata(
+                        |element, key| {
+                            let properties = match element {
+                                ElementId::Edge(eid) => {
+                                    flatten_read(local.edge(eid, &mut |event| charge(event)))?
+                                        .ok_or_else(|| {
+                                            GqlQueryError::Source(ScanError::Edge(
+                                                EdgeScanError::BoundEdgeUnavailable,
+                                            ))
+                                        })?
+                                        .properties
+                                }
+                                ElementId::Vertex(vid) => {
+                                    flatten_read(local.vertex(vid, &mut |event| charge(event)))?
+                                        .ok_or_else(|| {
+                                            GqlQueryError::Source(ScanError::Edge(
+                                                EdgeScanError::DanglingEndpoint,
+                                            ))
+                                        })?
+                                        .properties
+                                }
+                            };
+                            for (field, value) in properties {
+                                charge(GlaExecutionEvent::Work)?;
+                                if *field == key {
+                                    // Reserve before copying; conversion into a
+                                    // VM value receives its own ordinary events.
+                                    GraphValue::charge_property_value(value, &mut |event| {
+                                        charge(event)
+                                    })?;
+                                    return Ok(Some(value.clone()));
+                                }
                             }
-                            ElementId::Vertex(vid) => {
-                                flatten_read(local.vertex(vid, &mut |event| charge(event)))?
-                                    .ok_or_else(|| {
-                                        GqlQueryError::Source(ScanError::Edge(
-                                            EdgeScanError::DanglingEndpoint,
-                                        ))
-                                    })?
-                                    .properties
-                            }
-                        };
-                        for (field, value) in properties {
-                            charge(GlaExecutionEvent::Work)?;
-                            if *field == key {
-                                // Reserve before copying; conversion into a
-                                // VM value receives its own ordinary events.
-                                GraphValue::charge_property_value(value, &mut |event| {
-                                    charge(event)
-                                })?;
-                                return Ok(Some(value.clone()));
-                            }
-                        }
-                        Ok(None)
-                    },
+                            Ok(None)
+                        },
+                        |element, kind, _catalog, control| {
+                            endpoint_metadata::<S::Error, C>(
+                                element,
+                                kind,
+                                control,
+                                |eid, control| local.edge(eid, &mut |event| control(event)),
+                            )
+                        },
+                    ),
                     |column, error| {
                         GqlQueryError::Source(ScanError::Projection {
                             row: ordinal,

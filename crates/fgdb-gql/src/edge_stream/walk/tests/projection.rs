@@ -869,3 +869,237 @@ fn source_failure_after_the_selected_page_is_not_successful_exhaustion() {
     assert!(run(cursor.next()).is_none());
     assert_released(&counts, &copied);
 }
+
+fn stored_endpoint_query(direction: GlaDirection) -> PreparedGraphSet {
+    use crate::GraphElementMetadata::{EndNode, StartNode};
+
+    // The typed one-hop algebra can expose its captured EId directly. A
+    // variable-length relationship list remains a list and is not evidence
+    // that arbitrary extracted identities belong to the retained frame.
+    let mut native = prepared(&text(direction, 1, 1));
+    let mut operators = native.plan().operators().to_vec();
+    for operator in &mut operators {
+        if let GlaOperator::ProjectValues { columns } = operator {
+            let ValueProjection::Path { function, .. } = &mut columns[5] else {
+                panic!("native relationship collection");
+            };
+            assert_eq!(*function, GraphPathFunction::Edges);
+            *function = GraphPathFunction::Edge;
+        }
+    }
+    native.logical = GlaPlan::from_operators(operators);
+    let endpoint = |kind| GraphSetValue::ElementMetadata {
+        kind,
+        value: Box::new(GraphSetValue::Column(5)),
+        catalog: None,
+    };
+    let field = |value| GraphSetValue::MapGet {
+        map: Box::new(value),
+        key: "p".into(),
+        property: GraphElementKey::Property(P),
+    };
+    PreparedGraphSet::from(native)
+        .project(
+            vec![
+                GraphSetProjection::new("route", GraphSetValue::Column(0)),
+                GraphSetProjection::new("from", endpoint(StartNode)),
+                GraphSetProjection::new("to", endpoint(EndNode)),
+                GraphSetProjection::new("from_field", field(endpoint(StartNode))),
+                GraphSetProjection::new("to_field", field(endpoint(EndNode))),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+}
+
+#[test]
+fn one_hop_capture_endpoints_keep_path_order_and_their_independent_charge() {
+    for direction in [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ] {
+        let source = ProjectionSource::new(31);
+        let counts = source.source.counts.clone();
+        let copied = source.copied.clone();
+        let data = &source.source.data;
+        let mut expected = oracle(data, direction, 1, 1, GraphWalkSearch::All, true)
+            .into_iter()
+            .map(|row| {
+                let GraphValue::List(edges) = &row[5] else {
+                    panic!("independent route edges");
+                };
+                let GraphValue::Edge(eid) = edges[0] else {
+                    panic!("independent single edge");
+                };
+                let &(_, from, to) = data.edges.iter().find(|(id, _, _)| *id == eid).unwrap();
+                let field = |vid| {
+                    GraphValue::Scalar(data.vertices[&vid][0].1.as_scalar().unwrap().clone())
+                };
+                vec![
+                    row[2].clone(),
+                    GraphValue::Vertex(from),
+                    GraphValue::Vertex(to),
+                    field(from),
+                    field(to),
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected.sort();
+        let query = stored_endpoint_query(direction);
+        let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
+        assert_eq!(
+            plan.selected_property_demand(),
+            EdgeScanPropertySelection {
+                edge: PropertySelection::EMPTY,
+                endpoints: PropertySelection::one(P),
+            }
+        );
+        let mut cursor = AsyncGraphWalkProjectionCursor::new(source, plan, wide(), ok);
+        let mut rows = Vec::new();
+        while let Some(row) = run(cursor.next()) {
+            rows.push(row.unwrap());
+        }
+        assert_eq!(
+            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        assert!(copied.load(Ordering::SeqCst) > 0);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), rows.len());
+        drop(cursor);
+        assert_eq!(
+            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            expected
+        );
+        drop(rows);
+        assert_released(&counts, &copied);
+    }
+}
+
+#[test]
+fn path_edge_lists_cannot_prove_retained_metadata_receivers_even_for_limit_zero() {
+    for bounds in [(0, 0), (1, 1), (0, 2)] {
+        let query = input(
+            &text(GlaDirection::Forward, bounds.0, bounds.1),
+            GraphWalkSearch::All,
+            true,
+        )
+        .project(
+            vec![
+                GraphSetProjection::new("route", GraphSetValue::Column(0)),
+                GraphSetProjection::new(
+                    "outside",
+                    GraphSetValue::ElementMetadata {
+                        kind: crate::GraphElementMetadata::StartNode,
+                        value: Box::new(GraphSetValue::Index {
+                            list: Box::new(GraphSetValue::Column(5)),
+                            index: Box::new(GraphSetValue::Value(GraphValue::Scalar(
+                                CanonicalScalar::Int(0),
+                            ))),
+                        }),
+                        catalog: None,
+                    },
+                ),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .with_page(0, Some(0));
+        assert!(AsyncGraphWalkProjectionPlan::compile(&query).is_err());
+    }
+}
+
+#[test]
+fn endpoint_metadata_obeys_every_checkpoint_and_exact_row_budgets() {
+    let query = stored_endpoint_query(GlaDirection::Undirected).with_page(0, Some(1));
+    let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let mut cursor = AsyncGraphWalkProjectionCursor::new(
+        ProjectionSource::new(1),
+        plan.clone(),
+        wide(),
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, usize>(())
+        },
+    );
+    while let Some(row) = run(cursor.next()) {
+        row.unwrap();
+    }
+    let stats = cursor.row_stats();
+    let evaluator = cursor.evaluator_stats();
+    assert_eq!(stats.result_rows, 1);
+    for stop in 0..seen.load(Ordering::SeqCst) {
+        let source = ProjectionSource::new(1);
+        let counts = source.source.counts.clone();
+        let copied = source.copied.clone();
+        let mut called = 0;
+        let mut cursor =
+            AsyncGraphWalkProjectionCursor::new(source, plan.clone(), wide(), move || {
+                let at = called;
+                called += 1;
+                if at == stop { Err(at) } else { Ok(()) }
+            });
+        let mut failure = None;
+        while let Some(row) = run(cursor.next()) {
+            if let Err(error) = row {
+                failure = Some(error);
+                break;
+            }
+        }
+        assert!(matches!(failure, Some(GqlQueryError::Interrupted(at)) if at == stop));
+        assert_eq!(cursor.state(), EdgeScanState::Failed);
+        assert!(run(cursor.next()).is_none());
+        assert_released(&counts, &copied);
+    }
+    let exact = [
+        stats.snapshot_records,
+        stats.result_rows,
+        evaluator.work_units,
+        evaluator.scratch_entries,
+    ];
+    for dimension in 0..5 {
+        let mut limits = exact;
+        if dimension < 4 {
+            assert!(limits[dimension] > 0);
+            limits[dimension] -= 1;
+        }
+        let source = ProjectionSource::new(1);
+        let counts = source.source.counts.clone();
+        let copied = source.copied.clone();
+        let mut cursor = AsyncGraphWalkProjectionCursor::new(
+            source,
+            plan.clone(),
+            GqlQueryPolicy::new(limits[0], limits[1], limits[2], limits[3]),
+            ok,
+        );
+        let mut failed = false;
+        while let Some(row) = run(cursor.next()) {
+            if row.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert_eq!(failed, dimension < 4);
+        assert!(run(cursor.next()).is_none());
+        assert_released(&counts, &copied);
+    }
+
+    let mut source = ProjectionSource::new(1);
+    source.copy_limit = 0;
+    let counts = source.source.counts.clone();
+    let copied = source.copied.clone();
+    let mut cursor = AsyncGraphWalkProjectionCursor::new(source, plan, wide(), ok);
+    assert!(matches!(
+        run(cursor.next()),
+        Some(Err(GqlQueryError::Source(ScanError::Edge(
+            EdgeScanError::Source("computed output reservation refused")
+        ))))
+    ));
+    assert_eq!(cursor.state(), EdgeScanState::Failed);
+    assert!(run(cursor.next()).is_none());
+    assert_released(&counts, &copied);
+}

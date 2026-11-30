@@ -1438,5 +1438,53 @@ fn collect_one<Row: GlaOutput, E: From<crate::GraphIntegerError>>(
     Ok(row)
 }
 
+/// Resolve only a physical endpoint of an already admitted relationship.
+/// The caller supplies its retained-record lookup; this seam cannot open a
+/// source, perform a new authorization, or infer orientation from a binding.
+/// The existing metadata VM preserves an original control refusal separately
+/// from the Interrupted marker used by this synchronous reader.
+fn endpoint_metadata<'a, E, C>(
+    element: fgdb_delta_types::ElementId,
+    kind: crate::GraphElementMetadata,
+    control: &mut dyn FnMut(GlaExecutionEvent) -> Result<(), ()>,
+    edge: impl FnOnce(
+        EId,
+        &mut dyn FnMut(GlaExecutionEvent) -> Result<(), ()>,
+    ) -> Result<Option<EdgeScanRow<'a>>, EdgeScanSourceError<E, ()>>,
+) -> Result<
+    Option<crate::algebra::GraphValue>,
+    crate::GraphElementMetadataError<GqlQueryError<crate::scan_stream::ScanError<E>, C>>,
+> {
+    use crate::GraphElementMetadata::{EndNode, StartNode};
+    use crate::GraphElementMetadataError as Error;
+    let failure = |error| {
+        Error::Source(GqlQueryError::Source(crate::scan_stream::ScanError::Edge(
+            error,
+        )))
+    };
+    if !matches!(kind, StartNode | EndNode) {
+        return Err(failure(EdgeScanError::Plan(EdgeScanBuildError {
+            operator: 0,
+        })));
+    }
+    let fgdb_delta_types::ElementId::Edge(eid) = element else {
+        return Err(failure(EdgeScanError::BoundEdgeUnavailable));
+    };
+    control(GlaExecutionEvent::Work).map_err(|()| Error::Interrupted)?;
+    let record = edge(eid, control)
+        .map_err(|error| match error {
+            EdgeScanSourceError::Source(error) => failure(EdgeScanError::Source(error)),
+            EdgeScanSourceError::Control(()) => Error::Interrupted,
+        })?
+        .ok_or_else(|| failure(EdgeScanError::BoundEdgeUnavailable))?;
+    let vertex = if kind == StartNode {
+        record.source
+    } else {
+        record.target
+    };
+    control(GlaExecutionEvent::ScratchEntry).map_err(|()| Error::Interrupted)?;
+    Ok(Some(crate::algebra::GraphValue::Vertex(vertex)))
+}
+
 #[cfg(test)]
 mod tests;
