@@ -450,24 +450,7 @@ fn shallow_bfs_plan(
     };
     let maximum = shallow_bfs::capacity(n, degree, admission.backing_rows())?;
     let neighborhood: Result<usize> = (|| {
-        let vertex_search = (usize::BITS - n.leading_zeros()) as usize;
-        let source_work = if cutoff == Some(0) {
-            vertex_search
-        } else {
-            // Price this source's complete retained history and both faces
-            // when selected. Admitted degree zero uses the existing empty
-            // cursor, whose opening and EOF remain live and fallible.
-            let retained = if degree == 0 {
-                0
-            } else {
-                graph.retained_row_incidence_bound(source)?
-            };
-            let history_search =
-                (usize::BITS - graph.scan_incidence_bound().leading_zeros()) as usize;
-            let opening = add(16, mul(4, history_search)?)?;
-            let incidence = add(32, add(mul(4, history_search)?, mul(2, vertex_search)?)?)?;
-            add(vertex_search, add(opening, mul(retained, incidence)?)?)?
-        };
+        let source_work = local_source_work(graph, source, degree, cutoff != Some(0))?;
         shallow_bfs::work(n, degree, columns, source_work).map_err(Into::into)
     })();
     let incumbent =
@@ -476,6 +459,32 @@ fn shallow_bfs_plan(
         shallow_bfs_admission_work(neighborhood, incumbent)?,
         shallow_bfs::workspace(maximum)?,
     ))
+}
+
+/// Physical bound shared by source-only and target-only shallow traversal.
+/// Hidden/repeated/retired incidences still contribute when a row is opened;
+/// the reduced visible degree is never substituted for retained history.
+fn local_source_work(
+    graph: &SealedGraphView,
+    source: usize,
+    degree: usize,
+    opens_row: bool,
+) -> Result<usize> {
+    let vertex_search = (usize::BITS - graph.node_count().leading_zeros()) as usize;
+    if !opens_row {
+        return Ok(vertex_search);
+    }
+    // An admitted empty row has its existing empty cursor. Opening and EOF
+    // remain live and fallible even though no raw payload is visited.
+    let retained = if degree == 0 {
+        0
+    } else {
+        graph.retained_row_incidence_bound(source)?
+    };
+    let history_search = (usize::BITS - graph.scan_incidence_bound().leading_zeros()) as usize;
+    let opening = add(16, mul(4, history_search)?)?;
+    let incidence = add(32, add(mul(4, history_search)?, mul(2, vertex_search)?)?)?;
+    add(vertex_search, add(opening, mul(retained, incidence)?)?)
 }
 
 fn shallow_bfs_admission_work(

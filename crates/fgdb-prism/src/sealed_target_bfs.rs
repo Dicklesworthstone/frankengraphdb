@@ -6,10 +6,13 @@
 use super::{
     Cursor, Delivery, Finished, FnxCallSpec, FnxExecutionLimits, FnxMemoryLimits, KernelOutput,
     Result, ResultAdmission, Rows, SealedGraphView, SealedRows, admit, checkpoint,
-    directional_pass_work, finish, finish_encoded,
+    add, directional_pass_work, finish, finish_encoded, local_source_work,
+    shallow_bfs_admission_work,
 };
 use crate::sealed_control::{Control, Guard};
-use crate::target_bfs::{OneHop, Search, Step, estimated_work, one_hop, workspace};
+use crate::target_bfs::{
+    OneHop, Search, Step, estimated_work, local_work, one_hop, trivial, workspace,
+};
 use crate::{FnxAlgorithm, FnxExecutionError};
 use std::convert::Infallible;
 use std::future::Future;
@@ -42,9 +45,32 @@ fn prepare(
         .vertex_ordinal(target)
         .ok_or(FnxExecutionError::UnknownTarget(target))?;
     let n = graph.node_count();
-    let pass = directional_pass_work(n, graph.scan_incidence_bound(), graph.spec().directedness)?;
-    let estimated =
-        estimated_work::<Infallible>(n, graph.adjacency_entry_count(), pass, call.outputs().len())?;
+    let incumbent = (|| {
+        let pass =
+            directional_pass_work(n, graph.scan_incidence_bound(), graph.spec().directedness)?;
+        estimated_work::<Infallible>(n, graph.adjacency_entry_count(), pass, call.outputs().len())
+            .map_err(Into::into)
+    })();
+    let no_row = trivial(source, target, cutoff);
+    let estimated = if no_row || one_hop(source, target, cutoff) {
+        let neighborhood = (|| {
+            let degree = if no_row {
+                0
+            } else {
+                graph
+                    .degree(source)
+                    .ok_or(FnxExecutionError::InvalidUpstreamResult)?
+            };
+            // The shared source-row bound includes one identity resolution.
+            // Price the second endpoint as well, even for a self target.
+            let lookup = (usize::BITS - n.leading_zeros()) as usize;
+            let source_work = add(local_source_work(graph, source, degree, !no_row)?, lookup)?;
+            local_work::<Infallible>(degree, source_work, call.outputs().len()).map_err(Into::into)
+        })();
+        shallow_bfs_admission_work(neighborhood, incumbent)?
+    } else {
+        incumbent?
+    };
     admit("estimated work", estimated, limits.max_estimated_work)?;
     admit(
         "kernel workspace bytes",

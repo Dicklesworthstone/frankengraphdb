@@ -445,13 +445,13 @@ fn one_hop_public_calls_match_the_fifo_predecessor_and_leave_other_cutoffs_uncha
                     current.certificate.result_digest,
                     original.certificate.result_digest
                 );
-                assert_eq!(
-                    current.certificate.estimated_work,
-                    original.certificate.estimated_work
-                );
                 if cutoff != Some(1) || source == target {
                     assert_eq!(current, original);
                 } else {
+                    assert!(
+                        current.certificate.estimated_work <= original.certificate.estimated_work,
+                        "the local source bound preserves every formerly admitted work quota"
+                    );
                     assert_eq!(current.certificate.kernel_workspace_bytes, 0);
                     assert!(original.certificate.kernel_workspace_bytes > 0);
                     assert_eq!(
@@ -460,6 +460,90 @@ fn one_hop_public_calls_match_the_fifo_predecessor_and_leave_other_cutoffs_uncha
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn local_target_calls_spend_the_neighborhood_budget_without_a_population_pass() {
+    let _forward = crate::target_bidirectional::tests::force_forward();
+    for direction in [
+        Directedness::Directed,
+        Directedness::Reversed,
+        Directedness::Undirected,
+    ] {
+        let mut previous_units = Vec::new();
+        for n in [257, 4097] {
+            let view = graph(
+                n,
+                &[(0, 0), (0, 1), (0, 1), (0, 2), (1, 3)],
+                direction,
+            );
+            let forward = direction != Directedness::Reversed;
+            let cases = [
+                (0, None, Some(0)),
+                (0, Some(0), Some(0)),
+                (1, Some(0), None),
+                (1, Some(1), forward.then_some(1)),
+                (2, Some(1), forward.then_some(1)),
+                (3, Some(1), None),
+                (n - 1, Some(1), None),
+            ];
+            let limits = FnxExecutionLimits {
+                max_iterations: 0,
+                max_result_rows: 1,
+                max_estimated_work: 128,
+            };
+            for (case, (target, cutoff, distance)) in cases.into_iter().enumerate() {
+                let call = FnxCallSpec::shortest_path_length(vertex(0), vertex(target), cutoff);
+                let mut units = 0;
+                let result = call
+                    .execute(&view, limits, || {
+                        units += 1;
+                        // The scalar callback observes every logical unit,
+                        // including a batched meter charge. It therefore
+                        // catches a hidden reintroduction of the V-wide pass.
+                        if units > 128 { Err(units) } else { Ok(()) }
+                    })
+                    .unwrap();
+                let expected: Vec<_> = distance
+                    .into_iter()
+                    .map(|distance| vec![FnxValue::Vertex(vertex(target)), FnxValue::Integer(distance)])
+                    .collect();
+                assert_eq!(result.rows, expected, "{direction:?}, n={n}, case={case}");
+                assert_eq!(result.certificate.kernel_workspace_bytes, 0);
+                assert!(result.certificate.estimated_work <= limits.max_estimated_work);
+                if n == 257 {
+                    previous_units.push(units);
+                } else {
+                    assert_eq!(units, previous_units[case], "unrelated isolates add no meter work");
+                }
+                let exact = FnxExecutionLimits {
+                    max_estimated_work: result.certificate.estimated_work,
+                    ..limits
+                };
+                let repeated = call.execute(&view, exact, || Ok::<_, Infallible>(())).unwrap();
+                assert_eq!(repeated, result);
+                assert!(matches!(
+                    call.execute(&view, FnxExecutionLimits {
+                        max_estimated_work: exact.max_estimated_work - 1,
+                        ..exact
+                    }, || Ok::<_, Infallible>(())),
+                    Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+                ));
+            }
+            // The same graph and quota do not admit a traversal that may
+            // open another row, nor the deliberately retained FIFO control.
+            let two_hops = FnxCallSpec::shortest_path_length(vertex(0), vertex(3), Some(2));
+            assert!(matches!(
+                two_hops.execute(&view, limits, || Ok::<_, Infallible>(())),
+                Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+            ));
+            let one_hop = FnxCallSpec::shortest_path_length(vertex(0), vertex(1), Some(1));
+            assert!(matches!(
+                with_fifo(true, || one_hop.execute(&view, limits, || Ok::<_, Infallible>(())),),
+                Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+            ));
         }
     }
 }
