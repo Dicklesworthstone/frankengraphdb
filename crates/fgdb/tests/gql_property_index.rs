@@ -784,6 +784,8 @@ fn scalar_membership_seeks_preserve_numeric_null_and_duplicate_semantics() {
         }
         let at = db.write(&commit, batch).await.unwrap();
         let wide = GqlQueryPolicy::new(2_000, 2_000, 10_000_000, 10_000_000);
+        let mut mixed_batch = vec![CanonicalScalar::Int(1); 1_024];
+        mixed_batch.push(decimal.clone());
         let cases: Vec<(Vec<CanonicalScalar>, Vec<u128>, u64)> = vec![
             (vec![], vec![], 0),
             (vec![CanonicalScalar::Null], vec![], 0),
@@ -808,9 +810,14 @@ fn scalar_membership_seeks_preserve_numeric_null_and_duplicate_semantics() {
             (vec![float(f64::NAN)], vec![13], 1),
             (vec![CanonicalScalar::Bool(true), needle], vec![7, 8], 2),
             (vec![decimal.clone()], vec![14], 1),
+            // Compact operands keep the same posting bound. A Decimal row's
+            // comparison with Int becomes UNKNOWN in the Boolean evaluator;
+            // the Int and Float peers qualify once despite repeated members.
+            (vec![CanonicalScalar::Int(1); 1_024], vec![0, 1], 2),
             // Scalar IN evaluates all members. The incompatible numeric-domain
             // member makes the Boolean expression UNKNOWN even after a match.
             (vec![CanonicalScalar::Int(1), decimal], vec![], 3),
+            (mixed_batch, vec![], 3),
         ];
         for (members, expected, candidates) in cases {
             let indexed =

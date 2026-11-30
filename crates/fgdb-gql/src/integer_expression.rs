@@ -228,6 +228,8 @@ pub enum GraphIntegerOp {
     InList {
         members: usize,
     },
+    /// Bound scalar members with one stack slot for the probe.
+    InParameter(crate::GqlListParameter),
     Unary(GraphIntegerUnary),
     Binary(GraphIntegerBinary),
     Coalesce,
@@ -356,6 +358,7 @@ impl GraphIntegerOp {
                 bytes.push(26);
                 bytes.extend_from_slice(&(*members as u64).to_be_bytes());
             }
+            Self::InParameter(list) => append_list_operand(list, bytes),
             Self::Coalesce => bytes.push(27),
             Self::Case => bytes.push(28),
             Self::SimpleCase { alternatives } => {
@@ -419,6 +422,7 @@ impl core::fmt::Debug for GraphIntegerOp {
             Self::EndsWith => f.write_str("EndsWith"),
             Self::Contains => f.write_str("Contains"),
             Self::InList { members } => f.debug_struct("InList").field("members", members).finish(),
+            Self::InParameter(_) => f.write_str("InParameter([REDACTED])"),
             Self::Unary(op) => op.fmt(f),
             Self::Binary(op) => op.fmt(f),
             Self::Coalesce => f.write_str("Coalesce"),
@@ -744,6 +748,7 @@ enum Instruction {
     EndsWith,
     Contains,
     InList { members: usize },
+    InParameter(crate::GqlListParameter),
     Binary(GraphIntegerBinary),
     NumericBinary(GraphIntegerBinary),
     JumpIfPresent(usize),
@@ -758,6 +763,13 @@ enum Instruction {
     JumpUnlessEqual(usize),
     Jump(usize),
     Drop,
+}
+
+fn append_list_operand(list: &crate::GqlListParameter, bytes: &mut Vec<u8>) {
+    bytes.push(52);
+    let payload = list.canonical_bytes();
+    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(payload);
 }
 
 /// Immutable checked scalar program. It owns no database, parameter map,
@@ -812,40 +824,45 @@ impl GraphIntegerExpression {
     /// not allocate a second list or evaluate a database value.
     pub(crate) fn scalar_membership_literals(
         &self,
-    ) -> Option<(
-        usize,
-        impl ExactSizeIterator<Item = Cow<'_, CanonicalScalar>>,
-    )> {
-        let [
-            Instruction::ScalarColumn(column),
-            literals @ ..,
-            Instruction::InList { members },
-        ] = self.code.as_ref()
-        else {
-            return None;
+    ) -> Option<(usize, impl Iterator<Item = Cow<'_, CanonicalScalar>>)> {
+        let (column, literals, bound) = match self.code.as_ref() {
+            [
+                Instruction::ScalarColumn(column),
+                Instruction::InParameter(list),
+            ] => (column, &[][..], list.values()),
+            [
+                Instruction::ScalarColumn(column),
+                literals @ ..,
+                Instruction::InList { members },
+            ] if literals.len() == *members => (column, literals, &[][..]),
+            _ => return None,
         };
-        if literals.len() != *members
-            || !literals.iter().all(|instruction| {
-                matches!(
-                    instruction,
-                    Instruction::Literal(_) | Instruction::Scalar(_) | Instruction::Truth(_)
-                )
-            })
-        {
+        if !literals.iter().all(|instruction| {
+            matches!(
+                instruction,
+                Instruction::Literal(_) | Instruction::Scalar(_) | Instruction::Truth(_)
+            )
+        }) {
             return None;
         }
         Some((
             *column,
-            literals.iter().map(|instruction| match instruction {
-                Instruction::Literal(value) => {
-                    Cow::Owned(value.map_or(CanonicalScalar::Null, CanonicalScalar::Int))
-                }
-                Instruction::Scalar(value) => Cow::Borrowed(value.value()),
-                Instruction::Truth(value) => {
-                    Cow::Owned(value.map_or(CanonicalScalar::Null, CanonicalScalar::Bool))
-                }
-                _ => unreachable!("membership members were checked above"),
-            }),
+            literals
+                .iter()
+                .map(|instruction| match instruction {
+                    Instruction::Literal(value) => {
+                        Cow::Owned(value.map_or(CanonicalScalar::Null, CanonicalScalar::Int))
+                    }
+                    Instruction::Scalar(value) => Cow::Borrowed(value.value()),
+                    Instruction::Truth(value) => {
+                        Cow::Owned(value.map_or(CanonicalScalar::Null, CanonicalScalar::Bool))
+                    }
+                    _ => unreachable!("membership members were checked above"),
+                })
+                .chain(bound.iter().map(|value| match value {
+                    GraphValue::Scalar(value) => Cow::Borrowed(value),
+                    _ => unreachable!("bound membership admitted scalar members"),
+                })),
         ))
     }
 
@@ -1612,6 +1629,24 @@ impl GraphIntegerExpression {
                     stack.truncate(base);
                     stack.push(boolean_scalar(result).into());
                 }
+                Instruction::InParameter(list) => {
+                    let left = stack.last_mut().expect("validated membership probe");
+                    let mut result = Some(false);
+                    for member in list.values() {
+                        control(GlaExecutionEvent::Work)
+                            .map_err(GraphIntegerEvaluationError::Control)?;
+                        let GraphValue::Scalar(member) = member else {
+                            unreachable!("bound membership admitted scalar members")
+                        };
+                        let right = ExpressionCell::Scalar(Cow::Borrowed(member));
+                        match compare_cells(IntegerComparison::Equal, left, &right, at, control)? {
+                            Some(true) => result = Some(true),
+                            None if result != Some(true) => result = None,
+                            _ => {}
+                        }
+                    }
+                    *left = boolean_scalar(result).into();
+                }
                 Instruction::JumpUnlessTrue(target) => {
                     let condition = stack.pop().expect("validated CASE condition");
                     if condition.boolean().map_err(failure)? != Some(true) {
@@ -1795,6 +1830,7 @@ impl GraphIntegerExpression {
                     bytes.push(26);
                     bytes.extend_from_slice(&(*members as u64).to_be_bytes());
                 }
+                Instruction::InParameter(list) => append_list_operand(list, &mut bytes),
                 Instruction::Local(offset) => {
                     bytes.push(30);
                     bytes.extend_from_slice(&(*offset as u64).to_be_bytes());
@@ -2706,6 +2742,75 @@ fn apply_exact_binary(
 mod tests {
     use super::*;
     use GraphIntegerOp::{Binary, Coalesce, Column, Literal, Unary};
+
+    #[test]
+    fn bound_membership_borrows_a_constant_frame_and_meters_every_member() {
+        let large = 9_007_199_254_740_993_i64;
+        let members = crate::GqlListParameter::new(vec![
+            GraphValue::Scalar(CanonicalScalar::Int(large)),
+            GraphValue::Scalar(CanonicalScalar::Null),
+            GraphValue::Scalar(CanonicalScalar::Int(large)),
+        ])
+        .unwrap();
+        let compact = GraphIntegerExpression::prepare_scalar(&[
+            GraphIntegerOp::ScalarColumn(0),
+            GraphIntegerOp::InParameter(members),
+        ])
+        .unwrap();
+        assert_eq!(compact.stack_entries, 1);
+        let (column, literals) = compact.scalar_membership_literals().unwrap();
+        assert_eq!(column, 0);
+        assert_eq!(literals.count(), 3);
+        let legacy = GraphIntegerExpression::prepare_scalar(&[
+            GraphIntegerOp::ScalarColumn(0),
+            Literal(Some(large)),
+            Literal(None),
+            Literal(Some(large)),
+            GraphIntegerOp::InList { members: 3 },
+        ])
+        .unwrap();
+        for (probe, expected) in [
+            (CanonicalScalar::Int(large), CanonicalScalar::Bool(true)),
+            (
+                CanonicalScalar::Float(fgdb_types::CanonicalF64::new(large as f64)),
+                CanonicalScalar::Null,
+            ),
+            (CanonicalScalar::Null, CanonicalScalar::Null),
+        ] {
+            let row = [GraphValue::Scalar(probe)];
+            let mut work = 0usize;
+            let result = compact
+                .evaluate_scalar_with_control(&row, &mut |event| {
+                    work += usize::from(event == GlaExecutionEvent::Work);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(
+                result,
+                legacy
+                    .evaluate_scalar_with_control(&row, &mut |_| Ok::<_, ()>(()))
+                    .unwrap()
+            );
+            assert!(work >= 5);
+            let mut seen = 0usize;
+            assert!(matches!(
+                compact.evaluate_scalar_with_control(&row, &mut |event| {
+                    seen += usize::from(event == GlaExecutionEvent::Work);
+                    if seen == work { Err(()) } else { Ok(()) }
+                }),
+                Err(GraphIntegerEvaluationError::Control(()))
+            ));
+        }
+        let nested = crate::GqlListParameter::new(vec![GraphValue::List(Box::new([]))]).unwrap();
+        assert!(
+            GraphIntegerExpression::prepare_scalar(&[
+                GraphIntegerOp::ScalarColumn(0),
+                GraphIntegerOp::InParameter(nested),
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn list_scalar_copies_preserve_values_events_and_every_refusal_prefix() {

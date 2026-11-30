@@ -17,6 +17,24 @@ enum Kind {
 }
 
 impl Kind {
+    fn scalar(value: &CanonicalScalar) -> Option<Self> {
+        Some(match value {
+            CanonicalScalar::Null => Self::Null,
+            CanonicalScalar::Int(_) => Self::Integer,
+            CanonicalScalar::Float(_) => Self::Float,
+            CanonicalScalar::Decimal(_) => Self::Decimal,
+            CanonicalScalar::Bool(_) => Self::Boolean,
+            CanonicalScalar::Text(_) => Self::Text,
+            // Temporal compatibility is checked against the other operand at runtime.
+            CanonicalScalar::Date(_)
+            | CanonicalScalar::LocalTime(_)
+            | CanonicalScalar::Time(_)
+            | CanonicalScalar::LocalDateTime(_)
+            | CanonicalScalar::Timestamp(_)
+            | CanonicalScalar::Duration(_) => Self::Dynamic,
+            _ => return None,
+        })
+    }
     fn accepts(self, actual: Self) -> bool {
         actual == self || matches!(actual, Self::Null | Self::Dynamic)
     }
@@ -95,6 +113,7 @@ fn prepare_root(
     }
     let mut nodes: Vec<Node> = Vec::with_capacity(ops.len());
     let mut roots: Vec<usize> = Vec::new();
+    let mut list_bytes = 0usize;
     for (at, op) in ops.iter().enumerate() {
         let missing = || GraphIntegerBuildError::MissingOperand { instruction: at };
         let wrong = || GraphIntegerBuildError::OperandType { instruction: at };
@@ -123,6 +142,18 @@ fn prepare_root(
             | Op::ToBoolean
             | Op::Numeric(_)
             | Op::Matches(_) => 1,
+            Op::InParameter(list) => {
+                list_bytes = list_bytes.saturating_add(list.canonical_bytes().len());
+                if list_bytes > crate::algebra::MAX_SCALAR_PREDICATE_BYTES
+                    || !list.values().iter().all(|member| {
+                        matches!(member, GraphValue::Scalar(value)
+                            if Kind::scalar(value).is_some() && ScalarPredicate::validate_literal(value).is_ok())
+                    })
+                {
+                    return Err(wrong());
+                }
+                1
+            }
             Op::Binary(_)
             | Op::Coalesce
             | Op::Compare(_)
@@ -251,24 +282,7 @@ fn prepare_root(
         };
         let kind = match op {
             Op::Literal(None) => Kind::Null,
-            Op::Scalar(value) => match value.value() {
-                CanonicalScalar::Null => Kind::Null,
-                CanonicalScalar::Int(_) => Kind::Integer,
-                CanonicalScalar::Float(_) => Kind::Float,
-                CanonicalScalar::Decimal(_) => Kind::Decimal,
-                CanonicalScalar::Bool(_) => Kind::Boolean,
-                CanonicalScalar::Text(_) => Kind::Text,
-                // A temporal parameter is resolved per row like a property
-                // load: arithmetic and comparison check it when they run
-                // (fgdb-txbg9).
-                CanonicalScalar::Date(_)
-                | CanonicalScalar::LocalTime(_)
-                | CanonicalScalar::Time(_)
-                | CanonicalScalar::LocalDateTime(_)
-                | CanonicalScalar::Timestamp(_)
-                | CanonicalScalar::Duration(_) => Kind::Dynamic,
-                _ => return Err(wrong()),
-            },
+            Op::Scalar(value) => Kind::scalar(value.value()).ok_or_else(wrong)?,
             Op::ScalarColumn(_) | Op::Local(_) => Kind::Dynamic,
             // id() is an Int, elementId() its decimal text (fgdb-j687q).
             Op::IdentityColumn { text: true, .. } => Kind::Text,
@@ -306,6 +320,7 @@ fn prepare_root(
             // between any two kinds: values of different domains are unequal
             // (fgdb-v6ku6). Only an ordering requires comparable kinds.
             Op::Compare(IntegerComparison::Equal | IntegerComparison::NotEqual)
+            | Op::InParameter(_)
             | Op::InList { .. } => Kind::Boolean,
             Op::Compare(_) => {
                 merge_positions(&[0, 1], true)?;
@@ -511,6 +526,7 @@ fn prepare_root(
                     Op::ToBoolean => Some(Instruction::ToBoolean),
                     Op::Numeric(function) => Some(Instruction::Numeric(*function)),
                     Op::Matches(regex) => Some(Instruction::Matches(regex.clone())),
+                    Op::InParameter(list) => Some(Instruction::InParameter(list.clone())),
                     _ => None,
                 };
                 if let Some(op) = unary {
@@ -608,6 +624,7 @@ fn prepare_root(
                     | Op::ToBoolean
                     | Op::Numeric(_)
                     | Op::Matches(_)
+                    | Op::InParameter(_)
                     | Op::Concat
                     | Op::Power
                     | Op::Atan2

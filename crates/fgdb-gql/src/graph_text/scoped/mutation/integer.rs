@@ -163,13 +163,14 @@ fn parameter_field(
 /// InList over them, so the membership is exactly the literal list's (three
 /// valued, an empty list FALSE). A NULL argument compares `= NULL`, UNKNOWN for
 /// every operand. A nested list or map member, or a list beyond the scalar
-/// predicate byte bound, refuses; prepare_scalar still bounds the instruction
-/// count.
+/// predicate byte bound, refuses. A definition that would exceed the opcode
+/// limit retains the checked argument as one operand instead.
 fn list_members(
     ops: &mut Vec<GraphIntegerOp>,
     values: &[GqlParameterValue],
     index: usize,
     at: usize,
+    compact: bool,
 ) -> Result<(), GraphMutationTextError> {
     let refused = || failure(at, GraphMutationTextErrorKind::IntegerOperand);
     let list = match values.get(index) {
@@ -183,6 +184,17 @@ fn list_members(
     };
     if list.canonical_bytes().len() > crate::algebra::MAX_SCALAR_PREDICATE_BYTES {
         return Err(refused());
+    }
+    if compact {
+        if list
+            .values()
+            .iter()
+            .any(|value| !matches!(value, crate::algebra::GraphValue::Scalar(_)))
+        {
+            return Err(refused());
+        }
+        ops.push(GraphIntegerOp::InParameter(list.clone()));
+        return Ok(());
     }
     for member in list.values() {
         let crate::algebra::GraphValue::Scalar(member) = member else {
@@ -272,10 +284,31 @@ pub(in crate::graph_text) fn bind_integer(
     values: &[GqlParameterValue],
     at: usize,
 ) -> Result<GraphIntegerExpression, GraphMutationTextError> {
+    // Keep the existing execution and transcript of every previously
+    // admissible program. Count the extra opcodes before allocating them.
+    let expanded = program.iter().fold(program.len(), |count, op| {
+        let extra = match op {
+            MutationIntegerTemplateOp::ListMembers { index, .. } => match values.get(*index) {
+                Some(GqlParameterValue::List(list)) => list.values().len(),
+                Some(GqlParameterValue::Scalar(value)) if value.kind() == CanonicalScalarKind::Null => 1,
+                _ => 0,
+            },
+            MutationIntegerTemplateOp::RegexParameter { index, .. }
+                if matches!(values.get(*index), Some(GqlParameterValue::Scalar(value)) if value.kind() == CanonicalScalarKind::Null) => 2,
+            _ => 0,
+        };
+        count.saturating_add(extra)
+    });
     let mut ops = Vec::with_capacity(program.len());
     for op in program {
         if let MutationIntegerTemplateOp::ListMembers { index, at } = op {
-            list_members(&mut ops, values, *index, *at)?;
+            list_members(
+                &mut ops,
+                values,
+                *index,
+                *at,
+                expanded > MAX_GRAPH_INTEGER_INSTRUCTIONS,
+            )?;
             continue;
         }
         if let MutationIntegerTemplateOp::RegexParameter { index, at } = op {

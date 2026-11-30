@@ -1402,6 +1402,34 @@ fn a_list_argument_in_a_pattern_where_is_the_literal_lists_membership() {
         rows(&template.bind_parameters(&list(&[Some(2)])).unwrap()),
         [VId(2)]
     );
+
+    // A batch is data. Its length alone cannot exhaust the scalar program's
+    // instruction slots or require a row-sized stack of temporary operands.
+    let mut batch: Vec<_> = (100..1500).map(Some).collect();
+    batch.push(Some(3));
+    assert_eq!(
+        rows(&template.bind_parameters(&list(&batch)).unwrap()),
+        [VId(3)]
+    );
+    assert_eq!(
+        rows(&negated.bind_parameters(&list(&batch)).unwrap()),
+        [VId(1), VId(2)]
+    );
+    batch.push(None);
+    assert!(rows(&negated.bind_parameters(&list(&batch)).unwrap()).is_empty());
+    assert_eq!(
+        rows(&template.bind_parameters(&list(&batch)).unwrap()),
+        [VId(3)]
+    );
+    // Two individually small arguments also qualify when their combined
+    // expansion would exhaust a single definition.
+    let twice = declared("a.n IN $xs OR a.n IN $xs");
+    let mut smaller = batch[..700].to_vec();
+    smaller.push(Some(1));
+    assert_eq!(
+        rows(&twice.bind_parameters(&list(&smaller)).unwrap()),
+        [VId(1)]
+    );
 }
 
 #[test]
