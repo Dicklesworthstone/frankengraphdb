@@ -260,9 +260,7 @@ impl<S: AsyncEdgeScanSource, F> AsyncEdgeProjectionCursor<S, F> {
                                 element,
                                 kind,
                                 control,
-                                |requested, _| {
-                                    Ok((requested == eid).then(|| record.edge()))
-                                },
+                                |requested, _| Ok((requested == eid).then(|| record.edge())),
                             )
                         },
                     ),

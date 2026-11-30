@@ -457,9 +457,7 @@ fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outp
                                     list: Box::new(GraphSetValue::List(vec![
                                         GraphSetValue::Column(0),
                                     ])),
-                                    index: Box::new(endpoint_scalar(
-                                        CanonicalScalar::Int(0),
-                                    )),
+                                    index: Box::new(endpoint_scalar(CanonicalScalar::Int(0))),
                                 },
                             ),
                         ),
@@ -489,9 +487,7 @@ fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outp
                                         EndNode,
                                         GraphSetValue::Column(0),
                                     )])),
-                                    index: Box::new(endpoint_scalar(
-                                        CanonicalScalar::Int(0),
-                                    )),
+                                    index: Box::new(endpoint_scalar(CanonicalScalar::Int(0))),
                                 },
                                 P,
                             ),
@@ -532,9 +528,16 @@ fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outp
                         .as_ref()
                         .unwrap();
                     let field = |vid| {
-                        let vertex = image.vertices.iter().find(|vertex| vertex.id == vid).unwrap();
+                        let vertex = image
+                            .vertices
+                            .iter()
+                            .find(|vertex| vertex.id == vid)
+                            .unwrap();
                         scalar(
-                            vertex.properties.first().map(|(_, value)| value.as_scalar().unwrap()),
+                            vertex
+                                .properties
+                                .first()
+                                .map(|(_, value)| value.as_scalar().unwrap()),
                         )
                     };
                     row.truncate(3);
@@ -555,7 +558,9 @@ fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outp
                     rows.push(row.unwrap());
                 }
                 assert_eq!(
-                    rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+                    rows.iter()
+                        .map(|row| row.values().to_vec())
+                        .collect::<Vec<_>>(),
                     expected,
                     "{direction:?}, any {any}, page {page:?}"
                 );
@@ -567,7 +572,9 @@ fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outp
                 assert_eq!(counts.guards.load(Ordering::SeqCst), rows.len());
                 drop(cursor);
                 assert_eq!(
-                    rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+                    rows.iter()
+                        .map(|row| row.values().to_vec())
+                        .collect::<Vec<_>>(),
                     expected
                 );
                 drop(rows);
@@ -649,7 +656,9 @@ fn endpoint_demands_keep_edge_and_vertex_domains_and_scan_every_lazy_operand() {
         .unwrap()
         .with_page(0, Some(0));
     assert_eq!(
-        AsyncEdgeProjectionPlan::compile(&mixed).unwrap().selected_property_demand(),
+        AsyncEdgeProjectionPlan::compile(&mixed)
+            .unwrap()
+            .selected_property_demand(),
         EdgeScanPropertySelection {
             edge: PropertySelection::one(mixed_key),
             endpoints: PropertySelection::one(mixed_key),

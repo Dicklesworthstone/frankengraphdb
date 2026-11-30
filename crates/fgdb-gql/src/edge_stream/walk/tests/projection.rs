@@ -933,9 +933,8 @@ fn one_hop_capture_endpoints_keep_path_order_and_their_independent_charge() {
                     panic!("independent single edge");
                 };
                 let &(_, from, to) = data.edges.iter().find(|(id, _, _)| *id == eid).unwrap();
-                let field = |vid| {
-                    GraphValue::Scalar(data.vertices[&vid][0].1.as_scalar().unwrap().clone())
-                };
+                let field =
+                    |vid| GraphValue::Scalar(data.vertices[&vid][0].1.as_scalar().unwrap().clone());
                 vec![
                     row[2].clone(),
                     GraphValue::Vertex(from),
@@ -961,7 +960,9 @@ fn one_hop_capture_endpoints_keep_path_order_and_their_independent_charge() {
             rows.push(row.unwrap());
         }
         assert_eq!(
-            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.values().to_vec())
+                .collect::<Vec<_>>(),
             expected
         );
         assert_eq!(counts.records.load(Ordering::SeqCst), 0);
@@ -970,7 +971,9 @@ fn one_hop_capture_endpoints_keep_path_order_and_their_independent_charge() {
         assert_eq!(counts.guards.load(Ordering::SeqCst), rows.len());
         drop(cursor);
         assert_eq!(
-            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.values().to_vec())
+                .collect::<Vec<_>>(),
             expected
         );
         drop(rows);
