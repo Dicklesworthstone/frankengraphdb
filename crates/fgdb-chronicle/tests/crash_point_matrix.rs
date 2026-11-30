@@ -2179,6 +2179,7 @@ mod incomplete_capsule_tests {
         stopped: bool,
         capsule_opens: usize,
         replacement: Option<Vec<u8>>,
+        replacement_on_open: Option<usize>,
     }
 
     #[derive(Clone, Default)]
@@ -2213,7 +2214,8 @@ mod incomplete_capsule_tests {
                 if capsule {
                     injection.capsule_opens += 1;
                 }
-                if capsule && injection.capsule_opens == 3 {
+                if capsule && injection.capsule_opens == injection.replacement_on_open.unwrap_or(3)
+                {
                     injection.replacement.take()
                 } else {
                     None
@@ -2593,6 +2595,385 @@ mod incomplete_capsule_tests {
                 expected[..17]
             );
             assert!(log_bytes(&dir).is_empty());
+        });
+    }
+
+    fn backup_template(bytes: &[u8]) -> Digest {
+        let mut hasher = fgdb_crypto::Hasher::new();
+        hasher.update(bytes);
+        hasher.finalize()
+    }
+
+    async fn commit_archivable<V: Vfs>(
+        coordinator: &mut CommitCoordinator<V>,
+        cx: &CommitCx,
+        payload: &[u8],
+    ) -> MarkerRef {
+        let previous = coordinator.chain().clone();
+        coordinator
+            .commit(cx, payload, |seq, oid| {
+                let mut marker = marker_for(seq, oid, &previous);
+                marker.effect_source = EffectSource::Local {
+                    capsule_ref: oid,
+                    logical_delta_template_digest: backup_template(payload),
+                };
+                marker
+            })
+            .await
+            .expect("commit archivable history")
+    }
+
+    #[test]
+    fn backup_destination_write_failure_preserves_the_live_source_and_allows_retry() {
+        use fgdb_chronicle::commit::backup::HistoryBackupFailure;
+        use fgdb_chronicle::commit::verify::HistoryVerificationError;
+        use std::num::NonZeroU64;
+
+        let source = scratch_dir("backup-destination-write-failure");
+        under_lab(0xbac2, move |cx| async move {
+            let vfs = InjectedVfs::default();
+            let mut coordinator =
+                CommitCoordinator::open_with_vfs(&cx, vfs.clone(), &source, keys())
+                    .await
+                    .unwrap();
+            commit_archivable(&mut coordinator, &cx, &capsule_bytes(1)).await;
+            let cut = (
+                NonZeroU64::new(1).unwrap(),
+                coordinator.chain().chain_value(),
+            );
+            let source_log = log_bytes(&source);
+            let source_capsule = only_capsule_path(&source);
+            let source_bytes = std::fs::read(&source_capsule).unwrap();
+            let failed = source.with_extension("failed");
+            vfs.injection.lock().unwrap().remaining = Some(11);
+            let result = CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &vfs,
+                &source,
+                &failed,
+                &keys(),
+                cut,
+                backup_template,
+            )
+            .await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(HistoryBackupFailure::Destination(
+                        HistoryVerificationError::Marker(CommitError::Io(error))
+                    )) if error.raw_os_error() == Some(28)
+                ),
+                "{result:?}"
+            );
+            assert!(vfs.injection.lock().unwrap().stopped);
+            assert_eq!(
+                std::fs::read(only_capsule_path(&failed)).unwrap(),
+                source_bytes[..11]
+            );
+            assert!(!failed.join(COMMIT_LOG_NAME).exists());
+            assert_eq!(log_bytes(&source), source_log);
+            assert_eq!(std::fs::read(&source_capsule).unwrap(), source_bytes);
+            assert_eq!(coordinator.chain().chain_value(), cut.1);
+            assert!(!coordinator.is_poisoned());
+
+            vfs.injection.lock().unwrap().remaining = None;
+            assert_eq!(
+                commit_archivable(&mut coordinator, &cx, &capsule_bytes(2))
+                    .await
+                    .commit_seq,
+                CommitSeq(2)
+            );
+            let retry = source.with_extension("retry");
+            let through = NonZeroU64::new(2).unwrap();
+            let expected = coordinator.chain().chain_value();
+            assert_eq!(
+                CommitCoordinator::backup_history_through_classified(
+                    &cx,
+                    &vfs,
+                    &source,
+                    &retry,
+                    &keys(),
+                    (through, expected),
+                    backup_template,
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                CommitCoordinator::verify_history_through(
+                    &cx,
+                    &vfs,
+                    &retry,
+                    &keys(),
+                    through,
+                    backup_template,
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn dropping_a_partial_backup_write_leaves_the_source_usable_without_a_receipt() {
+        use std::num::NonZeroU64;
+
+        let source = scratch_dir("backup-dropped-destination-write");
+        under_lab(0xbac3, move |cx| async move {
+            let vfs = InjectedVfs::default();
+            let mut coordinator =
+                CommitCoordinator::open_with_vfs(&cx, vfs.clone(), &source, keys())
+                    .await
+                    .unwrap();
+            commit_archivable(&mut coordinator, &cx, &capsule_bytes(1)).await;
+            let cut = (
+                NonZeroU64::new(1).unwrap(),
+                coordinator.chain().chain_value(),
+            );
+            let source_log = log_bytes(&source);
+            let source_capsule = only_capsule_path(&source);
+            let source_bytes = std::fs::read(&source_capsule).unwrap();
+            let destination = source.with_extension("interrupted");
+            {
+                let mut injection = vfs.injection.lock().unwrap();
+                injection.remaining = Some(11);
+                injection.park = true;
+            }
+            let capsule_keys = keys();
+            let mut pending = Box::pin(CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &vfs,
+                &source,
+                &destination,
+                &capsule_keys,
+                cut,
+                backup_template,
+            ));
+            poll_fn(|task| {
+                assert!(pending.as_mut().poll(task).is_pending());
+                if vfs.injection.lock().unwrap().stopped {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            drop(pending);
+            assert!(!destination.join(COMMIT_LOG_NAME).exists());
+            assert_eq!(
+                std::fs::read(only_capsule_path(&destination)).unwrap(),
+                source_bytes[..11]
+            );
+            assert_eq!(log_bytes(&source), source_log);
+            assert_eq!(std::fs::read(&source_capsule).unwrap(), source_bytes);
+            assert!(!coordinator.is_poisoned());
+            {
+                let mut injection = vfs.injection.lock().unwrap();
+                injection.remaining = None;
+                injection.park = false;
+            }
+            assert_eq!(
+                commit_archivable(&mut coordinator, &cx, &capsule_bytes(2))
+                    .await
+                    .commit_seq,
+                CommitSeq(2)
+            );
+            let retry = source.with_extension("retry");
+            let expected = coordinator.chain().chain_value();
+            assert_eq!(
+                CommitCoordinator::backup_history_through_classified(
+                    &cx,
+                    &vfs,
+                    &source,
+                    &retry,
+                    &keys(),
+                    (NonZeroU64::new(2).unwrap(), expected),
+                    backup_template,
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn backup_source_capsule_damage_has_a_source_classification_and_no_public_journal() {
+        use fgdb_chronicle::commit::backup::HistoryBackupFailure;
+        use fgdb_chronicle::commit::verify::HistoryVerificationError;
+        use std::num::NonZeroU64;
+
+        let source = scratch_dir("backup-source-capsule-damage");
+        under_lab(0xbac4, move |cx| async move {
+            let mut coordinator = CommitCoordinator::open(&cx, &source, keys()).await.unwrap();
+            commit_archivable(&mut coordinator, &cx, &capsule_bytes(1)).await;
+            let source_log = log_bytes(&source);
+            let hash = coordinator.chain().chain_value();
+            let source_capsule = only_capsule_path(&source);
+            std::fs::write(&source_capsule, b"unrecoverable source fixture").unwrap();
+            let destination = source.with_extension("failed");
+            let result = CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &UnixVfs::new(),
+                &source,
+                &destination,
+                &keys(),
+                (NonZeroU64::new(1).unwrap(), hash),
+                backup_template,
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(HistoryBackupFailure::Source(
+                        HistoryVerificationError::Capsule {
+                            commit_seq: CommitSeq(1),
+                            ..
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert!(!destination.join(COMMIT_LOG_NAME).exists());
+            assert_eq!(log_bytes(&source), source_log);
+            assert_eq!(
+                std::fs::read(source_capsule).unwrap(),
+                b"unrecoverable source fixture"
+            );
+        });
+    }
+
+    #[test]
+    fn backup_duplicate_destination_capsule_damage_is_never_a_source_failure() {
+        use fgdb_chronicle::commit::backup::HistoryBackupFailure;
+        use fgdb_chronicle::commit::verify::HistoryVerificationError;
+        use std::num::NonZeroU64;
+
+        let source = scratch_dir("backup-duplicate-destination-damage");
+        under_lab(0xbac5, move |cx| async move {
+            let mut coordinator = CommitCoordinator::open(&cx, &source, keys()).await.unwrap();
+            let payload = capsule_bytes(1);
+            commit_archivable(&mut coordinator, &cx, &payload).await;
+            commit_archivable(&mut coordinator, &cx, &payload).await;
+            let source_log = log_bytes(&source);
+            let source_capsule = only_capsule_path(&source);
+            let source_bytes = std::fs::read(&source_capsule).unwrap();
+            let vfs = InjectedVfs::default();
+            {
+                let mut injection = vfs.injection.lock().unwrap();
+                // First source read + destination create; second source read
+                // + refused create; then the existing destination read.
+                injection.replacement_on_open = Some(5);
+                injection.replacement = Some(b"damaged destination duplicate".to_vec());
+            }
+            let destination = source.with_extension("failed");
+            let result = CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &vfs,
+                &source,
+                &destination,
+                &keys(),
+                (
+                    NonZeroU64::new(2).unwrap(),
+                    coordinator.chain().chain_value(),
+                ),
+                backup_template,
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(HistoryBackupFailure::Destination(
+                        HistoryVerificationError::Capsule {
+                            commit_seq: CommitSeq(2),
+                            ..
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert!(vfs.injection.lock().unwrap().replacement.is_none());
+            assert_eq!(
+                std::fs::read(only_capsule_path(&destination)).unwrap(),
+                b"damaged destination duplicate"
+            );
+            assert!(!destination.join(COMMIT_LOG_NAME).exists());
+            assert_eq!(log_bytes(&source), source_log);
+            assert_eq!(std::fs::read(source_capsule).unwrap(), source_bytes);
+            assert!(!coordinator.is_poisoned());
+            assert_eq!(
+                commit_archivable(&mut coordinator, &cx, &capsule_bytes(2))
+                    .await
+                    .commit_seq,
+                CommitSeq(3)
+            );
+        });
+    }
+
+    #[test]
+    fn backup_independent_destination_readback_damage_is_not_a_source_failure() {
+        use fgdb_chronicle::commit::backup::HistoryBackupFailure;
+        use fgdb_chronicle::commit::verify::HistoryVerificationError;
+        use std::num::NonZeroU64;
+
+        let source = scratch_dir("backup-independent-destination-readback");
+        under_lab(0xbac6, move |cx| async move {
+            let mut coordinator = CommitCoordinator::open(&cx, &source, keys()).await.unwrap();
+            commit_archivable(&mut coordinator, &cx, &capsule_bytes(1)).await;
+            let source_log = log_bytes(&source);
+            let source_capsule = only_capsule_path(&source);
+            let source_bytes = std::fs::read(&source_capsule).unwrap();
+            let vfs = InjectedVfs::default();
+            {
+                let mut injection = vfs.injection.lock().unwrap();
+                // The copy reads its source and creates its destination.
+                // The third open is the prepared archive's own readback.
+                injection.replacement_on_open = Some(3);
+                injection.replacement = Some(b"damaged independent archive readback".to_vec());
+            }
+            let destination = source.with_extension("failed");
+            let result = CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &vfs,
+                &source,
+                &destination,
+                &keys(),
+                (
+                    NonZeroU64::new(1).unwrap(),
+                    coordinator.chain().chain_value(),
+                ),
+                backup_template,
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(HistoryBackupFailure::Destination(
+                        HistoryVerificationError::Capsule {
+                            commit_seq: CommitSeq(1),
+                            ..
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+            assert!(vfs.injection.lock().unwrap().replacement.is_none());
+            assert!(!destination.join(COMMIT_LOG_NAME).exists());
+            assert_eq!(
+                std::fs::read(only_capsule_path(&destination)).unwrap(),
+                b"damaged independent archive readback"
+            );
+            assert_eq!(log_bytes(&source), source_log);
+            assert_eq!(std::fs::read(source_capsule).unwrap(), source_bytes);
+            assert!(!coordinator.is_poisoned());
+            assert_eq!(
+                commit_archivable(&mut coordinator, &cx, &capsule_bytes(2))
+                    .await
+                    .commit_seq,
+                CommitSeq(2)
+            );
         });
     }
 }

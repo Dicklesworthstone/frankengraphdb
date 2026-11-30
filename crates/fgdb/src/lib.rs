@@ -138,6 +138,10 @@ mod fcw;
 pub use fcw::FirstCommitterWinsValidator;
 mod delta_replay;
 pub use delta_replay::{DeltaReplayCursor, DeltaReplayError};
+mod history_backup;
+pub use history_backup::{
+    DatabaseBackupError, HistoryBackup, HistoryBackupError, HistoryBackupSource,
+};
 mod pinned_tzdb;
 pub use pinned_tzdb::{PinnedTzdb, TzdbArtifactError, TzdbTransition, TzdbZone};
 
@@ -146,8 +150,6 @@ mod gql_exec;
 mod memvfs;
 mod origin_birth;
 pub use origin_birth::OriginBirthError;
-mod history_backup;
-pub use history_backup::DatabaseBackupError;
 mod derived_watermarks;
 pub use derived_watermarks::{
     DerivedCheckpointError, DerivedCheckpointOutcome, DerivedRebuildReason,

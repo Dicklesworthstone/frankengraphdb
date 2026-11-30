@@ -12,6 +12,52 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Online committed-history archives — qualification pending
+
+The embedded engine now captures an owned `HistoryBackupSource` at an exact
+recorded branch head. `Server::backup_database` captures that descriptor under
+the ordinary maintenance admission and graph read guard, then releases the
+graph lock before archive I/O while retaining the source owner, operation and
+serving-generation authority. Ordinary reads and writes can continue without
+moving the selected cut or acquiring another writer lease.
+
+The copy uses the database-level catalog-complete archive owner: authenticated
+Chronicle markers and capsules, every referenced schema/catalog object,
+independent copied-content readback, and ordinary destination recovery before
+success. The receipt identifies the exact sequence, marker hash and new
+destination. Keys are not copied, existing destinations
+are never replaced, and origin/unrecorded heads refuse. The owned descriptor
+does not constitute a durable history-retention pin: its embedding owner must
+retain the selected immutable source history through the copy.
+
+One shared copy implementation now classifies source verification, destination
+failure and interruption. Missing or invalid committed source history
+synchronously fences only its originating server generation. The supervised
+recovery worker drains admitted operations, marks the database for full
+authoritative replay and uses its existing configured-donor recovery and
+maintained-index reconstruction. A stale result cannot fence a successor.
+Destination errors, cancellation, resource refusal and corrupt duplicate
+destination objects do not incorrectly poison a healthy source. Fixed
+buffered read-only members refuse this writer-owned operation.
+
+Six server regressions cover a captured prefix while writes and catalog changes
+advance, independent graph/history/catalog reopen, refusal and cancellation
+cleanup, generation fencing with donor repair, and using an online archive as
+a donor after restart. Five Chronicle fault-injection regressions cover partial
+destination writes, dropped futures, source corruption, duplicate destination
+revalidation and failure of independent destination readback.
+Pinned formatting, whitespace checks, independent source reviews and focused
+production/Chronicle static UBS completed. The final server-test static scan
+was not admitted after executor disconnection. Compilation and runtime remain
+UNRUN after earlier pinned dependency builds were killed before first-party
+compilation.
+
+This is the present native committed-history archive, not completion of the
+plan's authority-bearing BackupManifest, ordered durable pins, archive grants
+or release/restore lifecycle. Keep `fgdb-w11-backup-7aq`,
+`fgdb-w11-backup-publication-iat` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Buffered carried-run suffixes by source family — qualification pending
 
 Buffered compressed-relation opening now loads a carried run's post-seal

@@ -93,6 +93,7 @@
 #![recursion_limit = "256"]
 
 pub mod aegis;
+mod backup;
 mod beacon;
 mod bolt;
 mod buffered;
@@ -111,6 +112,7 @@ mod tls;
 mod websocket;
 
 pub use aegis::{AegisReplicaCoordinator, SingleMemberPublisher};
+pub use backup::{BackupError, HistoryBackup};
 pub use beacon::{BeaconCheckpointReport, BeaconIndexConfig, BeaconIndexStatus};
 pub use buffered::BufferedReadConfig;
 pub use fgdb_resource::{
