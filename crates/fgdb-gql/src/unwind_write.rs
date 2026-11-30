@@ -232,6 +232,8 @@ pub(crate) struct UnwindField {
     pub(crate) path: Box<[UnwindFieldAccess]>,
     pub(crate) parameter: String,
     pub(crate) offset: usize,
+    /// Parameter offsets when every use is a whole-map SET operand.
+    pub(crate) map_sites: Option<Vec<usize>>,
 }
 
 /// Lexically admitted UNWIND text. Parsing uses the native lexer. Binding also

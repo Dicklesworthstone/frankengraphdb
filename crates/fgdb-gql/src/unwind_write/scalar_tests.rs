@@ -1122,6 +1122,34 @@ fn row_maps_assigned_with_plus_equals_lower_to_one_field_per_key() {
 }
 
 #[test]
+fn map_assignment_keeps_generated_parameter_spellings_inside_strings_and_comments() {
+    let input = rows(vec![object(vec![
+        ("id", int(7)),
+        ("props", object(vec![("p", int(19))])),
+    ])]);
+    for tail in [
+        "SET n += r.props, n.name = 'data += $ab'",
+        "SET n += /* field $ab */ r.props, n.name = '$ab'",
+        "ON CREATE SET n += r.props ON MATCH SET n += r.props, n.name = '+= $ab'",
+    ] {
+        let prefix = "UNWIND $rows AS r MERGE (n:Entity {id:r.id}) ";
+        let explicit = tail.replace("r.props", "{p:r.props.p}");
+        let bind = |tail: &str| {
+            let query = format!("{prefix}{tail}");
+            GraphUnwindWriteText::parse(&query)
+                .unwrap()
+                .bind(&input, RelationId(1), symbols)
+                .unwrap_or_else(|error| panic!("{query}: {error:?}"))
+        };
+        assert_eq!(
+            bind(tail).program().statements(),
+            bind(&explicit).program().statements(),
+            "{tail}"
+        );
+    }
+}
+
+#[test]
 fn distinct_endpoint_edge_merges_freeze_and_every_other_edge_merge_batch_stays_sequential() {
     // fgdb-2l3pt: a directed relationship MERGE between two equality-keyed
     // vertex scans stages once when the endpoint key tuples are pairwise

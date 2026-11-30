@@ -35,6 +35,24 @@ fn is_punct(token: Option<&(Token<'_>, usize)>, byte: u8) -> bool {
     token.is_some_and(|(token, _)| matches!(token.kind, TokenKind::Punct(value) if value == byte))
 }
 
+// The native lexer has removed comments and kept literals indivisible. A
+// whole-map assignment targets a variable at the start of a SET item.
+fn map_assignment_operand(before: &[(Token<'_>, usize)]) -> bool {
+    let Some(((equals, _), target)) = before.split_last() else {
+        return false;
+    };
+    if !matches!(equals.kind, TokenKind::Punct(b'=')) {
+        return false;
+    }
+    let target = if is_punct(target.last(), b'+') {
+        &target[..target.len() - 1]
+    } else {
+        target
+    };
+    matches!(target, [.., (start, _), (Token { kind: TokenKind::Word(_), .. }, _)]
+        if is_word(start, "SET") || matches!(start.kind, TokenKind::Punct(b',')))
+}
+
 fn blank(bytes: &mut [u8]) {
     for byte in bytes {
         if !matches!(*byte, b'\n' | b'\r') {
@@ -593,15 +611,22 @@ impl GraphUnwindWriteText {
         let mut field_index = BTreeMap::new();
         let mut lowered = text.as_bytes().to_vec();
         let mut short = Vec::new();
+        let mut growth = 0;
         blank(&mut lowered[..tokens[0].0.at]);
 
         // Outside a property map a ':' before a word names a label or a
         // relationship type. Inside one it introduces a value: `{id: row.id}`
         // is a row field use and must be lowered or refused like any other.
-        let mut in_map = Vec::with_capacity(tokens.len());
+        let mut nesting = Vec::with_capacity(tokens.len());
+        let mut depth = 0_usize;
         let mut braces = 0_usize;
         for (token, _) in tokens {
-            in_map.push(braces > 0);
+            nesting.push((braces > 0, depth == 0));
+            match token.kind {
+                TokenKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                TokenKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             match token.kind {
                 TokenKind::Punct(b'{') => braces += 1,
                 TokenKind::Punct(b'}') => braces = braces.saturating_sub(1),
@@ -629,7 +654,8 @@ impl GraphUnwindWriteText {
                 continue;
             };
             let previous = index.checked_sub(1).and_then(|i| tokens.get(i));
-            if is_punct(previous, b'.') || (is_punct(previous, b':') && !in_map[index]) {
+            let (inside_map, at_top_level) = nesting[index];
+            if is_punct(previous, b'.') || (is_punct(previous, b':') && !inside_map) {
                 index += 1;
                 continue;
             }
@@ -658,15 +684,24 @@ impl GraphUnwindWriteText {
                     path: identity.1.clone().into_boxed_slice(),
                     parameter,
                     offset: current.at,
+                    map_sites: Some(Vec::new()),
                 });
                 field_index.insert(identity, field);
                 field
             };
             let start = current.at;
+            if at_top_level && map_assignment_operand(&tokens[..index]) {
+                if let Some(sites) = &mut fields[field].map_sites {
+                    sites.push(start + growth);
+                }
+            } else {
+                fields[field].map_sites = None;
+            }
             if end - start < 3 {
                 // Tokenization is still in original coordinates. Apply these
                 // growing replacements only after all token ranges are sealed.
                 short.push((start, end, field));
+                growth += 3 - (end - start);
             } else {
                 blank(&mut lowered[start..end]);
                 lowered[start] = b'$';
@@ -679,8 +714,7 @@ impl GraphUnwindWriteText {
             // Each short token adds at most two bytes; scan's native byte/token
             // limits bound the number. Long tokens, comments and UTF-8 literals
             // were never resized. No input VALUE is copied into this buffer.
-            let extra: usize = short.iter().map(|(start, end, _)| 3 - (end - start)).sum();
-            let mut expanded = Vec::with_capacity(lowered.len() + extra);
+            let mut expanded = Vec::with_capacity(lowered.len() + growth);
             let mut copied = 0;
             for (start, end, field) in short {
                 expanded.extend_from_slice(&lowered[copied..start]);

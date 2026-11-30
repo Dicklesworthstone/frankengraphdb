@@ -413,6 +413,9 @@ impl GraphUnwindWriteText {
         let mut maps: Vec<(usize, Vec<Box<str>>)> = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
             work(control, 1)?;
+            if field.map_sites.is_none() {
+                continue;
+            }
             // An empty map has nothing to assign; it keeps the scalar refusal.
             let first = rows.at(0, field.source);
             let Some((keys, _)) = field_value(first, &field.path, field.offset, 0, control)?
@@ -421,10 +424,6 @@ impl GraphUnwindWriteText {
             else {
                 continue;
             };
-            let sites = self.parameter_sites(&field.parameter);
-            if sites.is_empty() || !sites.iter().all(|&site| self.assigns_map_at(site)) {
-                continue;
-            }
             let refusal = |row, kind| GraphUnwindWriteError::Row {
                 row,
                 offset: field.offset,
@@ -491,10 +490,11 @@ impl GraphUnwindWriteText {
                     path: path.into_boxed_slice(),
                     parameter,
                     offset: field.offset,
+                    map_sites: None,
                 });
             }
             operand.push('}');
-            replacements.insert(field.parameter.as_str(), operand);
+            replacements.insert(index, operand);
         }
 
         // Splice each operand over its `$name` hole. An expanded short alias
@@ -503,10 +503,12 @@ impl GraphUnwindWriteText {
         // original_offset's cumulative arithmetic.
         let mut sites: Vec<(usize, &str)> = replacements
             .iter()
-            .flat_map(|(parameter, operand)| {
-                self.parameter_sites(parameter)
-                    .into_iter()
-                    .map(move |site| (site, operand.as_str()))
+            .flat_map(|(&index, operand)| {
+                self.fields[index]
+                    .map_sites
+                    .iter()
+                    .flatten()
+                    .map(move |&site| (site, operand.as_str()))
             })
             .collect();
         sites.sort_unstable();
@@ -553,52 +555,6 @@ impl GraphUnwindWriteText {
             fields: fields.into_boxed_slice(),
             ..self.clone()
         }))
-    }
-
-    /// Byte offsets of `$name` holes in the lowered text. Generated names are
-    /// two letters; a longer user parameter that shares a prefix is not one.
-    fn parameter_sites(&self, parameter: &str) -> Vec<usize> {
-        let hole = format!("${parameter}");
-        let bytes = self.lowered.as_bytes();
-        self.lowered
-            .match_indices(&hole)
-            .map(|(site, _)| site)
-            .filter(|&site| {
-                bytes
-                    .get(site + hole.len())
-                    .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-            })
-            .collect()
-    }
-
-    /// Whether the hole at `site` is the right-hand side of `+=`, or of a
-    /// replacing `=` (`SET n = row`, `ON CREATE SET n = row`, fgdb-at06q),
-    /// never of a comparison. Rows must still share row 0's key set: one
-    /// template serves every row, and the native compiler owns what each
-    /// assignment form means.
-    fn assigns_map_at(&self, site: usize) -> bool {
-        let before = self.lowered[..site].trim_end_matches(|ch: char| ch.is_ascii_whitespace());
-        if before.ends_with("+=") {
-            return true;
-        }
-        // A replacing `=` assigns a whole variable (`SET n = row`): not a
-        // property (`SET n.p = row` keeps its scalar-field refusal), and
-        // not a comparison.
-        let Some(target) = before.strip_suffix('=') else {
-            return false;
-        };
-        if ["=", "<", ">", "!"]
-            .iter()
-            .any(|operator| target.ends_with(operator))
-        {
-            return false;
-        }
-        let target = target.trim_end_matches(|ch: char| ch.is_ascii_whitespace());
-        let prefix = target.trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
-        prefix.len() < target.len()
-            && !prefix
-                .trim_end_matches(|ch: char| ch.is_ascii_whitespace())
-                .ends_with('.')
     }
 }
 
