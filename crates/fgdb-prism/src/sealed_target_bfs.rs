@@ -5,9 +5,8 @@
 
 use super::{
     Cursor, Delivery, Finished, FnxCallSpec, FnxExecutionLimits, FnxMemoryLimits, KernelOutput,
-    Result, ResultAdmission, Rows, SealedGraphView, SealedRows, admit, checkpoint,
-    add, directional_pass_work, finish, finish_encoded, local_source_work,
-    shallow_bfs_admission_work,
+    Result, ResultAdmission, Rows, SealedGraphView, SealedRows, add, admit, checkpoint,
+    directional_pass_work, finish, finish_encoded, local_source_work, shallow_bfs_admission_work,
 };
 use crate::sealed_control::{Control, Guard};
 use crate::target_bfs::{

@@ -474,11 +474,7 @@ fn local_target_calls_spend_the_neighborhood_budget_without_a_population_pass() 
     ] {
         let mut previous_units = Vec::new();
         for n in [257, 4097] {
-            let view = graph(
-                n,
-                &[(0, 0), (0, 1), (0, 1), (0, 2), (1, 3)],
-                direction,
-            );
+            let view = graph(n, &[(0, 0), (0, 1), (0, 1), (0, 2), (1, 3)], direction);
             let forward = direction != Directedness::Reversed;
             let cases = [
                 (0, None, Some(0)),
@@ -508,7 +504,12 @@ fn local_target_calls_spend_the_neighborhood_budget_without_a_population_pass() 
                     .unwrap();
                 let expected: Vec<_> = distance
                     .into_iter()
-                    .map(|distance| vec![FnxValue::Vertex(vertex(target)), FnxValue::Integer(distance)])
+                    .map(|distance| {
+                        vec![
+                            FnxValue::Vertex(vertex(target)),
+                            FnxValue::Integer(distance),
+                        ]
+                    })
                     .collect();
                 assert_eq!(result.rows, expected, "{direction:?}, n={n}, case={case}");
                 assert_eq!(result.certificate.kernel_workspace_bytes, 0);
@@ -516,20 +517,32 @@ fn local_target_calls_spend_the_neighborhood_budget_without_a_population_pass() 
                 if n == 257 {
                     previous_units.push(units);
                 } else {
-                    assert_eq!(units, previous_units[case], "unrelated isolates add no meter work");
+                    assert_eq!(
+                        units, previous_units[case],
+                        "unrelated isolates add no meter work"
+                    );
                 }
                 let exact = FnxExecutionLimits {
                     max_estimated_work: result.certificate.estimated_work,
                     ..limits
                 };
-                let repeated = call.execute(&view, exact, || Ok::<_, Infallible>(())).unwrap();
+                let repeated = call
+                    .execute(&view, exact, || Ok::<_, Infallible>(()))
+                    .unwrap();
                 assert_eq!(repeated, result);
                 assert!(matches!(
-                    call.execute(&view, FnxExecutionLimits {
-                        max_estimated_work: exact.max_estimated_work - 1,
-                        ..exact
-                    }, || Ok::<_, Infallible>(())),
-                    Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+                    call.execute(
+                        &view,
+                        FnxExecutionLimits {
+                            max_estimated_work: exact.max_estimated_work - 1,
+                            ..exact
+                        },
+                        || Ok::<_, Infallible>(())
+                    ),
+                    Err(FnxExecutionError::LimitExceeded {
+                        resource: "estimated work",
+                        ..
+                    })
                 ));
             }
             // The same graph and quota do not admit a traversal that may
@@ -537,12 +550,23 @@ fn local_target_calls_spend_the_neighborhood_budget_without_a_population_pass() 
             let two_hops = FnxCallSpec::shortest_path_length(vertex(0), vertex(3), Some(2));
             assert!(matches!(
                 two_hops.execute(&view, limits, || Ok::<_, Infallible>(())),
-                Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+                Err(FnxExecutionError::LimitExceeded {
+                    resource: "estimated work",
+                    ..
+                })
             ));
             let one_hop = FnxCallSpec::shortest_path_length(vertex(0), vertex(1), Some(1));
             assert!(matches!(
-                with_fifo(true, || one_hop.execute(&view, limits, || Ok::<_, Infallible>(())),),
-                Err(FnxExecutionError::LimitExceeded { resource: "estimated work", .. })
+                with_fifo(true, || one_hop.execute(&view, limits, || Ok::<
+                    _,
+                    Infallible,
+                >(
+                    ()
+                )),),
+                Err(FnxExecutionError::LimitExceeded {
+                    resource: "estimated work",
+                    ..
+                })
             ));
         }
     }
