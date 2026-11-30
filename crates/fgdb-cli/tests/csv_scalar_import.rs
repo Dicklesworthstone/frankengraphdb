@@ -280,6 +280,36 @@ fn numeric_and_binary_csv_values_survive_reopen_compaction_and_exact_rendering()
 }
 
 #[test]
+fn temporal_csv_survives_reopen_and_rejects_a_late_impossible_date_atomically() {
+    let db = Fixture::new();
+    let types = "date\tf\nlocaltime\td\ntime\tb\nlocaldatetime\tembedding\nduration\tq\n";
+    let statement = "CREATE (:Doc {f:$f,d:$d,b:$b,embedding:$embedding,q:$q})";
+    let csv = "f,d,b,embedding,q\n2024-02-29,23:59:59.000000001,00:15:00-02:30,\
+               2024-02-29T12:34:56,P1M2DT3.25S\n";
+    let imported = db.import(types, csv, statement, &[]);
+    imported.success("imported_csv");
+    let query = "MATCH (n:Doc) RETURN n.f AS f,n.d AS d,n.b AS b,n.embedding AS dt,n.q AS q";
+    let reopened = db.run("query", &[query]);
+    reopened.success("rows");
+    assert_eq!(reopened.seq(), imported.seq());
+    assert_eq!(
+        reopened.rows(),
+        vec![vec![
+            scalar("date", "2024-02-29"),
+            scalar("localtime", "23:59:59.000000001"),
+            scalar("time", "00:15-02:30"),
+            scalar("localdatetime", "2024-02-29T12:34:56"),
+            scalar("duration", "P1M2DT3.25S"),
+        ]]
+    );
+    let bad = format!("{csv}2023-02-29,12:00,12:00Z,2024-01-01T12:00,PT1S\n");
+    db.import(types, &bad, statement, &[]).refused(3);
+    let after = db.run("query", &[query]);
+    after.success("rows");
+    assert_eq!((after.seq(), after.rows()), (reopened.seq(), reopened.rows()));
+}
+
+#[test]
 fn invalid_late_scalar_input_is_atomic_and_refused_before_database_open() {
     let db = Fixture::new();
     // Positive control: the exact same statement/types have a real successful
