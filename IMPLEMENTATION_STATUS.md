@@ -12,6 +12,45 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Catalog-complete exact-cut history backups — qualification pending
+
+`Database::backup_history_through` and its VFS counterpart now create an
+independently reopenable archive through a trusted sequence/chain commitment.
+The existing `backup-history` CLI command uses this database-level path. It
+authenticates the published source without acquiring its writer lease or
+repairing source files, copies the bounded Chronicle prefix, and retains every
+referenced schema transition and before/after catalog object with its original
+content identity. Existing schema succession checks audit the copied closure.
+
+Chronicle exposes a private-state prepared archive token: every copied capsule
+must pass independent readback before a non-replacing journal publication.
+Dropped or cancelled reads terminally fence the token, including cancellation
+at entry and after EOF. Schema dependencies are durable before `commits.log`
+becomes visible. A failure after that publication can leave a recoverable archive
+without a success receipt; it cannot make missing dependencies into success.
+The database adapter then uses ordinary recovery to reopen the destination and
+checks its frontier, chain commitment and final catalog before returning.
+
+The database API also accepts the authenticated origin cut. CLI cuts remain
+positive. Plain and ECS sources retain their existing key/namespace and storage
+profile; no private keys, subscriber identity, remote recovery authority or
+cloned database identity are copied. Copy/readback processes one capsule and
+the current catalog at a time; final ordinary recovery retains its existing
+resident-memory costs, so this is not a bounded-memory restore claim.
+
+Regression sources cover historical/current/origin cuts, full-width identities,
+persisted names and properties, parallel-edge deletion, independent reopen and
+append with the source unavailable, and byte-for-byte source preservation beside
+a live writer. Refusal/fault coverage includes keys and cuts, old schema objects,
+unread/changed pending journals, dropped/cancelled reads and publication faults.
+The CLI regression queries an archive in a separate process with its original
+source directory unavailable. Independent production and fixture source reviews
+completed; pinned nightly formatting and whitespace checks passed. The pinned
+all-targets check exited 101 when rustc compiling the exact asupersync revision
+received SIGKILL, before any first-party diagnostic. This leaves native
+compilation, Clippy, UBS, runtime tests and exact-tree qualification unrun. Keep
+`fgdb-w11-backup-7aq` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Computed physical edge endpoints in cold projections — qualification pending
 
 Computed `startNode(edge)` and `endNode(edge)` now execute through native
@@ -38,7 +77,8 @@ CLI delivery and direct/prepared FGP streams. Endpoint-derived fields use the
 same authorization and history adapters as explicit vertex bindings.
 
 Independent production and native/product regression source reviews completed.
-Compilation, Rust formatting, Clippy, UBS, runtime tests and exact-tree
+Pinned nightly formatting and whitespace checks passed. Compilation, Clippy,
+UBS, runtime tests and exact-tree
 qualification for this addition remain unrun. Keep `fgdb-w5-executor-olp` and
 `fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result
 is claimed.
@@ -71,8 +111,8 @@ updates and connection reuse after terminal cancellation.
 Independent source/API review completed. A separate JavaScript mathematical
 model matched SCC/nontrivial-member plus real-loop detection against Kahn
 elimination in 16,384 finite graph/selection/direction cases; this is not native
-implementation execution. The restored executor disconnected during pinned
-validation setup. Compilation, Rust formatting, Clippy, UBS, runtime tests and
+implementation execution. Pinned nightly formatting and whitespace checks
+passed after executor recovery. Compilation, Clippy, UBS, runtime tests and
 exact-tree qualification remain unrun. Keep
 `fgdb-scoped-maintained-analytics-s047k` and
 `fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result

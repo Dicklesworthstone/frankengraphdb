@@ -2319,11 +2319,7 @@ impl GraphSetRowPull {
             value: &GraphSetValue,
             columns: &[ValueProjection],
             locals: &mut Vec<Provenance>,
-            keys: &mut impl FnMut(
-                &ValueProjection,
-                bool,
-                fgdb_delta_types::PropertyKeyId,
-            ) -> Option<()>,
+            keys: &mut impl FnMut(&ValueProjection, bool, fgdb_delta_types::PropertyKeyId) -> Option<()>,
         ) -> Option<Provenance> {
             use GraphSetValue as V;
             let mut output = Provenance::default();

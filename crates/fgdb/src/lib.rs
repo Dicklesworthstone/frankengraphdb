@@ -146,6 +146,8 @@ mod gql_exec;
 mod memvfs;
 mod origin_birth;
 pub use origin_birth::OriginBirthError;
+mod history_backup;
+pub use history_backup::DatabaseBackupError;
 mod derived_watermarks;
 pub use derived_watermarks::{
     DerivedCheckpointError, DerivedCheckpointOutcome, DerivedRebuildReason,

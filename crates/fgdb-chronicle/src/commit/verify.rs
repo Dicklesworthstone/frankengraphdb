@@ -178,6 +178,17 @@ impl<V: Vfs> HistoryFrames<V> {
         dir: &Path,
         through: NonZeroU64,
     ) -> Result<Self, HistoryVerificationError> {
+        Self::open_path(cx, vfs, &dir.join(COMMIT_LOG_NAME), through).await
+    }
+
+    /// The archive owner uses the same finite frame reader before publishing
+    /// its private pending journal under the ordinary committed name.
+    pub(super) async fn open_path(
+        cx: &CommitCx,
+        vfs: &V,
+        path: &Path,
+        through: NonZeroU64,
+    ) -> Result<Self, HistoryVerificationError> {
         scan_checkpoint(cx)?;
         let requested = CommitSeq(through.get());
         let missing_or_io = |error: std::io::Error| {
@@ -196,9 +207,8 @@ impl<V: Vfs> HistoryFrames<V> {
                 "history journal is not a regular file",
             ))
         };
-        let path = dir.join(COMMIT_LOG_NAME);
         if !vfs
-            .symlink_metadata(&path)
+            .symlink_metadata(path)
             .await
             .map_err(missing_or_io)?
             .file_type()
@@ -206,7 +216,7 @@ impl<V: Vfs> HistoryFrames<V> {
         {
             return Err(invalid().into());
         }
-        let file = vfs.open_read(&path).await.map_err(missing_or_io)?;
+        let file = vfs.open_read(path).await.map_err(missing_or_io)?;
         let meta = file.metadata().await.map_err(CommitError::Io)?;
         if !meta.file_type().is_file() {
             return Err(invalid().into());

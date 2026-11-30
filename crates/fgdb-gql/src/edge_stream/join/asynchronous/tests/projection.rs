@@ -458,15 +458,10 @@ fn stored_endpoints_of_every_join_binding_ignore_traversal_orientation() {
         while let Some(row) = run(baseline.next()) {
             row.unwrap();
         }
-        let endpoints = [
-            (StartNode, 0),
-            (EndNode, 0),
-            (StartNode, 2),
-            (EndNode, 2),
-        ]
-        .into_iter()
-        .map(|(kind, column)| endpoint(kind, column))
-        .collect::<Vec<_>>();
+        let endpoints = [(StartNode, 0), (EndNode, 0), (StartNode, 2), (EndNode, 2)]
+            .into_iter()
+            .map(|(kind, column)| endpoint(kind, column))
+            .collect::<Vec<_>>();
         let query = root(&text)
             .project(
                 vec![
@@ -524,11 +519,16 @@ fn stored_endpoints_of_every_join_binding_ignore_traversal_orientation() {
             rows.push(row.unwrap());
         }
         assert_eq!(
-            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.values().to_vec())
+                .collect::<Vec<_>>(),
             expected,
             "{text}"
         );
-        assert_eq!(cursor.row_stats().snapshot_records, baseline.row_stats().snapshot_records);
+        assert_eq!(
+            cursor.row_stats().snapshot_records,
+            baseline.row_stats().snapshot_records
+        );
         assert_eq!(
             counts.roots.load(Ordering::SeqCst),
             baseline_counts.roots.load(Ordering::SeqCst)
