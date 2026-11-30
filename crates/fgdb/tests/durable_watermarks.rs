@@ -15,7 +15,7 @@ use asupersync::lab::run_async_under_lab;
 use fgdb::{
     Database, DatabaseKeys, DerivedCheckpointError, DerivedCheckpointOutcome, DerivedRebuildReason,
     MaintainedBeaconError, MemVfs, ResidentIndexError, StandingQueryError, StandingQueryFailure,
-    WriteBatch,
+    StandingQueryHandle, WriteBatch,
 };
 use fgdb_beacon::expansion::{ExpansionDirection, ExpansionLimits, ExpansionSpec};
 use fgdb_beacon::read::{ReadOptions, ReadPolicy, Search};
@@ -29,7 +29,8 @@ use fgdb_gql::{
     PreparedGraphSetText,
 };
 use fgdb_types::{
-    CanonicalScalar, CommitCx, CommitSeq, DatabaseSecurityNamespaceId, EId, PurposeContexts, VId,
+    CanonicalScalar, CommitCx, CommitSeq, DatabaseSecurityNamespaceId, EId, PurposeContexts,
+    QueryCx, VId,
 };
 
 const DOC: LabelId = LabelId(1);
@@ -146,6 +147,508 @@ async fn seed_base_graph(cx: &CommitCx, db: &mut Database<MemVfs>) -> CommitSeq 
     batch.add_edge(EId(104), VId(3), VId(4), vec![]);
     batch.add_edge(EId(105), VId(4), VId(5), vec![]);
     db.write(cx, batch).await.unwrap()
+}
+
+const CORE_WIDE: u128 = 1_u128 << 100;
+const CORE_OTHER: RelationId = RelationId(2);
+
+async fn seed_core_checkpoint_graph(cx: &CommitCx, db: &mut Database<MemVfs>) -> CommitSeq {
+    let mut selected = WriteBatch::new(LINKS);
+    for vertex in [0, 1, 2, CORE_WIDE, u128::MAX] {
+        selected.create_vertex(VId(vertex), vec![], vec![]);
+    }
+    // K4 plus a live isolate. The reverse duplicate must preserve the 0--1
+    // support after its first EId is removed; the isolate's loop adds no degree.
+    for (id, source, target) in [
+        (11, 0, 1),
+        (12, 0, 2),
+        (13, 0, CORE_WIDE),
+        (14, 1, 2),
+        (15, 1, CORE_WIDE),
+        (16, 2, CORE_WIDE),
+        (17, 1, 0),
+        (18, u128::MAX, u128::MAX),
+    ] {
+        selected.add_edge(EId(id), VId(source), VId(target), vec![]);
+    }
+    let mut other = WriteBatch::new(CORE_OTHER);
+    other.add_edge(EId(1000), VId(CORE_WIDE), VId(u128::MAX), vec![]);
+    db.write_atomic(cx, vec![selected, other]).await.unwrap()
+}
+
+fn assert_checkpoint_cores(
+    db: &Database<MemVfs>,
+    cx: &QueryCx,
+    handle: &StandingQueryHandle,
+    expected: &[(u128, u64)],
+) {
+    let view = db.standing_core_numbers(cx, handle).unwrap();
+    assert_eq!(view.frontier(), db.frontier().unwrap());
+    let actual: Vec<_> = view
+        .rows()
+        .iter()
+        .map(|(&(vertex, core), weight)| {
+            assert_eq!(weight.to_i128(), Some(1));
+            assert_eq!(
+                db.standing_core_number(cx, handle, vertex).unwrap(),
+                Some(core)
+            );
+            (vertex.0, core)
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn core_checkpoints_restore_without_base_scans_and_replay_parallel_support_exactly() {
+    let ((), report) = run_async_under_lab(0xc198_0012, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let watermark = seed_core_checkpoint_graph(&commit, &mut db).await;
+        let handle = db
+            .register_standing_core_numbers(&query, LINKS, rebuild_policy())
+            .unwrap();
+        let complete = [(0, 3), (1, 3), (2, 3), (CORE_WIDE, 3), (u128::MAX, 0)];
+        assert_checkpoint_cores(&db, &query, &handle, &complete);
+        assert_eq!(
+            db.save_standing_core_numbers_checkpoint(&commit, &query, &handle, "core")
+                .await
+                .unwrap(),
+            watermark,
+        );
+        drop(db);
+
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let before_window = db.delta_index().unwrap().clone();
+        let (restored, exact) = assert_send(db.load_or_rebuild_standing_core_numbers_checkpoint(
+            &commit,
+            &query,
+            "core",
+            LINKS,
+            zero_scan_policy(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            exact,
+            DerivedCheckpointOutcome::CatchUp {
+                watermark_seq: watermark,
+                head_seq: watermark,
+                commits_replayed: 0,
+                touched_vertices: 0,
+                healed_by_raptorq: false,
+            },
+        );
+        assert_eq!(db.delta_index().unwrap(), &before_window);
+        assert_checkpoint_cores(&db, &query, &restored, &complete);
+
+        let mut partial = WriteBatch::new(LINKS);
+        partial.delete_edge(EId(11));
+        db.write(&commit, partial).await.unwrap();
+        assert_checkpoint_cores(&db, &query, &restored, &complete);
+        let mut irrelevant = WriteBatch::new(CORE_OTHER);
+        irrelevant.set_vertex_property(VId(u128::MAX), X, Some(CanonicalScalar::Int(9)));
+        db.write(&commit, irrelevant).await.unwrap();
+        let mut last_support = WriteBatch::new(LINKS);
+        last_support.delete_edge(EId(17));
+        db.write(&commit, last_support).await.unwrap();
+        let mut isolate = WriteBatch::new(CORE_OTHER);
+        isolate.create_vertex(VId(7), vec![], vec![]);
+        let head = db.write(&commit, isolate).await.unwrap();
+        let reduced = [
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (7, 0),
+            (CORE_WIDE, 2),
+            (u128::MAX, 0),
+        ];
+        assert_checkpoint_cores(&db, &query, &restored, &reduced);
+        drop(db);
+
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let before_window = db.delta_index().unwrap().clone();
+        assert!(before_window.is_empty());
+        let (restored, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                LINKS,
+                zero_scan_policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::CatchUp {
+                watermark_seq: watermark,
+                head_seq: head,
+                commits_replayed: 4,
+                touched_vertices: 0,
+                healed_by_raptorq: false,
+            },
+        );
+        assert_eq!(db.delta_index().unwrap(), &before_window);
+        assert_checkpoint_cores(&db, &query, &restored, &reduced);
+
+        // The exact total includes decode, peeling and every suffix tick.
+        // Cutting either total one event short must not install partial state
+        // or spend a new allowance by rebuilding from the graph.
+        let used = *db
+            .standing_core_numbers(&query, &restored)
+            .unwrap()
+            .last_maintenance();
+        assert!(used.work_units > 0 && used.scratch_entries > 0);
+        for (policy, expected) in [
+            (
+                GqlQueryPolicy::new(0, 100, used.work_units - 1, used.scratch_entries),
+                StandingQueryFailure::WorkBudget,
+            ),
+            (
+                GqlQueryPolicy::new(0, 100, used.work_units, used.scratch_entries - 1),
+                StandingQueryFailure::ScratchBudget,
+            ),
+            (
+                GqlQueryPolicy::new(0, 5, used.work_units, used.scratch_entries),
+                StandingQueryFailure::ResultBudget,
+            ),
+        ] {
+            assert!(matches!(
+                db.load_or_rebuild_standing_core_numbers_checkpoint(
+                    &commit, &query, "core", LINKS, policy,
+                )
+                .await,
+                Err(DerivedCheckpointError::Standing(StandingQueryError::Maintenance(actual)))
+                    if actual == expected
+            ));
+            assert_eq!(db.delta_index().unwrap(), &before_window);
+            assert_eq!(
+                *db.standing_core_numbers(&query, &restored)
+                    .unwrap()
+                    .last_maintenance(),
+                used,
+            );
+            assert_checkpoint_cores(&db, &query, &restored, &reduced);
+        }
+        let (retried, retried_outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                LINKS,
+                GqlQueryPolicy::new(0, 100, used.work_units, used.scratch_entries),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried_outcome, outcome);
+        assert_checkpoint_cores(&db, &query, &retried, &reduced);
+
+        // Deleting the wide vertex retracts both selected and unselected
+        // EIds. A checkpoint that retained only selected adjacency cannot
+        // validate this subsequent committed-input cascade.
+        let mut cascade = WriteBatch::new(CORE_OTHER);
+        cascade.delete_vertex(VId(CORE_WIDE));
+        db.write(&commit, cascade).await.unwrap();
+        let final_rows = [(0, 1), (1, 1), (2, 1), (7, 0), (u128::MAX, 0)];
+        assert_checkpoint_cores(&db, &query, &restored, &final_rows);
+        assert_eq!(
+            db.standing_core_number(&query, &restored, VId(CORE_WIDE))
+                .unwrap(),
+            None
+        );
+        db.save_standing_core_numbers_checkpoint(&commit, &query, &restored, "core")
+            .await
+            .unwrap();
+        drop(db);
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let (restored, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                LINKS,
+                zero_scan_policy(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DerivedCheckpointOutcome::CatchUp {
+                commits_replayed: 0,
+                ..
+            }
+        ));
+        assert_checkpoint_cores(&db, &query, &restored, &final_rows);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn core_checkpoint_refusals_preserve_live_handles_and_rebuild_only_optional_damage() {
+    let ((), report) = run_async_under_lab(0xc198_0013, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        seed_core_checkpoint_graph(&commit, &mut db).await;
+        let expected = [(0, 3), (1, 3), (2, 3), (CORE_WIDE, 3), (u128::MAX, 0)];
+        let (healthy, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "missing",
+                LINKS,
+                rebuild_policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: DerivedRebuildReason::Missing,
+            },
+        );
+        db.save_standing_core_numbers_checkpoint(&commit, &query, &healthy, "core")
+            .await
+            .unwrap();
+        let path = vfs
+            .database_dir()
+            .join(db.standing_core_numbers_checkpoint_relative_path("core"));
+        let saved = vfs.read(&path).await.unwrap();
+        let before_window = db.delta_index().unwrap().clone();
+
+        let components = db
+            .register_standing_components(&query, LINKS, rebuild_policy())
+            .unwrap();
+        assert!(matches!(
+            db.save_standing_core_numbers_checkpoint(&commit, &query, &components, "core")
+                .await,
+            Err(DerivedCheckpointError::Standing(
+                StandingQueryError::Unsupported
+            )),
+        ));
+        assert!(matches!(
+            db.save_standing_core_numbers_checkpoint(&commit, &query, &healthy, "")
+                .await,
+            Err(DerivedCheckpointError::EmptyName),
+        ));
+        assert!(matches!(
+            db.load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "",
+                LINKS,
+                rebuild_policy(),
+            )
+            .await,
+            Err(DerivedCheckpointError::EmptyName),
+        ));
+        assert_eq!(vfs.read(&path).await.unwrap(), saved);
+
+        root.set_cancel_requested(true);
+        let cancelled_load = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                LINKS,
+                rebuild_policy(),
+            )
+            .await;
+        let cancelled_save = db
+            .save_standing_core_numbers_checkpoint(&commit, &query, &healthy, "core")
+            .await;
+        root.set_cancel_requested(false);
+        assert!(matches!(
+            cancelled_load,
+            Err(DerivedCheckpointError::Interrupted(_))
+        ));
+        assert!(matches!(
+            cancelled_save,
+            Err(DerivedCheckpointError::Interrupted(_))
+        ));
+        assert_eq!(vfs.read(&path).await.unwrap(), saved);
+        assert_eq!(db.delta_index().unwrap(), &before_window);
+        assert_checkpoint_cores(&db, &query, &healthy, &expected);
+
+        // A valid checkpoint of another relation is incompatible, even though
+        // the saved vertices and source frontier are otherwise identical.
+        let (other, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                CORE_OTHER,
+                rebuild_policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: DerivedRebuildReason::CorruptOrIncompatible,
+            },
+        );
+        assert_checkpoint_cores(
+            &db,
+            &query,
+            &other,
+            &[(0, 0), (1, 0), (2, 0), (CORE_WIDE, 1), (u128::MAX, 1)],
+        );
+        assert_checkpoint_cores(&db, &query, &healthy, &expected);
+
+        vfs.write(&path, b"not an authenticated core checkpoint")
+            .await
+            .unwrap();
+        for name in ["core", "never-written"] {
+            assert!(matches!(
+                db.load_or_rebuild_standing_core_numbers_checkpoint(
+                    &commit,
+                    &query,
+                    name,
+                    LINKS,
+                    zero_scan_policy(),
+                )
+                .await,
+                Err(DerivedCheckpointError::Standing(
+                    StandingQueryError::Maintenance(StandingQueryFailure::SnapshotBudget)
+                )),
+            ));
+            assert_checkpoint_cores(&db, &query, &healthy, &expected);
+            assert_eq!(db.delta_index().unwrap(), &before_window);
+        }
+        let (rebuilt, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "core",
+                LINKS,
+                rebuild_policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: DerivedRebuildReason::CorruptOrIncompatible,
+            },
+        );
+        assert_checkpoint_cores(&db, &query, &rebuilt, &expected);
+        assert_checkpoint_cores(&db, &query, &healthy, &expected);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn core_checkpoints_cannot_replace_an_older_or_divergent_chronicle_history() {
+    let ((), report) = run_async_under_lab(0xc198_0014, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let s1 = seed_core_checkpoint_graph(&commit, &mut db).await;
+        let handle = db
+            .register_standing_core_numbers(&query, LINKS, rebuild_policy())
+            .unwrap();
+        let mut remove_support = WriteBatch::new(LINKS);
+        remove_support.delete_edge(EId(11));
+        remove_support.delete_edge(EId(17));
+        let s2 = db.write(&commit, remove_support).await.unwrap();
+        db.save_standing_core_numbers_checkpoint(&commit, &query, &handle, "core")
+            .await
+            .unwrap();
+        let relative = db.standing_core_numbers_checkpoint_relative_path("core");
+        let bytes = vfs.read(&vfs.database_dir().join(&relative)).await.unwrap();
+        drop(db);
+
+        for divergent in [false, true] {
+            let other_vfs = MemVfs::new().unwrap();
+            let path = other_vfs.database_dir();
+            let mut other = Database::create_with_vfs(&commit, other_vfs.clone(), &path, keys())
+                .await
+                .unwrap();
+            assert_eq!(seed_core_checkpoint_graph(&commit, &mut other).await, s1);
+            if divergent {
+                let mut different = WriteBatch::new(CORE_OTHER);
+                different.delete_vertex(VId(CORE_WIDE));
+                assert_eq!(other.write(&commit, different).await.unwrap(), s2);
+            }
+            drop(other);
+            let checkpoint_path = path.join(&relative);
+            other_vfs
+                .create_dir_all(checkpoint_path.parent().unwrap())
+                .await
+                .unwrap();
+            other_vfs.write(&checkpoint_path, &bytes).await.unwrap();
+            let mut other = Database::open_with_vfs(&commit, other_vfs, &path, keys())
+                .await
+                .unwrap();
+            let (restored, outcome) = other
+                .load_or_rebuild_standing_core_numbers_checkpoint(
+                    &commit,
+                    &query,
+                    "core",
+                    LINKS,
+                    rebuild_policy(),
+                )
+                .await
+                .unwrap();
+            let expected_reason = if divergent {
+                DerivedRebuildReason::ChainMismatch { watermark_seq: s2 }
+            } else {
+                DerivedRebuildReason::AheadOfChronicleHead {
+                    watermark_seq: s2,
+                    head_seq: s1,
+                }
+            };
+            assert_eq!(
+                outcome,
+                DerivedCheckpointOutcome::RebuiltFromChronicle {
+                    reason: expected_reason
+                },
+            );
+            if divergent {
+                assert_checkpoint_cores(
+                    &other,
+                    &query,
+                    &restored,
+                    &[(0, 2), (1, 2), (2, 2), (u128::MAX, 0)],
+                );
+                assert_eq!(
+                    other
+                        .standing_core_number(&query, &restored, VId(CORE_WIDE))
+                        .unwrap(),
+                    None
+                );
+            } else {
+                assert_checkpoint_cores(
+                    &other,
+                    &query,
+                    &restored,
+                    &[(0, 3), (1, 3), (2, 3), (CORE_WIDE, 3), (u128::MAX, 0)],
+                );
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
 }
 
 /// Report the size of a sparse file for derived checkpoints while preserving

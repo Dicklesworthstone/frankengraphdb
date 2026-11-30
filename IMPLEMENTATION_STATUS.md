@@ -1,6 +1,6 @@
 # FrankenGraphDB Implementation Status
 
-Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-11-28 (qualification is stated separately).
+Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-11-30 (qualification is stated separately).
 
 This document is the compact, agent-facing map of **what executes now**, **where each live behavior is owned**, **what its evidence proves**, and **what remains target architecture**. The comprehensive plan remains normative for the finished system; this file records the present inhabitable subset.
 
@@ -11,6 +11,47 @@ FrankenGraphDB is not yet a released graph-database product. There are no tagged
 The repository contains real durable mechanisms and executable cross-layer paths. It does **not** yet contain the complete W10 surface, full ISO GQL, GLA/Loom physical execution, full SSI, or the distributed and incremental system described by the plan.
 
 ## Live product verticals
+
+### Durable direct core-number checkpoints — qualification pending
+
+Direct single-relation undirected core-number registrations now have named
+authenticated checkpoints through `save_standing_core_numbers_checkpoint` and
+`load_or_rebuild_standing_core_numbers_checkpoint`. The additive FGDC kind 4
+wraps FGKC v1 in the existing authenticated, RaptorQ-protected FGEC container.
+It retains complete edge identities and relation epochs, all live vertices
+including isolates, numeric core values and the exact marker/template anchor.
+An empty origin can retain relation metadata before its first graph commit.
+
+Restoration privately reconstructs the existing core-number kernel, compares
+every saved core value, verifies both Chronicle boundaries and consumes the
+authenticated suffix one complete batch at a time. Decode, reconstruction and
+replay share one cumulative work/scratch allowance. Installation occurs only
+after complete success and preserves the direct typed `(VId, u64)` API. Further
+commits use ordinary maintained support, including last-parallel-edge deletion
+and vertex cascades across unselected relations. Successful restore performs
+no base Strata scan; reconstruction still processes the saved topology, so
+this is not an O(delta) total-work or total-resident-memory guarantee.
+
+Missing, incompatible, future, forked or irreparably corrupt optional bytes
+rebuild from authoritative state under the caller's policy. Cancellation,
+resource refusal and damaged authoritative replay remain errors. Export
+rejects selected-row, all-relation, directed, native-presentation and
+capability-contained registrations. The API does not persist subscriber
+identities, output acknowledgments or the registration definition itself;
+callers supply the same name and relation after reopening. Unsupported
+schema-changing suffixes retain conservative rebaseline behavior.
+
+Regression sources cover full-width IDs, isolates, self-loops, parallel support,
+empty-origin restore, exact-cut and suffix replay with zero snapshot allowance,
+cumulative quota refusal and retry, unchanged saved bytes on failed saves,
+future/forked history, and reauthenticated false core values or inner anchors.
+Scoped pinned formatting, whitespace checks and independent source reviews
+completed. Native compilation/runtime qualification remains pending: the
+focused test build was terminated by SIGKILL while compiling `syn`, and a
+single-job metadata-only check with debug information disabled was terminated
+by SIGKILL in pinned `asupersync`. Neither reached first-party compilation.
+Keep `fgdb-rc1111-durable-watermarks-c1g98` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
 
 ### Fixed server history-backup scheduling — qualification pending
 

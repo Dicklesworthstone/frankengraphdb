@@ -148,6 +148,182 @@ fn embedded_marker_template_and_membership_are_verified_before_publication() {
 }
 
 #[test]
+fn core_checkpoint_rejects_authenticated_false_values_and_embedded_anchors() {
+    let ((), report) = run_async_under_lab(0xc198_0015, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let mut seed = WriteBatch::new(RelationId(1));
+        for vertex in [1, 2, 3, 9] {
+            seed.create_vertex(VId(vertex), vec![], vec![]);
+        }
+        seed.add_edge(EId(1), VId(1), VId(2), vec![]);
+        seed.add_edge(EId(2), VId(2), VId(3), vec![]);
+        seed.add_edge(EId(3), VId(3), VId(1), vec![]);
+        db.write(&commit, seed).await.unwrap();
+        let original = db
+            .register_standing_core_numbers(&query, RelationId(1), policy())
+            .unwrap();
+        let (watermark, payload) = db
+            .export_standing_core_numbers_checkpoint(&query, &original, usize::MAX)
+            .unwrap();
+        let chain_hash = chain_commitment_at(db.coordinator.chain(), watermark).unwrap();
+        let paths = checkpoint_paths(
+            &vfs.database_dir(),
+            &db.keys,
+            CheckpointKind::RippleCoreNumbers,
+            "cores",
+        );
+        assert_eq!(&payload[..4], b"FGKC");
+        assert_eq!(payload[48], 1);
+        let no_scan = GqlQueryPolicy::new(0, 100, 1_000_000, 1_000_000);
+        for with_suffix in [false, true] {
+            if with_suffix {
+                let mut suffix = WriteBatch::new(RelationId(1));
+                suffix.delete_edge(EId(3));
+                db.write(&commit, suffix).await.unwrap();
+            }
+            for corruption in 0..3 {
+                let mut incompatible = payload.clone();
+                match corruption {
+                    0 => incompatible[57] ^= 0x80,
+                    1 => incompatible[89] ^= 0x80,
+                    _ => {
+                        // Core 1 is structurally legal for this population,
+                        // but the saved vertex 9 is an isolate. Only replaying
+                        // the saved topology can detect this false value.
+                        let last_core = incompatible.len() - 8;
+                        incompatible[last_core..].copy_from_slice(&1_u64.to_le_bytes());
+                    }
+                }
+                // Reauthenticate the container: the inner marker, template or
+                // value proof must reject it even when AEAD and the chain cut
+                // are valid, both at the exact head and before suffix replay.
+                let container = encode_checkpoint_container(
+                    &db.keys,
+                    CheckpointKind::RippleCoreNumbers,
+                    watermark,
+                    chain_hash,
+                    &incompatible,
+                )
+                .unwrap();
+                write_checkpoint_atomic(&commit, &vfs, &vfs.database_dir(), &paths, &container)
+                    .await
+                    .unwrap();
+                let snapshot = Arc::clone(&db.snapshot);
+                let window = db.delta_index().unwrap().clone();
+                let registrations = db.standing_queries.len();
+                assert!(
+                    db.load_or_rebuild_standing_core_numbers_checkpoint(
+                        &commit,
+                        &query,
+                        "cores",
+                        RelationId(1),
+                        no_scan,
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(db.standing_queries.len(), registrations);
+                assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
+                assert_eq!(db.delta_index().unwrap(), &window);
+                let (rebuilt, outcome) = db
+                    .load_or_rebuild_standing_core_numbers_checkpoint(
+                        &commit,
+                        &query,
+                        "cores",
+                        RelationId(1),
+                        policy(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    DerivedCheckpointOutcome::RebuiltFromChronicle {
+                        reason: DerivedRebuildReason::CorruptOrIncompatible,
+                    }
+                );
+                assert_eq!(
+                    db.standing_core_numbers(&query, &rebuilt).unwrap().rows(),
+                    db.standing_core_numbers(&query, &original).unwrap().rows(),
+                );
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn core_checkpoint_at_origin_remains_live_through_the_first_commit() {
+    let ((), report) = run_async_under_lab(0xc198_0016, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let original = db
+            .register_standing_core_numbers(&query, RelationId(1), policy())
+            .unwrap();
+        assert_eq!(
+            db.save_standing_core_numbers_checkpoint(&commit, &query, &original, "empty")
+                .await
+                .unwrap(),
+            CommitSeq::ORIGIN,
+        );
+        drop(db);
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let no_scan = GqlQueryPolicy::new(0, 100, 1_000_000, 1_000_000);
+        let (restored, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "empty",
+                RelationId(1),
+                no_scan,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DerivedCheckpointOutcome::CatchUp {
+                watermark_seq: CommitSeq::ORIGIN,
+                head_seq: CommitSeq::ORIGIN,
+                commits_replayed: 0,
+                ..
+            }
+        ));
+        assert!(
+            db.standing_core_numbers(&query, &restored)
+                .unwrap()
+                .rows()
+                .is_empty()
+        );
+        let mut seed = WriteBatch::new(RelationId(1));
+        for vertex in [1, 2, 9] {
+            seed.create_vertex(VId(vertex), vec![], vec![]);
+        }
+        seed.add_edge(EId(1), VId(1), VId(2), vec![]);
+        db.write(&commit, seed).await.unwrap();
+        for (vertex, expected) in [(1, 1), (2, 1), (9, 0)] {
+            assert_eq!(
+                db.standing_core_number(&query, &restored, VId(vertex))
+                    .unwrap(),
+                Some(expected),
+            );
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn save_ceiling_and_cumulative_restore_refusals_preserve_live_and_published_state() {
     let ((), report) = run_async_under_lab(0xc198_0011, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

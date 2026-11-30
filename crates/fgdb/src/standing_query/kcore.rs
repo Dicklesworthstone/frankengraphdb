@@ -2,6 +2,7 @@
 //! Uses the component input/bootstrap and the component-owned k-core kernel;
 //! no second graph representation, delta decoder or publication authority.
 
+mod checkpoint;
 mod rows;
 
 use super::*;
@@ -297,8 +298,11 @@ impl<V: Vfs + Clone> Database<V> {
     /// Ordinary durable writes advance the view or fence it unavailable;
     /// failures never undo durable writes or block healthy siblings. Rebuild
     /// uses current authenticated vertex/edge state through the same handle.
-    /// Registrations and arrangements are session-local and in-memory, not
-    /// durable subscriptions, historical core indexes or a spill/byte bound.
+    /// Registrations remain session-local. Named optional checkpoints can save
+    /// and restore this direct arrangement through
+    /// `save_standing_core_numbers_checkpoint` and
+    /// `load_or_rebuild_standing_core_numbers_checkpoint`; they do not persist
+    /// subscription ownership, historical core indexes or a spill/byte bound.
     pub fn register_standing_core_numbers(
         &mut self,
         cx: &QueryCx,

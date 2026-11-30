@@ -59,13 +59,14 @@ enum CheckpointKind {
     Beacon = 1,
     RippleReachability = 2,
     RippleComponents = 3,
+    RippleCoreNumbers = 4,
 }
 
 impl CheckpointKind {
     const fn subdir(self) -> &'static str {
         match self {
             Self::Beacon => "beacon",
-            Self::RippleReachability | Self::RippleComponents => "ripple",
+            Self::RippleReachability | Self::RippleComponents | Self::RippleCoreNumbers => "ripple",
         }
     }
 }
@@ -1168,6 +1169,183 @@ impl<V: Vfs + Clone> Database<V> {
         ))
     }
 
+    /// Save a healthy direct, single-relation undirected core-number
+    /// registration as an authenticated Chronicle-watermarked checkpoint.
+    /// The checkpoint retains live vertices, complete edge identities and
+    /// relation epochs, so isolates and parallel-edge support survive reopen.
+    /// Its recorded core values are verified against the retained topology
+    /// before restoration; they never become authoritative graph state.
+    ///
+    /// Row-derived, all-relation, directed, native-presentation and
+    /// capability-contained registrations refuse. Saves require exclusive
+    /// writer ownership and admit plaintext before staging.
+    /// A failed save preserves the previous named checkpoint. This persists
+    /// derived state, not a subscriber registration or acknowledged cursor.
+    pub async fn save_standing_core_numbers_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        self.save_standing_core_numbers_checkpoint_bounded(
+            cx,
+            query_cx,
+            handle,
+            name,
+            MAX_DERIVED_CHECKPOINT_PLAIN_BYTES as usize,
+        )
+        .await
+    }
+
+    async fn save_standing_core_numbers_checkpoint_bounded(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let (watermark_seq, payload) =
+            self.export_standing_core_numbers_checkpoint(query_cx, handle, max_bytes)?;
+        let chain_hash =
+            chain_commitment_at(self.coordinator.chain(), watermark_seq).ok_or_else(|| {
+                DerivedCheckpointError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing Chronicle chain commitment at current core-number frontier",
+                ))
+            })?;
+        let container = encode_checkpoint_container(
+            &self.keys,
+            CheckpointKind::RippleCoreNumbers,
+            watermark_seq,
+            chain_hash,
+            &payload,
+        )?;
+        let db_dir = self.coordinator.database_dir();
+        let paths = checkpoint_paths(db_dir, &self.keys, CheckpointKind::RippleCoreNumbers, name);
+        write_checkpoint_atomic(cx, &self.vfs, db_dir, &paths, &container).await?;
+        Ok(watermark_seq)
+    }
+
+    /// Restore a named direct undirected core-number checkpoint and replay
+    /// authenticated Chronicle batches through the current committed head.
+    /// Decode, topology reconstruction, saved-value verification and suffix
+    /// replay share one cumulative work/scratch allowance. A handle is
+    /// installed only after the complete restored state passes admission.
+    ///
+    /// Restoration rederives the kernel from saved topology without scanning
+    /// base Strata records. It is not an O(delta) total-work guarantee. Missing,
+    /// incompatible or damaged optional bytes rebuild from the authoritative
+    /// graph under the supplied policy. Cancellation, resource refusal and
+    /// damaged authoritative replay remain errors, never cache misses.
+    pub async fn load_or_rebuild_standing_core_numbers_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: RelationId,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        query_cx
+            .checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let head_seq = self.frontier().map_err(DerivedCheckpointError::Read)?;
+        let db_dir = self.coordinator.database_dir().to_path_buf();
+        let paths = checkpoint_paths(&db_dir, &self.keys, CheckpointKind::RippleCoreNumbers, name);
+        let discard_reason = match read_checkpoint_optional(
+            cx,
+            &self.vfs,
+            &paths.final_path,
+            checkpoint_encoded_limit(&self.keys),
+        )
+        .await?
+        {
+            ReadOutcome::Missing => DerivedRebuildReason::Missing,
+            ReadOutcome::Unreadable => DerivedRebuildReason::CorruptOrIncompatible,
+            ReadOutcome::Present(raw) => match verify_and_decode_container(
+                &self.keys,
+                CheckpointKind::RippleCoreNumbers,
+                head_seq,
+                self.coordinator.chain(),
+                &raw,
+            ) {
+                LoadedContainer::Discard(reason) => reason,
+                LoadedContainer::Valid {
+                    watermark_seq,
+                    plaintext,
+                    healed_by_raptorq,
+                } => {
+                    match self
+                        .catch_up_or_none_standing_core_numbers(
+                            cx,
+                            query_cx,
+                            &plaintext,
+                            watermark_seq,
+                            relation,
+                            policy,
+                        )
+                        .await
+                    {
+                        Err(error) if replay_was_retired(&error) => {
+                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq }
+                        }
+                        Err(error) => return Err(error),
+                        Ok(None) => DerivedRebuildReason::CorruptOrIncompatible,
+                        Ok(Some((state, commits_replayed))) => {
+                            let handle = self
+                                .install_restored_standing_core_numbers(query_cx, state)
+                                .map_err(DerivedCheckpointError::Standing)?;
+                            return Ok((
+                                handle,
+                                DerivedCheckpointOutcome::CatchUp {
+                                    watermark_seq,
+                                    head_seq,
+                                    commits_replayed,
+                                    touched_vertices: 0,
+                                    healed_by_raptorq,
+                                },
+                            ));
+                        }
+                    }
+                }
+            },
+        };
+        let rebuilt = self
+            .register_standing_core_numbers(query_cx, relation, policy)
+            .map_err(DerivedCheckpointError::Standing)?;
+        Ok((
+            rebuilt,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: discard_reason,
+            },
+        ))
+    }
+
+    /// Relative path of a named direct core-number checkpoint, exposed for
+    /// scrubbing and fault-injection tests. Its namespace is distinct from
+    /// reachability and component checkpoints with the same registration name.
+    #[must_use]
+    pub fn standing_core_numbers_checkpoint_relative_path(&self, name: &str) -> PathBuf {
+        checkpoint_paths(
+            Path::new(""),
+            &self.keys,
+            CheckpointKind::RippleCoreNumbers,
+            name,
+        )
+        .final_path
+    }
+
     /// Relative path of a named direct weak/strong-component checkpoint,
     /// exposed for scrubbing and fault-injection tests.
     #[must_use]
@@ -1486,14 +1664,25 @@ mod bounded_read_tests {
                     GqlQueryPolicy::new(100, 100, 1_000_000, 10_000),
                 )
                 .unwrap();
+            let cores = db
+                .register_standing_core_numbers(
+                    &query,
+                    RelationId(1),
+                    GqlQueryPolicy::new(100, 100, 1_000_000, 10_000),
+                )
+                .unwrap();
             let original_beacon = db
                 .export_beacon_checkpoint_payload(&query, &beacon, usize::MAX)
                 .unwrap();
             let original_ripple = db
                 .export_standing_reachability_checkpoint(&query, &ripple, usize::MAX)
                 .unwrap();
+            let original_cores = db
+                .export_standing_core_numbers_checkpoint(&query, &cores, usize::MAX)
+                .unwrap();
             let beacon_limit = original_beacon.1.len();
             let ripple_limit = original_ripple.2.len();
+            let core_limit = original_cores.1.len();
 
             // Refusal before the first save must not create optional storage.
             assert!(
@@ -1504,6 +1693,13 @@ mod bounded_read_tests {
             assert!(
                 db.save_standing_reachability_checkpoint_bounded(
                     &commit, &query, &ripple, "bounded", 0
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                db.save_standing_core_numbers_checkpoint_bounded(
+                    &commit, &query, &cores, "bounded", 0
                 )
                 .await
                 .is_err()
@@ -1537,11 +1733,20 @@ mod bounded_read_tests {
                 .unwrap(),
                 seq
             );
+            assert_eq!(
+                db.save_standing_core_numbers_checkpoint_bounded(
+                    &commit, &query, &cores, "bounded", core_limit
+                )
+                .await
+                .unwrap(),
+                seq
+            );
 
             let mut saved = Vec::new();
             for relative in [
                 db.beacon_checkpoint_relative_path("bounded"),
                 db.standing_reachability_checkpoint_relative_path("bounded"),
+                db.standing_core_numbers_checkpoint_relative_path("bounded"),
             ] {
                 let path = vfs.database_dir().join(relative);
                 let ReadOutcome::Present(bytes) = read_checkpoint_optional(
@@ -1568,6 +1773,12 @@ mod bounded_read_tests {
                     Err(DerivedCheckpointError::Extent(ExtentError::PlaintextTooLarge { limit: found, observed })) if found == limit as u64 && observed > found)
                 );
             }
+            for limit in [0, core_limit - 1] {
+                assert!(
+                    matches!(db.save_standing_core_numbers_checkpoint_bounded(&commit, &query, &cores, "bounded", limit).await,
+                    Err(DerivedCheckpointError::Extent(ExtentError::PlaintextTooLarge { limit: found, observed })) if found == limit as u64 && observed > found)
+                );
+            }
             for (path, before) in saved {
                 let ReadOutcome::Present(after) = read_checkpoint_optional(
                     &commit,
@@ -1590,6 +1801,11 @@ mod bounded_read_tests {
                 db.export_standing_reachability_checkpoint(&query, &ripple, ripple_limit)
                     .unwrap(),
                 original_ripple
+            );
+            assert_eq!(
+                db.export_standing_core_numbers_checkpoint(&query, &cores, core_limit)
+                    .unwrap(),
+                original_cores
             );
 
             // The old authenticated files remain restorable with no graph scan.
@@ -1628,6 +1844,24 @@ mod bounded_read_tests {
                 db.export_standing_reachability_checkpoint(&query, &restored_ripple, ripple_limit)
                     .unwrap(),
                 original_ripple
+            );
+            let (restored_cores, outcome) = db
+                .load_or_rebuild_standing_core_numbers_checkpoint(
+                    &commit,
+                    &query,
+                    "bounded",
+                    RelationId(1),
+                    GqlQueryPolicy::new(0, 100, 1_000_000, 10_000),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, DerivedCheckpointOutcome::CatchUp { watermark_seq, head_seq, commits_replayed: 0, .. } if watermark_seq == seq && head_seq == seq)
+            );
+            assert_eq!(
+                db.export_standing_core_numbers_checkpoint(&query, &restored_cores, core_limit)
+                    .unwrap(),
+                original_cores
             );
         });
         assert!(report.lab_test_passed(), "{report:?}");

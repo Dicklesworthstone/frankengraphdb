@@ -413,6 +413,36 @@ Runtime-qualified on 2026-11-11 via [gql_fnx_projection.rs](crates/fgdb/tests/gq
 [native_standing_sets.rs](crates/fgdb/tests/native_standing_sets.rs); see
 [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md).
 
+### Restarting maintained core-number analytics
+
+Trusted embedded callers can save a direct single-relation undirected
+core-number registration and restore it after reopening the same database:
+
+```rust
+let core = db.register_standing_core_numbers(&query, relation, policy)?;
+db.save_standing_core_numbers_checkpoint(&commit, &query, &core, "core-analysis")
+    .await?;
+
+// The same named restore is available after reopening with the existing keys.
+let (restored, outcome) = db
+    .load_or_rebuild_standing_core_numbers_checkpoint(
+        &commit, &query, "core-analysis", relation, policy,
+    )
+    .await?;
+let number = db.standing_core_number(&query, &restored, vertex)?;
+```
+
+The checkpoint preserves isolates, full-width identities and parallel-edge
+support. Restore reconstructs and verifies the core values from saved topology,
+then applies authenticated commits through the current head before returning
+a handle. A valid checkpoint avoids a base graph scan; reconstruction still
+processes the saved topology. Missing or incompatible optional state rebuilds
+under the supplied policy, while cancellation, exhausted quotas and damaged
+authoritative history return errors. `outcome` distinguishes restoration from
+rebuilding. This API preserves typed core-number state; server subscription
+identity and acknowledged output are not persisted. Runtime qualification
+remains pending in [implementation status](IMPLEMENTATION_STATUS.md).
+
 ## The six bets
 
 No single trick makes this a leapfrog. The **composition** of six bets does, each at or beyond the current frontier, each feasible only because the foundation libraries already exist.
