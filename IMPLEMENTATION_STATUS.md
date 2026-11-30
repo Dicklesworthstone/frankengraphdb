@@ -48,27 +48,40 @@ executor is unavailable. No passing Rust result is claimed. Keep
 `fgdb-rc1111-durable-watermarks-c1g98` and
 `fgdb-qualify-integrated-nov22-maz0p` open for qualification and broader scope.
 
-### Path-ordered computed walk kernel — qualification pending
+### Computed cold walks across public adapters — qualification pending
 
-The native computed-row API now admits a single bounded DFS walk whose complete
-input projection begins with the full path. Root identity followed by the
-ordered (edge, vertex) step sequence proves its canonical order. The final ALL
-projection must preserve that path order, either directly or through an explicit
-ascending private key. Shortest breadth searches, unbounded atoms, alternate
-orders, indirect element reads and relational barriers retain their refusals.
+The native computed-row API and public buffered adapters now admit a single
+bounded DFS walk whose complete input projection begins with the full path.
+Root identity followed by the ordered (edge, vertex) step sequence proves its
+canonical order. The final ALL projection must preserve that path order,
+directly or through an explicit ascending private key. Shortest breadth searches,
+unbounded atoms, alternate orders, unproved indirect element reads and relational
+barriers retain their refusals. Outer ORDER BY does not repair a native input
+whose first column is a length or property instead of the complete path.
 
-The existing walk kernel supplies each retained root and route to the shared row
+The existing walk kernel supplies retained roots and routes to the shared row
 VM. Only final selected rows spend result-row allowance. Skipped occurrences and
 the entire suffix still evaluate before successful EOF, including LIMIT 0.
 Source, expression and cancellation failures fuse the cursor. Independently
-reserved output guards keep every computed payload charged after source drop.
+reserved output guards keep computed payloads charged after cursor/source drop.
 
-Nine regression sources cover 360 independent route cases, full-width identities,
-direction and repetition laws, private keys, complete property demand, all four
-budgets, skipped/suffix errors, retained payloads and pending-future cancellation.
-Source/API review completed. Native compilation, formatting, Clippy, UBS and
-runtime qualification are unrun after the executor exhausted its available
-storage and disconnected. No passing Rust result is claimed. Keep
+Local fixed-cut reads, capability-filtered buffered sessions, CLI NDJSON streams
+and direct/prepared FGP requests use that same cursor. Finite property demand is
+proved before source admission and authorization masks it before decoding.
+Denied edges do not remove visible zero-hop roots. Unsupported plans refuse
+before candidate I/O, and failed suffixes cannot produce successful terminal
+completion. Server sessions retain their existing cancellation and reuse rules.
+
+Native regression sources cover 360 independent route cases, full-width
+identities, directions/repetition laws, private keys, complete property demand,
+all four budgets, suffix errors, retained payloads and pending cancellation.
+Eight added host regression sources exercise historical eager equivalence,
+scope-hidden fields/topology, zero-hop roots, retained byte charges, CLI paging,
+direct/prepared protocol execution and post-failure connection reuse.
+Independent source/API reviews completed, including compatibility with the
+concurrent retained-element provenance extension. Native compilation, formatting,
+Clippy, UBS and runtime qualification are unrun after the executor exhausted its
+available storage and disconnected. No passing Rust result is claimed. Keep
 `fgdb-w5-executor-olp` and `fgdb-qualify-integrated-nov22-maz0p` open.
 
 ### Automatic bounded cold history admission — qualification pending

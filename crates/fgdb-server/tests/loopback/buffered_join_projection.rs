@@ -402,3 +402,162 @@ fn computed_cold_joins_keep_cumulative_credit_limits_cancel_reuse_and_late_failu
         task.join(cx).await.unwrap();
     });
 }
+
+#[test]
+fn computed_cold_walks_preserve_scoped_paths_and_prepared_parameter_rebinding() {
+    run(async |cx| {
+        let (addr, shutdown, mut task) = start_buffered(cx, "computed-walk-paths").await;
+        let mut owner = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
+            .await
+            .unwrap();
+        owner.select(cx, "social").await.unwrap();
+        seed_endpoint_edges(cx, &mut owner).await;
+        let mut scope = reader_grant();
+        scope.limits.max_rows = 100;
+        let mut reader = Client::connect(cx, addr, token(&scope)).await.unwrap();
+        reader.select(cx, "social").await.unwrap();
+        let mut oracle = Client::connect(cx, addr, token(&scope)).await.unwrap();
+        oracle.select(cx, "social").await.unwrap();
+        for (pattern, count) in [
+            ("(a)-[:KNOWS*0..2]->(b)", 17),
+            ("(a)<-[:KNOWS*0..2]-(b)", 17),
+            ("(a)-[:KNOWS*0..2]-(b)", 38),
+        ] {
+            let statement = format!(
+                "MATCH p={pattern} RETURN p AS route,length(p)+$by AS depth,a.age+b.age+$by AS score,b.name+$by AS masked ORDER BY route"
+            );
+            let args = |by| vec![("by".into(), WireValue::Int(by))];
+            let handle = reader.prepare_read(cx, &statement, args(1)).await.unwrap();
+            for by in [2, -3] {
+                let expected = oracle
+                    .execute(cx, ExecuteMode::Read, &statement, args(by))
+                    .await
+                    .unwrap();
+                let result = reader
+                    .execute(cx, ExecuteMode::ReadStream, &statement, args(by))
+                    .await
+                    .unwrap();
+                assert_eq!(result, expected, "{pattern}");
+                assert_eq!(result.rows.len(), count, "{pattern}");
+                assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
+                assert!(result.rows.iter().all(|row| row[3] == WireValue::Null));
+                assert_eq!(
+                    prepared_source(cx, &mut reader, handle, args(by))
+                        .await
+                        .unwrap(),
+                    expected,
+                );
+            }
+            reader.release_prepared(cx, handle).await.unwrap();
+        }
+
+        let statement = "MATCH p=(a)-[:KNOWS*0..2]->(b) FOR SYSTEM_TIME AS OF SEQ $cut RETURN {route:p,depth:length(p)+$by,score:a.age+b.age,masked:b.name+$by} AS doc ORDER BY p SKIP 1 LIMIT 3";
+        let args = |cut, by| {
+            vec![
+                ("cut".into(), WireValue::Count(cut)),
+                ("by".into(), WireValue::Int(by)),
+            ]
+        };
+        let handle = reader.prepare_read(cx, statement, args(2, 1)).await.unwrap();
+        owner
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "MATCH (n:Person) WHERE n.age IS NOT NULL SET n.age=n.age+100",
+                vec![],
+            )
+            .await
+            .unwrap();
+        for cut in [2, 3] {
+            let expected = oracle
+                .execute(cx, ExecuteMode::Read, statement, args(cut, 7))
+                .await
+                .unwrap();
+            let actual = prepared_source(cx, &mut reader, handle, args(cut, 7))
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.columns, ["doc"]);
+            assert_eq!(actual.rows.len(), 3);
+            assert_eq!(actual.outcome, Outcome::Rows { seq: cut });
+        }
+        reader.release_prepared(cx, handle).await.unwrap();
+        oracle.close(cx).await.unwrap();
+        reader.close(cx).await.unwrap();
+        owner.close(cx).await.unwrap();
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
+    });
+}
+
+#[test]
+fn computed_cold_walk_completion_validates_suffixes_and_releases_cancelled_sources() {
+    run(async |cx| {
+        let (addr, shutdown, mut task) = start_buffered(cx, "computed-walk-completion").await;
+        let mut owner = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
+            .await
+            .unwrap();
+        owner.select(cx, "social").await.unwrap();
+        seed_endpoint_edges(cx, &mut owner).await;
+        let mut reader = Client::connect(cx, addr, token(&reader_grant())).await.unwrap();
+        reader.select(cx, "social").await.unwrap();
+        let statement = "MATCH p=(a)-[:KNOWS*0..2]->(b) RETURN p AS route,12/(length(p)-1) AS score ORDER BY route LIMIT $take";
+        let args = |take| vec![("take".into(), WireValue::Count(take))];
+        let handle = reader.prepare_read(cx, statement, args(1)).await.unwrap();
+        for take in [0, 1] {
+            let mut count = 0;
+            let error = reader
+                .execute_prepared_streaming(
+                    cx,
+                    PreparedReadMode::SourceStream,
+                    handle,
+                    args(take),
+                    |_| Ok(()),
+                    |_| {
+                        count += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(server_code(error), ErrorCode::Execution);
+            assert_eq!(count, take as usize);
+            reader.ping(cx, 310 + take).await.unwrap();
+        }
+        reader.release_prepared(cx, handle).await.unwrap();
+
+        let statement = "MATCH p=(a)-[:KNOWS*0..2]->(b) RETURN p AS route,length(p)+1 AS depth ORDER BY route LIMIT 2";
+        let handle = reader.prepare_read(cx, statement, vec![]).await.unwrap();
+        let mut delivered = 0;
+        let error = reader
+            .execute_prepared_streaming(
+                cx,
+                PreparedReadMode::SourceStream,
+                handle,
+                vec![],
+                |_| Ok(()),
+                |_| {
+                    delivered += 1;
+                    Err(ClientError::Protocol("stop one computed path"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Protocol("stop one computed path")));
+        assert_eq!(delivered, 1);
+        reader.ping(cx, 312).await.unwrap();
+        assert_eq!(
+            prepared_source(cx, &mut reader, handle, vec![])
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            2,
+        );
+        reader.release_prepared(cx, handle).await.unwrap();
+        reader.close(cx).await.unwrap();
+        owner.close(cx).await.unwrap();
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
+    });
+}

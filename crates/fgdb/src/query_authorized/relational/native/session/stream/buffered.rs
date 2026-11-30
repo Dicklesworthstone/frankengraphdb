@@ -14,6 +14,7 @@ use fgdb_gql::edge_stream::{
     AsyncEdgeJoinCursor, AsyncEdgeJoinPlan, AsyncEdgeJoinProjectionCursor,
     AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionCursor, AsyncEdgeProjectionPlan,
     AsyncEdgeScanCursor, AsyncEdgeScanPlan, AsyncGraphWalkCursor, AsyncGraphWalkPlan,
+    AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan,
     EdgeScanPropertySelection, EdgeScanState,
 };
 use fgdb_gql::stream::{
@@ -146,7 +147,8 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     ///
     /// Use the returned canonical session's prepare and stream methods. This
     /// profile supports native ordered vertex-local, single-edge and fixed-hop
-    /// join patterns with one, any or finite relation selectors, selected edge
+    /// join patterns and proved path-ordered bounded variable-length projections,
+    /// with one, any or finite relation selectors, selected edge
     /// and endpoint properties, local predicates, paths, SKIP and LIMIT.
     /// Vertex-rooted fixed-hop EXISTS/NOT EXISTS use this same cold incidence
     /// source; a witness never multiplies the admitted outer root.
@@ -378,6 +380,8 @@ type VertexProbeCursor<'q, V, C> = AsyncVertexProbeCursor<
 >;
 type WalkCursor<'q, V, C> =
     AsyncGraphWalkCursor<Source<'q, V, C, BufferedEdgeJoinScanState>, Checkpoint<'q>>;
+type ProjectedWalkCursor<'q, V, C> =
+    AsyncGraphWalkProjectionCursor<Source<'q, V, C, BufferedEdgeJoinScanState>, Checkpoint<'q>>;
 
 enum Native<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
     Vertex(Box<VertexCursor<'q, V, C>>),
@@ -386,6 +390,7 @@ enum Native<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
     ProjectedEdge(Box<ProjectedEdgeCursor<'q, V, C>>),
     Join(Box<JoinCursor<'q, V, C>>),
     ProjectedJoin(Box<ProjectedJoinCursor<'q, V, C>>),
+    ProjectedWalk(Box<ProjectedWalkCursor<'q, V, C>>),
     VertexProbe(Box<VertexProbeCursor<'q, V, C>>),
     // Walks are private input for the external ordering owner. Their DFS/BFS
     // occurrence order must never be exposed as an ordinary ordered stream.
@@ -423,6 +428,12 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
                 EdgeScanState::Failed => VertexScanState::Failed,
             },
             Self::ProjectedJoin(cursor) => match cursor.state() {
+                EdgeScanState::Open => VertexScanState::Open,
+                EdgeScanState::Exhausted => VertexScanState::Exhausted,
+                EdgeScanState::Closed => VertexScanState::Closed,
+                EdgeScanState::Failed => VertexScanState::Failed,
+            },
+            Self::ProjectedWalk(cursor) => match cursor.state() {
                 EdgeScanState::Open => VertexScanState::Open,
                 EdgeScanState::Exhausted => VertexScanState::Exhausted,
                 EdgeScanState::Closed => VertexScanState::Closed,
@@ -471,6 +482,11 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
                     .map_err(source::edge_error)
             }),
             Self::ProjectedJoin(cursor) => cursor.next().await.map(|result| {
+                result
+                    .map(|output| BufferedQueryRow::from_parts(output.into_parts()))
+                    .map_err(source::projection_error)
+            }),
+            Self::ProjectedWalk(cursor) => cursor.next().await.map(|result| {
                 result
                     .map(|output| BufferedQueryRow::from_parts(output.into_parts()))
                     .map_err(source::projection_error)
@@ -590,6 +606,7 @@ enum Scan {
     ProjectedEdge(AsyncEdgeProjectionPlan),
     Join(AsyncEdgeJoinPlan),
     ProjectedJoin(AsyncEdgeJoinProjectionPlan),
+    ProjectedWalk(AsyncGraphWalkProjectionPlan),
     VertexProbe(AsyncVertexProbePlan<GraphValueRow>),
     Walk(AsyncGraphWalkPlan),
 }
@@ -652,6 +669,17 @@ impl Plan {
         }
     }
 
+    fn projected_walk(
+        plan: AsyncGraphWalkProjectionPlan,
+        selection: EdgeScanPropertySelection,
+    ) -> Self {
+        Self {
+            scan: Scan::ProjectedWalk(plan),
+            keys: selection.edge,
+            endpoint_keys: selection.endpoints,
+        }
+    }
+
     fn vertex_probe(
         plan: AsyncVertexProbePlan<GraphValueRow>,
         selection: EdgeScanPropertySelection,
@@ -690,6 +718,7 @@ impl Plan {
             Scan::ProjectedEdge(_) => size_of::<ProjectedEdgeCursor<'q, V, C>>(),
             Scan::Join(_) => size_of::<JoinCursor<'q, V, C>>(),
             Scan::ProjectedJoin(_) => size_of::<ProjectedJoinCursor<'q, V, C>>(),
+            Scan::ProjectedWalk(_) => size_of::<ProjectedWalkCursor<'q, V, C>>(),
             Scan::VertexProbe(_) => size_of::<VertexProbeCursor<'q, V, C>>(),
             Scan::Walk(_) => size_of::<WalkCursor<'q, V, C>>(),
         };
@@ -844,6 +873,29 @@ impl Plan {
                     source, plan, policy, checkpoint,
                 )))
             }
+            Scan::ProjectedWalk(plan) => {
+                // The complete path-order proof precedes source construction.
+                // Root admission is independent of relation authority so valid
+                // zero-hop paths survive an empty authorized edge scope.
+                let position = backend
+                    .view
+                    .partition_mut()
+                    .edge_scan(cx, at)?
+                    .into_join_scan()
+                    .into_state();
+                let source = Source::new(
+                    slot.take().expect("admitted backend"),
+                    returned.clone(),
+                    Some(position),
+                    self.keys,
+                    self.endpoint_keys,
+                    cx,
+                    execution.clone(),
+                );
+                Native::ProjectedWalk(Box::new(AsyncGraphWalkProjectionCursor::new(
+                    source, plan, policy, checkpoint,
+                )))
+            }
             Scan::VertexProbe(plan) => {
                 // The joined driver keeps independent root and incidence
                 // positions over the same cut and cumulative physical meter.
@@ -990,12 +1042,18 @@ fn compile_projection(
         keys.endpoints = select_properties(keys.endpoints, scope);
         return Ok((Plan::projected_edge(plan, keys), query.columns().to_vec()));
     }
-    let plan = AsyncEdgeJoinProjectionPlan::compile(query)
+    if let Ok(plan) = AsyncEdgeJoinProjectionPlan::compile(query) {
+        let mut keys = plan.selected_property_demand();
+        keys.edge = select_properties(keys.edge, scope);
+        keys.endpoints = select_properties(keys.endpoints, scope);
+        return Ok((Plan::projected_join(plan, keys), query.columns().to_vec()));
+    }
+    let plan = AsyncGraphWalkProjectionPlan::compile(query)
         .map_err(|_| QueryError::StreamingUnsupported { facade })?;
     let mut keys = plan.selected_property_demand();
     keys.edge = select_properties(keys.edge, scope);
     keys.endpoints = select_properties(keys.endpoints, scope);
-    Ok((Plan::projected_join(plan, keys), query.columns().to_vec()))
+    Ok((Plan::projected_walk(plan, keys), query.columns().to_vec()))
 }
 
 fn bind(

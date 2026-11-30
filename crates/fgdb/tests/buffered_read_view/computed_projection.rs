@@ -6,6 +6,8 @@ use super::*;
 mod edge;
 #[path = "computed_join.rs"]
 mod join;
+#[path = "computed_walk.rs"]
+mod walk;
 use fgdb::BufferedProjectionCursor;
 use fgdb_gql::edge_stream::EdgeScanError;
 use fgdb_gql::scan_stream::ScanError;

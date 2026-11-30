@@ -250,3 +250,93 @@ fn local_computed_output_failure_drops_the_cursor_and_preserves_view_reuse() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn buffered_cli_computed_walks_preserve_history_pages_and_late_errors() {
+    let ((), report) = run_async_under_lab(0x636c_7640, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, resident) = fixture(&commit).await;
+        for (text, seq, count) in [
+            (
+                "MATCH p=(a)-[:R*0..2]->(b) RETURN p AS route,length(p)+1 AS depth,a.p+b.p AS sum ORDER BY route",
+                2,
+                8,
+            ),
+            (
+                "MATCH p=(a)-[:R*0..2]->(b) FOR SYSTEM_TIME AS OF SEQ 1 RETURN {route:p,depth:length(p)+1,sum:a.p+b.p} AS doc ORDER BY p SKIP 1 LIMIT 2",
+                1,
+                2,
+            ),
+        ] {
+            let mut options = options(&[text]);
+            options.buffered.memory = Some(32 * 1024 * 1024);
+            let prepared = okay(prepare(&options));
+            assert!(matches!(&prepared.source, StreamSource::Projection(_)));
+            let (pool, limits) = okay(options.buffered.admission(options.budget.policy()));
+            let mut view = Database::open_buffered_read_view_with_vfs(
+                &commit,
+                vfs.clone(),
+                vfs.database_dir(),
+                keys(),
+                pool.clone(),
+                limits,
+            )
+            .await
+            .unwrap();
+            let eager = resident
+                .query(
+                    &cx,
+                    text,
+                    &options.params,
+                    &options,
+                    options.budget.policy(),
+                )
+                .unwrap();
+            let mut expected = Vec::new();
+            okay(crate::render(eager, seq, "rows", true, &mut expected));
+            let mut output = Vec::new();
+            okay(run(&mut view, &cx, &options, &prepared, true, &mut output).await);
+            assert_eq!(rows(&output), rows(&expected));
+            assert_eq!(rows(&output).len(), count);
+            assert!(std::str::from_utf8(&output).unwrap().ends_with(&format!(
+                "{}\n",
+                stream::summary_line(seq, count as u64, true),
+            )));
+            drop(view);
+            assert_eq!(pool.used(), 0);
+        }
+
+        for take in [0, 1] {
+            let text = format!(
+                "MATCH p=(a)-[:R*0..2]->(b) RETURN p AS route,12/(length(p)-1) AS score ORDER BY route LIMIT {take}"
+            );
+            let mut options = options(&[&text]);
+            options.buffered.memory = Some(32 * 1024 * 1024);
+            options.budget.rows = Some(take);
+            let prepared = okay(prepare(&options));
+            let (pool, limits) = okay(options.buffered.admission(options.budget.policy()));
+            let mut view = Database::open_buffered_read_view_with_vfs(
+                &commit,
+                vfs.clone(),
+                vfs.database_dir(),
+                keys(),
+                pool.clone(),
+                limits,
+            )
+            .await
+            .unwrap();
+            let mut output = Vec::new();
+            let error = run(&mut view, &cx, &options, &prepared, true, &mut output)
+                .await
+                .expect_err("the unselected path suffix must be evaluated");
+            assert_eq!(error.class, "query");
+            assert_eq!(rows(&output).len(), take as usize);
+            assert!(!std::str::from_utf8(&output).unwrap().contains(r#""event":"result""#));
+            drop(view);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
