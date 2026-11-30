@@ -461,8 +461,8 @@ impl<T: DuplexIo> Http2Io<T> {
         self.collect_controls()
     }
 
-    /// Parse one peer frame without ever writing or flushing. A caller permits
-    /// only one lower read per poll, independently of the frame-processing cap.
+    /// Parse one peer frame without ever writing or flushing. The supplied flag
+    /// limits each caller's pump to one lower read, independently of its frame cap.
     fn poll_incoming(
         &mut self,
         task: &mut Context<'_>,
@@ -554,6 +554,25 @@ impl<T: DuplexIo> Http2Io<T> {
             }
         }
     }
+
+    /// The ordinary FGP owner awaits its send without concurrently polling a
+    /// reader. A blocked lower write must therefore still drain peer input:
+    /// both sides may have filled a small duplex buffer halfway through DATA.
+    /// This helper attempts at most one read and one complete incoming frame,
+    /// never writes or flushes, and never advances the pending output suffix.
+    /// Progress schedules a new poll with a fresh FGP send guard. With no
+    /// progress, readiness remains the responsibility of the underlying I/O.
+    fn poll_blocked_input<U>(&mut self, task: &mut Context<'_>) -> Poll<io::Result<U>> {
+        let mut read_attempted = false;
+        match self.poll_incoming(task, &mut read_attempted) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                task.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 fn refusal(kind: ErrorKind) -> io::Error {
@@ -643,7 +662,8 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
             {
                 return match this.poll_guarded_boundary(task) {
                     Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                    _ => Poll::Pending,
+                    Poll::Ready(Ok(())) => Poll::Pending,
+                    Poll::Pending => this.poll_blocked_input(task),
                 };
             }
             if !this.application_dirty && this.has_control() {
@@ -653,7 +673,7 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
                         task.waker().wake_by_ref();
                         Poll::Pending
                     }
-                    Poll::Pending => Poll::Pending,
+                    Poll::Pending => this.poll_blocked_input(task),
                 };
             }
             let mut read_attempted = false;
@@ -717,7 +737,7 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
         this.application_dirty = true;
         let remaining = &pending.wire[pending.written..];
         match Pin::new(&mut this.io).poll_write(task, remaining) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => this.poll_blocked_input(task),
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.fail(error.kind()))),
             Poll::Ready(Ok(count)) if count != 0 && count <= remaining.len() => {
                 pending.written += count;
@@ -747,7 +767,7 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
             // A flush may advance only bytes already accepted by the lower
             // transport, never the retained unacknowledged DATA suffix.
             return match Pin::new(&mut this.io).poll_flush(task) {
-                Poll::Pending => Poll::Pending,
+                Poll::Pending => this.poll_blocked_input(task),
                 Poll::Ready(Err(error)) => Poll::Ready(Err(this.fail(error.kind()))),
                 Poll::Ready(Ok(())) => {
                     if this.data.is_none() {
@@ -763,11 +783,13 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
                     task.waker().wake_by_ref();
                     Poll::Pending
                 }
+                Poll::Pending => this.poll_blocked_input(task),
                 result => result,
             };
         }
         match Pin::new(&mut this.io).poll_flush(task) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.fail(error.kind()))),
+            Poll::Pending => this.poll_blocked_input(task),
             result => result,
         }
     }
@@ -804,11 +826,12 @@ impl<T: DuplexIo> AsyncWrite for Http2Io<T> {
                     task.waker().wake_by_ref();
                     Poll::Pending
                 }
-                Poll::Pending => Poll::Pending,
+                Poll::Pending => this.poll_blocked_input(task),
             };
         }
         match Pin::new(&mut this.io).poll_shutdown(task) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.fail(error.kind()))),
+            Poll::Pending => this.poll_blocked_input(task),
             result => result,
         }
     }

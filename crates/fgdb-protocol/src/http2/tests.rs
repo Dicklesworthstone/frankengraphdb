@@ -102,10 +102,11 @@ impl AsyncWrite for Wire {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _task: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.0.lock().unwrap();
         state.flushes += 1;
-        if state.flush_blocked {
+        if state.flush_blocked || (state.write_requires_empty_input && !state.input.is_empty()) {
+            state.write_waiter = Some(task.waker().clone());
             return Poll::Pending;
         }
         let bytes = core::mem::take(&mut state.buffered);
@@ -223,9 +224,23 @@ fn write_all(io: &mut Http2Io<Wire>, state: &Arc<Mutex<WireState>>, bytes: &[u8]
 }
 
 fn flush(io: &mut Http2Io<Wire>) {
+    let state = Arc::clone(&io.io.0);
     for _ in 0..1000 {
         let mut task = Context::from_waker(Waker::noop());
-        match Pin::new(&mut *io).poll_flush(&mut task) {
+        let before = {
+            let state = state.lock().unwrap();
+            state.writes + state.flushes
+        };
+        let result = Pin::new(&mut *io).poll_flush(&mut task);
+        let after = {
+            let state = state.lock().unwrap();
+            state.writes + state.flushes
+        };
+        assert!(
+            after - before <= 1,
+            "a guarded flush attempted output twice"
+        );
+        match result {
             Poll::Ready(Ok(())) => return,
             Poll::Ready(Err(error)) => panic!("flush refused: {error}"),
             Poll::Pending => {}
@@ -795,5 +810,76 @@ fn crossing_partial_data_writes_progress_without_read_side_output() {
             .flatten()
             .collect();
         assert_eq!(payload, response);
+    });
+}
+
+#[test]
+fn writer_only_owner_drains_crossing_input_during_data_control_and_flush_backpressure() {
+    with_context(|cx| {
+        for phase in ["partial data", "control", "flush"] {
+            let (mut io, state) = admitted(cx);
+            {
+                let mut state = state.lock().unwrap();
+                state.output.clear();
+                state.buffer_writes = true;
+                state.fence_buffered_reads = true;
+                state.write_requires_empty_input = true;
+                state.read_step = 3;
+                if phase != "flush" {
+                    state.write_step = FRAME_HEADER_BYTES + 1;
+                }
+            }
+            let response = b"protected writer-only response";
+            let accepted = match phase {
+                "partial data" => {
+                    assert!(matches!(write_once(&mut io, response), Poll::Ready(Ok(1))));
+                    1
+                }
+                "control" => {
+                    io.receive(Frame::Ping(PingFrame::new(*b"crossing")))
+                        .unwrap();
+                    0
+                }
+                "flush" => {
+                    assert!(
+                        matches!(write_once(&mut io, response), Poll::Ready(Ok(n)) if n == response.len())
+                    );
+                    response.len()
+                }
+                _ => unreachable!(),
+            };
+            append(
+                &state,
+                [Frame::Data(DataFrame::new(
+                    1,
+                    Bytes::from(b"peer must be drained first".to_vec()),
+                    false,
+                ))],
+            );
+            // Like Lane::write_frame, the owner only polls the writer until
+            // its send finishes. It never separately polls an FGP reader here.
+            if accepted < response.len() {
+                write_all(&mut io, &state, &response[accepted..]);
+            }
+            flush(&mut io);
+            assert!(state.lock().unwrap().input.is_empty(), "{phase}");
+            assert_eq!(
+                io.received_bytes,
+                b"peer must be drained first".len(),
+                "{phase}"
+            );
+            assert!(
+                matches!(read_once(&mut io, 64), Poll::Ready(Ok(bytes)) if bytes == b"peer must be drained first")
+            );
+            let payload: Vec<u8> = decode(&state.lock().unwrap().output)
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    Frame::Data(data) => Some(data.data.to_vec()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(payload, response, "{phase}");
+        }
     });
 }

@@ -12,6 +12,48 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Native FGP over HTTP/2 — qualification pending
+
+`Server::serve_http2` and `fgdbd --http2-listen` serve the existing FGP
+connection machine through one bidirectional HTTP/2 `POST /v1/fgp` with
+`application/fgp` request and response bodies. Native FGP retains its own
+multiplexed streams, authentication, prepared operations, transaction owners,
+row/byte credit, subscriptions and cancellation. HTTP 200 admits the carrier;
+it does not authenticate a database, acknowledge a result or confirm a commit.
+
+The adapter uses the pinned foundation's HTTP/2 codec, HPACK and connection
+state. Cleartext requires prior knowledge; TLS 1.3 requires `h2` ALPN. An
+explicit authority allowlist and exact scheme/path/media-type validation
+precede FGP bytes. Duplicate headers, browser Origin, additional HTTP/2
+request streams, trailers and encoded bodies refuse. HTTP/1.1 JSON and
+WebSocket listeners remain separate. One context-clock establishment deadline
+covers the HTTP/2 preface through the final native READY flush.
+
+Incoming DATA is bounded by a 65,535-byte window and one 16-KiB wire frame;
+header and control queues have separate fixed limits. Receive credit follows
+application consumption. Output retains at most one 16-KiB DATA frame and
+its exact unacknowledged suffix. Read-side traffic cannot emit or flush
+protected output, but can drain incoming data while a partial output is
+blocked. The TLS read fence defers opportunistic output without poisoning
+the stream or self-waking. Every actual output attempt still returns through
+the native send guard. Reset and connection loss retain ordinary FGP
+disconnect behavior; a request END_STREAM closes only its input half.
+
+Regression sources cover bounded framing, receive credit, large bidirectional
+traffic, crossing partial frames, TLS output fencing, setup expiry/drain,
+header rejection and an independent HTTP/2 peer running native query/write,
+prepared, scoped, cancellation and transaction commit/rollback operations.
+A TLS peer requires `h2` and rejects the other listeners' ALPN values.
+Pinned scoped formatting and whitespace checks pass; source reviews resolved
+constructor and partial-frame liveness defects. Native compilation/runtime
+qualification remains open: focused protocol checks exhausted imposed 3-GiB
+and 4-GiB process address-space limits in pinned `asupersync`, before any
+first-party type checking. These were controlled allocation failures, not
+passing compiler or test verdicts. This implements the served
+ephemeral profile, not gRPC, HTTP/2 JSON routes, multiple HTTP/2 request streams,
+durable results or durable subscription resumption. Keep
+`fgdb-w10-adapters-b1f` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Durable direct core-number checkpoints — qualification pending
 
 Direct single-relation undirected core-number registrations now have named

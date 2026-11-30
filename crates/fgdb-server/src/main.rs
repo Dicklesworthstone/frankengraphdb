@@ -15,9 +15,9 @@ use fgdb_beacon::{DistanceMetric, HnswConfig, IndexConfig};
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
 use fgdb_gql::{GraphSymbol, GraphSymbolKind};
 use fgdb_server::{
-    BeaconIndexConfig, BufferedReadConfig, DatabaseConfig, HistoryBackupSchedule, MaintenanceEvent,
-    MaintenanceSchedule, OrderedReadConfig, ScheduledMaintenanceEvent, Server, ServerLimits,
-    Symbols, WebSocketConfig,
+    BeaconIndexConfig, BufferedReadConfig, DatabaseConfig, HistoryBackupSchedule, Http2Config,
+    MaintenanceEvent, MaintenanceSchedule, OrderedReadConfig, ScheduledMaintenanceEvent, Server,
+    ServerLimits, Symbols, WebSocketConfig,
 };
 use fgdb_strata::tiered::sealed::SealedLimits;
 use fgdb_warden::{Grant, QueryLimits, Restriction, Rights, Scope};
@@ -30,10 +30,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const HELP: &str = "\
-fgdbd: the FrankenGraphDB server (FGP, HTTP, WebSocket, and Bolt with optional TLS)
+fgdbd: the FrankenGraphDB server (FGP, HTTP/1.1, HTTP/2, WebSocket, and Bolt with optional TLS)
 
 USAGE:
   fgdbd serve --listen <addr:port> [--http-listen <addr:port> [--http-allow-host <host>]...]
+      [--http2-listen <addr:port> [--http2-allow-host <host>]...]
       [--bolt-listen <addr:port>] [--websocket-listen <addr:port>]
       [--websocket-allow-host <host>]... [--websocket-allow-origin <origin>]...
       [--tls-cert-file <path> --tls-key-file <path>] DATABASE...
@@ -219,10 +220,11 @@ TLS 1.3 on EVERY configured listener, with no plaintext fallback. Supply a
 PEM certificate chain and an owner-only PEM private key (chmod 600 on Unix).
 The identity is validated before databases are opened or listeners are bound.
 Handshakes are bounded to 10 seconds and are cancelled during server drain;
-TLS early data is disabled. FGP clients require ALPN fgp/1; HTTPS uses
-http/1.1. Bolt clients use bolt+s:// or neo4j+s:// with normal certificate
-verification. WebSocket uses wss:// with http/1.1 ALPN. Warden capability
-authentication still applies inside TLS.
+TLS early data is disabled. FGP clients require ALPN fgp/1; the HTTP/1.1
+JSON listener uses http/1.1 and the HTTP/2 FGP listener requires h2.
+Bolt clients use bolt+s:// or neo4j+s:// with normal certificate verification.
+WebSocket uses wss:// with http/1.1 ALPN. Warden capability authentication
+still applies inside TLS.
 
 --http-listen adds the HTTP/1.1 JSON adapter: POST /v1/databases/<name>/query,
 /write, /write-batch, or /query-batch with `Authorization: Bearer <hex token>` and a JSON
@@ -242,6 +244,21 @@ execution; maintenance uses the server's existing engine/recovery ownership.
 POST /v1/databases/<name>/seal uses the same Admin grant. Send a JSON object
 with numeric relation and optional retain_from (unsigned 64-bit integers).
 The response identifies the durable run and the unchanged graph sequence.
+
+--http2-listen serves native FGP in one full-duplex HTTP/2 POST /v1/fgp
+per connection, with content-type application/fgp. The response is HTTP 200
+with application/fgp DATA; it acknowledges the carrier only. Native FGP
+HELLO/AUTH/SELECT_DATABASE and every query, write, transaction, subscription,
+credit and cancellation message retain their ordinary semantics. FGP child
+streams remain multiplexed inside the one HTTP/2 transport stream.
+Cleartext clients use HTTP/2 prior knowledge; TLS clients require h2 ALPN.
+The request :scheme must match http or https accordingly. :authority must
+name an allowed host (default localhost, 127.0.0.1, [::1] and the listen IP;
+--http2-allow-host replaces that list, with no ports in configured hosts).
+This endpoint accepts native clients without Origin. Browser Origin, HTTP/1
+upgrade, additional HTTP/2 streams, trailers and JSON routes are refused.
+The HTTP/2 preface and native FGP setup share one 30-second deadline.
+A connection or stream failure uses ordinary FGP disconnect semantics.
 
 --websocket-listen serves the native FGP byte stream at /v1/fgp using
 WebSocket binary messages and the required fgp.v1 subprotocol. It supports the
@@ -629,6 +646,8 @@ struct ServeOptions {
     listen: String,
     http_listen: Option<String>,
     http_hosts: Vec<String>,
+    http2_listen: Option<String>,
+    http2_hosts: Vec<String>,
     websocket_listen: Option<String>,
     websocket_hosts: Vec<String>,
     websocket_origins: Vec<String>,
@@ -688,6 +707,8 @@ impl ServeOptions {
         let mut listen = None;
         let mut http_listen = None;
         let mut http_hosts = Vec::new();
+        let mut http2_listen = None;
+        let mut http2_hosts = Vec::new();
         let mut websocket_listen = None;
         let mut websocket_hosts = Vec::new();
         let mut websocket_origins = Vec::new();
@@ -707,6 +728,10 @@ impl ServeOptions {
                     http_listen = Some(value(args, &mut at, flag)?.to_owned());
                 }
                 "--http-allow-host" => http_hosts.push(value(args, &mut at, flag)?.to_owned()),
+                "--http2-listen" if http2_listen.is_none() => {
+                    http2_listen = Some(value(args, &mut at, flag)?.to_owned());
+                }
+                "--http2-allow-host" => http2_hosts.push(value(args, &mut at, flag)?.to_owned()),
                 "--websocket-listen" if websocket_listen.is_none() => {
                     websocket_listen = Some(value(args, &mut at, flag)?.to_owned());
                 }
@@ -939,6 +964,17 @@ impl ServeOptions {
         if databases.is_empty() {
             return Err(Failure::usage("serve needs at least one --database"));
         }
+        if http2_listen.is_none() && !http2_hosts.is_empty() {
+            return Err(Failure::usage("HTTP/2 allowlists require --http2-listen"));
+        }
+        if http2_listen.is_some() {
+            let hosts = if http2_hosts.is_empty() {
+                vec!["localhost".to_owned()]
+            } else {
+                http2_hosts.clone()
+            };
+            Http2Config::new(hosts).map_err(Failure::usage)?;
+        }
         if websocket_listen.is_none()
             && (!websocket_hosts.is_empty() || !websocket_origins.is_empty())
         {
@@ -1031,6 +1067,8 @@ impl ServeOptions {
             listen,
             http_listen,
             http_hosts,
+            http2_listen,
+            http2_hosts,
             websocket_listen,
             websocket_hosts,
             websocket_origins,
@@ -1251,6 +1289,24 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
             Some((TcpListener::bind(addr).await.map_err(Failure::io)?, hosts))
         }
     };
+    let http2 = match &options.http2_listen {
+        None => None,
+        Some(raw) => {
+            let addr: std::net::SocketAddr = raw
+                .parse()
+                .map_err(|_| Failure::usage("--http2-listen needs <ip>:<port>"))?;
+            let mut hosts = options.http2_hosts.clone();
+            if hosts.is_empty() {
+                hosts = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()];
+                hosts.push(match addr.ip() {
+                    std::net::IpAddr::V4(ip) => ip.to_string(),
+                    std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+                });
+            }
+            let config = Http2Config::new(hosts).map_err(Failure::usage)?;
+            Some((TcpListener::bind(addr).await.map_err(Failure::io)?, config))
+        }
+    };
     let websocket = match &options.websocket_listen {
         None => None,
         Some(raw) => {
@@ -1292,6 +1348,14 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
             writeln!(
                 stdout,
                 r#"{{"v":1,"event":"listening","protocol":"http","addr":"{bound}","tls":{tls_enabled}}}"#
+            )
+            .map_err(Failure::io)?;
+        }
+        if let Some((http2, _)) = &http2 {
+            let bound = http2.local_addr().map_err(Failure::io)?;
+            writeln!(
+                stdout,
+                r#"{{"v":1,"event":"listening","protocol":"http2","addr":"{bound}","tls":{tls_enabled}}}"#
             )
             .map_err(Failure::io)?;
         }
@@ -1339,6 +1403,18 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
                         .map_err(Failure::io)
                 })
                 .map_err(|_| Failure::io("cannot start the HTTP listener"))?,
+            );
+        }
+        if let Some((listener, config)) = http2 {
+            let server = Arc::clone(&server);
+            workers.push(
+                cx.spawn(move |child| async move {
+                    server
+                        .serve_http2(&child, listener, config)
+                        .await
+                        .map_err(Failure::io)
+                })
+                .map_err(|_| Failure::io("cannot start the HTTP/2 listener"))?,
             );
         }
         if let Some((listener, config)) = websocket {
@@ -3157,6 +3233,65 @@ mod tests {
             .map(|s| (*s).to_owned())
             .collect();
         assert!(ServeOptions::parse(&misplaced).is_err());
+    }
+
+    #[test]
+    fn http2_listener_validates_host_policy_and_independent_address() {
+        let base = [
+            "--listen",
+            "127.0.0.1:0",
+            "--database",
+            "social=test-db",
+            "--key-file",
+            "database.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ];
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = base.iter().chain(extra).map(|s| (*s).to_owned()).collect();
+            ServeOptions::parse(&args)
+        };
+        let options = parse(&[
+            "--http2-listen",
+            "127.0.0.1:8791",
+            "--http2-allow-host",
+            "graph.example",
+            "--http2-allow-host",
+            "[::1]",
+            "--http-listen",
+            "127.0.0.1:8788",
+        ])
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(options.http2_listen.as_deref(), Some("127.0.0.1:8791"));
+        assert_eq!(options.http2_hosts, ["graph.example", "[::1]"]);
+        assert_eq!(options.http_listen.as_deref(), Some("127.0.0.1:8788"));
+        assert!(options.http_hosts.is_empty());
+        let defaults = parse(&["--http2-listen", "127.0.0.1:8791"])
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(defaults.http2_hosts.is_empty());
+        assert!(parse(&["--http2-allow-host", "graph.example"]).is_err());
+        assert!(parse(&["--http2-listen"]).is_err());
+        assert!(
+            parse(&[
+                "--http2-listen",
+                "127.0.0.1:8791",
+                "--http2-listen",
+                "127.0.0.1:8792",
+            ])
+            .is_err()
+        );
+        for host in ["*", "graph.example:443", "https://graph.example", "::1", ""] {
+            assert!(
+                parse(&[
+                    "--http2-listen",
+                    "127.0.0.1:8791",
+                    "--http2-allow-host",
+                    host,
+                ])
+                .is_err(),
+                "invalid HTTP/2 host: {host}"
+            );
+        }
     }
 
     #[test]

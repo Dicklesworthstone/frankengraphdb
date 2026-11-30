@@ -1022,6 +1022,65 @@ asupersync TCP or TLS 1.3. The `fgdbd` binary serves one or more databases; `fgd
 token` mints capability tokens and `fgdbd keygen` writes owner-only key files.
 The CLI's `fgdb remote` and `fgdb_protocol::client::Client` are its clients.
 
+### HTTP/2 FGP
+
+`fgdbd serve --http2-listen <ip:port>` and
+`Server::serve_http2(cx, listener, Http2Config)` serve the existing native
+connection machine over one bidirectional HTTP/2 request stream. Clients send
+`POST /v1/fgp`, `content-type: application/fgp`, an allowed `:authority`, and
+`:scheme` matching the actual transport. Cleartext uses HTTP/2 prior knowledge;
+TLS requires TLS 1.3 and `h2` ALPN. HTTP/1 Upgrade is not negotiated.
+
+The response is `:status: 200` with `content-type: application/fgp`. Each
+direction's DATA payloads concatenate into unchanged FGP bytes: DATA boundaries
+may split an FGP header or body, or contain several native frames. The HTTP
+response admits only this carrier. Clients still perform native
+HELLO/AUTH/SELECT_DATABASE, and ordinary FGP bindings, request IDs, child streams,
+prepared statements, transactions, query cancellation and subscriptions remain
+owned by the same session machine. Native child streams multiplex inside the
+single HTTP/2 request; additional HTTP/2 request streams are refused.
+
+`Http2Config::new(hosts)` requires explicit hostnames without ports, or bracketed
+IPv6 literals. Request authorities may include a valid numeric port. Matching
+is ASCII case-insensitive, with no wildcard, userinfo, escaped host or path.
+`--http2-allow-host` replaces the CLI's localhost/loopback/listen-IP defaults.
+Duplicate headers, conflicting Host, browser Origin, request trailers,
+Content-Length, transfer/content encodings and connection/upgrade headers
+refuse before native authentication. This dedicated endpoint has no CORS,
+HTTP/2 JSON route or gRPC interpretation. Tokens belong in FGP AUTH, never the URL.
+
+The foundation owns HTTP/2 framing, HPACK, stream legality and flow windows.
+The adapter fixes a 16-KiB wire-frame payload ceiling, an 8-KiB decoded header
+list ceiling, 128 fields, and a 65,535-byte retained receive-DATA window. Raw
+frame input has a separate bounded read-ahead allowance. Up to 32 queued
+controls, one active control frame and coalesced credit counters are retained.
+Application consumption releases DATA credit; discarded padding is credited
+once. A sender blocked by stream or connection credit continues consuming
+bounded HTTP/2 control traffic. Ordinary FGP byte/row credit remains separate.
+
+At most one 16-KiB outgoing DATA frame retains its exact unacknowledged suffix.
+Every physical application write or flush remains under the native writer's
+fresh authorization check. Reads may drain incoming bytes while output is
+partial, but cannot emit or flush protected output. Guarded writes can service
+controls at complete DATA boundaries; controls never interleave into a partial
+frame. The TLS read fence defers opportunistic output with Pending, without
+self-waking or poisoning the duplex connection. HTTP/2 framing does not add an
+adapter retry or change an uncertain write into a successful result.
+
+One 30-second context-clock deadline spans the preface and request through the
+native READY flush, in addition to the existing bounded TLS handshake. Reset
+or connection failure uses native disconnect behavior and abandons an
+uncommitted workspace. Request END_STREAM closes only the input half after
+buffered bytes are consumed; normal peer GOAWAY can leave the admitted request
+running. Neither HTTP 200, END_STREAM, transport flush nor disconnect is a
+durable result ACK/release. Durable retention and resumption remain unimplemented.
+
+The optional `fgdb-protocol/http2` feature enables this carrier through the
+existing pinned foundation's `http2-streaming` support. Tests use an independent
+foundation-driven peer for authenticated queries, writes, prepared streams,
+transactions, flow-window turnover and TLS ALPN. Qualification remains open in
+`IMPLEMENTATION_STATUS.md`; regression source is not a passing runtime verdict.
+
 ### WebSocket FGP
 
 `fgdbd serve --websocket-listen <ip>:<port>` adds a dedicated HTTP/1.1 upgrade
@@ -1102,11 +1161,11 @@ TLS is configured with the paired `fgdbd serve --tls-cert-file <chain.pem>
 --tls-key-file <key.pem>` options, or the embedded host's
 `TlsConfig::from_pem_files` and `Server::enable_tls`. The identity is validated
 at startup; key files must be owner-only on Unix. The setting protects every
-configured FGP, HTTP, WebSocket and Bolt listener, with no plaintext retry after a failed
+configured FGP, HTTP/1.1, HTTP/2, WebSocket and Bolt listener, with no plaintext retry after a failed
 handshake. The foundation owns TLS 1.3, certificate parsing, record protection
 and verification; early data is disabled, handshakes have a ten-second limit,
 and server drain cancels unfinished handshakes. FGP requires ALPN `fgp/1`,
-HTTPS and WSS require `http/1.1`, and Bolt retains its driver-compatible encrypted
+HTTP/1.1 JSON and WSS require `http/1.1`, HTTP/2 FGP requires `h2`, and Bolt retains its driver-compatible encrypted
 magic/version exchange without mandatory ALPN. TLS does not replace Warden.
 
 The CLI pairs `--tls-server-name <name>` and `--tls-ca-file <ca.pem>` on
@@ -1711,7 +1770,7 @@ durable transaction preparation,
 transaction leases with durable ownership and reattachment,
 durable subscriptions with resume across reconnects, the full
 `BoltCompatProfileV2` contract, and the
-HTTP/2 and gRPC adapters. Because results are ephemeral, a disconnect can lose undelivered
+gRPC adapter, HTTP/2 JSON routes and multiple HTTP/2 request streams. Because results are ephemeral, a disconnect can lose undelivered
 rows but never a commit: a write's outcome is decided before its first frame.
 
 Witnesses: `cargo test -p fgdb-protocol --all-features` (body round trips,
