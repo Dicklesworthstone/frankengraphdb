@@ -29,11 +29,33 @@ struct WitnessState<R, G> {
     _guard: G,
 }
 
-pub(in crate::edge_stream::join) struct OptionalState<R, G> {
+struct OptionalFrame<R, G> {
+    // Captures drop before the source records and traversal reservations that
+    // admitted their payloads, including on a cancelled pending child pull.
+    paths: Vec<Option<GraphPath>>,
     witnesses: WitnessState<R, G>,
-    outer_paths: Vec<Option<GraphPath>>,
     found: bool,
     finished: bool,
+}
+
+pub(in crate::edge_stream::join) struct OptionalState<R, G> {
+    frames: Vec<OptionalFrame<R, G>>,
+    outer_paths: Vec<Option<GraphPath>>,
+    finished: bool,
+    // Fixed frame headers are admitted before allocating the stack. Each
+    // witness separately reserves its binding vectors and source payloads.
+    _guard: G,
+}
+
+impl<R, G> Drop for OptionalState<R, G> {
+    fn drop(&mut self) {
+        // Descendants may retain copies admitted through an ancestor record.
+        // Release the entire dependency stack from its deepest witness first,
+        // before any parent source payload or fixed stack charge is refunded.
+        while let Some(frame) = self.frames.pop() {
+            drop(frame);
+        }
+    }
 }
 
 impl Optional {
@@ -49,11 +71,23 @@ impl Optional {
         F: FnMut() -> Result<(), C>,
     {
         debug_assert_eq!(outer_paths.len(), self.outer_captures);
-        Ok(OptionalState {
-            witnesses: self.probe.start_async(bindings, source, meter)?,
-            outer_paths,
+        let guard =
+            flatten(source.reserve_traversal(self.stages.len(), &mut |event| meter.event(event)))?;
+        for _ in &self.stages {
+            meter.event(GlaExecutionEvent::ScratchEntry)?;
+        }
+        let mut frames = Vec::with_capacity(self.stages.len());
+        frames.push(OptionalFrame {
+            witnesses: self.stages[0].probe.start_async(bindings, source, meter)?,
+            paths: Vec::new(),
             found: false,
             finished: false,
+        });
+        Ok(OptionalState {
+            frames,
+            outer_paths,
+            finished: false,
+            _guard: guard,
         })
     }
 
@@ -80,97 +114,142 @@ impl Optional {
         if state.finished {
             return Ok(None);
         }
-        let mut frame = EdgeOuter::<S> {
-            records: outer_records,
-            choices: &outer.choices,
-            seq,
-        };
-        let local_paths = self
-            .probe
-            .next_witness_async(&mut state.witnesses, &mut frame, source, meter)
-            .await?;
-        let local_paths = match local_paths {
-            Some(paths) => {
-                state.found = true;
-                Some(paths)
-            }
-            None => {
-                state.finished = true;
-                if state.found {
-                    return Ok(None);
-                }
-                // Only successful complete exhaustion establishes absence.
-                // The original outer slots remain intact; every copied/local
-                // slot belongs to the OPTIONAL frame and becomes NULL.
-                debug_assert_eq!(state.witnesses.ids.len(), self.probe.outer_width);
-                for _ in &self.probe.steps {
-                    meter.event(GlaExecutionEvent::Work)?;
-                    state.witnesses.ids.push(None);
-                }
-                None
-            }
-        };
-        let count = if EMIT {
-            Some(meter.increment(GqlBudgetDimension::ResultRows, meter.rows.result_rows)?)
-        } else {
-            None
-        };
-        // Local records occupy nullable slots, so they are not a flat slice.
-        // Reserve the row's fixed owner, then charge EVERY copied field/path
-        // cell and payload quantum through join_output_event before allocation.
-        // This independent guard survives all local/outer records.
-        let mut guard =
-            flatten(source.reserve_join_output(&[], columns, &mut |event| meter.event(event)))?;
-        let mut control = |event| {
-            meter.event(event)?;
-            source
-                .join_output_event(&mut guard, event)
-                .map_err(|error| GqlQueryError::Source(EdgeScanError::Source(error)))
-        };
-        control(GlaExecutionEvent::ScratchEntry)?;
-        for _ in 0..self.outer_captures + self.captures.len() {
-            control(GlaExecutionEvent::ScratchEntry)?;
-        }
-        let mut paths = Vec::with_capacity(self.outer_captures + self.captures.len());
-        for path in &state.outer_paths {
-            control(GlaExecutionEvent::Work)?;
-            if let Some(path) = path {
-                for _ in path.steps() {
-                    control(GlaExecutionEvent::ScratchEntry)?;
-                    control(GlaExecutionEvent::ScratchEntry)?;
-                }
-            }
-            paths.push(path.clone());
-        }
-        if let Some(local_paths) = local_paths {
-            debug_assert_eq!(local_paths.len(), self.captures.len());
-            paths.extend(local_paths);
-        } else {
-            paths.resize_with(self.outer_captures + self.captures.len(), || None);
-        }
-        let loan = Records {
-            outer: &frame,
-            records: &state.witnesses.records,
-            positions: &state.witnesses.positions,
-        };
-        let row = project_collected(
-            &self.projection,
-            &state.witnesses.ids,
-            &paths,
-            &[],
-            &loan,
-            &mut control,
-        )?;
-        if let Some(count) = count {
-            meter.event(GlaExecutionEvent::ResultRow)?;
-            meter.rows.result_rows = count;
-        } else {
+        loop {
             meter.event(GlaExecutionEvent::Work)?;
+            let Some(depth) = state.frames.len().checked_sub(1) else {
+                state.finished = true;
+                return Ok(None);
+            };
+            let stage = &self.stages[depth];
+            let complete = {
+                let (parents, current) = state.frames.split_at_mut(depth);
+                let frame = &mut current[0];
+                if frame.finished {
+                    false
+                } else {
+                    // Captured payloads die before their source records can be
+                    // replaced by a sibling. The fixed vector's storage belongs
+                    // to this frame's traversal reservation.
+                    frame.paths.clear();
+                    let mut loan = OptionalOuter::<S> {
+                        frames: parents,
+                        records: &mut *outer_records,
+                        choices: &outer.choices,
+                        seq,
+                    };
+                    match stage
+                        .probe
+                        .next_witness_async(&mut frame.witnesses, &mut loan, source, meter)
+                        .await?
+                    {
+                        Some(paths) => {
+                            // Success belongs to THIS stage. A later required
+                            // MATCH may reject every suffix without causing
+                            // this successful optional to invent a NULL row.
+                            frame.found = true;
+                            frame.paths = paths;
+                            true
+                        }
+                        None => {
+                            frame.finished = true;
+                            if stage.nullable && !frame.found {
+                                // Only complete successful exhaustion proves
+                                // absence. Preserve every prior nullable frame,
+                                // then extend this stage's slots exactly once.
+                                debug_assert_eq!(
+                                    frame.witnesses.ids.len(),
+                                    stage.probe.outer_width
+                                );
+                                for _ in &stage.probe.steps {
+                                    meter.event(GlaExecutionEvent::Work)?;
+                                    frame.witnesses.ids.push(None);
+                                }
+                                for _ in 0..stage.captures {
+                                    meter.event(GlaExecutionEvent::ScratchEntry)?;
+                                }
+                                frame.paths.resize_with(stage.captures, || None);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                }
+            };
+            if !complete {
+                state.frames.pop();
+                continue;
+            }
+            if depth + 1 < self.stages.len() {
+                let parent = state.frames.last().expect("completed scope");
+                let witnesses = self.stages[depth + 1].probe.start_async(
+                    &parent.witnesses.ids,
+                    source,
+                    meter,
+                )?;
+                state.frames.push(OptionalFrame {
+                    witnesses,
+                    paths: Vec::new(),
+                    found: false,
+                    finished: false,
+                });
+                continue;
+            }
+            let count = if EMIT {
+                Some(meter.increment(GqlBudgetDimension::ResultRows, meter.rows.result_rows)?)
+            } else {
+                None
+            };
+            // Every admitted record in the active scope stack remains alive
+            // until the complete final row has its own output reservation.
+            let mut guard =
+                flatten(source.reserve_join_output(&[], columns, &mut |event| meter.event(event)))?;
+            let mut control = |event| {
+                meter.event(event)?;
+                source
+                    .join_output_event(&mut guard, event)
+                    .map_err(|error| GqlQueryError::Source(EdgeScanError::Source(error)))
+            };
+            control(GlaExecutionEvent::ScratchEntry)?;
+            for _ in 0..self.captures {
+                control(GlaExecutionEvent::ScratchEntry)?;
+            }
+            let mut paths = Vec::with_capacity(self.captures);
+            for path in state
+                .outer_paths
+                .iter()
+                .chain(state.frames.iter().flat_map(|frame| frame.paths.iter()))
+            {
+                control(GlaExecutionEvent::Work)?;
+                if let Some(path) = path {
+                    for _ in path.steps() {
+                        control(GlaExecutionEvent::ScratchEntry)?;
+                        control(GlaExecutionEvent::ScratchEntry)?;
+                    }
+                }
+                paths.push(path.clone());
+            }
+            debug_assert_eq!(paths.len(), self.captures);
+            let loan = OptionalOuter::<S> {
+                frames: &mut state.frames,
+                records: &mut *outer_records,
+                choices: &outer.choices,
+                seq,
+            };
+            let bindings = &loan.frames.last().expect("completed scope").witnesses.ids;
+            let row =
+                project_collected(&self.projection, bindings, &paths, &[], &loan, &mut control)?;
+            if let Some(count) = count {
+                meter.event(GlaExecutionEvent::ResultRow)?;
+                meter.rows.result_rows = count;
+            } else {
+                meter.event(GlaExecutionEvent::Work)?;
+            }
+            return Ok(Some(super::super::asynchronous::AsyncEdgeJoinOutput {
+                row,
+                guard,
+            }));
         }
-        Ok(Some(super::super::asynchronous::AsyncEdgeJoinOutput {
-            row,
-            guard,
-        }))
     }
 }
 
@@ -673,6 +752,100 @@ impl<O: EdgeScanSource, R: AsyncEdgeScanRecord> EdgeScanSource for Records<'_, O
             }
         }
         self.outer.vertex(vid, control)
+    }
+}
+
+// The visible records of earlier completed scopes, borrowed across a child's
+// await. A mutable loan keeps the future Send without requiring guarded source
+// payloads to be Sync. This view never scans or loads another graph record.
+struct OptionalOuter<'a, S: AsyncEdgeJoinSource> {
+    frames: &'a mut [OptionalFrame<S::Record, S::TraversalGuard>],
+    records: &'a mut [S::Record],
+    choices: &'a [Choice],
+    seq: CommitSeq,
+}
+
+impl<S: AsyncEdgeJoinSource> Outer<S> for OptionalOuter<'_, S> {
+    fn observe(&self, source: &S, event: GlaExecutionEvent) -> Result<(), S::Error> {
+        let record = self
+            .frames
+            .iter()
+            .rev()
+            .flat_map(|frame| frame.witnesses.records.iter().rev())
+            .flatten()
+            .next()
+            .unwrap_or_else(|| self.records.last().expect("outer record"));
+        source.evaluation_event(record, event)
+    }
+}
+
+impl<S: AsyncEdgeJoinSource> EdgeScanSource for OptionalOuter<'_, S> {
+    type Error = S::Error;
+
+    fn snapshot_seq(&self) -> CommitSeq {
+        self.seq
+    }
+
+    fn next_edge<C>(
+        &mut self,
+        _control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), C>,
+    ) -> Result<Option<EId>, EdgeScanSourceError<Self::Error, C>> {
+        unreachable!("completed nullable scopes are not a graph source")
+    }
+
+    fn edge<'a, C>(
+        &'a self,
+        eid: EId,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), C>,
+    ) -> Result<Option<EdgeScanRow<'a>>, EdgeScanSourceError<Self::Error, C>> {
+        for frame in self.frames.iter().rev() {
+            for (position, record) in frame
+                .witnesses
+                .positions
+                .iter()
+                .zip(&frame.witnesses.records)
+            {
+                control(GlaExecutionEvent::Work).map_err(EdgeScanSourceError::Control)?;
+                if matches!(position, Position::Edge(Some(current)) if *current == eid)
+                    && let Some(record) = record
+                {
+                    return Ok(Some(record.edge()));
+                }
+            }
+        }
+        for (choice, record) in self.choices.iter().zip(self.records.iter()) {
+            control(GlaExecutionEvent::Work).map_err(EdgeScanSourceError::Control)?;
+            if choice.eid == eid {
+                return Ok(Some(record.edge()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn vertex<'a, C>(
+        &'a self,
+        vid: VId,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), C>,
+    ) -> Result<Option<VertexScanRow<'a>>, EdgeScanSourceError<Self::Error, C>> {
+        for frame in self.frames.iter().rev() {
+            for record in &frame.witnesses.records {
+                control(GlaExecutionEvent::Work).map_err(EdgeScanSourceError::Control)?;
+                if let Some(record) = record {
+                    let edge = record.edge();
+                    if vid == edge.source || vid == edge.target {
+                        return Ok(record.vertex(vid));
+                    }
+                }
+            }
+        }
+        for record in self.records.iter() {
+            control(GlaExecutionEvent::Work).map_err(EdgeScanSourceError::Control)?;
+            let edge = record.edge();
+            if vid == edge.source || vid == edge.target {
+                return Ok(record.vertex(vid));
+            }
+        }
+        Ok(None)
     }
 }
 

@@ -42,6 +42,9 @@ mod walks;
 #[path = "authorized_buffered_ordered/prism.rs"]
 mod prism;
 
+#[path = "authorized_buffered_ordered/optional.rs"]
+mod optional;
+
 const NS: DatabaseSecurityNamespaceId = DatabaseSecurityNamespaceId([0xa8; 32]);
 const L: LabelId = LabelId(1);
 const H: LabelId = LabelId(2);

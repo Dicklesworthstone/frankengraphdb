@@ -1971,3 +1971,128 @@ fn buffered_join_summary_stays_pinned_across_writer_compaction_and_result_owners
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+// Independent left-join products over the fixture's literal physical edges.
+// The oracle has no dependency on the native optional cursor, spool grouping
+// or eager evaluator. A missing optional witness contributes exactly one row;
+// a missing required witness contributes none.
+fn successive_optional_summary(cut: u64, required_middle: bool) -> LogicalRows {
+    type Edge = (u128, u128, u128, i64);
+    let edges: Vec<Edge> = [
+        (1, 1, 2, if cut == 1 { 7 } else { 17 }),
+        (2, 1, 2, 8),
+        (3, 2, 2, 9),
+        (4, 2, 3, 10),
+        (5, 3, 4, 11),
+    ]
+    .into_iter()
+    .filter(|edge| cut != 3 || edge.0 != 5)
+    .collect();
+    let score = |id: u128| if cut >= 2 && id == 3 { 13 } else { id as i64 };
+    let nullable = |matches: Vec<Edge>| -> Vec<Option<Edge>> {
+        if matches.is_empty() {
+            vec![None]
+        } else {
+            matches.into_iter().map(Some).collect()
+        }
+    };
+    let mut rows = Vec::new();
+    for &r in &edges {
+        for s in nullable(
+            edges
+                .iter()
+                .copied()
+                .filter(|edge| edge.1 == r.2 && score(edge.2) > score(r.2))
+                .collect(),
+        ) {
+            let witnesses: Vec<_> = edges
+                .iter()
+                .copied()
+                .filter(|edge| s.is_some_and(|s| edge.1 == s.2) && edge.3 >= 10)
+                .collect();
+            let middle: Vec<_> = if required_middle {
+                witnesses.into_iter().map(Some).collect()
+            } else {
+                nullable(witnesses)
+            };
+            for t in middle {
+                for u in nullable(edges.iter().copied().filter(|edge| edge.2 == r.1).collect()) {
+                    rows.push([Some(r), s, t, u]);
+                }
+            }
+        }
+    }
+    let count = |column: usize| {
+        GraphAggregateValue::Count(rows.iter().filter(|row| row[column].is_some()).count() as u64)
+    };
+    let sum = |column: usize| {
+        let values: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row[column].map(|edge| edge.3))
+            .collect();
+        if values.is_empty() {
+            GraphAggregateValue::Value(GraphValue::Scalar(CanonicalScalar::Null))
+        } else {
+            GraphAggregateValue::Integer(values.into_iter().map(i128::from).sum())
+        }
+    };
+    vec![(
+        vec![],
+        vec![
+            GraphAggregateValue::Count(rows.len() as u64),
+            count(1),
+            count(2),
+            count(3),
+            sum(0),
+            sum(1),
+            sum(2),
+            sum(3),
+        ],
+    )]
+}
+
+#[test]
+fn successive_cold_optional_and_required_scopes_reduce_exact_historical_bags() {
+    let ((), report) = run_async_under_lab(0xc01d_a017, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let vfs = fixture(&commit).await;
+        let writer = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let resident = writer.read_session().unwrap();
+        drop(writer);
+        for cut in 1..=3 {
+            for required_middle in [false, true] {
+                let middle = if required_middle {
+                    "MATCH"
+                } else {
+                    "OPTIONAL MATCH"
+                };
+                let text = format!(
+                    "MATCH (a)-[r:R]->(b) \
+                     OPTIONAL MATCH (b)-[s:R]->(c) WHERE c.p > b.p \
+                     {middle} (c)-[t:R]->(d) WHERE t.p >= 10 \
+                     OPTIONAL MATCH (a)<-[u:R]-(e) \
+                     FOR SYSTEM_TIME AS OF SEQ {cut} \
+                     RETURN COUNT(*) AS rows,COUNT(s) AS first_matches,\
+                     COUNT(t) AS second_matches,COUNT(u) AS third_matches,\
+                     SUM(r.p) AS roots,SUM(s.p) AS first_total,\
+                     SUM(t.p) AS second_total,SUM(u.p) AS third_total",
+                );
+                assert_bounded_summary(
+                    &commit,
+                    &cx,
+                    &vfs,
+                    &resident,
+                    &text,
+                    cut,
+                    successive_optional_summary(cut, required_middle),
+                )
+                .await;
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

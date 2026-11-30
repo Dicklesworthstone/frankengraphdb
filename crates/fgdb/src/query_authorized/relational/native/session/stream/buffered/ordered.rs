@@ -48,8 +48,9 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// any/finite relation selectors, compose through the existing external
     /// set, row-join, stage, CALL and grouping owners. Carried identities can
     /// read selected properties through a same-cut scoped point reader.
-    /// Fixed-hop existential probes, terminal OPTIONAL and native variable
-    /// paths use the same selected root/incidence reader. Zero-hop routes keep
+    /// Fixed-hop existential probes, sequential fixed-hop OPTIONAL/required
+    /// scopes and native variable paths share the selected root/incidence reader.
+    /// Zero-hop routes keep
     /// real vertices and isolates; shortest and repetition modes retain their
     /// native semantics. All route occurrences reach the external ordering
     /// owner before DISTINCT, SKIP or LIMIT can determine final output.

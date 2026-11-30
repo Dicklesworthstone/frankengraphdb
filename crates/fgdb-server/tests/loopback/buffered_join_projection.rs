@@ -597,3 +597,178 @@ fn computed_cold_joins_keep_cumulative_credit_limits_cancel_reuse_and_late_failu
         task.join(cx).await.unwrap();
     });
 }
+
+// The wire oracle enumerates the literal visible graph, preserving physical
+// parallel-edge occurrences and the self-loop. Hidden Company endpoints and
+// WORKS_AT relations are absent before either optional scope is evaluated.
+fn nullable_scope_values(shape: usize, minimum: i64, changed: bool) -> Vec<Vec<Option<i64>>> {
+    let edges = oriented_edges(0);
+    let ages = [
+        Some(if changed { 104 } else { 4 }),
+        Some(if changed { 109 } else { 9 }),
+        None,
+    ];
+    let nullable = |items: Vec<(i64, usize, usize)>| {
+        if items.is_empty() {
+            vec![None]
+        } else {
+            items.into_iter().map(Some).collect()
+        }
+    };
+    let mut rows = Vec::new();
+    for &(r, a, b) in &edges {
+        for s in nullable(
+            edges
+                .iter()
+                .copied()
+                .filter(|&(weight, from, _)| from == b && weight >= minimum)
+                .collect(),
+        ) {
+            let endpoint = if shape == 0 {
+                Some(a)
+            } else {
+                s.map(|edge| edge.2)
+            };
+            let witnesses: Vec<_> = edges
+                .iter()
+                .copied()
+                .filter(|&(_, from, to)| Some(if shape == 0 { to } else { from }) == endpoint)
+                .collect();
+            let continuation: Vec<_> = if shape == 2 {
+                witnesses.into_iter().map(Some).collect()
+            } else {
+                nullable(witnesses)
+            };
+            for t in continuation {
+                rows.push(vec![
+                    Some(r),
+                    s.map(|edge| edge.0),
+                    t.map(|edge| edge.0),
+                    ages[a],
+                    s.and_then(|edge| ages[edge.2]),
+                    t.and_then(|edge| ages[if shape == 0 { edge.1 } else { edge.2 }]),
+                    None,
+                ]);
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+#[test]
+fn buffered_wire_successive_optional_scopes_keep_prepared_history_and_signed_masks() {
+    run(async |cx| {
+        let (addr, shutdown, mut task, _directory) =
+            start_buffered_configured(cx, "successive-cold-optional", true).await;
+        let mut owner = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
+            .await
+            .unwrap();
+        owner.select(cx, "social").await.unwrap();
+        seed_endpoint_edges(cx, &mut owner).await;
+        let scope = reader_grant();
+        let mut reader = Client::connect(cx, addr, token(&scope)).await.unwrap();
+        reader.select(cx, "social").await.unwrap();
+        let mut oracle = Client::connect(cx, addr, token(&scope)).await.unwrap();
+        oracle.select(cx, "social").await.unwrap();
+        owner
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "MATCH (n:Person) WHERE n.age IS NOT NULL SET n.age=n.age+100",
+                vec![],
+            )
+            .await
+            .unwrap();
+        for (shape, continuation) in [
+            (
+                0,
+                "OPTIONAL MATCH (a)<-[t:KNOWS|WORKS_AT]-(d) WHERE t.age > 0",
+            ),
+            (
+                1,
+                "OPTIONAL MATCH (c)-[t:KNOWS|WORKS_AT]->(d) WHERE t.age > 0",
+            ),
+            (2, "MATCH (c)-[t:KNOWS|WORKS_AT]->(d) WHERE t.age > 0"),
+        ] {
+            let statement = format!(
+                "MATCH (a)-[r:KNOWS]->(b) \
+                 OPTIONAL MATCH (b)-[s:KNOWS]->(c) WHERE s.age >= $minimum \
+                 {continuation} FOR SYSTEM_TIME AS OF SEQ $cut \
+                 RETURN r.age AS root,s.age AS first,t.age AS second,\
+                 a.age AS origin,c.age AS middle,d.age AS finish,d.name AS hidden \
+                 ORDER BY root,first,second"
+            );
+            let arguments = |cut, minimum| {
+                vec![
+                    ("cut".into(), WireValue::Count(cut)),
+                    ("minimum".into(), WireValue::Int(minimum)),
+                ]
+            };
+            let handle = reader
+                .prepare_read(cx, &statement, arguments(2, 2))
+                .await
+                .unwrap();
+            for (cut, minimum) in [(2, 2), (3, 2), (2, 6)] {
+                let eager = oracle
+                    .execute(cx, ExecuteMode::Read, &statement, arguments(cut, minimum))
+                    .await
+                    .unwrap();
+                let external = reader
+                    .execute(
+                        cx,
+                        ExecuteMode::ReadOrdered,
+                        &statement,
+                        arguments(cut, minimum),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    external, eager,
+                    "shape={shape}; cut={cut}; minimum={minimum}"
+                );
+                assert_eq!(external.outcome, Outcome::Rows { seq: cut });
+                let mut actual: Vec<_> = external
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(integer).collect::<Vec<_>>())
+                    .collect();
+                actual.sort();
+                assert_eq!(
+                    actual,
+                    nullable_scope_values(shape, minimum, cut == 3),
+                    "shape={shape}; cut={cut}; minimum={minimum}",
+                );
+
+                let mut columns = Vec::new();
+                let mut rows = Vec::new();
+                let outcome = reader
+                    .execute_prepared_streaming(
+                        cx,
+                        PreparedReadMode::OrderedStream,
+                        handle,
+                        arguments(cut, minimum),
+                        |names| {
+                            columns = names.to_vec();
+                            Ok(())
+                        },
+                        |row| {
+                            rows.push(row);
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(columns, external.columns);
+                assert_eq!(rows, external.rows);
+                assert_eq!(outcome, external.outcome);
+            }
+            reader.release_prepared(cx, handle).await.unwrap();
+        }
+        oracle.close(cx).await.unwrap();
+        reader.close(cx).await.unwrap();
+        owner.close(cx).await.unwrap();
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
+    });
+}

@@ -1465,7 +1465,13 @@ application output is admitted.
   vertex scans, fixed-edge joins and admitted probes. Property-only projections,
   compiler-admitted hidden sort keys, DISTINCT and final SKIP/LIMIT retain the
   query's native semantics, including historical cuts. Scope masking precedes
-  input expressions, ordering and distinctness. Terminal COUNT/SUM/AVG/MIN/MAX
+  input expressions, ordering and distinctness. With the configured cold source,
+  edge-rooted fixed-hop inputs also admit sequential correlated OPTIONAL MATCH
+  scopes and checked required fixed-hop continuations. Each optional scope owns
+  its null-extension decision; source errors, cancellation and resource refusals
+  never establish absence. These inputs use the same scoped external ordering
+  and aggregate owners, including prepared historical execution.
+  Terminal COUNT/SUM/AVG/MIN/MAX
   and COLLECT use the same scoped complete-relation source and bounded external
   reducer, including admitted WITH/UNWIND/set inputs and prepared historical
   cuts. Their native HAVING, output DISTINCT, ordering and paging finish before

@@ -41,9 +41,11 @@ pub type AsyncIncidentCandidateResult<Record, Error, Control> =
 /// outlives every source record. A collected projection additionally forwards
 /// every native allocation event to join_output_event before allocation: its
 /// variable witness payload cannot be bounded by the active record slice.
-/// A terminal OPTIONAL likewise reserves its fixed output with an empty
-/// record slice and forwards every projection allocation to join_output_event;
-/// its independently owned local records need not be moved into a flat slice.
+/// A sequence of OPTIONAL/required scopes likewise reserves its final output
+/// with an empty record slice and forwards every projection allocation to
+/// join_output_event. Its fixed frame stack and each frame's binding vectors
+/// are admitted through reserve_traversal before allocation; only active
+/// witnesses retain records, which never move into a flat materialized bag.
 /// Explicit () guards declare no byte bound.
 pub trait AsyncEdgeJoinSource: AsyncEdgeScanSource {
     type TraversalGuard: Send;
@@ -98,8 +100,9 @@ pub trait AsyncEdgeJoinSource: AsyncEdgeScanSource {
 /// Independent vertex scans, variable collection atoms, nested collection
 /// probes, OPTIONAL and returned variable-length paths remain typed refusals
 /// for ordinary ordered streams. External sort and numeric aggregate inputs
-/// additionally admit one terminal correlated fixed-hop OPTIONAL and retain
-/// its resumable local witness frame, without materializing the nullable relation;
+/// additionally admit sequential correlated fixed-hop OPTIONAL scopes and
+/// required fixed-hop continuations. Each active scope retains one resumable
+/// local witness frame, without materializing any nullable relation;
 /// missing indexes and interrupted reads never establish existential absence.
 #[derive(Clone)]
 pub struct AsyncEdgeJoinPlan {
@@ -131,8 +134,8 @@ impl AsyncEdgeJoinPlan {
     /// Every nested expansion retains its own relation selector.
     ///
     /// Correlated fixed-hop EXISTS/NOT EXISTS scopes and the external input's
-    /// terminal OPTIONAL contribute their local predicates and projections to
-    /// the same union. Independent scans, variable walks, collections, complete
+    /// nullable/required scopes contribute their local predicates and
+    /// projections to the same union. Independent scans, variable walks, collections, complete
     /// metadata and unproved instructions return `None`, even under LIMIT zero.
     /// The ordinary join compiler and complete-record profiles are unchanged.
     #[must_use]
@@ -197,12 +200,13 @@ impl AsyncEdgeJoinPlan {
     /// be applied exactly once AFTER sorting, including DISTINCT and hidden
     /// key removal. Final SKIP/LIMIT never suppresses input errors in this lane.
     /// ResultRows counts input occurrences, not the consumer's final page.
-    /// One terminal correlated OPTIONAL may copy outer bindings and expand
-    /// fixed edges through native predicates and path captures. Each complete
-    /// witness contributes once; successful exhaustion contributes one NULL
-    /// extension only when no witness existed. Independent roots, multiple or
-    /// nested optional scopes, variable paths and post-scope predicates still
-    /// refuse before source construction. The complete external tail remains
+    /// Sequential correlated OPTIONAL scopes and required continuations may
+    /// copy prior bindings and expand fixed edges through native predicates and
+    /// path captures. Each nullable scope records its own success before later
+    /// stages: exhaustion contributes one NULL extension only when that scope
+    /// had no witness. Independent roots, nested optional scopes, variable
+    /// paths and post-scope predicates still refuse before source construction.
+    /// The complete external tail remains
     /// responsible for ordering, DISTINCT, hidden keys and final pagination.
     pub fn compile_sort_input(
         plan: &GlaPlan<GraphValueRow>,
@@ -231,31 +235,26 @@ impl AsyncEdgeJoinPlan {
     ) -> Result<Self, EdgeScanBuildError> {
         let ops = plan.operators();
         if output == Output::AggregateInput {
-            let GlaOperator::Optional { end, .. } = ops[start] else {
-                return Err(EdgeScanBuildError { operator: start });
-            };
-            let projection = (end as usize)
-                .checked_add(1)
-                .ok_or(EdgeScanBuildError { operator: start })?;
             // A direct reducer consumes every projected occurrence. Child
             // DISTINCT, ordering keys or a page require a complete relation
             // owner; none may disappear when constructing the positive prefix.
+            // Optional::compile separately proves that this is the sequence's
+            // sole projection and that every preceding scope is retained.
             if plan.visible_columns.is_some()
                 || !matches!(
-                    ops.get(projection..),
-                    Some([
+                    ops,
+                    [
+                        ..,
                         GlaOperator::ProjectValues { .. },
                         GlaOperator::OrderByValues,
                         GlaOperator::Limit {
                             offset: 0,
                             count: None
                         }
-                    ])
+                    ]
                 )
             {
-                return Err(EdgeScanBuildError {
-                    operator: projection,
-                });
+                return Err(EdgeScanBuildError { operator: start });
             }
         }
         let prefix = &ops[..start];

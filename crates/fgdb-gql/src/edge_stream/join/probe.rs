@@ -7,7 +7,7 @@
 use super::*;
 use crate::GraphWalkBounds;
 use crate::algebra::GraphWalkSearch;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod asynchronous;
 mod walk;
@@ -83,15 +83,21 @@ pub(crate) struct Collection {
     tuple: Option<Vec<ValueProjection>>,
 }
 
-/// One terminal correlated OPTIONAL scope. It shares the probe's checked
-/// binding program; its complete witnesses escape one at a time, never as a
-/// collected bag. The external sort or aggregate consumer owns its eventual
-/// row order/page; numeric input occurrences do not spend delivered-row quota.
+/// A sequence of correlated fixed-hop scopes after an edge-rooted MATCH.
+/// Nullable stages record success before any later stage runs. Required stages
+/// filter their incoming occurrences without changing an earlier scope's
+/// absence decision. Only one witness per active stage is retained.
 pub(super) struct Optional {
-    probe: Probe,
+    stages: Vec<OptionalStage>,
     projection: GlaOperator,
     outer_captures: usize,
-    captures: BTreeMap<u32, LocalCapture>,
+    captures: usize,
+}
+
+struct OptionalStage {
+    probe: Probe,
+    nullable: bool,
+    captures: usize,
 }
 
 impl Optional {
@@ -101,29 +107,105 @@ impl Optional {
         outer_width: usize,
         outer_capture_edges: &[bool],
     ) -> Result<Self, EdgeScanBuildError> {
-        let bad = || EdgeScanBuildError { operator: start };
-        let outer_captures = outer_capture_edges.len();
-        let GlaOperator::Optional { group, end, slots } = ops[start] else {
-            return Err(bad());
-        };
-        let end = end as usize;
-        if end <= start + 1
-            || !matches!(ops.get(end), Some(GlaOperator::OptionalEnd { group: close }) if *close == group)
-        {
-            return Err(bad());
+        let mut stages = Vec::new();
+        let mut width = outer_width;
+        let mut capture_edges = outer_capture_edges.to_vec();
+        let mut groups = BTreeSet::new();
+        let mut at = start;
+        loop {
+            let bad = || EdgeScanBuildError { operator: at };
+            let (body_start, end, next, nullable, declared_slots) = match ops.get(at) {
+                Some(GlaOperator::Optional { group, end, slots }) => {
+                    let end = *end as usize;
+                    if end <= at + 1
+                        || *group as usize >= crate::algebra::MAX_PATTERN_IDENTITIES
+                        || !groups.insert(*group)
+                        || !matches!(ops.get(end), Some(GlaOperator::OptionalEnd { group: close }) if close == group)
+                    {
+                        return Err(bad());
+                    }
+                    let next = end.checked_add(1).ok_or_else(bad)?;
+                    (at + 1, end, next, true, Some(*slots as usize))
+                }
+                Some(GlaOperator::BindVertex { .. }) if !stages.is_empty() => {
+                    // A required MATCH is a positive continuation with no
+                    // OptionalEnd marker. Keep it outside the preceding
+                    // nullable frame; successful OPTIONAL rows must not become
+                    // NULL rows merely because this continuation finds none.
+                    let end = ops[at..]
+                        .iter()
+                        .position(|op| {
+                            matches!(
+                                op,
+                                GlaOperator::Optional { .. } | GlaOperator::ProjectValues { .. }
+                            )
+                        })
+                        .map(|offset| at + offset)
+                        .ok_or_else(bad)?;
+                    (at, end, end, false, None)
+                }
+                Some(GlaOperator::ProjectValues { .. }) if !stages.is_empty() => break,
+                _ => return Err(bad()),
+            };
+            let body = ops.get(body_start..end).ok_or_else(bad)?;
+            if let Some(offset) = body.iter().position(|op| {
+                matches!(
+                    op,
+                    GlaOperator::ScanVertices
+                        | GlaOperator::VarLengthExpand { .. }
+                        | GlaOperator::Probe { .. }
+                        | GlaOperator::ProbeEnd { .. }
+                        | GlaOperator::Collect { .. }
+                        | GlaOperator::CollectEnd { .. }
+                        | GlaOperator::Optional { .. }
+                        | GlaOperator::OptionalEnd { .. }
+                )
+            }) {
+                return Err(EdgeScanBuildError {
+                    operator: body_start + offset,
+                });
+            }
+            // The shared compiler consumes (start, end), excluding both
+            // boundary instructions. A required stage's preceding instruction
+            // is the previous OptionalEnd; it is never executed in this frame.
+            let (steps, captures) = Probe::compile_body(ops, body_start - 1, end, width, true)?;
+            if steps.is_empty()
+                || declared_slots.is_some_and(|slots| slots != steps.len())
+                || width + steps.len() > MAX_PATTERN_BINDINGS
+            {
+                return Err(bad());
+            }
+            let capture_base = capture_edges.len();
+            for (&global, local) in &captures {
+                if global as usize != capture_base + local.slot as usize {
+                    return Err(bad());
+                }
+                capture_edges.push(local.single_edge);
+            }
+            if capture_edges.len() > crate::algebra::MAX_PATTERN_IDENTITIES {
+                return Err(bad());
+            }
+            let next_width = width + steps.len();
+            stages.push(OptionalStage {
+                probe: Probe {
+                    anti: false,
+                    outer_width: width,
+                    steps,
+                },
+                nullable,
+                captures: captures.len(),
+            });
+            width = next_width;
+            at = next;
         }
-        // Post-scope predicates must observe success BEFORE deciding absence.
-        // Admit a terminal scope here; later scopes/filters retain their typed
-        // refusal instead of being moved inside this OPTIONAL's witness test.
-        let Some(GlaOperator::ProjectValues { columns }) = ops.get(end + 1) else {
-            return Err(EdgeScanBuildError { operator: end + 1 });
+        let Some(GlaOperator::ProjectValues { columns }) = ops.get(at) else {
+            return Err(EdgeScanBuildError { operator: at });
         };
-        // The shared tail compiler checks the LAST projection. Prove that it
-        // is this same projection: no intervening filter, second projection,
-        // page or other instruction may disappear between the scope and tail.
-        let suffix = &ops[end + 2..];
+        // The complete sequence owns exactly one terminal projection/tail.
+        // Never skip a filter, another projection, a page or a scope while
+        // finding the final sort definition.
         if !matches!(
-            suffix,
+            &ops[at + 1..],
             [
                 GlaOperator::OrderByValues | GlaOperator::OrderByValueColumns { .. },
                 GlaOperator::Limit { .. }
@@ -133,43 +215,17 @@ impl Optional {
                 GlaOperator::Limit { .. }
             ]
         ) {
-            return Err(EdgeScanBuildError { operator: end + 2 });
-        }
-        if let Some(offset) = ops[start + 1..end].iter().position(|op| {
-            matches!(
-                op,
-                GlaOperator::ScanVertices
-                    | GlaOperator::VarLengthExpand { .. }
-                    | GlaOperator::Probe { .. }
-                    | GlaOperator::Collect { .. }
-                    | GlaOperator::Optional { .. }
-            )
-        }) {
-            return Err(EdgeScanBuildError {
-                operator: start + 1 + offset,
-            });
-        }
-        let (steps, captures) = Probe::compile_body(ops, start, end, outer_width, true)?;
-        if steps.is_empty() || steps.len() != slots as usize {
-            return Err(bad());
-        }
-        for (&global, local) in &captures {
-            if global as usize != outer_captures + local.slot as usize {
-                return Err(bad());
-            }
+            return Err(EdgeScanBuildError { operator: at + 1 });
         }
         let capture = |ordinal: u32, single: bool| {
-            outer_capture_edges
+            capture_edges
                 .get(ordinal as usize)
                 .is_some_and(|edge| !single || *edge)
-                || captures
-                    .get(&ordinal)
-                    .is_some_and(|local| !single || local.single_edge)
         };
         for column in columns {
             let valid = match column {
                 ValueProjection::Vertex { slot } | ValueProjection::Property { slot, .. } => {
-                    (slot.ordinal() as usize) < outer_width + steps.len()
+                    (slot.ordinal() as usize) < width
                 }
                 ValueProjection::EdgeProperty { capture: path, .. } => capture(*path, true),
                 ValueProjection::Path {
@@ -186,18 +242,14 @@ impl Optional {
                 _ => false,
             };
             if !valid {
-                return Err(EdgeScanBuildError { operator: end + 1 });
+                return Err(EdgeScanBuildError { operator: at });
             }
         }
         Ok(Self {
-            probe: Probe {
-                anti: false,
-                outer_width,
-                steps,
-            },
-            projection: ops[end + 1].clone(),
-            outer_captures,
-            captures,
+            stages,
+            projection: ops[at].clone(),
+            outer_captures: outer_capture_edges.len(),
+            captures: capture_edges.len(),
         })
     }
 
@@ -212,7 +264,9 @@ impl Optional {
         &self,
         selected: &mut EdgeScanPropertySelection,
     ) -> Option<()> {
-        self.probe.include_selected_properties(selected)?;
+        for stage in &self.stages {
+            stage.probe.include_selected_properties(selected)?;
+        }
         let GlaOperator::ProjectValues { columns } = &self.projection else {
             return None;
         };

@@ -265,7 +265,8 @@ fn pending_optional_pull_drops_its_whole_private_traversal() {
 
 #[test]
 fn optional_cancellation_at_each_checkpoint_keeps_only_completed_rows() {
-    let text = "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) RETURN r,s,c";
+    let text = "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) \
+                OPTIONAL MATCH (a)-[t:R]->(d) RETURN r,s,t,c,d";
     let checkpoints = Arc::new(AtomicUsize::new(0));
     let observed = checkpoints.clone();
     let mut cursor =
@@ -278,7 +279,10 @@ fn optional_cancellation_at_each_checkpoint_keeps_only_completed_rows() {
         complete.push(row.unwrap().values().to_vec());
     }
     let total = checkpoints.load(Ordering::SeqCst);
-    assert_eq!(complete.len(), 4);
+    let rows = cursor.row_stats();
+    let stats = cursor.evaluator_stats();
+    assert_eq!(complete.len(), 8);
+    assert!(rows.snapshot_records > 2);
     for stop in 0..total {
         let input = source(6);
         let counts = input.counts.clone();
@@ -308,6 +312,47 @@ fn optional_cancellation_at_each_checkpoint_keeps_only_completed_rows() {
         assert_eq!(counts.records.load(Ordering::SeqCst), 0);
         assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
     }
+    for dimension in 0..4 {
+        for exact in [true, false] {
+            let mut limits = [
+                rows.snapshot_records,
+                rows.result_rows,
+                stats.work_units,
+                stats.scratch_entries,
+            ];
+            if !exact {
+                limits[dimension] -= 1;
+            }
+            let input = source(6);
+            let counts = input.counts.clone();
+            let mut cursor = AsyncEdgeJoinCursor::new(
+                input,
+                optional_plan(text),
+                GqlQueryPolicy::new(limits[0], limits[1], limits[2], limits[3]),
+                ok,
+            );
+            let mut result = Vec::new();
+            let mut refused = false;
+            while let Some(row) = run(cursor.next()) {
+                match row {
+                    Ok(row) => result.push(row.values().to_vec()),
+                    Err(_) => {
+                        refused = true;
+                        break;
+                    }
+                }
+            }
+            assert_eq!(refused, !exact, "dimension {dimension}, exact {exact}");
+            if exact {
+                assert_eq!(result, complete);
+            } else {
+                assert_eq!(result, complete[..result.len()]);
+            }
+            assert!(run(cursor.next()).is_none());
+            assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+        }
+    }
 }
 
 #[test]
@@ -315,8 +360,8 @@ fn unsupported_optional_scopes_refuse_before_any_source_is_opened() {
     for text in [
         "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (c)-[s:R]->(d) RETURN r,s LIMIT 0",
         "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[:R*1..2]->(c) RETURN r,c LIMIT 0",
-        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (c)-[t:R]->(d) RETURN r,s,t LIMIT 0",
-        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) MATCH (c)-[t:R]->(d) RETURN r,s,t LIMIT 0",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (d)-[t:R]->(e) RETURN r,s,t LIMIT 0",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) MATCH (c)-[:R*1..2]->(d) RETURN r,s,d LIMIT 0",
     ] {
         let definition = prepared(text);
         assert!(
@@ -453,8 +498,8 @@ fn optional_aggregate_input_keeps_child_barriers_and_unproved_scopes() {
     for text in [
         "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (c)-[s:R]->(d) RETURN r,s",
         "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[:R*1..2]->(c) RETURN r,c",
-        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (c)-[t:R]->(d) RETURN r,s,t",
-        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) MATCH (c)-[t:R]->(d) RETURN r,s,t",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (d)-[t:R]->(e) RETURN r,s,t",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) MATCH (c)-[:R*1..2]->(d) RETURN r,s,d",
     ] {
         let definition = prepared(text);
         assert!(AsyncEdgeJoinPlan::compile_aggregate(definition.plan()).is_err());
@@ -528,4 +573,200 @@ fn optional_aggregate_input_owns_rows_and_fails_closed_on_incomplete_absence() {
     assert_eq!(counts.records.load(Ordering::SeqCst), 0);
     assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
     assert!(run(cursor.next_inner::<false, ()>()).is_none());
+}
+
+#[test]
+fn sequential_optional_scopes_preserve_each_nullable_bag_and_where_boundary() {
+    let directions = [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ];
+    for mask in [0, 6, 10, 63] {
+        for second in directions {
+            for third in directions {
+                for filter in ["", "WHERE t.p >= 0", "WHERE d.p > a.p"] {
+                    let text = format!(
+                        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b){} WHERE s.p >= 0 \
+                         OPTIONAL MATCH (c){} {filter} \
+                         RETURN r,a,b,s,c,t,d,r.p AS rp,s.p AS sp,t.p AS tp,c.p AS cp,d.p AS dp",
+                        atom("s", "c", second, true),
+                        atom("t", "d", third, true),
+                    );
+                    let input = source(mask);
+                    let expected = eager(&text, &input);
+                    let counts = input.counts.clone();
+                    let plan = optional_plan(&text);
+                    assert!(plan.selected_property_demand().is_some());
+                    let mut cursor = AsyncEdgeJoinCursor::new(input, plan, policy(), ok);
+                    let mut rows = Vec::new();
+                    while let Some(row) = run(cursor.next()) {
+                        rows.push(row.unwrap().values().to_vec());
+                    }
+                    rows.sort();
+                    assert_eq!(rows, expected, "{text}; mask {mask}");
+                    assert!(counts.peak.load(Ordering::SeqCst) <= 3);
+                    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+                    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn later_scopes_can_use_an_earlier_nonnull_binding_after_a_missing_optional() {
+    for tail in ["OPTIONAL MATCH (a)-[t:R]->(d)", "MATCH (a)-[t:R]->(d)"] {
+        let text = format!(
+            "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) \
+             {tail} RETURN r,s,c,t,d"
+        );
+        let input = source(6);
+        let expected = [1, 2]
+            .into_iter()
+            .flat_map(|root| {
+                [1, 2].into_iter().map(move |later| {
+                    vec![
+                        GraphValue::Edge(EId(root)),
+                        GraphValue::Scalar(CanonicalScalar::Null),
+                        GraphValue::Scalar(CanonicalScalar::Null),
+                        GraphValue::Edge(EId(later)),
+                        GraphValue::Vertex(IDS[1]),
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(eager(&text, &input), expected);
+        let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(&text), policy(), ok);
+        let mut rows = Vec::new();
+        while let Some(row) = run(cursor.next()) {
+            rows.push(row.unwrap().values().to_vec());
+        }
+        assert_eq!(rows, expected, "{text}");
+    }
+    // The first optional succeeds, but its required suffix has no witness.
+    // This must remove the incoming row, not null-extend the first optional.
+    for first in ["(a)-[s:R]->(c)", "(b)-[s:R]->(c)"] {
+        let text = format!(
+            "MATCH (a)-[r:R]->(b) OPTIONAL MATCH {first} \
+             MATCH (c)-[t:R]->(d) RETURN r,s,c,t,d"
+        );
+        let input = source(6);
+        assert!(eager(&text, &input).is_empty());
+        let counts = input.counts.clone();
+        let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(&text), policy(), ok);
+        assert!(run(cursor.next()).is_none(), "{text}");
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn required_stages_between_optionals_keep_paths_fields_and_clause_local_edge_uniqueness() {
+    for text in [
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) MATCH (a)-[t:R]->(d) OPTIONAL MATCH (d)-[u:R]->(e) RETURN r,s,c,t,d,u,e",
+        "MATCH root=(a)-[r:R]->(b) OPTIONAL MATCH p=(a)-[s]->(c)-[t]->(d) OPTIONAL MATCH q=(d)-[u]->(e) RETURN root,p,s,t,q,u,e,a.p AS ap,c.p AS cp,d.p AS dp,e.p AS ep",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) WHERE c.p > a.p MATCH (c)-[t]->(d) WHERE d.p >= a.p OPTIONAL MATCH (a)-[u:R]->(e) WHERE e.p > a.p RETURN r,s,t,u,c,d,e",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a) WHERE a.p < 0 OPTIONAL MATCH (b) WHERE b.p > 0 RETURN r,a,b",
+    ] {
+        for mask in [6, 63] {
+            let input = source(mask);
+            let expected = eager(text, &input);
+            let counts = input.counts.clone();
+            let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(text), policy(), ok);
+            let mut rows = Vec::new();
+            while let Some(row) = run(cursor.next()) {
+                rows.push(row.unwrap().values().to_vec());
+            }
+            rows.sort();
+            assert_eq!(rows, expected, "{text}; mask {mask}");
+            assert!(counts.peak.load(Ordering::SeqCst) <= 4);
+            assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[test]
+fn sequential_optional_aggregate_inputs_keep_all_occurrences_and_no_delivered_row_charge() {
+    for text in [
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (b)-[s:R]->(c) OPTIONAL MATCH (a)-[t:R]->(d) RETURN r,s,c,t,d",
+        "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) MATCH (a)-[t:R]->(d) OPTIONAL MATCH (d)-[u:R]->(e) RETURN r,s,c,t,d,u,e",
+    ] {
+        let input = source(6);
+        let expected = eager(text, &input);
+        let counts = input.counts.clone();
+        let plan = aggregate_input_plan(text);
+        assert!(plan.selected_property_demand().is_some());
+        let mut cursor = AsyncEdgeJoinCursor::new(
+            input,
+            plan,
+            GqlQueryPolicy::new(100_000, 0, 10_000_000, 10_000_000),
+            ok,
+        );
+        let mut rows = Vec::new();
+        while let Some(row) = run(cursor.next_inner::<false, ()>()) {
+            rows.push(row.unwrap().values().to_vec());
+        }
+        rows.sort();
+        assert_eq!(rows, expected, "{text}");
+        assert_eq!(cursor.row_stats().result_rows, 0);
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn suspended_or_failed_later_optional_releases_earlier_scope_records_without_null_success() {
+    let text = "MATCH (a)-[r:R]->(b) OPTIONAL MATCH (a)-[s:R]->(c) \
+                OPTIONAL MATCH (a)-[t:R]->(d) RETURN r,s,t,c,d LIMIT 0";
+    let mut input = source(6);
+    input.suspend_seek = Some(1);
+    let counts = input.counts.clone();
+    let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(text), policy(), ok);
+    let mut pull = Box::pin(cursor.next());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(pull.as_mut().poll(&mut context).is_pending());
+    assert_eq!(counts.records.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.seeks.load(Ordering::SeqCst), 2);
+    drop(pull);
+    assert_eq!(cursor.state(), EdgeScanState::Failed);
+    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    assert!(run(cursor.next()).is_none());
+
+    let mut input = source(6);
+    input.fail_seek = Some(1);
+    let counts = input.counts.clone();
+    let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(text), policy(), ok);
+    assert!(matches!(
+        run(cursor.next()),
+        Some(Err(GqlQueryError::Source(EdgeScanError::Source(
+            "incident I/O"
+        ))))
+    ));
+    assert_eq!(cursor.row_stats().result_rows, 0);
+    assert_eq!(cursor.state(), EdgeScanState::Failed);
+    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    assert!(run(cursor.next()).is_none());
+}
+
+#[test]
+fn completed_sequential_optional_paths_outlive_all_active_scope_records() {
+    let text = "MATCH root=(a)-[r:R]->(b) OPTIONAL MATCH p=(a)-[s:R]->(c) \
+                OPTIONAL MATCH q=(c)-[t]->(d) RETURN root,p,q,s.p AS sp,t.p AS tp";
+    let input = source(63);
+    let counts = input.counts.clone();
+    let mut cursor = AsyncEdgeJoinCursor::new(input, optional_plan(text), policy(), ok);
+    let row = run(cursor.next()).unwrap().unwrap();
+    let values = row.values().to_vec();
+    drop(cursor);
+    assert_eq!(row.values(), values);
+    assert!(matches!(row.values()[0], GraphValue::Path(_)));
+    assert!(matches!(row.values()[1], GraphValue::Path(_)));
+    assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 1);
+    drop(row);
+    assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
 }

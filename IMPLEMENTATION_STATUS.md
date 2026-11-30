@@ -69,8 +69,11 @@ limits in pinned `asupersync`. A later locked, single-job all-target check of
 used an 8-GiB per-process address-space limit and a monitored 4.5-GiB aggregate
 RSS cap. It stopped its own Cargo group after 83.822 seconds at 4.51 GiB RSS,
 still compiling `asupersync`, without a Rust diagnostic or first-party verdict.
-No new regression test has run. These incomplete checks do not qualify the
-implementation. This implements the served
+No new Rust regression test has run. A separate 60-second `scripts/check.sh`
+attempt recorded passing coverage, verdict/domain closure, formatting and
+71 Studio Node tests; shell lint failed because `shellcheck` is absent, and
+dependency compilation was interrupted before first-party Rust checks.
+These incomplete checks do not qualify the implementation. This implements the served
 ephemeral profile, not gRPC, HTTP/2 JSON routes, multiple HTTP/2 request streams,
 durable results or durable subscription resumption. Keep
 `fgdb-w10-adapters-b1f` and `fgdb-qualify-integrated-nov22-maz0p` open.
@@ -788,8 +791,9 @@ UNRUN after execution-host loss. Keep `fgdb-w10-fgp-core-5b1`,
 ### Authorized cold probes, optional matches and graph paths — qualification pending
 
 Capability-scoped buffered reads now admit fixed-hop correlated EXISTS and
-NOT EXISTS from edge or vertex roots, plus terminal OPTIONAL MATCH from an
-edge root. Ordered reads additionally admit the existing native variable-path
+NOT EXISTS from edge or vertex roots, plus sequential correlated fixed-hop
+OPTIONAL MATCH scopes and admitted required continuations from an edge root.
+Ordered reads additionally admit the existing native variable-path
 executor, including zero-hop routes, isolates, repetition modes and shortest
 selection. These sources compose with external ordering, DISTINCT, pagination
 and exact aggregate inputs; FGP text and prepared ordered reads use that same
@@ -5132,43 +5136,52 @@ source reviews passed; product typechecking, Clippy, runtime assertions and
 exact-tree proof remain **UNRUN** under the foundation compiler memory blocker.
 The broader durable-view bead remains open.
 
-### Buffered terminal OPTIONAL execution
+### Buffered sequential OPTIONAL execution
 
-Source added 2026-11-09 extends the larger-than-memory row path from plan §8.7.
-`AsyncEdgeJoinPlan` admits an
-edge-rooted fixed-hop prefix followed by exactly one terminal correlated GLA
-OPTIONAL scope. The scope supports copied outer bindings, fixed expansion,
+Source extended 2026-11-30 advances the larger-than-memory row path from plan
+§8.7. `AsyncEdgeJoinPlan` admits an edge-rooted fixed-hop prefix followed by
+sequential correlated GLA OPTIONAL scopes and checked required fixed-hop
+continuations. Each scope supports copied outer bindings, fixed expansion,
 native vertex/property/Boolean predicates, clause-local different-edge rules
-and fixed path/edge captures. It exports original and nullable local identities,
-properties and captures through the original final projection. The existing
-external owner applies its complete sort, DISTINCT, hidden-key and page tail.
+and fixed path/edge captures. One final projection exports original and nullable
+local identities, properties and captures. The existing external owners apply
+the complete sort, DISTINCT, hidden-key, numeric aggregate and page tail.
 
-The async probe traversal is now a resumable witness state shared with existing
-EXISTS/collection execution. Each optional witness escapes once; only successful
-exhaustion can emit the one NULL extension. Source refusal, malformed admission,
-cancellation and resource errors cannot become absence. The cursor retains a
-definition-bounded prefix/local traversal, with source-owned record guards and
-an independent output reservation grown before payload/capture copies. Dropping
-a pending pull drops the entire private traversal and permanently fails that
-cursor. Historical buffered reads use one selected cut throughout.
+Every scope retains one resumable active witness frame through the existing
+indexed probe engine. Only successful exhaustion without a witness emits one
+NULL extension. A required continuation can discard a binding, but its failure
+cannot change an earlier successful optional into a NULL row. A later scope
+can still correlate an earlier non-null binding after an intervening optional
+found nothing. Parallel edge occurrences remain distinct. Source refusal,
+malformed admission, cancellation and resource errors cannot become absence.
+The fixed frame stack and per-scope traversal vectors reserve memory before
+allocation; source record guards remain live through dependent path values.
+Output owns an independent reservation grown before payload/capture copies.
+Dropping a pending pull releases the stack deepest-first and permanently fails
+that cursor. Historical reads use one selected cut throughout.
 
-Admission proves the complete prefix, optional body and exact final tail;
-extra instructions or duplicate projections cannot be silently discarded.
-Independent optional scans, variable-length paths inside the scope, nested or
-multiple OPTIONAL, later filters/clauses, prefix probes/collections, foreign
-capture operands in optional predicates and catalog/map projections still
-refuse. This extension selects the async external-order source; ordinary
-synchronous streams and aggregate source profiles retain their prior contracts.
+Admission proves the complete positive prefix, every sequential nullable or
+required scope, and the exact final projection/tail. Independent scans,
+variable-length scope bodies, nested optional bodies, prefix probes/collections,
+unsupported free predicates, foreign capture operands and unproved projections
+still refuse. The extension serves asynchronous external-order and numeric
+aggregate inputs; ordinary source-stream admission remains unchanged.
 
-Regression sources in `edge_stream/join/asynchronous/tests/optional.rs` and
-`query_spool/sort/buffered_optional_tests.rs` cover 135 directional/filter
-differentials, literal parallel/no-match outputs, captures and repetition,
-invisible candidates, every cancellation checkpoint, pending-pull drop, all
-four query limits, malformed programs and historical cold-spool results with
-DISTINCT/pages. Late body errors refuse publication even under LIMIT 0. Pinned
-rustfmt and whitespace checks pass. Product compilation, runtime tests, Clippy
-and exact-tree proof remain **UNRUN** under the shared foundation compiler
-memory blocker; no performance or full external-memory GQL claim is made.
+Existing directional/filter and cold-spool sources are extended with sequential
+scope, required-tail, parallel/no-match, captured-path, late-error, pending-read
+and every-checkpoint cancellation cases. Public authorized regressions add
+24 literal history/scope cases, exact 14-node versus 13-node signed limits,
+unpolled admission and pending-spill cleanup. Numeric aggregate sources compare
+three-scope optional/required inputs at three cuts against eager and literal
+oracles, including empty global summaries. FGP sources exercise configured cold
+ReadOrdered, prepared historical rebinding and small native row windows.
+
+Pinned rustfmt, whitespace checks and independent source reviews pass. The
+locked all-target native check stopped at its monitored 4.5-GiB process-group
+RSS cap during `asupersync`, before first-party type checking. New Rust tests,
+Clippy and exact-tree proof remain **UNRUN**; the integrated script attempt
+also remained incomplete. No performance or full external-memory GQL claim is
+made, and integrated qualification remains open.
 
 ### Reusable plan-only execution
 

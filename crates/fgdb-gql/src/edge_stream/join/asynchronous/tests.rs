@@ -127,6 +127,7 @@ struct Source {
     admission: Admission,
     unavailable: bool,
     suspend: bool,
+    suspend_seek: Option<usize>,
     fail_seek: Option<usize>,
     fail_reserve: bool,
     hidden: Option<EId>,
@@ -143,6 +144,7 @@ impl Source {
             admission: Admission::Exact,
             unavailable: false,
             suspend: false,
+            suspend_seek: None,
             fail_seek: None,
             fail_reserve: false,
             hidden: None,
@@ -298,7 +300,7 @@ impl AsyncEdgeJoinSource for Source {
         }
         control(AsyncEdgeScanEvent::Work)
             .map_err(|error| EdgeExpansionSourceError::Read(EdgeScanSourceError::Control(error)))?;
-        if self.suspend {
+        if self.suspend || self.suspend_seek == Some(seek) {
             std::future::pending::<()>().await;
         }
         if self.fail_seek == Some(seek) {
@@ -333,7 +335,8 @@ impl AsyncEdgeJoinSource for Source {
         hops: usize,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), C>,
     ) -> Result<Guard, EdgeScanSourceError<Self::Error, C>> {
-        assert!(hops > 0 && hops <= MAX_PATTERN_EDGES);
+        // Nullable scopes also reserve copied binding slots and frame headers.
+        assert!(hops > 0 && hops <= MAX_PATTERN_BINDINGS);
         self.guard(control)
     }
     fn reserve_join_output<C>(
