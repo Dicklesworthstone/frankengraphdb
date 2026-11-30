@@ -6,6 +6,7 @@
 mod acyclic;
 
 use super::*;
+use fgdb_delta_types::zset::components::kcore::CoreProjection;
 use fgdb_delta_types::{LabelId, SchemaSelection, zset::set::SetOperation};
 use fgdb_gql::PreparedGraphSetAggregate;
 use fgdb_gql::algebra::{
@@ -46,9 +47,10 @@ pub(super) enum AnalyticSource {
         input: AnalyticTopology,
         strong: bool,
     },
-    CoreNumbers(Option<RelationId>),
+    CoreNumbers(Option<RelationId>, CoreProjection),
     SelectedCoreNumbers {
         input: AnalyticTopology,
+        projection: CoreProjection,
     },
     TriangleCounts(Option<RelationId>, triangle_counts::Output),
     SelectedTriangleCounts {
@@ -240,12 +242,14 @@ fn core_source(
     relations: SchemaSelection<RelationId>,
     labels: SchemaSelection<LabelId>,
     scoped: bool,
+    projection: CoreProjection,
 ) -> Result<AnalyticSource, StandingQueryError> {
     if !scoped && labels.is_all() && (relations.is_all() || relations.single().is_some()) {
-        return Ok(AnalyticSource::CoreNumbers(relations.single()));
+        return Ok(AnalyticSource::CoreNumbers(relations.single(), projection));
     }
     Ok(AnalyticSource::SelectedCoreNumbers {
         input: analytic_topology(relations, labels)?,
+        projection,
     })
 }
 
@@ -334,14 +338,17 @@ pub(super) fn analytic_procedure(
             GraphSetColumnType::Vertex,
             FnxOutput::Component,
         ),
-        // The maintained kernel collapses opposite arcs to one neighbour.
-        // Directed core instead counts incoming and outgoing incidence.
         FnxAlgorithm::Foundation(FoundationAlgorithm::CoreNumber)
-            if options.projection.directedness == Directedness::Undirected
-                && options.projection.self_loops == SelfLoopPolicy::Drop =>
+            if options.projection.self_loops == SelfLoopPolicy::Drop =>
         {
+            // Reversal exchanges incoming and outgoing incidence and leaves
+            // their sum unchanged for every induced subgraph.
+            let projection = match options.projection.directedness {
+                Directedness::Undirected => CoreProjection::Undirected,
+                Directedness::Directed | Directedness::Reversed => CoreProjection::Directed,
+            };
             (
-                core_source(relations, labels, scoped)?,
+                core_source(relations, labels, scoped, projection)?,
                 GraphSetColumnType::Scalar,
                 FnxOutput::Core,
             )
@@ -936,11 +943,14 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                         policy,
                     )?))
                 }
-                AnalyticSource::CoreNumbers(relation) => StandingQuery::CoreNumbers(Box::new(
-                    self.database
-                        .prepare_standing_core_numbers(cx, relation, policy, true)?,
-                )),
-                AnalyticSource::SelectedCoreNumbers { input } => {
+                AnalyticSource::CoreNumbers(relation, projection) => {
+                    StandingQuery::CoreNumbers(Box::new(
+                        self.database.prepare_standing_core_numbers(
+                            cx, relation, policy, projection, true,
+                        )?,
+                    ))
+                }
+                AnalyticSource::SelectedCoreNumbers { input, projection } => {
                     let input = self.compile_topology(cx, &input, policy, checkpoint)?;
                     StandingQuery::CoreNumbers(Box::new(
                         self.database.prepare_standing_selected_core_numbers(
@@ -951,6 +961,7 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                                 width: 2,
                             },
                             policy,
+                            projection,
                             true,
                         )?,
                     ))
@@ -1721,14 +1732,19 @@ fn rebuild_checked<V: Vfs + Clone>(
                         .first
                         .checked_add(definition.input - first)
                         .ok_or(StandingQueryError::Unsupported)?;
-                    staged
-                        .database
-                        .prepare_standing_selected_core_numbers(cx, definition, policy, true)?
+                    staged.database.prepare_standing_selected_core_numbers(
+                        cx,
+                        definition,
+                        policy,
+                        query.projection(),
+                        true,
+                    )?
                 } else {
                     staged.database.prepare_standing_core_numbers(
                         cx,
                         query.relation,
                         policy,
+                        query.projection(),
                         true,
                     )?
                 };
