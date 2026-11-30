@@ -35,7 +35,7 @@ async fn start_buffered_configured(
 ) {
     let (path, database) = create_buffered_database(cx, name).await;
     drop(database);
-    start_buffered_at(cx, &path, ordered, buffered_config(), false).await
+    start_buffered_at(cx, &path, ordered, buffered_config(), false, 2).await
 }
 
 fn buffered_config() -> fgdb_server::BufferedReadConfig {
@@ -79,6 +79,7 @@ async fn start_buffered_at(
     ordered: bool,
     buffered: fgdb_server::BufferedReadConfig,
     read_only: bool,
+    initial_window_rows: u64,
 ) -> (
     SocketAddr,
     fgdb_server::Shutdown,
@@ -88,7 +89,7 @@ async fn start_buffered_at(
     let limits = ServerLimits {
         max_frame_len: 4096,
         initial_window_bytes: 8192,
-        initial_window_rows: 2,
+        initial_window_rows,
         max_window_bytes: 1 << 20,
         max_window_rows: 1 << 10,
         max_connections: 8,
@@ -245,7 +246,7 @@ fn buffered_wire_reads_select_authenticated_runs_with_post_seal_history() {
             let mut buffered = buffered_config();
             buffered.native_run_limits = profile;
             let (addr, shutdown, mut task, _) =
-                start_buffered_at(cx, &path, true, buffered, false).await;
+                start_buffered_at(cx, &path, true, buffered, false, 2).await;
             let mut reader = Client::connect(cx, addr, token(&reader_grant()))
                 .await
                 .unwrap();
@@ -355,7 +356,7 @@ fn live_root_admission_respects_signed_scopes_and_avoids_revalidating_history_pe
             buffered.limits.max_source_bytes = 1;
             buffered.reuse_live_admission = reuse;
             let (addr, shutdown, mut task, _) =
-                start_buffered_at(cx, &path, true, buffered, false).await;
+                start_buffered_at(cx, &path, true, buffered, false, 2).await;
             let mut reader = Client::connect(cx, addr, token(&reader_grant()))
                 .await
                 .unwrap();
@@ -1929,7 +1930,7 @@ fn buffered_read_only_uses_one_publication_and_refuses_resident_operations() {
         );
         assert_eq!(writer.write(&commit, seed).await.unwrap(), CommitSeq(2));
         let (addr, shutdown, mut task, directory) =
-            start_buffered_at(cx, &path, true, buffered_config(), true).await;
+            start_buffered_at(cx, &path, true, buffered_config(), true, 2).await;
 
         // A separate writer can advance without changing the served checkpoint.
         let mut advance = fgdb::WriteBatch::new(RelationId(1));

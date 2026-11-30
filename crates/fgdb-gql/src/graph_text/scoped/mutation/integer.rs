@@ -2465,7 +2465,7 @@ impl<'a> Parser<'a> {
         let composite_null = !(self.having_operand && self.let_base + depth == 0)
             && self.predicate_start == self.current.at
             && self.starts_composite_null(row)?;
-        Ok(self.let_operand_here()? || collected || metadata || composite_null)
+        Ok(self.let_operand_here(self.route(columns))? || collected || metadata || composite_null)
     }
 
     /// The operand every other form leaves: a property, column or row

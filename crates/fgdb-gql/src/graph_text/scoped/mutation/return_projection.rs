@@ -775,6 +775,20 @@ fn map_capable(
                 | crate::GraphElementMetadata::EndNode,
             ..
         } => true,
+        ReadValueTemplate::Function {
+            function: crate::GraphValueFunction::Coalesce,
+            argument,
+        } => match argument.as_ref() {
+            ReadValueTemplate::List(values) => values.iter().any(|value| {
+                // A selectable graph binding keeps its field access through
+                // COALESCE. The projection still proves and masks its origin.
+                matches!(value, ReadValueTemplate::Column(at)
+                    if matches!(column_type(*at),
+                        Some(GraphSetColumnType::Vertex | GraphSetColumnType::Edge)))
+                    || map_capable(value, key, column_type, parameters)
+            }),
+            _ => false,
+        },
         // A scalar column (a stored property, say) may hold a temporal value,
         // so it reads that value's fields. Any other key could only be NULL
         // or an error, and stays refused here.
@@ -2515,6 +2529,10 @@ impl<'a> Parser<'a> {
     /// of a list literal, a parameter or a name. The scalar SIZE keeps a
     /// property read and every literal.
     pub(super) fn starts_let_operand(&self) -> Result<bool, GraphPatternTextError> {
+        self.starts_let_operand_in(Route::NONE)
+    }
+
+    fn starts_let_operand_in(&self, route: Route<'_, 'a>) -> Result<bool, GraphPatternTextError> {
         // A pattern count (`COUNT { ... }`) is the size of a list the value
         // reader gathers, or already gathered into a hidden column
         // (hoist_comprehension).
@@ -2541,9 +2559,9 @@ impl<'a> Parser<'a> {
         if self.temporal_call()?.is_some() {
             return Ok(true);
         }
-        // A coalesce with a list or map argument (`coalesce(n.tags, [])`)
-        // is the value language's, so it can stand in a list sum.
-        if self.composite_coalesce(&[], false)? {
+        // Coalesce can produce a composite operand from a literal, a bound
+        // element, or a typed row value, even inside scalar arithmetic.
+        if self.composite_coalesce(route.row.unwrap_or_default(), route.graph.is_some())? {
             return Ok(true);
         }
         let call = matches!(lexer.next()?.kind, TokenKind::Punct(b'('));
@@ -3249,8 +3267,11 @@ impl<'a> Parser<'a> {
     /// subscript (`{k:1}.k`, `{k:1}['k']`), whose element may be a composite
     /// or a scalar (fgdb-c4i0d, fgdb-fc7cx). A literal compared with `=` or IN
     /// was already taken by starts_composite_comparison.
-    pub(super) fn let_operand_here(&self) -> Result<bool, GraphPatternTextError> {
-        if self.starts_let_operand()? || self.named_subscript_follows()? {
+    pub(super) fn let_operand_here(
+        &self,
+        route: Route<'_, 'a>,
+    ) -> Result<bool, GraphPatternTextError> {
+        if self.starts_let_operand_in(route)? || self.named_subscript_follows()? {
             return Ok(true);
         }
         if self.is_punct(b'{') {
@@ -4023,7 +4044,14 @@ impl<'a> Parser<'a> {
                         &value,
                         key,
                         &|at| {
-                            if inputs.is_none() && resolve.is_none() {
+                            if let Some(inputs) = inputs.as_ref() {
+                                inputs.get(at).map(projection_type).filter(|kind| {
+                                    matches!(
+                                        kind,
+                                        GraphSetColumnType::Vertex | GraphSetColumnType::Edge
+                                    )
+                                })
+                            } else if resolve.is_none() {
                                 schema.get(at).map(|(_, kind)| *kind)
                             } else if let Some(ValueResolver::Write(leaves)) = resolve.as_ref() {
                                 // Write leaves allocate RETURN binding slots

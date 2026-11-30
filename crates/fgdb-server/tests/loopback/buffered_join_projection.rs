@@ -250,7 +250,11 @@ fn computed_cold_walks_preserve_scoped_paths_and_prepared_parameter_rebinding() 
 #[test]
 fn computed_cold_walk_completion_validates_suffixes_and_releases_cancelled_sources() {
     run(async |cx| {
-        let (addr, shutdown, mut task) = start_buffered(cx, "computed-walk-completion").await;
+        let (path, database) = create_buffered_database(cx, "computed-walk-completion").await;
+        drop(database);
+        // Force the first row onto the wire before evaluating the suffix.
+        let (addr, shutdown, mut task, _) =
+            start_buffered_at(cx, &path, false, buffered_config(), false, 1).await;
         let mut owner = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
             .await
             .unwrap();
