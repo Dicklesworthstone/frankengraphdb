@@ -11,6 +11,9 @@ mod buffered_edge_projection;
 #[path = "buffered_join_projection.rs"]
 mod buffered_join_projection;
 
+#[path = "buffered_fnx.rs"]
+mod buffered_fnx;
+
 async fn start_buffered(
     cx: &Cx,
     name: &str,

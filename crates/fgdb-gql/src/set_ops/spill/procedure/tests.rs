@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     GlaExecutionStats, GqlExecutionStats, GqlQueryError, GqlQueryExecution, GqlQueryPolicy,
-    GraphIntegerBinary, GraphIntegerErrorKind, GraphIntegerExpression, GraphIntegerOp,
-    GraphSetBuildError, GraphSetOperand, GraphSetPredicateOp, ProcedureGraphDirection,
-    ProcedureGraphProjection, ProcedureGraphWeight, ProcedureMissingWeight, ProcedureParallelEdges,
-    ProcedureSelfLoops,
+    GraphElementKey, GraphElementMetadata, GraphIntegerBinary, GraphIntegerErrorKind,
+    GraphIntegerExpression, GraphIntegerOp, GraphSetBuildError, GraphSetOperand,
+    GraphSetPredicateOp, ProcedureGraphDirection, ProcedureGraphProjection, ProcedureGraphWeight,
+    ProcedureMissingWeight, ProcedureParallelEdges, ProcedureSelfLoops,
 };
 use fgdb_delta_types::{LabelId, RelationId};
 use fgdb_types::CanonicalScalar;
@@ -39,6 +39,66 @@ fn expression(left: i64, operation: GraphIntegerBinary, right: i64) -> GraphSetV
 
 fn wide() -> GqlQueryPolicy {
     GqlQueryPolicy::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+}
+
+#[test]
+fn procedure_argument_effects_include_lazy_children_without_evaluating_them() {
+    let vertex = GraphSetValue::Value(GraphValue::Vertex(fgdb_types::VId(7)));
+    let property = GraphSetValue::MapGet {
+        map: Box::new(vertex.clone()),
+        key: "weight".into(),
+        property: GraphElementKey::Property(PropertyKeyId(23)),
+    };
+    let metadata = GraphSetValue::ElementMetadata {
+        kind: GraphElementMetadata::Properties,
+        value: Box::new(vertex),
+        catalog: None,
+    };
+    let unreachable = |value| GraphSetValue::Case {
+        arms: vec![(
+            GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Bool(true))),
+            GraphSetValue::Value(scalar(7)),
+        )],
+        otherwise: Some(Box::new(value)),
+    };
+    for (argument, reads, metadata) in [
+        (GraphSetValue::Value(scalar(7)), false, false),
+        (property.clone(), true, false),
+        (metadata.clone(), true, true),
+        (unreachable(property), true, false),
+        (unreachable(metadata), true, true),
+        (expression(1, GraphIntegerBinary::Divide, 0), false, false),
+    ] {
+        let query = call("fnx", "value", vec![argument]).with_page(0, Some(0));
+        let original = query.canonical_bytes();
+        let plan = AsyncSpillSetPlan::compile_with_single_procedure(&query).unwrap();
+        let source = plan.procedure_source().unwrap();
+        assert_eq!(source.arguments_may_read_elements(), reads);
+        assert_eq!(source.arguments_may_read_element_metadata(), metadata);
+        assert_eq!(query.canonical_bytes(), original);
+    }
+
+    // The capability check is deliberately conservative. Actual evaluation
+    // still skips the metadata branch and needs no element reader.
+    let query = call(
+        "fnx",
+        "value",
+        vec![unreachable(GraphSetValue::ElementMetadata {
+            kind: GraphElementMetadata::Labels,
+            value: Box::new(GraphSetValue::Value(GraphValue::Vertex(fgdb_types::VId(7)))),
+            catalog: None,
+        })],
+    );
+    let plan = AsyncSpillSetPlan::compile_with_single_procedure(&query).unwrap();
+    let source = plan.procedure_source().unwrap();
+    assert!(source.arguments_may_read_elements());
+    assert!(source.arguments_may_read_element_metadata());
+    assert_eq!(
+        source
+            .evaluate_arguments(None, &mut |_| Ok::<_, ()>(()))
+            .unwrap(),
+        [scalar(7)]
+    );
 }
 
 #[test]
