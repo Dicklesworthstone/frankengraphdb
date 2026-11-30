@@ -606,7 +606,10 @@ fn unreserved_manifests_keep_independent_legacy_wire_images() {
         records: vec![record],
         identity_reservation: None,
     };
-    assert_eq!(decode_manifest_with_reservations(&expected).unwrap(), decoded);
+    assert_eq!(
+        decode_manifest_with_reservations(&expected).unwrap(),
+        decoded
+    );
     let mut v2 = expected.clone();
     v2[4..6].copy_from_slice(&MANIFEST_FORMAT_V2.to_be_bytes());
     assert_eq!(decode_manifest_with_reservations(&v2).unwrap(), decoded);
@@ -687,7 +690,10 @@ fn reservations_round_trip_with_catalogs_and_the_full_counter_domain() {
                 read_manifest_with_reservations(&K_OID, NAMESPACE, &bytes, id).unwrap(),
                 expected
             );
-            assert_eq!(read_manifest(&K_OID, NAMESPACE, &bytes, id).unwrap(), records);
+            assert_eq!(
+                read_manifest(&K_OID, NAMESPACE, &bytes, id).unwrap(),
+                records
+            );
         }
     }
     assert_eq!(
@@ -698,7 +704,10 @@ fn reservations_round_trip_with_catalogs_and_the_full_counter_domain() {
 
 #[test]
 fn reservations_can_precede_the_first_partition_but_cannot_be_all_zero() {
-    let reservation = IdentityReservation { vertex: 37, edge: 0 };
+    let reservation = IdentityReservation {
+        vertex: 37,
+        edge: 0,
+    };
     let bytes = encode_manifest_with_reservations(&[], Some(reservation)).unwrap();
     assert_eq!(bytes.len(), 26);
     assert_eq!(
@@ -770,7 +779,10 @@ fn reservation_header_lengths_and_identity_are_independently_checked() {
 #[test]
 fn reservation_records_retain_catalog_root_and_order_refusals() {
     let records = distinct_records();
-    let reservation = Some(IdentityReservation { vertex: 41, edge: 97 });
+    let reservation = Some(IdentityReservation {
+        vertex: 41,
+        edge: 97,
+    });
     let bytes = encode_manifest_with_reservations(&records, reservation).unwrap();
     let first = 26;
     let second = first + 145;
@@ -816,7 +828,10 @@ fn root_publication_preserves_reservations_across_a_store_reopen() {
     use fgdb_strata::store::PublishReceipts;
 
     let dir = scratch_dir("reservation-reopen");
-    let reservation = IdentityReservation { vertex: 89, edge: 233 };
+    let reservation = IdentityReservation {
+        vertex: 89,
+        edge: 233,
+    };
     let (manifest, record) = under_lab(71, {
         let dir = dir.clone();
         move |cx| async move {

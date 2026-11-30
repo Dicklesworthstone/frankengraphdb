@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 use core::task::Poll;
 use fgdb::{Database, DatabaseState, EmbeddedReadView, WeakEmbeddedReadView};
 use fgdb_protocol::body::ErrorCode;
-use fgdb_types::PurposeContexts;
+use fgdb_types::{CommitSeq, PurposeContexts};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as GateLock};
 
@@ -62,6 +62,7 @@ pub(crate) enum Unavailable {
     Fenced,
     Stopping,
     Stale,
+    ReadOnly,
 }
 
 impl Unavailable {
@@ -70,6 +71,7 @@ impl Unavailable {
             Self::Recovering | Self::Stale => ErrorCode::DatabaseRecovering,
             Self::Fenced => ErrorCode::DatabaseUnavailable,
             Self::Stopping => ErrorCode::Draining,
+            Self::ReadOnly => ErrorCode::Statement,
         }
     }
 
@@ -79,6 +81,7 @@ impl Unavailable {
             Self::Stale => "database generation changed; start a new statement or transaction",
             Self::Fenced => "database recovery failed; the database remains unavailable",
             Self::Stopping => "database is draining",
+            Self::ReadOnly => "this database serves only buffered FGP reads",
         }
     }
 }
@@ -178,6 +181,41 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(
+        database: Option<Database>,
+        signal: Arc<CommitSignal>,
+        subscriptions: Arc<AtomicUsize>,
+        beacon: crate::beacon::ConfiguredIndexes,
+        capsule_donors: Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>,
+    ) -> Self {
+        let published = database.as_ref().map(|database| {
+            database
+                .pinned_read_view()
+                .expect("a newly opened served database is healthy")
+                .downgrade()
+        });
+        Self {
+            database: RwLock::new(database),
+            gate: Arc::new(Gate {
+                state: GateLock::new(State {
+                    phase: Phase::Ready,
+                    generation: 1,
+                    active: 0,
+                    stopping: false,
+                    failure: None,
+                    published,
+                    retired: None,
+                    released_subscriptions: 0,
+                    beacon_indexes: beacon.handles,
+                }),
+                signal,
+            }),
+            subscriptions,
+            beacon_definitions: beacon.definitions,
+            capsule_donors,
+        }
+    }
+
     /// The database borrow is held under the writer lock. Clone only the
     /// bounded handle/diagnostic registry and never retain the lifecycle lock
     /// across encoding or I/O. A failed derived save cannot fence base state.
@@ -258,7 +296,7 @@ impl Shared {
     }
 }
 
-/// One task per opened database, owned independently of the listener count.
+/// A writable database owns one recovery task independently of listener count.
 /// The task captures only Shared, never this owner or Server, so no Arc cycle
 /// can retain an unopened listener's database. Drop stops/aborts its child;
 /// ordinary shutdown joins it explicitly through stop_and_join.
@@ -266,6 +304,7 @@ impl Shared {
 pub(crate) struct DatabaseSlot {
     shared: Arc<Shared>,
     worker: Mutex<Option<TaskHandle<()>>>,
+    fixed: Option<Box<crate::buffered::FixedBuffered>>,
 }
 
 impl DatabaseSlot {
@@ -277,30 +316,13 @@ impl DatabaseSlot {
         beacon: crate::beacon::ConfiguredIndexes,
         capsule_donors: Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>,
     ) -> Result<Self, crate::ServerError> {
-        let published = database
-            .pinned_read_view()
-            .expect("a newly opened served database is healthy")
-            .downgrade();
-        let shared = Arc::new(Shared {
-            database: RwLock::new(Some(database)),
-            gate: Arc::new(Gate {
-                state: GateLock::new(State {
-                    phase: Phase::Ready,
-                    generation: 1,
-                    active: 0,
-                    stopping: false,
-                    failure: None,
-                    published: Some(published),
-                    retired: None,
-                    released_subscriptions: 0,
-                    beacon_indexes: beacon.handles,
-                }),
-                signal,
-            }),
+        let shared = Arc::new(Shared::new(
+            Some(database),
+            signal,
             subscriptions,
-            beacon_definitions: beacon.definitions,
+            beacon,
             capsule_donors,
-        });
+        ));
         let task_shared = Arc::clone(&shared);
         // Construct this before spawn, not on the child's first poll: a
         // cancelled/unadmitted task must fence its slot even if never polled.
@@ -316,7 +338,46 @@ impl DatabaseSlot {
         Ok(Self {
             shared,
             worker: Mutex::new(Some(worker)),
+            fixed: None,
         })
+    }
+
+    pub(crate) fn fixed(
+        publication: crate::buffered::FixedBuffered,
+        signal: Arc<CommitSignal>,
+        subscriptions: Arc<AtomicUsize>,
+    ) -> Self {
+        let shared = Shared::new(
+            None,
+            signal,
+            subscriptions,
+            crate::beacon::ConfiguredIndexes {
+                handles: Vec::new(),
+                definitions: Vec::new(),
+            },
+            None,
+        );
+        Self {
+            shared: Arc::new(shared),
+            worker: Mutex::new(None),
+            fixed: Some(Box::new(publication)),
+        }
+    }
+
+    pub(crate) fn fixed_buffered(&self) -> Option<&crate::buffered::FixedBuffered> {
+        self.fixed.as_deref()
+    }
+
+    pub(crate) async fn selected_frontier(
+        &self,
+        cx: &Cx,
+    ) -> Result<(CommitSeq, Generation), Unavailable> {
+        if let Some(fixed) = self.fixed_buffered() {
+            cx.checkpoint().map_err(|_| Unavailable::Stopping)?;
+            return Ok((fixed.publication.frontier(), self.generation()?));
+        }
+        let (view, generation) = self.read_view(cx).await?;
+        Ok((view.frontier(), generation))
     }
 
     pub(crate) fn generation(&self) -> Result<Generation, Unavailable> {
@@ -447,6 +508,9 @@ impl DatabaseSlot {
 
     pub(crate) async fn read(&self, cx: &Cx) -> Result<ReadGuard<'_>, Unavailable> {
         let generation = self.generation()?;
+        if self.fixed.is_some() {
+            return Err(Unavailable::ReadOnly);
+        }
         let guard = self
             .shared
             .database
@@ -462,6 +526,9 @@ impl DatabaseSlot {
 
     pub(crate) async fn write(&self, cx: &Cx) -> Result<WriteGuard<'_>, Unavailable> {
         let generation = self.generation()?;
+        if self.fixed.is_some() {
+            return Err(Unavailable::ReadOnly);
+        }
         let mut guard = self
             .shared
             .database

@@ -132,11 +132,9 @@ impl<'a, V: Vfs + Clone> VertexAdmission<'a, V> {
             {
                 continue;
             }
-            self.identities = Some(
-                self.identities.map_or((row.vid, row.vid), |(first, last)| {
-                    (first.min(row.vid), last.max(row.vid))
-                }),
-            );
+            self.identities = Some(self.identities.map_or((row.vid, row.vid), |(first, last)| {
+                (first.min(row.vid), last.max(row.vid))
+            }));
             let key = (row.vid, row.created_at);
             let incoming = VertexStatement {
                 patch: patch_at,
@@ -279,9 +277,14 @@ mod tests {
             };
             let empty_pool = MemoryPool::new(0, 0).unwrap();
             let empty = VertexAdmission::new(
-                &query, &store, &empty_root, empty_pool.clone(), None, HistoryRange::FULL,
+                &query,
+                &store,
+                &empty_root,
+                empty_pool.clone(),
+                None,
+                HistoryRange::FULL,
             )
-                .unwrap();
+            .unwrap();
             assert_eq!(empty_pool.used(), 0);
             drop(empty);
 
@@ -322,10 +325,15 @@ mod tests {
 
             for fail_at in 0..3 {
                 let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
-                let mut history =
-                    VertexAdmission::new(
-                    &query, &store, &root, pool.clone(), None, HistoryRange::FULL,
-                ).unwrap();
+                let mut history = VertexAdmission::new(
+                    &query,
+                    &store,
+                    &root,
+                    pool.clone(),
+                    None,
+                    HistoryRange::FULL,
+                )
+                .unwrap();
                 {
                     let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                     let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -375,10 +383,15 @@ mod tests {
                 0,
             )
             .unwrap();
-            let mut history =
-                VertexAdmission::new(
-                    &query, &store, &root, pool.clone(), None, HistoryRange::FULL,
-                ).unwrap();
+            let mut history = VertexAdmission::new(
+                &query,
+                &store,
+                &root,
+                pool.clone(),
+                None,
+                HistoryRange::FULL,
+            )
+            .unwrap();
             {
                 let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                 let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -411,10 +424,15 @@ mod tests {
             // Admission never trusts a birth locator after its object changes,
             // even though the first visit already authenticated those bytes.
             let pool = MemoryPool::new(3 * 1024 * 1024, 0).unwrap();
-            let mut history =
-                VertexAdmission::new(
-                    &query, &store, &root, pool.clone(), None, HistoryRange::FULL,
-                ).unwrap();
+            let mut history = VertexAdmission::new(
+                &query,
+                &store,
+                &root,
+                pool.clone(),
+                None,
+                HistoryRange::FULL,
+            )
+            .unwrap();
             {
                 let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
                 let rows = store.get_patch(&query, first_id).await.unwrap();
@@ -575,11 +593,15 @@ mod tests {
                     .unwrap();
                 assert!(counts.needs_history(rows[0].vid.0), "{name}");
                 assert!(!counts.needs_history(1), "singleton in {name}");
-                let mut history =
-                    VertexAdmission::new(
-                        &query, &store, &root, pool.clone(), Some(&counts), HistoryRange::FULL,
-                    )
-                        .unwrap();
+                let mut history = VertexAdmission::new(
+                    &query,
+                    &store,
+                    &root,
+                    pool.clone(),
+                    Some(&counts),
+                    HistoryRange::FULL,
+                )
+                .unwrap();
                 let mut result = Ok(());
                 for (at, patch) in root.vertex_patches.iter().enumerate() {
                     let _incoming = pool.reserve(&query, OBJECT_WORKSPACE_BYTES).unwrap();
@@ -603,11 +625,13 @@ mod tests {
                 );
                 drop(history);
                 let retained = pool.used();
-                let refusal = || BufferedReadError::Memory(MemoryError::ResourceExhausted {
-                    requested: VERTEX_HISTORY_ENTRY_BYTES,
-                    available: 0,
-                    limit: 3 * 1024 * 1024,
-                });
+                let refusal = || {
+                    BufferedReadError::Memory(MemoryError::ResourceExhausted {
+                        requested: VERTEX_HISTORY_ENTRY_BYTES,
+                        available: 0,
+                        limit: 3 * 1024 * 1024,
+                    })
+                };
                 // Replay the same adversarial histories through the bounded
                 // path. The target lies above the split; both singleton rows
                 // precede it physically. A filtered enumeration would refault

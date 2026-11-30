@@ -225,7 +225,20 @@ pub(crate) async fn prepare_read(
     query
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-    let (view, generation) = db.db.read_view(cx).await.map_err(Refusal::from)?;
+    enum CatalogSource<'a> {
+        Fixed(&'a crate::buffered::FixedBuffered),
+        Resident(fgdb::EmbeddedReadView),
+    }
+    let (catalog, generation) = match db.db.fixed_buffered() {
+        Some(fixed) => (
+            CatalogSource::Fixed(fixed),
+            db.db.generation().map_err(Refusal::from)?,
+        ),
+        None => {
+            let (view, generation) = db.db.read_view(cx).await.map_err(Refusal::from)?;
+            (CatalogSource::Resident(view), generation)
+        }
+    };
     let parameters = query.with_restriction(|| {
         convert::parameters(&request.parameters, None)
             .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
@@ -254,11 +267,17 @@ pub(crate) async fn prepare_read(
             &request.statement,
             &parameters,
             |statement, parameters| {
-                symbols_at(
-                    &view,
-                    &db.symbols,
-                    &[statement_catalog_cut(statement, parameters)?],
-                )
+                let cut = statement_catalog_cut(statement, parameters)?;
+                match &catalog {
+                    CatalogSource::Fixed(fixed) => {
+                        let selected = cut.unwrap_or(fixed.publication.frontier());
+                        super::buffered::buffered_symbols(
+                            db,
+                            fixed.catalog.symbol_catalog_at(selected),
+                        )
+                    }
+                    CatalogSource::Resident(view) => symbols_at(view, &db.symbols, &[cut]),
+                }
             },
         )
     });

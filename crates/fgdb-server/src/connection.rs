@@ -571,8 +571,8 @@ pub(crate) async fn run_inner(
                 // not wait behind the writer's publication I/O just to learn
                 // its last published frontier. Pin that frontier together
                 // with its recovery fence, as ordinary read sessions do.
-                let (frontier, generation) = match chosen.db.read_view(cx).await {
-                    Ok((view, generation)) => (view.frontier().0, generation),
+                let (frontier, generation) = match chosen.db.selected_frontier(cx).await {
+                    Ok((frontier, generation)) => (frontier.0, generation),
                     Err(error) => {
                         let refusal = ErrorBody {
                             code: error.code(),

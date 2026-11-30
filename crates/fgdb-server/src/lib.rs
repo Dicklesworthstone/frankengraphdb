@@ -287,6 +287,9 @@ pub struct DatabaseConfig {
     /// `ordered_reads`. Durable catalog names and admitted native profiles
     /// are required; differences and the live writer retain resident owners.
     pub buffered_reads: Option<BufferedReadConfig>,
+    /// Serve one authenticated publication without opening a writer. Only
+    /// buffered FGP source and ordered reads can execute on this database.
+    pub buffered_read_only: bool,
 }
 
 impl DatabaseConfig {
@@ -315,6 +318,7 @@ impl DatabaseConfig {
             subscription_max_coalesced_ticks: NonZeroUsize::MIN,
             ordered_reads: None,
             buffered_reads: None,
+            buffered_read_only: false,
             capsule_donor: None,
             capsule_donor_fallbacks: Vec::new(),
         }
@@ -373,6 +377,8 @@ pub enum ServerError {
     DuplicateDatabase(String),
     InvalidDatabaseName,
     Open(fgdb::OpenError),
+    BufferedOpen(fgdb::BufferedOpenError),
+    InvalidBufferedReadOnly,
     CapsuleRecovery(fgdb::CapsuleRecoveryError),
     CapsuleDonorList(fgdb_chronicle::commit::donor::DonorListError),
     Catalog(fgdb::ReadError),
@@ -405,6 +411,10 @@ impl core::fmt::Display for ServerError {
                 f.write_str("a database name must be 1..=128 bytes of [A-Za-z0-9_.-]")
             }
             Self::Open(error) => write!(f, "cannot open database: {error}"),
+            Self::BufferedOpen(error) => write!(f, "cannot open buffered database: {error}"),
+            Self::InvalidBufferedReadOnly => f.write_str(
+                "a buffered read-only database needs buffered reads and cannot use capsule donors, Beacon indexes or live writer admission",
+            ),
             Self::CapsuleRecovery(error) => write!(f, "cannot recover served database: {error}"),
             Self::CapsuleDonorList(error) => write!(f, "invalid capsule donors: {error}"),
             Self::Catalog(error) => write!(f, "cannot read database symbol catalog: {error}"),
@@ -581,7 +591,7 @@ impl Server {
 
     /// Open the database at `path` and serve it under `config`.
     ///
-    /// `cx` owns the database's recovery child and must belong to the host
+    /// For a writable database, `cx` owns the recovery child and must belong to the host
     /// region that lives with this server. Ending a temporary opening region
     /// interrupts that child and fences the database; listener drain joins
     /// it before returning.
@@ -603,6 +613,17 @@ impl Server {
         if self.databases.contains_key(name) {
             return Err(ServerError::DuplicateDatabase(name.clone()));
         }
+        if config.buffered_read_only
+            && (config
+                .buffered_reads
+                .as_ref()
+                .is_none_or(|reads| reads.reuse_live_admission)
+                || config.capsule_donor.is_some()
+                || !config.capsule_donor_fallbacks.is_empty()
+                || !config.beacon_indexes.is_empty())
+        {
+            return Err(ServerError::InvalidBufferedReadOnly);
+        }
         beacon::validate(&config.beacon_indexes)?;
         let authority = issuer(config.issuer_key, &config.keys, config.policy_epoch)
             .map_err(ServerError::Issuer)?;
@@ -616,46 +637,6 @@ impl Server {
             .transpose()?;
         let namespace = config.keys.namespace.0;
         let contexts = PurposeContexts::narrow_runtime_root(cx);
-        use fgdb_chronicle::commit::donor::{CapsuleDonors, DonorListError};
-        let donor_configuration = match config.capsule_donor {
-            Some(primary) => Some((primary, config.capsule_donor_fallbacks)),
-            None if config.capsule_donor_fallbacks.is_empty() => None,
-            None => {
-                return Err(ServerError::CapsuleDonorList(
-                    DonorListError::MissingPrimary,
-                ));
-            }
-        };
-        let mut db = match donor_configuration.as_ref() {
-            Some((primary, fallbacks)) => Database::open_with_capsule_donors(
-                &contexts.commit(),
-                &contexts.repl(),
-                path,
-                config.keys,
-                CapsuleDonors::with_fallbacks(primary, fallbacks)
-                    .map_err(ServerError::CapsuleDonorList)?,
-            )
-            .await
-            .map_err(ServerError::CapsuleRecovery)?,
-            None => Database::open(&contexts.commit(), path, config.keys)
-                .await
-                .map_err(ServerError::Open)?,
-        };
-        if let Some(expected) = config.catalog_frontier {
-            let actual = db.frontier().map_err(ServerError::Catalog)?;
-            if expected != actual {
-                return Err(ServerError::CatalogChanged { expected, actual });
-            }
-        }
-        let symbols = config
-            .symbols
-            .with_catalog(db.symbol_catalog().map_err(ServerError::Catalog)?)
-            .map_err(ServerError::Symbols)?;
-        if buffered_reads.is_some()
-            && !symbols.matches_catalog(db.symbol_catalog().map_err(ServerError::Catalog)?)
-        {
-            return Err(ServerError::BufferedSymbols);
-        }
         let statement_clock = fgdb::StatementClock::new(|_| {
             let elapsed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -663,19 +644,6 @@ impl Server {
             let nanos = i128::try_from(elapsed.as_nanos()).ok()?;
             fgdb_types::CanonicalTimestamp::offset_only(nanos, 0).ok()
         });
-        db.set_statement_clock(Some(statement_clock.clone()));
-        db.set_read_cache_limits(&contexts.query(), config.read_cache_limits)
-            .map_err(ServerError::ReadCache)?;
-        let beacon = beacon::ConfiguredIndexes {
-            handles: beacon::register(
-                &contexts.commit(),
-                &contexts.query(),
-                &mut db,
-                &config.beacon_indexes,
-            )
-            .await?,
-            definitions: config.beacon_indexes,
-        };
         let mut incarnation_input = b"fgdb-server:incarnation:v1".to_vec();
         incarnation_input.extend_from_slice(&namespace);
         let incarnation = fgdb_crypto::keyed_hash(&self.secret, &incarnation_input).0;
@@ -685,14 +653,91 @@ impl Server {
         let authority_commitment = fgdb_crypto::hash(&commitment_input).0;
         let commits = Arc::new(commits::CommitSignal::default());
         let subscriptions = Arc::new(AtomicUsize::new(0));
-        let db = recovery::DatabaseSlot::new(
-            cx,
-            db,
-            Arc::clone(&commits),
-            Arc::clone(&subscriptions),
-            beacon,
-            donor_configuration,
-        )?;
+        let check_frontier = |actual| {
+            if let Some(expected) = config.catalog_frontier
+                && expected != actual
+            {
+                return Err(ServerError::CatalogChanged { expected, actual });
+            }
+            Ok(())
+        };
+        let bind_symbols = |catalog: &fgdb_delta_types::catalog::SymbolCatalog| {
+            let symbols = config
+                .symbols
+                .with_catalog(catalog)
+                .map_err(ServerError::Symbols)?;
+            if buffered_reads.is_some() && !symbols.matches_catalog(catalog) {
+                return Err(ServerError::BufferedSymbols);
+            }
+            Ok(symbols)
+        };
+        let (db, symbols) = if config.buffered_read_only {
+            let fixed = buffered_reads
+                .as_ref()
+                .ok_or(ServerError::InvalidBufferedReadOnly)?
+                .open_fixed(&contexts.commit(), path, config.keys)
+                .await?;
+            check_frontier(fixed.publication.frontier())?;
+            let symbols = bind_symbols(fixed.catalog.symbol_catalog())?;
+            let slot = recovery::DatabaseSlot::fixed(
+                fixed,
+                Arc::clone(&commits),
+                Arc::clone(&subscriptions),
+            );
+            (slot, symbols)
+        } else {
+            use fgdb_chronicle::commit::donor::{CapsuleDonors, DonorListError};
+            let donor_configuration = match config.capsule_donor {
+                Some(primary) => Some((primary, config.capsule_donor_fallbacks)),
+                None if config.capsule_donor_fallbacks.is_empty() => None,
+                None => {
+                    return Err(ServerError::CapsuleDonorList(
+                        DonorListError::MissingPrimary,
+                    ));
+                }
+            };
+            let mut db = match donor_configuration.as_ref() {
+                Some((primary, fallbacks)) => Database::open_with_capsule_donors(
+                    &contexts.commit(),
+                    &contexts.repl(),
+                    path,
+                    config.keys,
+                    CapsuleDonors::with_fallbacks(primary, fallbacks)
+                        .map_err(ServerError::CapsuleDonorList)?,
+                )
+                .await
+                .map_err(ServerError::CapsuleRecovery)?,
+                None => Database::open(&contexts.commit(), path, config.keys)
+                    .await
+                    .map_err(ServerError::Open)?,
+            };
+            if config.catalog_frontier.is_some() {
+                check_frontier(db.frontier().map_err(ServerError::Catalog)?)?;
+            }
+            let symbols = bind_symbols(db.symbol_catalog().map_err(ServerError::Catalog)?)?;
+            db.set_statement_clock(Some(statement_clock.clone()));
+            db.set_read_cache_limits(&contexts.query(), config.read_cache_limits)
+                .map_err(ServerError::ReadCache)?;
+            let beacon = beacon::ConfiguredIndexes {
+                handles: beacon::register(
+                    &contexts.commit(),
+                    &contexts.query(),
+                    &mut db,
+                    &config.beacon_indexes,
+                )
+                .await?,
+                definitions: config.beacon_indexes,
+            };
+            let slot = recovery::DatabaseSlot::new(
+                cx,
+                db,
+                Arc::clone(&commits),
+                Arc::clone(&subscriptions),
+                beacon,
+                donor_configuration,
+            )?;
+            (slot, symbols)
+        };
         self.databases.insert(
             config.name,
             Arc::new(Served {

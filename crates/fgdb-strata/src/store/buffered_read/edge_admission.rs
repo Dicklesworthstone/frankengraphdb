@@ -364,7 +364,8 @@ pub(super) async fn validate_partitioned<V: Vfs + Clone>(
     }
     let mut envelope: Option<HistoryRange> = None;
     for (descriptor, hint) in descriptors.iter().zip(hints) {
-        cx.buffered_checkpoint().map_err(BufferedReadError::Interrupted)?;
+        cx.buffered_checkpoint()
+            .map_err(BufferedReadError::Interrupted)?;
         observe(HistoryReadEvent::Inspect)?;
         if hint.isolated {
             continue;
@@ -387,13 +388,15 @@ pub(super) async fn validate_partitioned<V: Vfs + Clone>(
     };
     let mut partitions = HistoryPartitions::new(cx, pool, envelope)?;
     while let Some(range) = partitions.next() {
-        cx.buffered_checkpoint().map_err(BufferedReadError::Interrupted)?;
+        cx.buffered_checkpoint()
+            .map_err(BufferedReadError::Interrupted)?;
         observe(HistoryReadEvent::Inspect)?;
         let mut split = false;
         {
             let mut history = EdgeAdmission::new(cx, pool, true)?;
             for (at, reference) in root.blocks.iter().enumerate() {
-                cx.buffered_checkpoint().map_err(BufferedReadError::Interrupted)?;
+                cx.buffered_checkpoint()
+                    .map_err(BufferedReadError::Interrupted)?;
                 observe(HistoryReadEvent::Inspect)?;
                 let hint = hints[at];
                 if hint.isolated
@@ -408,15 +411,21 @@ pub(super) async fn validate_partitioned<V: Vfs + Clone>(
                 let bytes = store
                     .get_bytes(cx, crate::DeltaBlockVersion(reference.block_id))
                     .await?;
-                observe(HistoryReadEvent::Read(RootReadEvent::SourceBytes(bytes.len())))?;
+                observe(HistoryReadEvent::Read(RootReadEvent::SourceBytes(
+                    bytes.len(),
+                )))?;
                 let entries = crate::read_block(
                     store.k_oid.expose(),
                     store.namespace,
                     &bytes,
                     reference.block_id,
                 )
-                .map_err(|error| StoreError::MalformedRoot(crate::root::RootError::Block { at, error }))?;
-                observe(HistoryReadEvent::Read(RootReadEvent::Incidences(entries.len())))?;
+                .map_err(|error| {
+                    StoreError::MalformedRoot(crate::root::RootError::Block { at, error })
+                })?;
+                observe(HistoryReadEvent::Read(RootReadEvent::Incidences(
+                    entries.len(),
+                )))?;
                 let result = history.observe_block(
                     cx,
                     at,
@@ -425,7 +434,8 @@ pub(super) async fn validate_partitioned<V: Vfs + Clone>(
                     crate::header_predecessor(&bytes),
                     Some(RoutedFamily {
                         descriptors,
-                        expected: (hint.previous != at).then(|| root.blocks[hint.previous].block_id),
+                        expected: (hint.previous != at)
+                            .then(|| root.blocks[hint.previous].block_id),
                         isolated: false,
                         counts,
                         range: Some(range),

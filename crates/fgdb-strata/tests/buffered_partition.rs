@@ -2762,9 +2762,9 @@ fn cold_edge_and_vertex_history_reuse_the_same_admission_budget() {
                     .expect("a late descriptor lie cannot authorize history replay");
                 assert!(
                     matches!(&error, BufferedReadError::Store(error)
-                        if matches!(**error, StoreError::MalformedRoot(
-                            fgdb_strata::root::RootError::InvalidDescriptor
-                        ))),
+                    if matches!(**error, StoreError::MalformedRoot(
+                        fgdb_strata::root::RootError::InvalidDescriptor
+                    ))),
                     "{error:?}"
                 );
                 assert_eq!(small.used(), 0);
@@ -4111,7 +4111,11 @@ fn vertex_topology_refusal_at_each_work_boundary_fuses_and_refunds() {
 // history law (or the explicitly changed descriptor) is false.
 fn edge_history_descriptor(bytes: &[u8], entries: &[AdjacencyEntry]) -> [u8; 205] {
     let mut descriptor = [0; 205];
-    let first = entries.iter().map(|row| (row.eid, row.created_at)).min().unwrap();
+    let first = entries
+        .iter()
+        .map(|row| (row.eid, row.created_at))
+        .min()
+        .unwrap();
     let last = entries.iter().map(|row| row.eid).max().unwrap();
     descriptor[..4].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
     descriptor[4..36].copy_from_slice(&fgdb_strata::tiered::buffer::extent_checksum(bytes));
@@ -4165,7 +4169,11 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
     run(|contexts, dir| async move {
         const COUNT: u128 = 12_288;
         for spread in [false, true] {
-            let dir = dir.join(if spread { "opposite-halves" } else { "shared-prefix" });
+            let dir = dir.join(if spread {
+                "opposite-halves"
+            } else {
+                "shared-prefix"
+            });
             std::fs::create_dir(&dir).unwrap();
             let commit = contexts.commit();
             let query = contexts.query();
@@ -4246,18 +4254,22 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 assert!(matches!(
                     store
                         .open_buffered_root_with_history_counts(
-                            &query, id, pool.clone(), bounded, bytes,
+                            &query,
+                            id,
+                            pool.clone(),
+                            bounded,
+                            bytes,
                         )
                         .await,
-                    Err(BufferedReadError::Memory(MemoryError::ResourceExhausted { .. }))
+                    Err(BufferedReadError::Memory(
+                        MemoryError::ResourceExhausted { .. }
+                    ))
                 ));
                 assert_eq!(pool.used(), 0);
             }
             let roomy = MemoryPool::new(8 * 1024 * 1024, 0).unwrap();
             let mut oracle = store
-                .open_buffered_root_with_history_counts(
-                    &query, id, roomy.clone(), bounded, 0,
-                )
+                .open_buffered_root_with_history_counts(&query, id, roomy.clone(), bounded, 0)
                 .await
                 .unwrap();
             let mut partitioned = store
@@ -4302,14 +4314,18 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 store
                     .open_buffered_root(&query, id, pool.clone(), short_source)
                     .await,
-                Err(BufferedReadError::Limit { resource: "buffered source bytes", .. })
+                Err(BufferedReadError::Limit {
+                    resource: "buffered source bytes",
+                    ..
+                })
             ));
             assert_eq!(pool.used(), 0);
-            let short_work = BufferedReadLimits { max_work: 60_000, ..bounded };
+            let short_work = BufferedReadLimits {
+                max_work: 60_000,
+                ..bounded
+            };
             let control = store
-                .open_buffered_root_with_history_counts(
-                    &query, id, roomy.clone(), short_work, 0,
-                )
+                .open_buffered_root_with_history_counts(&query, id, roomy.clone(), short_work, 0)
                 .await
                 .unwrap();
             drop(control);
@@ -4318,7 +4334,10 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 store
                     .open_buffered_root(&query, id, pool.clone(), short_work)
                     .await,
-                Err(BufferedReadError::Limit { resource: "buffered source work", .. })
+                Err(BufferedReadError::Limit {
+                    resource: "buffered source work",
+                    ..
+                })
             ));
             assert_eq!(pool.used(), 0);
 
@@ -4328,7 +4347,12 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
 
                 let probe = Arc::new(SimulationCheckpointProbe::new(None));
                 let counted = query.with_checkpoint_probe(Arc::clone(&probe));
-                drop(store.open_buffered_root(&counted, id, pool.clone(), bounded).await.unwrap());
+                drop(
+                    store
+                        .open_buffered_root(&counted, id, pool.clone(), bounded)
+                        .await
+                        .unwrap(),
+                );
                 let checkpoints = probe.calls();
                 assert!(checkpoints > 4);
                 for stop in [1, checkpoints / 2, checkpoints - 1, checkpoints] {
@@ -4344,7 +4368,12 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                     assert_eq!(probe.calls(), stop);
                     assert_eq!(pool.used(), 0);
                 }
-                drop(store.open_buffered_root(&query, id, pool.clone(), bounded).await.unwrap());
+                drop(
+                    store
+                        .open_buffered_root(&query, id, pool.clone(), bounded)
+                        .await
+                        .unwrap(),
+                );
                 assert_eq!(pool.used(), 0);
             }
 
@@ -4360,7 +4389,10 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 ),
                 (
                     "changed relation",
-                    tail_rows.map(|row| AdjacencyEntry { relation: RelationId(6), ..row }),
+                    tail_rows.map(|row| AdjacencyEntry {
+                        relation: RelationId(6),
+                        ..row
+                    }),
                     None,
                     0,
                 ),
@@ -4403,7 +4435,8 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 *bad.blocks.last_mut().unwrap() = BlockRef {
                     block_id: block.0,
                     first_seq: rows.iter().map(|row| row.created_at).min().unwrap(),
-                    last_seq: rows.iter()
+                    last_seq: rows
+                        .iter()
                         .map(|row| row.retired_at.unwrap_or(row.created_at))
                         .max()
                         .unwrap(),
@@ -4411,8 +4444,7 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 assert!(store.put_root(&commit, &bad).await.is_err(), "{name}");
                 let mut described = descriptors.clone();
                 let at = (bad.blocks.len() - 1) * 205;
-                described[at..at + 205]
-                    .copy_from_slice(&edge_history_descriptor(&bytes, &rows));
+                described[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &rows));
                 let (forged, bytes) = edge_history_test_root(&bad, &described);
                 std::fs::write(store.path(forged.0), bytes).unwrap();
                 let error = store
@@ -4427,9 +4459,16 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 assert!(
                     matches!(
                         (kind, error.as_ref()),
-                        (0, StoreError::MalformedRoot(RootError::EdgeIdentityMismatch { .. }))
-                            | (1, StoreError::MalformedRoot(RootError::EdgeRetirementMismatch { .. }))
-                            | (2, StoreError::MalformedRoot(RootError::BlockChainMismatch { .. }))
+                        (
+                            0,
+                            StoreError::MalformedRoot(RootError::EdgeIdentityMismatch { .. })
+                        ) | (
+                            1,
+                            StoreError::MalformedRoot(RootError::EdgeRetirementMismatch { .. })
+                        ) | (
+                            2,
+                            StoreError::MalformedRoot(RootError::BlockChainMismatch { .. })
+                        )
                     ),
                     "{name}: {error:?}"
                 );
@@ -4451,7 +4490,9 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
 
             std::fs::copy(store.path(root.blocks[0].block_id), store.path(tail.0)).unwrap();
             assert!(matches!(
-                store.open_buffered_root(&query, id, pool.clone(), bounded).await,
+                store
+                    .open_buffered_root(&query, id, pool.clone(), bounded)
+                    .await,
                 Err(BufferedReadError::Store(_))
             ));
             assert_eq!(pool.used(), 0);
@@ -4522,12 +4563,19 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
         // not. The coarse block-count estimate does not build hints up front.
         let pool = MemoryPool::new(1_670_000, 0).unwrap();
         assert!(matches!(
-            store.open_buffered_root_with_history_counts(
-                &query, id, pool.clone(), bounded, 0,
-            ).await,
-            Err(BufferedReadError::Memory(MemoryError::ResourceExhausted { .. }))
+            store
+                .open_buffered_root_with_history_counts(&query, id, pool.clone(), bounded, 0,)
+                .await,
+            Err(BufferedReadError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            ))
         ));
-        drop(store.open_buffered_root(&query, id, pool.clone(), bounded).await.unwrap());
+        drop(
+            store
+                .open_buffered_root(&query, id, pool.clone(), bounded)
+                .await
+                .unwrap(),
+        );
         assert_eq!(pool.used(), 0);
 
         let mut invalid = isolated;
@@ -4537,8 +4585,7 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
         root.blocks.last_mut().unwrap().block_id = block.0;
         assert!(store.put_root(&commit, &root).await.is_err());
         let at = (root.blocks.len() - 1) * 205;
-        descriptors[at..at + 205]
-            .copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
+        descriptors[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
         let (forged, bytes) = edge_history_test_root(&root, &descriptors);
         std::fs::write(store.path(forged.0), bytes).unwrap();
         assert!(matches!(
@@ -4562,11 +4609,8 @@ fn a_single_edge_identity_that_exceeds_the_pool_keeps_the_original_refusal() {
         let mut source = 0;
         for version in 1..=160 {
             let retired = (version < 160).then_some(version + 1);
-            let bytes = encode_block(
-                0,
-                previous,
-                &[edge(u128::MAX, 3, 7, version, retired)],
-            ).unwrap();
+            let bytes =
+                encode_block(0, previous, &[edge(u128::MAX, 3, 7, version, retired)]).unwrap();
             source += bytes.len();
             let block = store.put(&commit, &bytes).await.unwrap();
             blocks.push(BlockRef {
@@ -4576,14 +4620,20 @@ fn a_single_edge_identity_that_exceeds_the_pool_keeps_the_original_refusal() {
             });
             previous = Some(block);
         }
-        let root = store.put_root(&commit, &PartitionRoot {
-            graph: GraphId(1),
-            branch: BranchId(2),
-            partition: 0,
-            published_at: CommitSeq(160),
-            blocks,
-            vertex_patches: Vec::new(),
-        }).await.unwrap();
+        let root = store
+            .put_root(
+                &commit,
+                &PartitionRoot {
+                    graph: GraphId(1),
+                    branch: BranchId(2),
+                    partition: 0,
+                    published_at: CommitSeq(160),
+                    blocks,
+                    vertex_patches: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
         let bounded = BufferedReadLimits {
             max_blocks: 160,
             max_root_bytes: 48 * 1024,
@@ -4592,9 +4642,11 @@ fn a_single_edge_identity_that_exceeds_the_pool_keeps_the_original_refusal() {
             ..limits()
         };
         let pool = MemoryPool::new(1_250_000, 0).unwrap();
-        let disabled = store.open_buffered_root_with_history_counts(
-            &query, root, pool.clone(), bounded, 0,
-        ).await.err().expect("the original exact history must exceed this pool");
+        let disabled = store
+            .open_buffered_root_with_history_counts(&query, root, pool.clone(), bounded, 0)
+            .await
+            .err()
+            .expect("the original exact history must exceed this pool");
         let BufferedReadError::Memory(original) = disabled else {
             panic!("unexpected original refusal: {disabled:?}");
         };

@@ -39,7 +39,7 @@ USAGE:
       DATABASE := --database <name>=<path> --key-file <path> --issuer-key-file <path>
                   [--kek-passphrase-file <path>] [--strata-ecs]
                   [--policy-epoch <n>] [--write-relation <u64>] [--query-scratch-dir <path>]
-                  [--buffered-reads-memory-bytes <n>]
+                  [--buffered-reads-memory-bytes <n>] [--buffered-read-only]
                   [--buffered-reads-root-bytes <n>]
                   [--buffered-reads-max-source-bytes <n>]
                   [--buffered-reads-max-work-units <n>]
@@ -139,10 +139,18 @@ sources, including any or finite relation types, through external relational
 and aggregate operators; unsupported shapes refuse. Difference reads and the
 live writer retain their existing resident sources.
 
+--buffered-read-only opens a fixed published checkpoint for buffered FGP
+source and ordered reads, including prepared handles. It requires
+--buffered-reads-memory-bytes for the same database. The host must retain
+the checkpoint's immutable objects while serving it. Restart to select a
+newer publication. Maintenance, capsule donors, Beacon indexes and
+--buffered-reuse-live-admission are incompatible with this mode.
+
 --buffered-reads-root-bytes sets the encoded root and segment byte limit for
-one cold read. The default root decode reservation is one quarter of the
-shared pool. This option allows reserving up to half for root decoding, with
-pool admission and cache charges still enforced. It requires
+one cold read. The default transfer limit is one sixty-fourth of the shared
+pool and the override can double it. For read-only pools above 64 MiB, the
+default and maximum transfer limit are half the pool. Decoded graph memory
+and cache charges retain their own pool admission. This option requires
 --buffered-reads-memory-bytes for the same database.
 
 --buffered-reads-max-source-bytes sets the positive encoded payload byte limit
@@ -347,6 +355,7 @@ struct DatabaseOptions {
     capsule_donor: Option<PathBuf>,
     capsule_donor_fallbacks: Vec<PathBuf>,
     buffered_reads_memory_bytes: Option<NonZeroUsize>,
+    buffered_read_only: bool,
     buffered_reads_root_bytes: Option<NonZeroUsize>,
     buffered_reads_source_bytes: Option<NonZeroUsize>,
     buffered_reads_work: Option<NonZeroUsize>,
@@ -368,7 +377,12 @@ struct DatabaseOptions {
 
 impl DatabaseOptions {
     fn buffered_read_config(&self) -> Option<BufferedReadConfig> {
-        let mut buffered = BufferedReadConfig::new(self.buffered_reads_memory_bytes?.get());
+        let memory = self.buffered_reads_memory_bytes?.get();
+        let mut buffered = if self.buffered_read_only {
+            BufferedReadConfig::for_read_only(memory)
+        } else {
+            BufferedReadConfig::new(memory)
+        };
         if let Some(bytes) = self.buffered_reads_root_bytes {
             buffered.limits.max_root_bytes = bytes.get();
             buffered.limits.max_blocks = bytes.get();
@@ -699,6 +713,7 @@ impl ServeOptions {
                         capsule_donor: None,
                         capsule_donor_fallbacks: Vec::new(),
                         buffered_reads_memory_bytes: None,
+                        buffered_read_only: false,
                         buffered_reads_root_bytes: None,
                         buffered_reads_source_bytes: None,
                         buffered_reads_work: None,
@@ -753,6 +768,9 @@ impl ServeOptions {
                                 &db.capsule_donor_fallbacks,
                             )
                             .map_err(Failure::usage)?;
+                        }
+                        "--buffered-read-only" if !db.buffered_read_only => {
+                            db.buffered_read_only = true;
                         }
                         "--buffered-reads-memory-bytes"
                             if db.buffered_reads_memory_bytes.is_none() =>
@@ -894,6 +912,22 @@ impl ServeOptions {
             WebSocketConfig::new(hosts, websocket_origins.clone()).map_err(Failure::usage)?;
         }
         for db in &databases {
+            if db.buffered_read_only {
+                if db.buffered_reads_memory_bytes.is_none() {
+                    return Err(Failure::usage(
+                        "--buffered-read-only requires --buffered-reads-memory-bytes for the same database",
+                    ));
+                }
+                if db.buffered_reuse_live_admission
+                    || db.capsule_donor.is_some()
+                    || !db.beacon_indexes.is_empty()
+                    || db.maintenance_intervals.iter().any(Option::is_some)
+                {
+                    return Err(Failure::usage(
+                        "--buffered-read-only is incompatible with live writer admission, capsule donors, Beacon indexes and scheduled maintenance",
+                    ));
+                }
+            }
             if db.buffered_reads_source_bytes.is_some() && db.buffered_reads_memory_bytes.is_none()
             {
                 return Err(Failure::usage(
@@ -911,7 +945,12 @@ impl ServeOptions {
                         "--buffered-reads-root-bytes requires --buffered-reads-memory-bytes for the same database",
                     )
                 })?;
-                let maximum = 2 * BufferedReadLimits::root_bytes_for_pool(memory.get());
+                let memory = memory.get();
+                let mut maximum = 2 * BufferedReadLimits::root_bytes_for_pool(memory);
+                if db.buffered_read_only {
+                    maximum =
+                        maximum.max(BufferedReadLimits::standalone_root_bytes_for_pool(memory));
+                }
                 if root_bytes.get() > maximum {
                     return Err(Failure::usage(format!(
                         "--buffered-reads-root-bytes exceeds {maximum} for database {:?}",
@@ -1082,6 +1121,7 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
         config.capsule_donor = db.capsule_donor;
         config.capsule_donor_fallbacks = db.capsule_donor_fallbacks;
         config.buffered_reads = buffered_reads;
+        config.buffered_read_only = db.buffered_read_only;
         if let Some(ticks) = db.subscription_coalesce_ticks {
             config.subscription_max_coalesced_ticks = ticks;
         }
@@ -2367,6 +2407,7 @@ mod tests {
         };
         let defaults = parse(&[]).unwrap_or_else(|error| panic!("{}", error.message));
         assert!(defaults.databases[0].buffered_reads_memory_bytes.is_none());
+        assert!(!defaults.databases[0].buffered_read_only);
         assert!(!defaults.databases[0].buffered_reuse_live_admission);
         assert!(defaults.databases[0].buffered_native_run_limits.is_none());
         let flag = "--buffered-reads-memory-bytes";
@@ -2423,6 +2464,16 @@ mod tests {
         let options = parse(&args).unwrap_or_else(|error| panic!("{}", error.message));
         assert!(options.databases[0].buffered_reuse_live_admission);
         assert!(!options.databases[1].buffered_reuse_live_admission);
+        let read_only = "--buffered-read-only";
+        assert!(parse(&[read_only]).is_err());
+        assert!(parse(&[flag, "67108864", read_only, reuse]).is_err());
+        let args: Vec<&str> = [flag, "67108864", read_only]
+            .into_iter()
+            .chain(second)
+            .collect();
+        let options = parse(&args).unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(options.databases[0].buffered_read_only);
+        assert!(!options.databases[1].buffered_read_only);
         let runs = "--buffered-native-run-limits";
         assert!(parse(&[runs, "32,128,65536,4096"]).is_err());
         let args: Vec<&str> = [flag, "67108864", runs, "32,0,65536,4096"]
@@ -2519,6 +2570,21 @@ mod tests {
         assert_eq!(explicit.limits.max_source_bytes, 1);
         assert_eq!(default.limits.max_source_bytes, 1_073_741_824);
         assert_eq!(explicit.max_concurrent, default.max_concurrent);
+
+        let read_only = "--buffered-read-only";
+        let options = parse(&[memory, "268435456", read_only, source, "1"])
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let large = options.databases[0].buffered_read_config().unwrap();
+        assert_eq!(large.memory_bytes, 268_435_456);
+        assert_eq!(large.limits.max_root_bytes, 134_217_728);
+        assert_eq!(large.limits.max_blocks, 4_194_304);
+        assert_eq!(large.limits.max_vertex_patches, 4_194_304);
+        assert_eq!(large.limits.max_source_bytes, 1);
+        assert_eq!(large.limits.max_work, default.limits.max_work);
+        assert!(parse(&[memory, "268435456", root, "134217728"]).is_err());
+        assert!(parse(&[memory, "268435456", read_only, root, "134217728"]).is_ok());
+        assert!(parse(&[memory, "268435456", read_only, root, "134217729"]).is_err());
+        assert!(parse(&[memory, "67108864", read_only, root, "2097153"]).is_err());
     }
 
     #[test]

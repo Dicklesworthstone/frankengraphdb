@@ -439,7 +439,8 @@ pub fn read_manifest(
     bytes: &[u8],
     expected: ManifestVersion,
 ) -> Result<Vec<ManifestRecord>, ManifestError> {
-    read_manifest_with_reservations(k_oid, namespace, bytes, expected).map(|manifest| manifest.records)
+    read_manifest_with_reservations(k_oid, namespace, bytes, expected)
+        .map(|manifest| manifest.records)
 }
 
 /// Authenticate and decode the entire manifest, retaining allocator authority.

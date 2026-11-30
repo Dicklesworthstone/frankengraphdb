@@ -3293,11 +3293,9 @@ impl<V: Vfs> BlockStore<V> {
         records: &[crate::manifest::ManifestRecord],
         identity_reservation: Option<crate::manifest::IdentityReservation>,
     ) -> Result<crate::manifest::ManifestVersion, StoreError> {
-        let bytes = crate::manifest::encode_manifest_with_reservations(
-            records,
-            identity_reservation,
-        )
-        .map_err(StoreError::MalformedManifest)?;
+        let bytes =
+            crate::manifest::encode_manifest_with_reservations(records, identity_reservation)
+                .map_err(StoreError::MalformedManifest)?;
         self.put_object_with_steps(StoredObjectKind::Manifest, cx, &bytes, None, || {}, || {})
             .await
             .map(crate::manifest::ManifestVersion)
@@ -3337,10 +3335,7 @@ impl<V: Vfs> BlockStore<V> {
         id: crate::manifest::ManifestVersion,
     ) -> Result<Vec<(crate::manifest::ManifestRecord, crate::root::PartitionRoot)>, StoreError>
     {
-        let records = self
-            .get_manifest_with_reservations(cx, id)
-            .await?
-            .records;
+        let records = self.get_manifest_with_reservations(cx, id).await?.records;
         let mut resolved = Vec::with_capacity(records.len());
         for (at, record) in records.into_iter().enumerate() {
             let root = self.get_root(cx, record.root).await.map_err(|error| {
@@ -4484,11 +4479,9 @@ impl<V: Vfs> BlockStore<V> {
         identity_reservation: Option<crate::manifest::IdentityReservation>,
         receipts: &mut PublishReceipts,
     ) -> Result<(crate::manifest::ManifestVersion, usize), StoreError> {
-        let manifest = crate::manifest::encode_manifest_with_reservations(
-            records,
-            identity_reservation,
-        )
-        .map_err(StoreError::MalformedManifest)?;
+        let manifest =
+            crate::manifest::encode_manifest_with_reservations(records, identity_reservation)
+                .map_err(StoreError::MalformedManifest)?;
         let manifest_id =
             StoredObjectKind::Manifest.identity(self.k_oid.expose(), self.namespace, &manifest);
         let VerifiedRoot {

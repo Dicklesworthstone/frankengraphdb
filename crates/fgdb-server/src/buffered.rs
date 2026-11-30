@@ -2,9 +2,15 @@
 
 use crate::ServerError;
 use crate::execute::Refusal;
-use fgdb::{BufferLimits, BufferedReadLimits, MemoryPool};
+use asupersync::fs::UnixVfs;
+use fgdb::{
+    BufferLimits, BufferedReadLimits, BufferedReadPublication, Database, DatabaseKeys, MemoryPool,
+    SymbolCatalogReadView,
+};
 use fgdb_protocol::body::ErrorCode;
 use fgdb_strata::tiered::sealed::SealedLimits;
+use fgdb_types::CommitCx;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,9 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// This profile requires durable catalog names. Exact operator redeclarations
 /// are accepted; process-local names absent from the selected cut refuse.
-/// The writer and server startup still use the resident database. This policy
-/// changes query source residency, not the whole server's memory contract.
-/// Difference reads retain their resident two-cut execution owner.
+/// Writable hosts retain the resident writer and two-cut execution owner.
+/// Read-only hosts use the same pool to open their fixed publication.
 #[derive(Clone, Debug)]
 pub struct BufferedReadConfig {
     /// Shared metadata, extent-cache and native row reservations across reads.
@@ -58,12 +63,28 @@ impl BufferedReadConfig {
             },
         }
     }
+
+    /// Match the standalone buffered reader's encoded-root allowance for a
+    /// host that opens a fixed publication without a resident writer.
+    #[must_use]
+    pub fn for_read_only(memory_bytes: usize) -> Self {
+        let mut config = Self::new(memory_bytes);
+        config.limits.max_root_bytes =
+            BufferedReadLimits::standalone_root_bytes_for_pool(memory_bytes);
+        config
+    }
 }
 
 pub(crate) struct BufferedReads {
     config: BufferedReadConfig,
     pool: MemoryPool,
     active: Arc<AtomicUsize>,
+}
+
+/// One authenticated checkpoint with its historical symbol bindings.
+pub(crate) struct FixedBuffered {
+    pub(crate) publication: BufferedReadPublication,
+    pub(crate) catalog: SymbolCatalogReadView,
 }
 
 /// This slot outlives the native source, including while the client has no
@@ -116,6 +137,33 @@ impl BufferedReads {
 
     pub(crate) fn reuse_live_admission(&self) -> bool {
         self.config.reuse_live_admission
+    }
+
+    pub(crate) async fn open_fixed(
+        &self,
+        cx: &CommitCx,
+        path: &Path,
+        keys: DatabaseKeys,
+    ) -> Result<FixedBuffered, ServerError> {
+        let publication = Database::open_buffered_publication_with_vfs(
+            cx,
+            UnixVfs::new(),
+            path,
+            keys,
+            self.pool.clone(),
+            self.config.limits,
+        )
+        .await
+        .map_err(ServerError::BufferedOpen)?
+        .reopen_pinned(self.pool.clone(), self.config.limits);
+        let catalog = publication
+            .symbol_catalog(cx)
+            .await
+            .map_err(|error| ServerError::BufferedOpen(error.into()))?;
+        Ok(FixedBuffered {
+            publication,
+            catalog,
+        })
     }
 
     /// Authentication precedes this admission; requests cannot replace any

@@ -35,7 +35,7 @@ async fn start_buffered_configured(
 ) {
     let (path, database) = create_buffered_database(cx, name).await;
     drop(database);
-    start_buffered_at(cx, &path, ordered, buffered_config()).await
+    start_buffered_at(cx, &path, ordered, buffered_config(), false).await
 }
 
 fn buffered_config() -> fgdb_server::BufferedReadConfig {
@@ -78,6 +78,7 @@ async fn start_buffered_at(
     path: &std::path::Path,
     ordered: bool,
     buffered: fgdb_server::BufferedReadConfig,
+    read_only: bool,
 ) -> (
     SocketAddr,
     fgdb_server::Shutdown,
@@ -97,6 +98,7 @@ async fn start_buffered_at(
     // Exact durable redeclarations are accepted. No request injects a resolver.
     config.symbols = symbols();
     config.buffered_reads = Some(buffered);
+    config.buffered_read_only = read_only;
     let directory = path.join("query-scratch");
     if ordered {
         if let Err(error) = asupersync::fs::create_dir(&directory).await {
@@ -242,7 +244,8 @@ fn buffered_wire_reads_select_authenticated_runs_with_post_seal_history() {
         for profile in [None, Some(limits), Some(narrow)] {
             let mut buffered = buffered_config();
             buffered.native_run_limits = profile;
-            let (addr, shutdown, mut task, _) = start_buffered_at(cx, &path, true, buffered).await;
+            let (addr, shutdown, mut task, _) =
+                start_buffered_at(cx, &path, true, buffered, false).await;
             let mut reader = Client::connect(cx, addr, token(&reader_grant()))
                 .await
                 .unwrap();
@@ -351,7 +354,8 @@ fn live_root_admission_respects_signed_scopes_and_avoids_revalidating_history_pe
             let mut buffered = buffered_config();
             buffered.limits.max_source_bytes = 1;
             buffered.reuse_live_admission = reuse;
-            let (addr, shutdown, mut task, _) = start_buffered_at(cx, &path, true, buffered).await;
+            let (addr, shutdown, mut task, _) =
+                start_buffered_at(cx, &path, true, buffered, false).await;
             let mut reader = Client::connect(cx, addr, token(&reader_grant()))
                 .await
                 .unwrap();
@@ -1899,6 +1903,101 @@ fn buffered_ordered_carried_properties_reauthorize_and_keep_missing_historical_f
         reader.release_prepared(cx, handle).await.unwrap();
         reader.close(cx).await.unwrap();
         owner.close(cx).await.unwrap();
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
+        super::ordered_stream::empty_scratch(&directory).await;
+    });
+}
+
+#[test]
+fn buffered_read_only_uses_one_publication_and_refuses_resident_operations() {
+    run(async |cx| {
+        let (path, mut writer) = create_buffered_database(cx, "buffered-fixed-publication").await;
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let commit = contexts.commit();
+        let mut seed = fgdb::WriteBatch::new(RelationId(1));
+        seed.create_vertex(
+            VId(1),
+            vec![LabelId(1)],
+            vec![
+                (
+                    PropertyKeyId(1),
+                    CanonicalScalar::ucs_basic_text("masked").unwrap(),
+                ),
+                (PropertyKeyId(2), CanonicalScalar::Int(7)),
+            ],
+        );
+        assert_eq!(writer.write(&commit, seed).await.unwrap(), CommitSeq(2));
+        let (addr, shutdown, mut task, directory) =
+            start_buffered_at(cx, &path, true, buffered_config(), true).await;
+
+        // A separate writer can advance without changing the served checkpoint.
+        let mut advance = fgdb::WriteBatch::new(RelationId(1));
+        advance.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(70)));
+        assert_eq!(writer.write(&commit, advance).await.unwrap(), CommitSeq(3));
+        let mut reader = Client::connect(cx, addr, token(&reader_grant()))
+            .await
+            .unwrap();
+        assert_eq!(reader.select(cx, "social").await.unwrap().frontier, 2);
+        let current = "MATCH (n:Person) RETURN n.age AS age, n.name AS hidden ORDER BY n";
+        let result = reader
+            .execute(cx, ExecuteMode::ReadStream, current, vec![])
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
+        assert_eq!(ages(&result.rows), [7]);
+
+        let historical = "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut \
+            RETURN n.age AS age, n.name AS hidden ORDER BY age";
+        let args = || vec![("cut".into(), WireValue::Count(2))];
+        let handle = reader.prepare_read(cx, historical, args()).await.unwrap();
+        let mut rows = Vec::new();
+        let outcome = reader
+            .execute_prepared_streaming(
+                cx,
+                PreparedReadMode::OrderedStream,
+                handle,
+                args(),
+                |_| Ok(()),
+                |row| {
+                    rows.push(row);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Rows { seq: 2 });
+        assert_eq!(ages(&rows), [7]);
+        reader.release_prepared(cx, handle).await.unwrap();
+        reader.close(cx).await.unwrap();
+
+        let mut owner = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
+            .await
+            .unwrap();
+        owner.select(cx, "social").await.unwrap();
+        let assert_read_only = |error| {
+            assert!(matches!(
+                error,
+                ClientError::Server { code: ErrorCode::Statement, message }
+                    if message == "this database serves only buffered FGP reads"
+            ));
+        };
+        assert_read_only(owner.begin_transaction(cx).await.unwrap_err());
+        assert_read_only(owner.begin_read_transaction(cx).await.unwrap_err());
+        assert_read_only(
+            owner
+                .execute(cx, ExecuteMode::Write, "CREATE (:Person)", vec![])
+                .await
+                .unwrap_err(),
+        );
+        assert_read_only(
+            owner
+                .execute(cx, ExecuteMode::Read, current, vec![])
+                .await
+                .unwrap_err(),
+        );
+        owner.close(cx).await.unwrap();
+        assert_eq!(writer.frontier().unwrap(), CommitSeq(3));
         shutdown.trigger();
         task.join(cx).await.unwrap();
         super::ordered_stream::empty_scratch(&directory).await;

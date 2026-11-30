@@ -161,13 +161,7 @@ impl BufferedOptions {
             self.memory.unwrap_or(DEFAULT_MEMORY),
             "--buffer-memory-bytes",
         )?;
-        let root = if self.memory.is_some_and(|bytes| bytes > DEFAULT_MEMORY) {
-            // This is a cumulative transfer limit. The decoder separately
-            // reserves the authenticated frame, columns and transient growth.
-            memory / 2
-        } else {
-            BufferedReadLimits::root_bytes_for_pool(memory)
-        };
+        let root = BufferedReadLimits::standalone_root_bytes_for_pool(memory);
         let source = size(
             self.source.unwrap_or(DEFAULT_SOURCE),
             "--buffer-source-bytes",

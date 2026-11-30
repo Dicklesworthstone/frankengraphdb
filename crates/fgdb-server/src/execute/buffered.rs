@@ -23,9 +23,8 @@ pub(crate) struct BufferedSession<'a> {
     _lease: crate::buffered::BufferedLease,
 }
 
-/// One writer publication and its exact catalog binding. Both source streaming
-/// and external ordering consume this owner; neither can reopen a newer root
-/// after the writer lock has been released.
+/// One pinned publication and its exact catalog binding. Source streaming and
+/// external ordering both consume this owner.
 pub(super) struct PreparedBufferedPublication {
     pub(super) publication: fgdb::BufferedReadPublication<UnixVfs>,
     pub(super) selected: fgdb_types::CommitSeq,
@@ -44,6 +43,31 @@ pub(super) fn resolve_publication_catalog(
         .map_err(|_| "configured bindings conflict with the publication catalog".to_owned())?;
     if !symbols.matches_catalog(catalog) || !same_symbols(&definition.symbols, &symbols) {
         return Err("prepared bindings do not match the exact publication catalog".to_owned());
+    }
+    Ok(symbols)
+}
+
+pub(super) fn buffered_symbols(
+    db: &Served,
+    catalog: Result<SymbolCatalog, fgdb::SymbolCatalogError>,
+) -> Result<crate::Symbols, Refusal> {
+    let catalog = catalog.map_err(|_| {
+        Refusal::new(
+            ErrorCode::Statement,
+            "the requested buffered snapshot catalog is unavailable",
+        )
+    })?;
+    let symbols = db.symbols.with_catalog(&catalog).map_err(|_| {
+        Refusal::new(
+            ErrorCode::Conflict,
+            "configured symbol bindings conflict with the selected catalog",
+        )
+    })?;
+    if !symbols.matches_catalog(&catalog) {
+        return Err(Refusal::new(
+            ErrorCode::Statement,
+            "buffered source reads require durable names at the selected snapshot",
+        ));
     }
     Ok(symbols)
 }
@@ -121,9 +145,8 @@ pub(crate) async fn read_buffered_session_for<'a>(
     ))
 }
 
-/// Capture catalog and root while borrowing the same healthy writer, then
-/// release that borrow before cold admission. No resident Snapshot enters the
-/// returned owner, and no path or independently reopened root is selected.
+/// Capture a fixed host publication or borrow the healthy writer long enough
+/// to bind its publication. Release the writer before cold admission.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn capture_prepared_publication_for(
     cx: &Cx,
@@ -182,29 +205,36 @@ pub(super) async fn capture_prepared_publication_for(
     })?;
     let (pool, limits, lease) = host.admit()?;
     let (publication, selected, definition) = ordered::in_generation(generation, async {
-        let guard = db.db.read(cx).await.map_err(Refusal::from)?;
-        admission.checkpoint_at(unix_millis())
-            .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
-        query.checkpoint().map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-        let publication = if host.reuse_live_admission() {
-            guard.buffered_read_publication_reusing_admission(&query, pool, limits)
+        let mut checkpoint = || {
+            admission.checkpoint_at(unix_millis())
+                .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
+            query.checkpoint()
+                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))
+        };
+        let (publication, selected, catalog, source_generation) = if let Some(fixed) = db.db.fixed_buffered() {
+            checkpoint()?;
+            let publication = fixed.publication.reopen_pinned(pool, limits);
+            let selected = cut.unwrap_or(publication.frontier());
+            let catalog = query.with_restriction(|| fixed.catalog.symbol_catalog_at(selected));
+            (publication, selected, catalog, generation.clone())
         } else {
-            guard.buffered_read_publication(&query, pool, limits)
-        }
-            .and_then(|publication| publication.with_native_run_limits(host.native_run_limits()))
-            .map_err(|error| refusal(AuthorizedBufferedError::Open(error)))?;
-        let selected = cut.unwrap_or(publication.frontier());
-        let definition = query.with_restriction(|| {
-            let catalog = guard.symbol_catalog_at(selected).map_err(|_| Refusal::new(
-                ErrorCode::Statement, "the requested buffered snapshot catalog is unavailable",
-            ))?;
-            let symbols = db.symbols.with_catalog(&catalog).map_err(|_| Refusal::new(
-                ErrorCode::Conflict, "configured symbol bindings conflict with the selected catalog",
-            ))?;
-            if !symbols.matches_catalog(&catalog) {
-                return Err(Refusal::new(ErrorCode::Statement,
-                    "buffered source reads require durable names at the selected snapshot"));
+            let guard = db.db.read(cx).await.map_err(Refusal::from)?;
+            checkpoint()?;
+            let publication = if host.reuse_live_admission() {
+                guard.buffered_read_publication_reusing_admission(&query, pool, limits)
+            } else {
+                guard.buffered_read_publication(&query, pool, limits)
             }
+            .map_err(|error| refusal(AuthorizedBufferedError::Open(error)))?;
+            let selected = cut.unwrap_or(publication.frontier());
+            let catalog = query.with_restriction(|| guard.symbol_catalog_at(selected));
+            (publication, selected, catalog, guard.generation())
+        };
+        let publication = publication
+            .with_native_run_limits(host.native_run_limits())
+            .map_err(|error| refusal(AuthorizedBufferedError::Open(error)))?;
+        let definition = query.with_restriction(|| {
+            let symbols = buffered_symbols(db, catalog)?;
             match prepared {
                 Some(prepared) => {
                     if !same_symbols(&prepared.symbols, &symbols) {
@@ -218,10 +248,8 @@ pub(super) async fn capture_prepared_publication_for(
                 ),
             }
         });
-        admission.checkpoint_at(unix_millis())
-            .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
-        query.checkpoint().map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-        guard.generation().check().map_err(Refusal::from)?;
+        checkpoint()?;
+        source_generation.check().map_err(Refusal::from)?;
         Ok((publication, selected, definition?))
     }).await?;
     Ok(PreparedBufferedPublication {

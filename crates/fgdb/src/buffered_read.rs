@@ -146,6 +146,30 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
         self.published.published_at
     }
 
+    /// Capture a new bounded reader on this exact authenticated checkpoint.
+    /// Each reader admits its own graph storage. The host must retain the
+    /// immutable objects referenced by the checkpoint for the reader's lifetime.
+    #[must_use]
+    pub fn reopen_pinned(&self, pool: MemoryPool, limits: BufferedReadLimits) -> Self {
+        Self {
+            namespace: self.namespace,
+            published: PublishedRead {
+                store: self
+                    .published
+                    .store
+                    .clone()
+                    .with_buffered_reads(pool.clone()),
+                root_id: self.published.root_id,
+                manifest: self.published.manifest,
+                published_at: self.published.published_at,
+                schema: self.published.schema,
+            },
+            source: BufferedReadSource::Deferred { pool, limits },
+            admission: None,
+            native_run_limits: self.native_run_limits,
+        }
+    }
+
     /// Select a host-owned decoder profile for eligible sources in this
     /// publication. Validation needs no storage access. Runs load lazily
     /// within the same buffered pool when a query demands them.
