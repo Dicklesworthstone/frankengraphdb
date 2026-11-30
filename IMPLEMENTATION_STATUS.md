@@ -12,6 +12,116 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Bounded property reads through computed element values — qualification pending
+
+Computed vertex, single-edge and fixed-hop source projections now prove
+property demand through element values selected from finite containers and
+lexical bindings. Expressions such as `head([r,s]).score`,
+`coalesce(NULL,s).score` and `[edge IN [r,s] | edge.score]` reuse the
+existing row VM and the exact records retained by the native cursor.
+The same proof serves embedded buffered reads, CLI buffered queries and
+authorized direct/prepared FGP source streams. The concurrent native
+path-ordered walk kernel also shares this proof for its retained endpoint
+bindings; identities extracted from native path collections remain unproved.
+
+The preparation-time analysis tracks current-binding origins through lists,
+constructed maps, indexing, slicing, reversal, CASE/coalesce, comprehensions
+and LET. Nested extraction and the scalar VM's list concatenation retain
+transitive origins. Every lazy branch and private ranking cell contributes to
+the bounded edge/endpoint field union before capability masking and storage
+admission. Literal or otherwise unproved graph identities, metadata reads,
+changing reduction accumulators and unsupported physical sources retain their
+refusals. No additional graph lookup or storage evaluator was introduced.
+
+Native regression sources exercise provenance, lazy demand bounds, lexical
+scope and invalid-origin refusal. Product regressions cover vertex/edge/join
+history, both edge orientations and self-loops, private ordering keys, CLI
+delivery, prepared FGP rebinding and masked fields, LIMIT-zero suffix failures,
+and independent output reservations after join backtracking and reader drop.
+Independent production and regression-source reviews completed. Changed Rust
+sources passed pinned nightly formatting and whitespace checks. Scoped UBS
+scans completed with zero critical findings; assertion/fixture warnings were
+reviewed without an actionable provenance defect. The separate CLI whole-file
+scan was partial because an analyzer could not handle an existing callable;
+the CLI production change is help text only. Pinned all-targets and reduced-debug
+library checks both exited 101 when
+rustc compiling the exact asupersync revision received SIGKILL, before any
+first-party diagnostic. Runtime, Clippy and exact-tree qualification remain
+unrun; no passing Rust test result is claimed. Keep `fgdb-w5-executor-olp` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
+### Durable direct component checkpoints — qualification pending
+
+Direct weak- and strong-component registrations now have named authenticated
+checkpoints through `save_standing_components_checkpoint`,
+`load_or_rebuild_standing_components_checkpoint` and
+`load_or_rebuild_standing_strong_components_checkpoint`. The additive FGDC kind
+3 wraps a versioned FGCC v1 payload in the existing FGEC container. It retains
+full-width vertex and edge identities, all relation epochs and edge support,
+isolates, exact marker/template identity and canonical component membership.
+
+Restore reconstructs the existing component kernel privately from the saved
+topology, verifies its membership, then authenticates and applies the committed
+suffix one batch at a time under one cumulative work/scratch allowance. It checks
+both replay boundaries and installs the native handle only after complete
+success. A restored baseline has no stale last-tick derivative; later real
+commits use the existing signed native membership updates. A valid restore
+avoids scanning base Strata records, but rebuilding the kernel still costs work
+proportional to the saved topology: no O(delta) total-work claim is made.
+
+Missing or incompatible optional checkpoints follow the ordinary rebuild path.
+Quota, cancellation and authoritative replay failures remain terminal. The
+direct API excludes all-relation definitions, capability-selected inputs and
+arbitrary circuits; it does not persist subscriber identities or acknowledgments.
+Schema-changing suffixes retain the strict existing rebaseline behavior.
+
+Seven new regression sources and the extended replay fault harness cover bounded
+codec admission, restart/zero-tick restore, SCC splits, parallel support,
+cross-relation vertex cascades, full-width native rows, exact subsequent
+derivatives, reauthenticated internal corruption, cumulative quota refusal and
+late cancellation/drop without partial publication. Two independent source/API
+reviews found no remaining concrete blocker. Native compilation, formatting,
+Clippy, UBS, runtime and performance qualification remain unrun because the
+executor is unavailable. No passing Rust result is claimed. Keep
+`fgdb-rc1111-durable-watermarks-c1g98` and
+`fgdb-qualify-integrated-nov22-maz0p` open for qualification and broader scope.
+
+### Computed cold walks across public adapters — qualification pending
+
+The native computed-row API and public buffered adapters now admit a single
+bounded DFS walk whose complete input projection begins with the full path.
+Root identity followed by the ordered (edge, vertex) step sequence proves its
+canonical order. The final ALL projection must preserve that path order,
+directly or through an explicit ascending private key. Shortest breadth searches,
+unbounded atoms, alternate orders, unproved indirect element reads and relational
+barriers retain their refusals. Outer ORDER BY does not repair a native input
+whose first column is a length or property instead of the complete path.
+
+The existing walk kernel supplies retained roots and routes to the shared row
+VM. Only final selected rows spend result-row allowance. Skipped occurrences and
+the entire suffix still evaluate before successful EOF, including LIMIT 0.
+Source, expression and cancellation failures fuse the cursor. Independently
+reserved output guards keep computed payloads charged after cursor/source drop.
+
+Local fixed-cut reads, capability-filtered buffered sessions, CLI NDJSON streams
+and direct/prepared FGP requests use that same cursor. Finite property demand is
+proved before source admission and authorization masks it before decoding.
+Denied edges do not remove visible zero-hop roots. Unsupported plans refuse
+before candidate I/O, and failed suffixes cannot produce successful terminal
+completion. Server sessions retain their existing cancellation and reuse rules.
+
+Native regression sources cover 360 independent route cases, full-width
+identities, directions/repetition laws, private keys, complete property demand,
+all four budgets, suffix errors, retained payloads and pending cancellation.
+Eight added host regression sources exercise historical eager equivalence,
+scope-hidden fields/topology, zero-hop roots, retained byte charges, CLI paging,
+direct/prepared protocol execution and post-failure connection reuse.
+Independent source/API reviews completed, including compatibility with the
+concurrent retained-element provenance extension. Native compilation, formatting,
+Clippy, UBS and runtime qualification are unrun after the executor exhausted its
+available storage and disconnected. No passing Rust result is claimed. Keep
+`fgdb-w5-executor-olp` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Automatic bounded cold history admission — qualification pending
 
 Cold buffered opens now select a bounded identity-counting allowance when

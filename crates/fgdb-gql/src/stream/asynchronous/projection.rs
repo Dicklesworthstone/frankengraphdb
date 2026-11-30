@@ -15,9 +15,10 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 /// order. The source and projection are paired privately; a caller cannot
 /// replace the source with a differently paged or scoped definition.
 ///
-/// Every property lookup is proved to address the current root. All source
-/// predicates, public cells, private ranking cells and lazy branches contribute
-/// to one bounded selected-property demand before the host opens its source.
+/// Every property lookup is proved to address the current root, including
+/// values selected through containers, conditionals and lexical locals. All
+/// source predicates, public cells, private ranking cells and lazy branches
+/// contribute to one bounded field demand before the host opens its source.
 /// Unsupported graph reads and key-set overflow refuse without materializing
 /// a graph or selecting a complete-record fallback.
 #[derive(Clone)]

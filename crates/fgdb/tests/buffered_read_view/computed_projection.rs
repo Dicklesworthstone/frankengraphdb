@@ -6,6 +6,8 @@ use super::*;
 mod edge;
 #[path = "computed_join.rs"]
 mod join;
+#[path = "computed_walk.rs"]
+mod walk;
 use fgdb::BufferedProjectionCursor;
 use fgdb_gql::edge_stream::EdgeScanError;
 use fgdb_gql::scan_stream::ScanError;
@@ -93,6 +95,8 @@ fn buffered_computed_rows_preserve_history_hidden_order_keys_and_final_pages() {
             for text in [
                 "MATCH (n:L) WHERE n.p>0 RETURN n AS id,n.p+$by AS shifted,[n.p,n.missing] AS fields ORDER BY id SKIP 1 LIMIT 2",
                 "MATCH (n:L) RETURN {node:n,shifted:n.p+$by,missing:n.missing} AS doc ORDER BY n",
+                "MATCH (n:L) RETURN n AS id,head([n]).p+$by AS shifted,[item IN [n] | item.missing] AS fields ORDER BY id",
+                "MATCH (n:L) RETURN {node:n,shifted:coalesce(NULL,n).p+$by,missing:head([n]).missing} AS doc ORDER BY n SKIP 1 LIMIT 2",
                 "MATCH (n) RETURN $by AS repeated ORDER BY n",
                 "MATCH (n) RETURN n AS id,n.p+$by AS shifted ORDER BY id LIMIT 0",
             ] {

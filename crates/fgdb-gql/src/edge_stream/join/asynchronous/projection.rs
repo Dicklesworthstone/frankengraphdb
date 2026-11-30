@@ -17,10 +17,10 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 /// ranking keys privately when the ALL projection has explicit identity order.
 ///
 /// Every native instruction and outer VM cell contributes to bounded edge and
-/// endpoint key unions. Direct current-binding element columns may read these
-/// fields. Indirect receivers, metadata, native collection sources, terminal
-/// OPTIONAL and unproved source order refuse without relaxing the native input
-/// compiler. Ordinary computed output lists and maps keep their VM semantics.
+/// endpoint key unions. Direct bindings and indirect receivers whose complete
+/// provenance stays in this retained frame may read those fields. Unknown
+/// origins, metadata, native collection sources, terminal OPTIONAL and unproved
+/// source order refuse. Output lists and maps keep their ordinary VM semantics.
 #[derive(Clone)]
 pub struct AsyncEdgeJoinProjectionPlan {
     input: AsyncEdgeJoinPlan,

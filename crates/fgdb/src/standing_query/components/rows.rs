@@ -24,6 +24,10 @@ impl State {
         &self.rows
     }
 
+    pub(super) fn reset_delta(&mut self) {
+        self.last_delta = None;
+    }
+
     pub(super) fn delta(&self) -> Option<&ZSet<GraphValueRow>> {
         self.last_delta.as_ref()
     }

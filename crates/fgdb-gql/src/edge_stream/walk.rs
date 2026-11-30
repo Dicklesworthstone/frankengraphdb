@@ -15,6 +15,8 @@ use crate::GraphWalkBounds;
 use crate::algebra::{EdgeRelation, GraphWalkSearch, IntegerComparison, WalkEdgePredicate};
 use crate::stream::{AsyncVertexCandidate, AsyncVertexScanEvent, AsyncVertexScanRecord};
 
+mod projection;
+pub use projection::{AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan};
 mod shortest;
 
 type AsyncRootCandidateResult<Record, Error, Control> =
@@ -93,9 +95,11 @@ pub trait AsyncGraphWalkSource: AsyncEdgeJoinSource {
 /// Scalar edge property maps filter every traversed hop before route selection.
 /// Captures expose real full-width identities, never reconstructed edge IDs.
 ///
-/// This is a private input contract for a blocking consumer. There is no
-/// canonical-order claim about DFS output. The returned ScanSortTail must be
-/// applied once after complete intake, even for LIMIT zero. ANY SHORTEST keeps
+/// This is a private input contract for a blocking consumer. Its general
+/// projection makes no canonical-order claim about DFS output. The returned
+/// ScanSortTail must be applied once after complete intake, even for LIMIT
+/// zero. The separate computed projection compiler proves a narrower full-path
+/// ordering before allowing direct streaming. ANY SHORTEST keeps
 /// one canonical prefix per endpoint/depth; DIFFERENT EDGES is admitted there
 /// only with a zero lower bound, when every shortest path is vertex-simple.
 /// ANY SHORTEST may omit its upper bound: before the lower bound only one
@@ -305,6 +309,50 @@ impl AsyncGraphWalkPlan {
             },
             tail,
         ))
+    }
+
+    /// Prove that the complete native projection is already in canonical
+    /// order. A path compares its root VId, then its (EId, VId) steps, with a
+    /// prefix before every extension. The DFS cursor admits strictly ordered
+    /// roots and incidences and offers a route before visiting its children.
+    /// Its first full-path column is therefore unique and strictly increasing,
+    /// even with parallel edges, reverse incidences and zero-hop isolates.
+    ///
+    /// Every capture admitted above describes this entire single atom.
+    /// Filters preserve the order, and DISTINCT cannot remove a unique path.
+    /// Shortest modes use breadth layers and cannot claim this DFS proof.
+    pub(crate) fn compile_path_ordered(
+        plan: &GlaPlan<GraphValueRow>,
+    ) -> Result<Self, EdgeScanBuildError> {
+        let (input, tail) = Self::compile_sort_input(plan)?;
+        let refused = || EdgeScanBuildError { operator: 0 };
+        if !input.bounds.is_bounded()
+            || !matches!(
+                input.search,
+                GraphWalkSearch::All
+                    | GraphWalkSearch::Trail
+                    | GraphWalkSearch::Acyclic
+                    | GraphWalkSearch::Simple
+            )
+            || tail.visible_width() != tail.evaluation_width()
+            || tail.has_explicit_order()
+            || tail.offset() != 0
+            || tail.count().is_some()
+            || !matches!(
+                input.projection.as_ref(),
+                GlaOperator::ProjectValues { columns }
+                    if matches!(
+                        columns.first(),
+                        Some(ValueProjection::Path {
+                            function: GraphPathFunction::Value,
+                            ..
+                        })
+                    )
+            )
+        {
+            return Err(refused());
+        }
+        Ok(input)
     }
 
     pub fn relation(&self) -> EdgeRelation {
@@ -574,7 +622,7 @@ impl<S: AsyncGraphWalkSource, F> AsyncGraphWalkCursor<S, F> {
                 self.advance_all_shortest(&mut source, &mut all_shortest)
                     .await
             }
-            _ => self.advance(&mut source, &mut frame).await,
+            _ => self.advance::<true, C>(&mut source, &mut frame).await,
         };
         match result {
             Ok(Some(output)) => {
@@ -593,7 +641,7 @@ impl<S: AsyncGraphWalkSource, F> AsyncGraphWalkCursor<S, F> {
         }
     }
 
-    async fn advance<C>(
+    async fn advance<const EMIT: bool, C>(
         &mut self,
         source: &mut S,
         frame: &mut Option<Frame<S::RootRecord, S::Record, S::TraversalGuard>>,
@@ -749,8 +797,14 @@ impl<S: AsyncGraphWalkSource, F> AsyncGraphWalkCursor<S, F> {
                         }
                     }
                     if keep {
-                        let count = meter
-                            .increment(GqlBudgetDimension::ResultRows, meter.rows.result_rows)?;
+                        let count = if EMIT {
+                            Some(meter.increment(
+                                GqlBudgetDimension::ResultRows,
+                                meter.rows.result_rows,
+                            )?)
+                        } else {
+                            None
+                        };
                         let guard = flatten(source.reserve_walk_output(
                             &active.root,
                             &active.records,
@@ -764,8 +818,14 @@ impl<S: AsyncGraphWalkSource, F> AsyncGraphWalkCursor<S, F> {
                             &local,
                             &mut |event| observe(source, active, meter, event),
                         )?;
-                        meter.event(GlaExecutionEvent::ResultRow)?;
-                        meter.rows.result_rows = count;
+                        if let Some(count) = count {
+                            meter.event(GlaExecutionEvent::ResultRow)?;
+                            meter.rows.result_rows = count;
+                        } else {
+                            // A computed consumer evaluates this private row
+                            // before spending the final ResultRows budget.
+                            meter.event(GlaExecutionEvent::Work)?;
+                        }
                         return Ok(Some(AsyncGraphWalkOutput { row, guard }));
                     }
                     // A rejected endpoint may still lead to an accepted

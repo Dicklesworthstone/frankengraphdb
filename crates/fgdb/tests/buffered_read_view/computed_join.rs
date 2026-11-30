@@ -27,6 +27,9 @@ fn local_computed_joins_match_eager_history_hidden_keys_and_final_pages() {
                 "MATCH (a)<-[r:R]-(b)-[s:R]->(c) RETURN r AS first,s AS second,r.p+s.p+a.p+c.p+$by AS cost ORDER BY first,second",
                 "MATCH (a)-[r:R]-(b)-[s:R]->(c) RETURN r AS first,a AS origin,s AS second,r.p+s.p+a.p+c.p+$by AS cost ORDER BY first,origin,second",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN {first:r,second:s,cost:r.p+s.p+a.p+c.p+$by,missing:c.missing} AS doc ORDER BY r,s SKIP 1 LIMIT 1",
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,head([r,s]).p+coalesce(NULL,s).p+head([a,c]).p+last([a,c]).p+$by AS cost ORDER BY r,s",
+                "MATCH (a)-[r:R]-(b)-[s:R]->(c) RETURN r,a,s,[edge IN [r,s] | edge.p+$by] AS weights,[node IN [a,b,c] | node.p] AS values ORDER BY r,a,s",
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN {first:r,second:s,weights:[edge IN [r,s] | edge.p+$by],missing:head([c]).missing} AS doc ORDER BY r,s SKIP 1 LIMIT 1",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN $by AS repeated ORDER BY r,s",
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,r.p+s.p+$by AS cost LIMIT 0",
             ] {
@@ -123,7 +126,7 @@ fn local_computed_join_refusals_budgets_and_suffix_failures_preserve_completion_
         for count in [0, 1] {
             let prepared = projection(
                 &format!(
-                    "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r AS first,s AS second,12/(s.p-10) AS cost ORDER BY first,second LIMIT {count}",
+                    "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r AS first,s AS second,12/(head([s]).p-10) AS cost ORDER BY first,second LIMIT {count}",
                 ),
                 &args,
             );

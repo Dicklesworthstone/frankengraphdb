@@ -58,13 +58,14 @@ const MAX_DERIVED_CHECKPOINT_PLAIN_BYTES: u64 = 256 * 1024 * 1024;
 enum CheckpointKind {
     Beacon = 1,
     RippleReachability = 2,
+    RippleComponents = 3,
 }
 
 impl CheckpointKind {
     const fn subdir(self) -> &'static str {
         match self {
             Self::Beacon => "beacon",
-            Self::RippleReachability => "ripple",
+            Self::RippleReachability | Self::RippleComponents => "ripple",
         }
     }
 }
@@ -968,6 +969,177 @@ impl<V: Vfs + Clone> Database<V> {
         ))
     }
 
+    /// Save a healthy direct weak/strong-component registration as an
+    /// authenticated Chronicle-watermarked optional checkpoint. Every retained
+    /// EId, relation epoch and live vertex is preserved, including parallel
+    /// edges, unselected relations and isolates. Row-derived, all-relation and
+    /// capability-dependent component circuits are outside this direct API.
+    ///
+    /// Saves require exclusive writer ownership and admit plaintext before
+    /// staging. A failed save preserves the previous named checkpoint. A name
+    /// is shared by weak/strong definitions; a later load validates its exact
+    /// mode and relation before using it. This persists derived state, not a
+    /// durable subscriber registration or acknowledged output cursor.
+    pub async fn save_standing_components_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        self.save_standing_components_checkpoint_bounded(
+            cx,
+            query_cx,
+            handle,
+            name,
+            MAX_DERIVED_CHECKPOINT_PLAIN_BYTES as usize,
+        )
+        .await
+    }
+
+    async fn save_standing_components_checkpoint_bounded(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        let (watermark_seq, payload) =
+            self.export_standing_components_checkpoint(query_cx, handle, max_bytes)?;
+        let chain_hash = chain_commitment_at(self.coordinator.chain(), watermark_seq)
+            .ok_or_else(|| DerivedCheckpointError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing Chronicle chain commitment at current component frontier",
+            )))?;
+        let container = encode_checkpoint_container(
+            &self.keys,
+            CheckpointKind::RippleComponents,
+            watermark_seq,
+            chain_hash,
+            &payload,
+        )?;
+        let db_dir = self.coordinator.database_dir();
+        let paths = checkpoint_paths(db_dir, &self.keys, CheckpointKind::RippleComponents, name);
+        write_checkpoint_atomic(cx, &self.vfs, db_dir, &paths, &container).await?;
+        Ok(watermark_seq)
+    }
+
+    /// Restore a named direct weak-component checkpoint and consume complete
+    /// authenticated Chronicle batches through the current head. Decode,
+    /// component reconstruction, membership verification and suffix replay use
+    /// one cumulative work/scratch allowance. No handle is installed until all
+    /// phases succeed. The new handle exposes native vertex/component columns
+    /// and a baseline with no stale replay delta.
+    ///
+    /// Restoration rebuilds the component kernel from saved topology without
+    /// scanning base Strata records; it is not an O(delta) total-work guarantee.
+    /// Missing, incompatible or damaged optional cache bytes rebuild from the
+    /// authoritative graph. Quota/cancellation refusals and damaged
+    /// authoritative replay remain terminal errors.
+    pub async fn load_or_rebuild_standing_components_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: RelationId,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        self.load_or_rebuild_standing_components_checkpoint_internal(
+            cx, query_cx, name, relation, false, policy,
+        ).await
+    }
+
+    /// Strongly connected counterpart of
+    /// load_or_rebuild_standing_components_checkpoint. Directed support and
+    /// every parallel EId are retained, so subsequent last-support deletions
+    /// split SCCs under the same existing component-maintenance law.
+    pub async fn load_or_rebuild_standing_strong_components_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: RelationId,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        self.load_or_rebuild_standing_components_checkpoint_internal(
+            cx, query_cx, name, relation, true, policy,
+        ).await
+    }
+
+    async fn load_or_rebuild_standing_components_checkpoint_internal(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: RelationId,
+        strong: bool,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        query_cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        let head_seq = self.frontier().map_err(DerivedCheckpointError::Read)?;
+        let db_dir = self.coordinator.database_dir().to_path_buf();
+        let paths = checkpoint_paths(
+            &db_dir, &self.keys, CheckpointKind::RippleComponents, name,
+        );
+        let discard_reason = match read_checkpoint_optional(
+            cx, &self.vfs, &paths.final_path, checkpoint_encoded_limit(&self.keys),
+        ).await? {
+            ReadOutcome::Missing => DerivedRebuildReason::Missing,
+            ReadOutcome::Unreadable => DerivedRebuildReason::CorruptOrIncompatible,
+            ReadOutcome::Present(raw) => match verify_and_decode_container(
+                &self.keys, CheckpointKind::RippleComponents, head_seq,
+                self.coordinator.chain(), &raw,
+            ) {
+                LoadedContainer::Discard(reason) => reason,
+                LoadedContainer::Valid { watermark_seq, plaintext, healed_by_raptorq } => {
+                    match self.catch_up_or_none_standing_components(
+                        cx, query_cx, &plaintext, watermark_seq, (relation, strong), policy,
+                    ).await {
+                        Err(error) if replay_was_retired(&error) =>
+                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq },
+                        Err(error) => return Err(error),
+                        Ok(None) => DerivedRebuildReason::CorruptOrIncompatible,
+                        Ok(Some((state, commits_replayed))) => {
+                            let handle = self.install_restored_standing_components(query_cx, state)
+                                .map_err(DerivedCheckpointError::Standing)?;
+                            return Ok((handle, DerivedCheckpointOutcome::CatchUp {
+                                watermark_seq,
+                                head_seq,
+                                commits_replayed,
+                                touched_vertices: 0,
+                                healed_by_raptorq,
+                            }));
+                        }
+                    }
+                }
+            },
+        };
+        let rebuilt = if strong {
+            self.register_standing_strong_components(query_cx, relation, policy)
+        } else {
+            self.register_standing_components(query_cx, relation, policy)
+        }.map_err(DerivedCheckpointError::Standing)?;
+        Ok((rebuilt, DerivedCheckpointOutcome::RebuiltFromChronicle { reason: discard_reason }))
+    }
+
+    /// Relative path of a named direct weak/strong-component checkpoint,
+    /// exposed for scrubbing and fault-injection tests.
+    #[must_use]
+    pub fn standing_components_checkpoint_relative_path(&self, name: &str) -> PathBuf {
+        checkpoint_paths(
+            Path::new(""), &self.keys, CheckpointKind::RippleComponents, name,
+        ).final_path
+    }
+
     /// Deterministic relative path of a named Beacon checkpoint inside the
     /// database directory (exposed for scrubbing and fault-injection tests).
     #[must_use]
@@ -1420,3 +1592,6 @@ mod bounded_read_tests {
         assert!(report.lab_test_passed(), "{report:?}");
     }
 }
+
+#[cfg(test)]
+mod component_tests;

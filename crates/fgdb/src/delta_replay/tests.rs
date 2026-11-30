@@ -656,25 +656,23 @@ fn automatic_write_conflicts_materialize_only_for_replay_and_keep_later_reads() 
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointCase {
+    Beacon,
+    Reachability,
+    WeakComponents,
+    StrongComponents,
+}
+
 async fn restore_derived_checkpoint(
     database: &mut Database<ReplayVfs>,
     commit: &CommitCx,
     query: &QueryCx,
-    ripple: bool,
+    case: CheckpointCase,
 ) -> Result<DerivedCheckpointOutcome, DerivedCheckpointError> {
-    if ripple {
-        database
-            .load_or_rebuild_standing_reachability_checkpoint(
-                commit,
-                query,
-                "streaming-fault",
-                RelationId(1),
-                fgdb_gql::GqlQueryPolicy::new(0, 100, 1_000_000, 10_000),
-            )
-            .await
-            .map(|(_, outcome)| outcome)
-    } else {
-        database
+    let policy = fgdb_gql::GqlQueryPolicy::new(0, 100, 1_000_000, 100_000);
+    match case {
+        CheckpointCase::Beacon => database
             .load_or_rebuild_beacon_checkpoint(
                 commit,
                 query,
@@ -683,7 +681,25 @@ async fn restore_derived_checkpoint(
                 fgdb_beacon::read::ReadPolicy::default(),
             )
             .await
-            .map(|(_, outcome)| outcome)
+            .map(|(_, outcome)| outcome),
+        CheckpointCase::Reachability => database
+            .load_or_rebuild_standing_reachability_checkpoint(
+                commit, query, "streaming-fault", RelationId(1), policy,
+            )
+            .await
+            .map(|(_, outcome)| outcome),
+        CheckpointCase::WeakComponents => database
+            .load_or_rebuild_standing_components_checkpoint(
+                commit, query, "streaming-weak", RelationId(1), policy,
+            )
+            .await
+            .map(|(_, outcome)| outcome),
+        CheckpointCase::StrongComponents => database
+            .load_or_rebuild_standing_strong_components_checkpoint(
+                commit, query, "streaming-strong", RelationId(1), policy,
+            )
+            .await
+            .map(|(_, outcome)| outcome),
     }
 }
 
@@ -728,6 +744,19 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
         db.save_standing_reachability_checkpoint(&commit, &query, &ripple, "streaming-fault")
             .await
             .unwrap();
+        let policy = fgdb_gql::GqlQueryPolicy::new(100, 100, 1_000_000, 100_000);
+        let weak = db
+            .register_standing_components(&query, RelationId(1), policy)
+            .unwrap();
+        let strong = db
+            .register_standing_strong_components(&query, RelationId(1), policy)
+            .unwrap();
+        db.save_standing_components_checkpoint(&commit, &query, &weak, "streaming-weak")
+            .await
+            .unwrap();
+        db.save_standing_components_checkpoint(&commit, &query, &strong, "streaming-strong")
+            .await
+            .unwrap();
         for id in 3..=4 {
             let mut suffix = WriteBatch::new(RelationId(1));
             suffix.create_vertex(
@@ -743,7 +772,12 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
         }
         drop(db);
 
-        for ripple in [false, true] {
+        for case in [
+            CheckpointCase::Beacon,
+            CheckpointCase::Reachability,
+            CheckpointCase::WeakComponents,
+            CheckpointCase::StrongComponents,
+        ] {
             vfs.reset();
             let mut db = Database::open_with_vfs(
                 &commit,
@@ -773,7 +807,7 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
             vfs.allowed_reads.store(1, Ordering::SeqCst);
             vfs.mode.store(3, Ordering::SeqCst);
             let mut pending =
-                Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, ripple));
+                Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, case));
             poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
                 assert_eq!(vfs.count(), 2, "the first tick completed before suspension");
@@ -791,7 +825,7 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
             vfs.allowed_reads.store(1, Ordering::SeqCst);
             vfs.mode.store(3, Ordering::SeqCst);
             let mut interrupted =
-                Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, ripple));
+                Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, case));
             poll_fn(|cx| {
                 assert!(interrupted.as_mut().poll(cx).is_pending());
                 assert_eq!(vfs.count(), 2);
@@ -816,7 +850,7 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
             vfs.allowed_reads.store(1, Ordering::SeqCst);
             vfs.mode.store(2, Ordering::SeqCst);
             assert!(matches!(
-                restore_derived_checkpoint(&mut db, &commit, &query, ripple).await,
+                restore_derived_checkpoint(&mut db, &commit, &query, case).await,
                 Err(DerivedCheckpointError::Replay(_))
             ));
             assert_eq!(vfs.count(), 2);
@@ -828,7 +862,7 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
 
             vfs.reset();
             assert!(matches!(
-                restore_derived_checkpoint(&mut db, &commit, &query, ripple)
+                restore_derived_checkpoint(&mut db, &commit, &query, case)
                     .await
                     .unwrap(),
                 DerivedCheckpointOutcome::CatchUp {

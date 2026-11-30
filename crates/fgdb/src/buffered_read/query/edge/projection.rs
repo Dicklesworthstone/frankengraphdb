@@ -1,4 +1,4 @@
-//! Local ownership of computed edge and fixed-hop rows and their endpoint fields.
+//! Local ownership of computed edge, fixed-hop and walk rows and endpoint fields.
 //! The native cursor alone owns orientation, order, projection and pagination.
 
 use super::*;
@@ -9,7 +9,8 @@ use crate::buffered_read::query::projection::{
 };
 use fgdb_gql::edge_stream::{
     AsyncEdgeJoinProjectionCursor, AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionCursor,
-    AsyncEdgeProjectionPlan, EdgeScanState,
+    AsyncEdgeProjectionPlan, AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan,
+    EdgeScanState,
 };
 use fgdb_gql::scan_stream::ScanError;
 use fgdb_gql::{GlaExecutionStats, GqlExecutionStats};
@@ -57,6 +58,48 @@ pub(in crate::buffered_read::query) struct JoinCursor<'view, 'q, V: Vfs + Clone>
 }
 
 impl<V: Vfs + Clone> JoinCursor<'_, '_, V> {
+    pub(in crate::buffered_read::query) fn snapshot_seq(&self) -> CommitSeq {
+        self.inner.snapshot_seq()
+    }
+
+    pub(in crate::buffered_read::query) fn state(&self) -> EdgeScanState {
+        self.inner.state()
+    }
+
+    pub(in crate::buffered_read::query) fn row_stats(&self) -> GqlExecutionStats {
+        self.inner.row_stats()
+    }
+
+    pub(in crate::buffered_read::query) fn evaluator_stats(&self) -> GlaExecutionStats {
+        self.inner.evaluator_stats()
+    }
+
+    pub(in crate::buffered_read::query) fn close(&mut self) {
+        self.inner.close();
+    }
+
+    pub(in crate::buffered_read::query) async fn next(
+        &mut self,
+    ) -> Option<Result<BufferedProjectionRow, BufferedProjectionError>> {
+        self.inner.next().await.map(|result| {
+            result.map(|output| {
+                let (row, charge) = output.into_parts();
+                BufferedQueryRow::from_parts((
+                    row,
+                    BufferedProjectionOutputGuard::independent(charge),
+                ))
+            })
+        })
+    }
+}
+
+// Walks retain the same independent output charge as joins, including the
+// root's selected properties for a zero-hop result.
+pub(in crate::buffered_read::query) struct WalkCursor<'view, 'q, V: Vfs + Clone> {
+    inner: AsyncGraphWalkProjectionCursor<Source<'view, 'q, V>, Checkpoint<'q>>,
+}
+
+impl<V: Vfs + Clone> WalkCursor<'_, '_, V> {
     pub(in crate::buffered_read::query) fn snapshot_seq(&self) -> CommitSeq {
         self.inner.snapshot_seq()
     }
@@ -175,6 +218,24 @@ impl<V: Vfs + Clone> AsyncEdgeScanSource for ProjectionSource<'_, '_, V> {
 }
 
 impl<V: Vfs + Clone> BufferedReadView<V> {
+    pub(in crate::buffered_read::query) fn open_graph_walk_projection<'view, 'q>(
+        &'view mut self,
+        cx: &'q QueryCx,
+        plan: AsyncGraphWalkProjectionPlan,
+        at: CommitSeq,
+        policy: GqlQueryPolicy,
+    ) -> Result<WalkCursor<'view, 'q, V>, BufferedProjectionError> {
+        // Root enumeration includes isolates and zero-hop routes independently
+        // of the relation selector. The native kernel selects each real hop.
+        let (mut source, checkpoint) = self
+            .edge_input_source(cx, at, EdgeRelation::Any)
+            .map_err(|error| error.map_source(ScanError::Edge))?;
+        source.property_demand = Some(plan.selected_property_demand());
+        Ok(WalkCursor {
+            inner: AsyncGraphWalkProjectionCursor::new(source, plan, policy, checkpoint),
+        })
+    }
+
     pub(in crate::buffered_read::query) fn open_edge_join_projection<'view, 'q>(
         &'view mut self,
         cx: &'q QueryCx,

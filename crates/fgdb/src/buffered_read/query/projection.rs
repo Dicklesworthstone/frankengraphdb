@@ -5,7 +5,8 @@
 use super::*;
 use fgdb_gql::PreparedGraphSet;
 use fgdb_gql::edge_stream::{
-    AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionPlan, EdgeScanError, EdgeScanState,
+    AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionPlan, AsyncGraphWalkProjectionPlan,
+    EdgeScanError, EdgeScanState,
 };
 use fgdb_gql::scan_stream::ScanError;
 use fgdb_gql::stream::{AsyncVertexProjectionCursor, AsyncVertexProjectionPlan};
@@ -74,10 +75,11 @@ impl core::fmt::Debug for BufferedProjectionOutputGuard {
 /// One computed row whose reservation lasts through the application's last use.
 pub type BufferedProjectionRow = BufferedQueryRow<GraphValueRow, BufferedProjectionOutputGuard>;
 
-/// A fixed-cut computed vertex, single-edge or fixed-hop join stream with the
-/// same bounded property source and cumulative native meters as ordinary reads.
-/// Every matching occurrence is evaluated before final pagination, including the suffix after
-/// LIMIT and a LIMIT 0 query. Successful completion requires Exhausted.
+/// A fixed-cut computed stream over vertex, single-edge, fixed-hop join or
+/// bounded path-ordered walk sources, with the same property limits and
+/// cumulative native meters as ordinary reads. Every matching occurrence is
+/// evaluated before final pagination, including the suffix after LIMIT and a
+/// LIMIT 0 query. Successful completion requires Exhausted.
 ///
 /// Returned rows may outlive this cursor and the view. Their guards retain all
 /// VM reservations. Native preparation and caller-owned parameter/catalog
@@ -98,6 +100,7 @@ enum NativeProjection<'view, 'q, V: Vfs + Clone> {
     },
     Edge(Box<super::edge::projection::Cursor<'view, 'q, V>>),
     Join(Box<super::edge::projection::JoinCursor<'view, 'q, V>>),
+    Walk(Box<super::edge::projection::WalkCursor<'view, 'q, V>>),
 }
 
 fn own_cursor<T>(
@@ -121,6 +124,7 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
             NativeProjection::Vertex { cursor, .. } => cursor.snapshot_seq(),
             NativeProjection::Edge(cursor) => cursor.snapshot_seq(),
             NativeProjection::Join(cursor) => cursor.snapshot_seq(),
+            NativeProjection::Walk(cursor) => cursor.snapshot_seq(),
         }
     }
 
@@ -139,6 +143,12 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
                 EdgeScanState::Closed => VertexScanState::Closed,
                 EdgeScanState::Failed => VertexScanState::Failed,
             },
+            NativeProjection::Walk(cursor) => match cursor.state() {
+                EdgeScanState::Open => VertexScanState::Open,
+                EdgeScanState::Exhausted => VertexScanState::Exhausted,
+                EdgeScanState::Closed => VertexScanState::Closed,
+                EdgeScanState::Failed => VertexScanState::Failed,
+            },
         }
     }
 
@@ -147,6 +157,7 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
             NativeProjection::Vertex { cursor, .. } => cursor.row_stats(),
             NativeProjection::Edge(cursor) => cursor.row_stats(),
             NativeProjection::Join(cursor) => cursor.row_stats(),
+            NativeProjection::Walk(cursor) => cursor.row_stats(),
         }
     }
 
@@ -155,6 +166,7 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
             NativeProjection::Vertex { cursor, .. } => cursor.evaluator_stats(),
             NativeProjection::Edge(cursor) => cursor.evaluator_stats(),
             NativeProjection::Join(cursor) => cursor.evaluator_stats(),
+            NativeProjection::Walk(cursor) => cursor.evaluator_stats(),
         }
     }
 
@@ -164,6 +176,7 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
             NativeProjection::Vertex { cursor, .. } => cursor.close(),
             NativeProjection::Edge(cursor) => cursor.close(),
             NativeProjection::Join(cursor) => cursor.close(),
+            NativeProjection::Walk(cursor) => cursor.close(),
         }
     }
 
@@ -184,6 +197,12 @@ impl<V: Vfs + Clone> BufferedProjectionCursor<'_, '_, V> {
                     .await
             }
             NativeProjection::Join(cursor) => {
+                self.cx
+                    .with_restriction_async(cursor.next())
+                    .erase_send()
+                    .await
+            }
+            NativeProjection::Walk(cursor) => {
                 self.cx
                     .with_restriction_async(cursor.next())
                     .erase_send()
@@ -278,12 +297,17 @@ impl<V: Vfs + Clone> AsyncVertexScanSource for ProjectionSource<'_, '_, V> {
 }
 
 impl<V: Vfs + Clone> BufferedReadView<V> {
-    /// Stream a fully bound row-local vertex, single-edge or fixed-hop
+    /// Stream a fully bound row-local vertex, single-edge, fixed-hop or walk
     /// projection through the extent cache. The source must already have increasing
     /// unique identity order, with every traversal edge and any required
     /// oriented source VId present in the complete ordering key;
     /// the final projection may compute scalar/list/map values,
     /// hide its identity ranking key, and apply a final SKIP/LIMIT.
+    /// A variable-length walk's native input must begin with the complete
+    /// captured path. That path must also lead the final canonical output or
+    /// ascending ordering keys; an outer ORDER BY cannot repair a length- or
+    /// property-first native input. Only bounded depth-first modes are admitted.
+    /// Shortest breadth searches and other orders retain external sorting.
     ///
     /// Every property receiver must be a vertex or edge in the current binding
     /// frame, with bounded key demands proved before opening storage. Both undirected
@@ -332,13 +356,23 @@ impl<V: Vfs + Clone> BufferedReadView<V> {
                         _cursor_memory: memory,
                     });
                 }
-                let plan = AsyncEdgeJoinProjectionPlan::compile(query).map_err(|_| {
+                if let Ok(plan) = AsyncEdgeJoinProjectionPlan::compile(query) {
+                    let cursor = self.open_edge_join_projection(cx, plan, at, policy)?;
+                    let (cursor, memory) =
+                        own_cursor(&pool, cx, cursor).map_err(edge_source_error)?;
+                    return Ok(BufferedProjectionCursor {
+                        inner: NativeProjection::Join(cursor),
+                        cx,
+                        _cursor_memory: memory,
+                    });
+                }
+                let plan = AsyncGraphWalkProjectionPlan::compile(query).map_err(|_| {
                     GqlQueryError::Source(ScanError::Vertex(VertexScanError::Plan(error)))
                 })?;
-                let cursor = self.open_edge_join_projection(cx, plan, at, policy)?;
+                let cursor = self.open_graph_walk_projection(cx, plan, at, policy)?;
                 let (cursor, memory) = own_cursor(&pool, cx, cursor).map_err(edge_source_error)?;
                 return Ok(BufferedProjectionCursor {
-                    inner: NativeProjection::Join(cursor),
+                    inner: NativeProjection::Walk(cursor),
                     cx,
                     _cursor_memory: memory,
                 });
