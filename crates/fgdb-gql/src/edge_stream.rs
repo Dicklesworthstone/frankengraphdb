@@ -24,7 +24,8 @@ mod record;
 pub use record::EdgeScanRecord;
 mod walk;
 pub use walk::{
-    AsyncGraphWalkCursor, AsyncGraphWalkOutput, AsyncGraphWalkPlan, AsyncGraphWalkSource,
+    AsyncGraphWalkCursor, AsyncGraphWalkOutput, AsyncGraphWalkPlan, AsyncGraphWalkProjectionCursor,
+    AsyncGraphWalkProjectionPlan, AsyncGraphWalkSource,
 };
 
 use crate::algebra::{

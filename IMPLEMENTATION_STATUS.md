@@ -12,6 +12,29 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Path-ordered computed walk kernel — qualification pending
+
+The native computed-row API now admits a single bounded DFS walk whose complete
+input projection begins with the full path. Root identity followed by the
+ordered (edge, vertex) step sequence proves its canonical order. The final ALL
+projection must preserve that path order, either directly or through an explicit
+ascending private key. Shortest breadth searches, unbounded atoms, alternate
+orders, indirect element reads and relational barriers retain their refusals.
+
+The existing walk kernel supplies each retained root and route to the shared row
+VM. Only final selected rows spend result-row allowance. Skipped occurrences and
+the entire suffix still evaluate before successful EOF, including LIMIT 0.
+Source, expression and cancellation failures fuse the cursor. Independently
+reserved output guards keep every computed payload charged after source drop.
+
+Nine regression sources cover 360 independent route cases, full-width identities,
+direction and repetition laws, private keys, complete property demand, all four
+budgets, skipped/suffix errors, retained payloads and pending-future cancellation.
+Source/API review completed. Native compilation, formatting, Clippy, UBS and
+runtime qualification are unrun after the executor exhausted its available
+storage and disconnected. No passing Rust result is claimed. Keep
+`fgdb-w5-executor-olp` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Automatic bounded cold history admission — qualification pending
 
 Cold buffered opens now select a bounded identity-counting allowance when

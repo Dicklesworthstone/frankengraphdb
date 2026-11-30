@@ -1835,6 +1835,36 @@ impl PreparedGraphSet {
         Some(parts.into_pull())
     }
 
+    /// A property-aware projection over one bounded variable-length atom.
+    ///
+    /// The native input leads with its complete path. Its vertex-rooted DFS
+    /// visits increasing root identities and edge incidences, offering each
+    /// prefix before its extensions, exactly matching canonical path order.
+    /// This unique key must also lead the final canonical projection or its
+    /// explicit ascending order; the latter may keep the path key private.
+    ///
+    /// Only the current admitted root and route records supply element reads.
+    /// Every matching occurrence reaches the ordinary VM, including skipped
+    /// rows and the suffix after LIMIT. Shortest breadth searches, unbounded
+    /// atoms, DISTINCT projections and unproved ordering require another
+    /// physical profile and refuse here before opening a source.
+    #[must_use]
+    pub fn walk_row_pull(&self) -> Option<GraphSetRowPull> {
+        let parts = self.identity_row_projection()?;
+        if !parts
+            .projection
+            .iter()
+            .all(|cell| cell.value().is_element_scan_local())
+        {
+            return None;
+        }
+        crate::edge_stream::AsyncGraphWalkPlan::compile_path_ordered(parts.pattern.plan()).ok()?;
+        if !parts.preserves_identity_order(1, |_, column| column == 0) {
+            return None;
+        }
+        Some(parts.into_pull())
+    }
+
     /// Recognize the native projection and, when present, the compiler's
     /// private ORDER BY output removal. The source is still exactly one
     /// unpaged pattern; this never flattens an arbitrary relational stage.
