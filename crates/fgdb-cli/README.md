@@ -157,7 +157,8 @@ offset) without echoing its value.
 - The statement comes from exactly one of `--query-file <file.gql|->` or a GQL
   argument.
 - `--types-file` holds one `kind<TAB>name` per line with kinds `int64`,
-  `uint64`, `int`, `text`, `bool`, `null`, `float`, `decimal` or `bytes`.
+  `uint64`, `int`, `text`, `bool`, `null`, `float`, `decimal`, `bytes`, `date`,
+  `localtime`, `time`, `localdatetime` or `duration`.
   Undeclared parameters keep native inference (stored-property operands default
   to `int64`); values never choose a type.
 - `--max-input-bytes N` bounds the encoded CSV including its header. The
@@ -194,6 +195,22 @@ script (`MERGE (a ...); MERGE (b ...); MATCH (a ...), (b ...) MERGE
   parameter bytes. Execution still spends the selected work, scratch and
   change allowances; a larger import may require explicit budget flags.
 - The text must not already use the names `__csv_rows` or `__csv_row`.
+
+### Temporal CSV columns
+
+The five temporal declarations use the same ISO parsers as native GQL.
+
+| Declaration | Example | Stored value |
+| --- | --- | --- |
+| `date` | `2024-02-29` | Calendar date |
+| `localtime` | `23:59:59.000000001` | Local time of day with nanosecond precision |
+| `time` | `00:15:00-02:30` | Time of day and its fixed UTC offset. An omitted offset defaults to UTC. |
+| `localdatetime` | `2024-02-29T12:34:56` | Local date and time |
+| `duration` | `P1M2DT3.25S` | Calendar months, days, seconds and nanoseconds |
+
+Unquoted `\N` supplies NULL. An invalid calendar date, offset or duration
+refuses the import with the row and column of the invalid field. Named-zone
+timestamp columns have no CSV declaration.
 
 ### Floating-point, decimal and binary CSV columns
 

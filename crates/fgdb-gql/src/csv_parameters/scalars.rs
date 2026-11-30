@@ -6,7 +6,10 @@
 //! NULL. The parent decoder owns quote-sensitive NULL and all CSV byte caps.
 
 use super::CsvParameterErrorKind;
-use fgdb_types::{CanonicalDecimal, CanonicalF64, CanonicalScalar, CanonicalScalarKind};
+use fgdb_types::{
+    CanonicalDate, CanonicalDecimal, CanonicalDuration, CanonicalF64, CanonicalLocalDateTime,
+    CanonicalLocalTime, CanonicalScalar, CanonicalScalarKind, CanonicalTime,
+};
 
 pub(super) fn decode(
     kind: CanonicalScalarKind,
@@ -28,6 +31,21 @@ pub(super) fn decode(
         }
         CanonicalScalarKind::Decimal => decimal(text).ok_or_else(invalid),
         CanonicalScalarKind::Bytes => bytes(text),
+        CanonicalScalarKind::Date => CanonicalDate::parse_iso(text)
+            .map(CanonicalScalar::Date)
+            .map_err(|_| invalid()),
+        CanonicalScalarKind::LocalTime => CanonicalLocalTime::parse_iso(text)
+            .map(CanonicalScalar::LocalTime)
+            .map_err(|_| invalid()),
+        CanonicalScalarKind::Time => CanonicalTime::parse_iso(text)
+            .map(CanonicalScalar::Time)
+            .map_err(|_| invalid()),
+        CanonicalScalarKind::LocalDateTime => CanonicalLocalDateTime::parse_iso(text)
+            .map(CanonicalScalar::LocalDateTime)
+            .map_err(|_| invalid()),
+        CanonicalScalarKind::Duration => CanonicalDuration::parse_iso(text)
+            .map(CanonicalScalar::Duration)
+            .map_err(|_| invalid()),
         _ => Err(CsvParameterErrorKind::UnsupportedType),
     }
 }
@@ -243,6 +261,11 @@ mod tests {
             (CanonicalScalarKind::Float, "1.5"),
             (CanonicalScalarKind::Decimal, "1.5"),
             (CanonicalScalarKind::Bytes, "ab12"),
+            (CanonicalScalarKind::Date, "2024-02-29"),
+            (CanonicalScalarKind::LocalTime, "12:34:56.123456789"),
+            (CanonicalScalarKind::Time, "00:15:00-02:30"),
+            (CanonicalScalarKind::LocalDateTime, "2024-02-29T23:59:59"),
+            (CanonicalScalarKind::Duration, "P1M2DT3.25S"),
         ] {
             assert_eq!(
                 decoded(kind, "\\N"),
@@ -272,6 +295,11 @@ mod tests {
             (CanonicalScalarKind::Float, "1.25"),
             (CanonicalScalarKind::Decimal, "1.25"),
             (CanonicalScalarKind::Bytes, "abcd"),
+            (CanonicalScalarKind::Date, "2024-02-29"),
+            (CanonicalScalarKind::LocalTime, "12:34:56.123456789"),
+            (CanonicalScalarKind::Time, "00:15:00-02:30"),
+            (CanonicalScalarKind::LocalDateTime, "2024-02-29T23:59:59"),
+            (CanonicalScalarKind::Duration, "P1M2DT3.25S"),
         ] {
             let input = format!("v\n{value}\n{value}");
             let schema = schema(kind);

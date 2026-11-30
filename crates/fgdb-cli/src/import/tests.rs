@@ -95,6 +95,72 @@ fn scalar_script(declarations: &str) -> PreparedGraphWriteScript {
 const SCALAR_TYPES: &str = "float\tf\ndecimal\td\nbytes\tb\n";
 
 #[test]
+fn temporal_declarations_bind_native_values_and_refuse_bad_late_rows() {
+    use fgdb_types::{
+        CanonicalDate, CanonicalDuration, CanonicalLocalDateTime, CanonicalLocalTime,
+        CanonicalScalar, CanonicalTime,
+    };
+    for (kind, valid, invalid, expected) in [
+        (
+            "date",
+            "2024-02-29",
+            "2023-02-29",
+            CanonicalScalar::Date(CanonicalDate::parse_iso("2024-02-29").unwrap()),
+        ),
+        (
+            "localtime",
+            "23:59:59.000000001",
+            "12:00:00Z",
+            CanonicalScalar::LocalTime(
+                CanonicalLocalTime::parse_iso("23:59:59.000000001").unwrap(),
+            ),
+        ),
+        (
+            "time",
+            "00:15:00-02:30",
+            "12:00:00+18:01",
+            CanonicalScalar::Time(CanonicalTime::parse_iso("00:15:00-02:30").unwrap()),
+        ),
+        (
+            "localdatetime",
+            "2024-02-29T12:34:56",
+            "2024-02-29T12:34:56Z",
+            CanonicalScalar::LocalDateTime(
+                CanonicalLocalDateTime::parse_iso("2024-02-29T12:34:56").unwrap(),
+            ),
+        ),
+        (
+            "duration",
+            "P1M2DT3.25S",
+            "PTnot-a-duration",
+            CanonicalScalar::Duration(CanonicalDuration::parse_iso("P1M2DT3.25S").unwrap()),
+        ),
+    ] {
+        let script = scalar_script(&format!("{kind}\tf\nnull\td\nnull\tb\n"));
+        let input = format!("f,d,b\r\n{valid},\\N,\\N\r\n");
+        let (actual, count) = bind_source(&script, &mut input.as_bytes(), DEFAULT_INPUT_BYTES, || {
+            Ok(())
+        })
+        .unwrap();
+        let args = GqlParameters::new()
+            .with_scalar("f", expected)
+            .unwrap()
+            .with_null("d")
+            .unwrap()
+            .with_null("b")
+            .unwrap();
+        let native = script.bind_parameter_sets_with_limit(&[args], 64).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(actual.canonical_bytes(), native.program().canonical_bytes());
+        let bad = format!("{input}{invalid},\\N,\\N\r\n");
+        let error = bind_source(&script, &mut bad.as_bytes(), DEFAULT_INPUT_BYTES, || Ok(()))
+            .expect_err("a later invalid temporal field refuses the entire program");
+        assert!(error.message.contains("InvalidValue"), "{}", error.message);
+        assert!(!error.message.contains(invalid));
+    }
+}
+
+#[test]
 fn scalar_declarations_select_exact_native_types_without_inference() {
     let declared = parse_types(SCALAR_TYPES).unwrap();
     assert_eq!(

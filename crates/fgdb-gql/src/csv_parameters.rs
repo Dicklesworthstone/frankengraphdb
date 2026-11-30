@@ -11,7 +11,8 @@
 //! terminator does not invent another record. Bare CR record endings refuse.
 //!
 //! Supported declarations are Int64, UInt64 and canonical Null/Bool/Int/Text,
-//! finite Float, exact fixed-scale Decimal and hexadecimal Bytes. Floats use
+//! finite Float, exact fixed-scale Decimal, hexadecimal Bytes, and ISO date,
+//! local time, offset time, local date-time and duration values. Floats use
 //! decimal binary64 conversion; decimals never round and accept no exponent;
 //! bytes have no prefix and must have an even number of hexadecimal digits.
 //! Other kinds refuse explicitly rather than guessing a representation.
@@ -374,7 +375,12 @@ fn bind_field(
             GqlParameterType::Scalar(
                 kind @ (CanonicalScalarKind::Float
                 | CanonicalScalarKind::Decimal
-                | CanonicalScalarKind::Bytes),
+                | CanonicalScalarKind::Bytes
+                | CanonicalScalarKind::Date
+                | CanonicalScalarKind::LocalTime
+                | CanonicalScalarKind::Time
+                | CanonicalScalarKind::LocalDateTime
+                | CanonicalScalarKind::Duration),
             ) => arguments.with_scalar(
                 spec.name.as_str(),
                 scalars::decode(kind, text).map_err(fail)?,
@@ -473,6 +479,11 @@ pub fn decode_csv_parameters_with_context(
                         | CanonicalScalarKind::Float
                         | CanonicalScalarKind::Decimal
                         | CanonicalScalarKind::Bytes
+                        | CanonicalScalarKind::Date
+                        | CanonicalScalarKind::LocalTime
+                        | CanonicalScalarKind::Time
+                        | CanonicalScalarKind::LocalDateTime
+                        | CanonicalScalarKind::Duration
                 )
         ) {
             return Err(error(0, None, 0, CsvParameterErrorKind::UnsupportedType));
@@ -783,18 +794,11 @@ mod tests {
 
     #[test]
     fn unsupported_schema_and_positive_limit_refuse_without_coercion() {
-        for kind in [
-            CanonicalScalarKind::Date,
-            CanonicalScalarKind::Time,
-            CanonicalScalarKind::Duration,
-            CanonicalScalarKind::Timestamp,
-        ] {
-            let schema = specs(&[("n", GqlParameterType::Scalar(kind))]);
-            assert_eq!(
-                decode("n\n1", &schema).unwrap_err().kind,
-                CsvParameterErrorKind::UnsupportedType
-            );
-        }
+        let timestamp = specs(&[("n", GqlParameterType::Scalar(CanonicalScalarKind::Timestamp))]);
+        assert_eq!(
+            decode("n\n1", &timestamp).unwrap_err().kind,
+            CsvParameterErrorKind::UnsupportedType
+        );
         let mut schema = specs(&[("n", GqlParameterType::UInt64)]);
         schema[0].requires_positive = true;
         assert!(decode("n\n1", &schema).is_ok());
