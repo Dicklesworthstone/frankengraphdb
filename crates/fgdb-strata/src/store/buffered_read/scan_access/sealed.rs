@@ -56,14 +56,8 @@ impl<V: Vfs> BufferedPartition<V> {
         if known_legacy {
             return Ok(None);
         }
-        let root_bytes = self
-            .limits
-            .max_root_bytes
-            .min(crate::root::MAX_ENCODED_ROOT_BYTES);
-        let bytes = root_bytes
-            .checked_mul(16)
-            .ok_or(BufferedReadError::SizeOverflow)?;
-        let _root_workspace = self.reserve_scan_bytes(cx, bytes)?;
+        let root_bytes = self.root_frame_bytes;
+        let _root_workspace = self.reserve_run_root_decode(cx)?;
         if let Some(run) = self
             .store
             .get_published_adj_run(cx, self.root_id, relation, as_of, limits, root_bytes)

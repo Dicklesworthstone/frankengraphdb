@@ -3975,11 +3975,32 @@ fn admitted_native_incidence_selects_children_without_advancing_root() {
                 .unwrap()
                 .0;
         }
+        // The combined root/child byte ceiling can exceed the pool. This
+        // tiny admitted root and either selected run fit at the same time.
         let pool = MemoryPool::new(16 * 1024 * 1024, 0).unwrap();
+        let read_limits = BufferedReadLimits {
+            max_root_bytes: pool.limit(),
+            ..limits()
+        };
         let mut view = store
-            .open_buffered_root(&cx, root, pool.clone(), limits())
+            .open_buffered_root(&cx, root, pool.clone(), read_limits)
             .await
             .unwrap();
+        let occupied = pool.used();
+        let held = pool.reserve(&cx, pool.available()).unwrap();
+        assert!(matches!(
+            view.published_sealed_relation(&cx, CommitSeq(0), R, run_limits)
+                .await,
+            Err(BufferedReadError::Buffer(BufferError::Memory(_)))
+        ));
+        drop(held);
+        assert_eq!(pool.used(), occupied);
+        let sealed = view
+            .seal_relation(&cx, CommitSeq(0), R, run_limits, run_limits.max_incidences)
+            .await
+            .unwrap();
+        assert_eq!(sealed.anchor().admitted_envelope_root(), Some(root));
+        drop(sealed);
         view.set_native_run_limits(&cx, Some(run_limits)).unwrap();
         let mut root = view.edge_scan_relation(&cx, CommitSeq(5), R).unwrap();
         let first = root

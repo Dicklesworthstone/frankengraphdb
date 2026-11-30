@@ -803,6 +803,8 @@ pub struct BufferedPartition<V: Vfs> {
     scan_owner: Arc<()>,
     store: BlockStore<V>,
     root_id: PartitionRootVersion,
+    // Encoded length authenticated under root_id, excluding child segments.
+    root_frame_bytes: usize,
     root: PartitionRoot,
     blocks: Vec<BlockDescriptor>,
     patches: Vec<PatchDescriptor>,
@@ -1015,6 +1017,7 @@ pub(super) fn reserve_root_columns(
 }
 
 struct DecodedBufferedRoot {
+    root_frame_bytes: usize,
     root: PartitionRoot,
     published: Option<RootDescriptors>,
     metadata: MemoryCharge,
@@ -1316,7 +1319,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
         mut metadata: MemoryCharge,
         sized: bool,
     ) -> Result<DecodedBufferedRoot, BufferedReadError> {
-        let (root, mut segments) = self
+        let (root, mut segments, root_frame_bytes) = self
             .get_root_and_segments_limited(
                 cx,
                 id,
@@ -1327,6 +1330,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             )
             .await?;
         Ok(DecodedBufferedRoot {
+            root_frame_bytes,
             root,
             published: segments.descriptors.take(),
             metadata,
@@ -1536,6 +1540,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
         let buffer = ExtentBuffer::new(pool.clone(), limits.buffer)?;
         // Bind the reservation first so it drops after the decoded metadata.
         let DecodedBufferedRoot {
+            root_frame_bytes,
             mut metadata,
             root,
             published,
@@ -2105,6 +2110,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
             scan_owner: Arc::new(()),
             store: self.clone(),
             root_id: id,
+            root_frame_bytes,
             root,
             blocks,
             patches,
