@@ -1699,7 +1699,7 @@ impl<V: Vfs> CommitCoordinator<V> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
         }
-        let referenced: Vec<ObjectId> = self
+        let mut referenced: Vec<ObjectId> = self
             .chain
             .entries()
             .iter()
@@ -1711,6 +1711,10 @@ impl<V: Vfs> CommitCoordinator<V> {
                 crate::marker::EffectSource::Local { capsule_ref, .. } => *capsule_ref,
             })
             .collect();
+        // Directory order is unrelated to commit order. Index the admitted
+        // identities once so a full sweep doesn't scan the chain per file.
+        referenced.sort_unstable();
+        referenced.dedup();
 
         cx.with_restriction_async(async {
             let mut orphans = Vec::new();
@@ -1718,19 +1722,17 @@ impl<V: Vfs> CommitCoordinator<V> {
             let mut entries = self.vfs.read_dir(&capsule_dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 let name = entry.file_name();
-                let Some(stem) = name
-                    .to_string_lossy()
-                    .strip_suffix(".capsule")
-                    .map(str::to_owned)
+                let Some(oid) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".capsule"))
+                    .and_then(decode_hex_oid)
                 else {
                     continue;
                 };
-                let Some(oid) = decode_hex_oid(&stem) else {
-                    continue;
-                };
-                let file_type = entry.file_type().await?;
-                let metadata = entry.metadata().await?;
-                if file_type.is_file() && !metadata.is_empty() && !referenced.contains(&oid) {
+                if referenced.binary_search(&oid).is_err()
+                    && entry.file_type().await?.is_file()
+                    && !entry.metadata().await?.is_empty()
+                {
                     orphans.push(oid);
                 }
             }
@@ -1782,7 +1784,9 @@ fn capsule_loss(error: CapsuleError) -> Result<LostReason, CommitError> {
 }
 
 fn decode_hex_oid(hex: &str) -> Option<ObjectId> {
-    if hex.len() != 64 {
+    // capsule_path emits exactly two lowercase hex digits per byte.
+    // A numeric alias in another directory entry is not that capsule.
+    if hex.len() != 64 || !hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     let mut out = [0u8; 32];

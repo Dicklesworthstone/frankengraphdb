@@ -494,6 +494,38 @@ fn a_committed_capsule_is_never_an_orphan() {
     });
 }
 
+#[test]
+fn orphan_discovery_requires_a_canonical_regular_capsule_name() {
+    let dir = scratch_dir("orphan-canonical-names");
+    under_lab(0x0f10, move |cx| async move {
+        let mut coordinator = CommitCoordinator::open(&cx, &dir, keys()).await.unwrap();
+        commit_ok(&mut coordinator, &cx, 1).await;
+        let chain = coordinator.chain().clone();
+        let residue = coordinator
+            .commit_with_crash(
+                &cx,
+                &capsule_bytes(2),
+                |seq, oid| marker_for(seq, oid, &chain),
+                Some(CrashPoint::AfterD1),
+            )
+            .await;
+        assert!(residue.is_err());
+        assert!(!coordinator.is_poisoned());
+        let capsules = dir.join(CAPSULE_DIR);
+        for stem in ["AB".repeat(32), format!("+0{}", "ab".repeat(31))] {
+            std::fs::write(capsules.join(format!("{stem}.capsule")), b"other").unwrap();
+        }
+        let empty = capsules.join(format!("{}.capsule", "01".repeat(32)));
+        std::fs::write(empty, []).unwrap();
+        let subdir = capsules.join(format!("{}.capsule", "02".repeat(32)));
+        std::fs::create_dir(subdir).unwrap();
+        assert_eq!(
+            coordinator.orphan_capsules(&cx).await.unwrap(),
+            vec![capsule_oid(2)]
+        );
+    });
+}
+
 /// A failed acknowledgement is not proof that its capsule is unreferenced.
 /// Both possible resolutions stay protected until an independent reopen has
 /// admitted the actual log; known older orphans cannot justify a partial list.
