@@ -11,7 +11,9 @@ use asupersync::net::websocket::{
 use asupersync::runtime::RuntimeBuilder;
 use asupersync::time::{TimerDriverHandle, VirtualClock};
 use asupersync::types::{CancelKind, Time};
-use core::task::Context;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

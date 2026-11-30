@@ -883,3 +883,66 @@ fn writer_only_owner_drains_crossing_input_during_data_control_and_flush_backpre
         }
     });
 }
+
+#[test]
+fn client_goaway_must_cover_its_request_stream() {
+    for last_stream_id in [0, 1] {
+        with_context(|cx| {
+            let mut peer = Connection::server(Settings::server());
+            peer.queue_initial_settings();
+            let request = request(headers());
+            for frame in decode(&request[CLIENT_PREFACE.len()..]) {
+                peer.process_frame(frame).unwrap();
+            }
+            peer.send_headers(
+                1,
+                vec![
+                    Header::new(":status", "200"),
+                    Header::new("content-type", "application/fgp"),
+                ],
+                false,
+            )
+            .unwrap();
+            let mut frames = Vec::new();
+            while let Some(frame) = peer.next_frame() {
+                frames.push(frame);
+            }
+            let (wire, state) = wire(encode(frames));
+            let mut io = Http2Io::client_start(cx, wire, "localhost:7878", false).unwrap();
+            let mut ready = false;
+            for _ in 0..128 {
+                match io.poll_admission(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(Ok(())) => {
+                        ready = true;
+                        break;
+                    }
+                    Poll::Ready(Err(error)) => panic!("carrier admission: {error}"),
+                    Poll::Pending => {}
+                }
+            }
+            assert!(ready, "client did not finish carrier admission");
+            append(
+                &state,
+                [
+                    Frame::GoAway(GoAwayFrame::new(last_stream_id, ErrorCode::NoError)),
+                    Frame::Data(DataFrame::new(1, Bytes::from(b"final".to_vec()), true)),
+                ],
+            );
+            if last_stream_id == 0 {
+                assert!(matches!(
+                    read_once(&mut io, 16),
+                    Poll::Ready(Err(error)) if error.kind() == ErrorKind::ConnectionAborted
+                ));
+            } else {
+                assert!(matches!(
+                    read_once(&mut io, 16),
+                    Poll::Ready(Ok(bytes)) if bytes == b"final"
+                ));
+                assert!(matches!(
+                    read_once(&mut io, 16),
+                    Poll::Ready(Ok(bytes)) if bytes.is_empty()
+                ));
+            }
+        });
+    }
+}

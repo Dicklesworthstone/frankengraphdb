@@ -8,12 +8,15 @@
 //! The preface and request headers are read lazily, so the ordinary FGP owner's
 //! establishment deadline covers the complete HTTP/2 and FGP handshake.
 //!
-//! Use the cancellation-resumable FGP FrameReader/FrameWriter. Every write and
-//! flush must remain under the FrameWriter's fresh send guard. A partial DATA
-//! frame retains its exact unacknowledged input suffix. Reads never write or
-//! flush while application output is unfinished or may remain buffered below
-//! this adapter. A guarded write may flush at a DATA boundary to service HTTP/2
-//! controls and avoid a bidirectional flow-control deadlock.
+//! Use the cancellation-resumable FGP FrameReader/FrameWriter. Server writes
+//! and flushes remain under the FrameWriter's fresh authorization guard. A
+//! partial DATA frame retains its exact unacknowledged input suffix. The
+//! adapter's read pump never writes or flushes pending application output; a
+//! server's lower TLS read lane must preserve the same fence. Client transports
+//! retain the ordinary Client cancellation contract and may service their own
+//! TLS buffers while reading; they do not supply server authority guards.
+//! A guarded write may flush at a DATA boundary to service HTTP/2 controls and
+//! avoid a bidirectional flow-control deadlock.
 
 use crate::transport::DuplexIo;
 use asupersync::Cx;
@@ -65,30 +68,8 @@ impl Http2Config {
     }
 
     fn admits(&self, headers: &[Header], secure: bool) -> bool {
-        if headers.len() > HEADER_COUNT {
+        if !admissible_headers(headers) {
             return false;
-        }
-        let mut names = BTreeSet::new();
-        for header in headers {
-            if !names.insert(header.name.as_str())
-                || !header.value.bytes().all(|byte| (32..=126).contains(&byte))
-                || matches!(
-                    header.name.as_str(),
-                    "connection"
-                        | "proxy-connection"
-                        | "keep-alive"
-                        | "transfer-encoding"
-                        | "upgrade"
-                        | "content-length"
-                        | "content-encoding"
-                        | "te"
-                        | "trailer"
-                        | "origin"
-                        | "expect"
-                )
-            {
-                return false;
-            }
         }
         let field = |name| {
             headers
@@ -112,6 +93,41 @@ impl Http2Config {
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(host))
     }
+}
+
+fn admissible_headers(headers: &[Header]) -> bool {
+    if headers.len() > HEADER_COUNT {
+        return false;
+    }
+    let mut names = BTreeSet::new();
+    headers.iter().all(|header| {
+        names.insert(header.name.as_str())
+            && header.value.bytes().all(|byte| (32..=126).contains(&byte))
+            && !matches!(
+                header.name.as_str(),
+                "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+                    | "content-encoding"
+                    | "te"
+                    | "trailer"
+                    | "origin"
+                    | "expect"
+            )
+    })
+}
+
+fn admits_response(headers: &[Header]) -> bool {
+    admissible_headers(headers)
+        && headers
+            .iter()
+            .any(|header| header.name == ":status" && header.value == "200")
+        && headers
+            .iter()
+            .any(|header| header.name == "content-type" && header.value == "application/fgp")
 }
 
 fn valid_port(port: &str) -> bool {
@@ -157,6 +173,11 @@ struct ControlWrite {
     response: bool,
 }
 
+enum Endpoint {
+    Server { config: Http2Config, secure: bool },
+    Client,
+}
+
 /// A single admitted HTTP/2 stream as an asynchronous native FGP transport.
 ///
 /// Receive DATA is bounded by the 65,535-byte stream window. Application bytes
@@ -173,18 +194,19 @@ struct ControlWrite {
 ///
 /// Additional request streams, request trailers, content encodings, explicit
 /// Content-Length and Origin are outside this dedicated full-duplex profile.
-/// The underlying stream must not flush buffered application ciphertext from
-/// its read implementation, as required by the existing WebSocket carrier.
+/// A server's underlying stream must not flush buffered application ciphertext
+/// from its read implementation. Client streams retain their native TLS I/O
+/// behavior and do not claim the server's fresh-authorization output fence.
 pub struct Http2Io<T> {
     io: T,
     cx: Cx,
-    config: Http2Config,
-    secure: bool,
+    endpoint: Endpoint,
     codec: FrameCodec,
     connection: Connection,
     preface_at: usize,
     input: BytesMut,
     stream: Option<u32>,
+    headers_received: bool,
     response_sent: bool,
     received: VecDeque<u8>,
     received_bytes: usize,
@@ -207,8 +229,56 @@ impl<T: DuplexIo> Http2Io<T> {
     /// upgrade or protocol sniffing occurs. The secure flag must describe the
     /// actual transport and fixes the only admitted :scheme.
     pub fn server(cx: &Cx, io: T, config: Http2Config, secure: bool) -> io::Result<Self> {
+        Self::new(cx, io, Endpoint::Server { config, secure })
+    }
+
+    /// Establish one full-duplex native FGP request on a caller-owned stream.
+    ///
+    /// No application bytes are accepted until the request is flushed and the
+    /// peer supplies the exact successful response profile. A secure stream
+    /// must already have verified its TLS identity and negotiated h2. The host
+    /// owns the establishment deadline; the native Client bounds this operation
+    /// together with FGP authentication. Redirects and informational responses
+    /// are refused, and no request is retried.
+    pub async fn client(cx: &Cx, io: T, authority: &str, secure: bool) -> io::Result<Self> {
+        let mut stream = Self::client_start(cx, io, authority, secure)?;
+        core::future::poll_fn(|task| stream.poll_admission(task)).await?;
+        Ok(stream)
+    }
+
+    fn client_start(cx: &Cx, io: T, authority: &str, secure: bool) -> io::Result<Self> {
+        if !crate::client::valid_authority(authority) {
+            return Err(refusal(ErrorKind::InvalidInput));
+        }
+        let mut stream = Self::new(cx, io, Endpoint::Client)?;
+        stream.connection.queue_initial_settings();
+        let id = stream
+            .connection
+            .open_stream(
+                vec![
+                    Header::new(":method", "POST"),
+                    Header::new(":scheme", if secure { "https" } else { "http" }),
+                    Header::new(":path", "/v1/fgp"),
+                    Header::new(":authority", authority),
+                    Header::new("content-type", "application/fgp"),
+                ],
+                false,
+            )
+            .map_err(|_| refusal(ErrorKind::InvalidData))?;
+        stream.stream = Some(id);
+        stream.collect_controls()?;
+        stream.control = Some(ControlWrite {
+            wire: BytesMut::from(CLIENT_PREFACE),
+            written: 0,
+            response: false,
+        });
+        Ok(stream)
+    }
+
+    fn new(cx: &Cx, io: T, endpoint: Endpoint) -> io::Result<Self> {
         cx.checkpoint()
             .map_err(|_| refusal(ErrorKind::ConnectionAborted))?;
+        let client = matches!(endpoint, Endpoint::Client);
         let settings = Settings {
             header_table_size: 4096,
             enable_push: false,
@@ -216,20 +286,28 @@ impl<T: DuplexIo> Http2Io<T> {
             initial_window_size: RECEIVE_BYTES as u32,
             max_frame_size: FRAME_BYTES as u32,
             max_header_list_size: HEADER_BYTES,
-            ..Settings::server()
+            ..if client {
+                Settings::client()
+            } else {
+                Settings::server()
+            }
         };
         let mut codec = FrameCodec::new();
         codec.set_max_frame_size(FRAME_BYTES as u32);
         Ok(Self {
             io,
             cx: cx.clone(),
-            config,
-            secure,
+            endpoint,
             codec,
-            connection: Connection::server(settings),
-            preface_at: 0,
+            connection: if client {
+                Connection::client(settings)
+            } else {
+                Connection::server(settings)
+            },
+            preface_at: if client { CLIENT_PREFACE.len() } else { 0 },
             input: BytesMut::new(),
             stream: None,
+            headers_received: false,
             response_sent: false,
             received: VecDeque::with_capacity(RECEIVE_BYTES),
             received_bytes: 0,
@@ -244,6 +322,34 @@ impl<T: DuplexIo> Http2Io<T> {
             shutting_down: false,
             failed: None,
         })
+    }
+
+    fn poll_admission(&mut self, task: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(error) = self.check() {
+            return Poll::Ready(Err(error));
+        }
+        // Emit at most one lower write or flush, just as the established
+        // carrier does. Reading can still progress while request output waits.
+        if let Poll::Ready(Err(error)) = self.poll_control(task) {
+            return Poll::Ready(Err(error));
+        }
+        let mut read_attempted = false;
+        for _ in 0..FRAMES_PER_POLL {
+            if self.response_sent && !self.has_control() {
+                return Poll::Ready(Ok(()));
+            }
+            match self.poll_incoming(task, &mut read_attempted) {
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {
+                    if self.has_control() {
+                        task.waker().wake_by_ref();
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        task.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn fail(&mut self, kind: ErrorKind) -> io::Error {
@@ -338,7 +444,8 @@ impl<T: DuplexIo> Http2Io<T> {
             let Some(frame) = self.next_control() else {
                 return Poll::Ready(Ok(()));
             };
-            let response = matches!(&frame, Frame::Headers(_));
+            let response = matches!(self.endpoint, Endpoint::Server { .. })
+                && matches!(&frame, Frame::Headers(_));
             let mut wire = BytesMut::new();
             if self.codec.encode(frame, &mut wire).is_err() {
                 return Poll::Ready(Err(self.fail(ErrorKind::InvalidData)));
@@ -383,7 +490,8 @@ impl<T: DuplexIo> Http2Io<T> {
     fn receive(&mut self, frame: Frame) -> io::Result<()> {
         let padding = match &frame {
             Frame::Data(data) => {
-                if Some(data.stream_id) != self.stream
+                if !self.headers_received
+                    || Some(data.stream_id) != self.stream
                     || data.data.len() > RECEIVE_BYTES.saturating_sub(self.received_bytes)
                 {
                     return Err(self.fail(ErrorKind::InvalidData));
@@ -394,7 +502,7 @@ impl<T: DuplexIo> Http2Io<T> {
             }
             // The initial header block may have CONTINUATION fragments, but
             // no second header block is admitted on this dedicated connection.
-            Frame::Headers(_) if self.stream.is_some() => {
+            Frame::Headers(_) if self.headers_received => {
                 return Err(self.fail(ErrorKind::InvalidData));
             }
             _ => 0,
@@ -413,24 +521,34 @@ impl<T: DuplexIo> Http2Io<T> {
                 headers,
                 end_stream,
             }) => {
-                if self.stream.is_some() || end_stream || !self.config.admits(&headers, self.secure)
-                {
+                let admitted = match &self.endpoint {
+                    Endpoint::Server { config, secure } => {
+                        self.stream.is_none() && config.admits(&headers, *secure)
+                    }
+                    Endpoint::Client => self.stream == Some(stream_id) && admits_response(&headers),
+                };
+                if self.headers_received || end_stream || !admitted {
                     return Err(self.fail(ErrorKind::InvalidData));
                 }
+                self.headers_received = true;
                 self.stream = Some(stream_id);
                 self.connection
                     .defer_stream_receive_window(stream_id)
                     .map_err(|_| self.fail(ErrorKind::InvalidData))?;
-                self.connection
-                    .send_headers(
-                        stream_id,
-                        vec![
-                            Header::new(":status", "200"),
-                            Header::new("content-type", "application/fgp"),
-                        ],
-                        false,
-                    )
-                    .map_err(|_| self.fail(ErrorKind::InvalidData))?;
+                if matches!(self.endpoint, Endpoint::Client) {
+                    self.response_sent = true;
+                } else {
+                    self.connection
+                        .send_headers(
+                            stream_id,
+                            vec![
+                                Header::new(":status", "200"),
+                                Header::new("content-type", "application/fgp"),
+                            ],
+                            false,
+                        )
+                        .map_err(|_| self.fail(ErrorKind::InvalidData))?;
+                }
             }
             Some(ReceivedFrame::Data {
                 stream_id,
@@ -449,10 +567,19 @@ impl<T: DuplexIo> Http2Io<T> {
             Some(ReceivedFrame::Reset { .. }) | Some(ReceivedFrame::PushPromise { .. }) => {
                 return Err(self.fail(ErrorKind::ConnectionAborted));
             }
-            Some(ReceivedFrame::GoAway { error_code, .. }) => {
-                // A client's last_stream_id covers server-initiated streams,
-                // not this peer-initiated request. NO_ERROR leaves it usable.
-                if error_code != ErrorCode::NoError || self.stream.is_none() {
+            Some(ReceivedFrame::GoAway {
+                last_stream_id,
+                error_code,
+                ..
+            }) => {
+                // GOAWAY only excludes locally initiated streams above its
+                // last accepted ID. A server's request is peer-initiated; a
+                // client's request must be explicitly covered by that limit.
+                if error_code != ErrorCode::NoError
+                    || self.stream.is_none()
+                    || (matches!(self.endpoint, Endpoint::Client)
+                        && self.stream.is_some_and(|id| id > last_stream_id))
+                {
                     return Err(self.fail(ErrorKind::ConnectionAborted));
                 }
             }

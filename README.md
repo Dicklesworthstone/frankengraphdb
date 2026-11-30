@@ -1112,8 +1112,21 @@ endpoint rejects browser Origin, request trailers, additional HTTP/2 streams
 and JSON routes. One setup deadline spans the HTTP/2 preface through FGP READY;
 bounded HTTP/2 receive credit and native result credit remain independent.
 Rust embedding hosts use `Server::serve_http2` with `Http2Config`. The native
-CLI's remote client still selects TCP or WebSocket; HTTP/2 callers supply a
-bidirectional HTTP/2 stream carrying the documented FGP bytes. See the
+CLI opens this transport for every remote operation:
+
+```bash
+fgdb remote --http2 --addr 127.0.0.1:8791 \
+  --token-file token.hex --database social query "MATCH (n) RETURN n LIMIT 10"
+```
+
+`--http2-host host[:port]` optionally supplies a validated HTTP authority;
+otherwise it defaults to `--addr`. Pair `--tls-server-name` and `--tls-ca-file`
+for verified TLS with required `h2` ALPN. `--http2` and `--websocket` are mutually
+exclusive. Rust clients use `Http2Target` with `Client::connect_http2` for
+cleartext or `Client::connect_http2_stream` for an already verified transport.
+One client deadline covers carrier admission through native AUTH_OK. Rejected
+responses receive no FGP bytes or credentials; no redirect, reconnect or
+uncertain-write replay occurs. See the
 [HTTP/2 transport contract](docs/FABRIC_PROTOCOL.md#http2-fgp) and
 [qualification status](IMPLEMENTATION_STATUS.md).
 

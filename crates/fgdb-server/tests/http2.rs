@@ -1,6 +1,6 @@
-//! Independent HTTP/2 peers carry the ordinary authenticated FGP session.
-//! The peer uses the foundation's HTTP/2 codec directly, never the product
-//! carrier. A native TCP observer witnesses transaction publication and rollback.
+//! Independent HTTP/2 peers and the production client carry authenticated FGP.
+//! The independent peer uses the foundation's HTTP/2 codec directly, never the
+//! product carrier. A native TCP observer witnesses publication and rollback.
 
 use asupersync::bytes::{Bytes, BytesMut};
 use asupersync::codec::Decoder;
@@ -15,7 +15,7 @@ use fgdb::{Database, DatabaseKeys};
 use fgdb_delta_types::{LabelId, PropertyKeyId};
 use fgdb_gql::GraphSymbolKind;
 use fgdb_protocol::body::{ErrorCode, Execute, ExecuteMode, Outcome, PreparedReadMode, WireValue};
-use fgdb_protocol::client::{Client, ClientError};
+use fgdb_protocol::client::{Change, Client, ClientError, Http2Target};
 use fgdb_protocol::transport::DuplexIo;
 use fgdb_server::{
     DatabaseConfig, Http2Config, Server, ServerLimits, Shutdown, Symbols, TlsConfig, issue_token,
@@ -27,8 +27,8 @@ use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -755,6 +755,232 @@ fn http2_upload_and_result_exceed_the_connection_window_without_truncation() {
 }
 
 #[test]
+fn native_http2_client_preserves_transactions_large_values_and_stream_credit() {
+    run(async |cx| {
+        let (address, tcp_address, shutdown, tasks) = start(cx, "native-client").await;
+        let target = Http2Target::new(address.to_string()).unwrap();
+        assert!(
+            Client::connect_http2(cx, &target, address, vec![0; 32])
+                .await
+                .is_err(),
+            "carrier admission does not replace native FGP authentication"
+        );
+        let mut client =
+            Client::connect_http2(cx, &target, address, token(&grant(Rights::ReadWrite)))
+                .await
+                .unwrap();
+        client.select(cx, "social").await.unwrap();
+        let mut observer = Client::connect(cx, tcp_address, token(&grant(Rights::Read)))
+            .await
+            .unwrap();
+        observer.select(cx, "social").await.unwrap();
+
+        let abandoned = client.begin_transaction(cx).await.unwrap();
+        client
+            .execute_transaction(
+                cx,
+                abandoned.handle,
+                &statement(ExecuteMode::Write, "CREATE (:Person {age:99})"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            count(cx, &mut observer).await,
+            (vec![vec![WireValue::Count(0)]], Outcome::Rows { seq: 0 })
+        );
+        client
+            .rollback_transaction(cx, abandoned.handle)
+            .await
+            .unwrap();
+
+        let transaction = client.begin_transaction(cx).await.unwrap();
+        client
+            .execute_transaction(
+                cx,
+                transaction.handle,
+                &statement(
+                    ExecuteMode::Write,
+                    "UNWIND range(1,4) AS age CREATE (:Person {age:age})",
+                ),
+            )
+            .await
+            .unwrap();
+        let staged = client
+            .execute_transaction(
+                cx,
+                transaction.handle,
+                &statement(ExecuteMode::Read, "MATCH (n:Person) RETURN count(*) AS n"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.rows, [vec![WireValue::Count(4)]]);
+        assert_eq!(
+            client
+                .commit_transaction(cx, transaction.handle)
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 1,
+                statements: 2
+            }
+        );
+        assert_eq!(
+            count(cx, &mut observer).await,
+            (vec![vec![WireValue::Count(4)]], Outcome::Rows { seq: 1 })
+        );
+
+        // One request and one returned scalar each cross the initial HTTP/2
+        // connection window. The ordinary client's writer must pump peer credit.
+        let payload = "native-http2-value-".repeat(5000);
+        assert!(payload.len() > 65_535);
+        let written = client
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "CREATE (:Secret {name:$payload})",
+                vec![("payload".into(), WireValue::Text(payload.clone()))],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            written.outcome,
+            Outcome::WriteCommitted { seq: 2, .. }
+        ));
+        let received = client
+            .execute(
+                cx,
+                ExecuteMode::Read,
+                "MATCH (n:Secret) RETURN n.name AS name",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(received.rows, [vec![WireValue::Text(payload)]]);
+        assert_eq!(received.outcome, Outcome::Rows { seq: 2 });
+
+        let prepared = client
+            .prepare_read(cx, "MATCH (n:Person) RETURN n.age AS age", Vec::new())
+            .await
+            .unwrap();
+        let mut ages = Vec::new();
+        let outcome = client
+            .execute_prepared_streaming(
+                cx,
+                PreparedReadMode::SourceStream,
+                prepared,
+                Vec::new(),
+                |columns| {
+                    assert_eq!(columns, ["age"]);
+                    Ok(())
+                },
+                |row| {
+                    let [WireValue::Int(age)] = row.as_slice() else {
+                        panic!("one integer age");
+                    };
+                    ages.push(*age);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        ages.sort_unstable();
+        assert_eq!(ages, [1, 2, 3, 4]);
+        assert_eq!(outcome, Outcome::Rows { seq: 2 });
+        client.release_prepared(cx, prepared).await.unwrap();
+
+        // The native two-row window delivers a four-row baseline, followed by
+        // a live committed delta. The subscription cancels on its second batch.
+        let changes: Arc<Mutex<Vec<Change>>> = Arc::default();
+        let seen = Arc::clone(&changes);
+        let mut subscriber = cx
+            .spawn(move |child| async move {
+                let target = Http2Target::new(address.to_string()).unwrap();
+                let mut reader =
+                    Client::connect_http2(&child, &target, address, token(&grant(Rights::Read)))
+                        .await
+                        .unwrap();
+                reader.select(&child, "social").await.unwrap();
+                let frontier = reader
+                    .subscribe(
+                        &child,
+                        "SUBSCRIBE TO MATCH (n:Person) RETURN n.age AS age",
+                        Vec::new(),
+                        |columns| assert_eq!(columns, ["age"]),
+                        |change| {
+                            let mut changes = seen.lock().unwrap();
+                            changes.push(change);
+                            Ok(changes.len() < 2)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                reader.ping(&child, 896).await.unwrap();
+                reader.close(&child).await.unwrap();
+                frontier
+            })
+            .unwrap();
+        for attempt in 0..2000 {
+            if !changes.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(attempt < 1999, "HTTP/2 baseline did not arrive");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+        }
+        {
+            let changes = changes.lock().unwrap();
+            assert_eq!(changes.len(), 1);
+            assert!(changes[0].snapshot);
+            assert_eq!(changes[0].frontier, 2);
+            let mut baseline: Vec<_> = changes[0]
+                .entries
+                .iter()
+                .map(|(weight, row)| {
+                    assert_eq!(*weight, 1);
+                    let [WireValue::Int(age)] = row.as_slice() else {
+                        panic!("one subscription age");
+                    };
+                    *age
+                })
+                .collect();
+            baseline.sort_unstable();
+            assert_eq!(baseline, [1, 2, 3, 4]);
+        }
+        let update = client
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "CREATE (:Person {age:5})",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            update.outcome,
+            Outcome::WriteCommitted { seq: 3, .. }
+        ));
+        assert_eq!(subscriber.join(cx).await.unwrap(), 3);
+        {
+            let changes = changes.lock().unwrap();
+            assert_eq!(changes.len(), 2);
+            assert!(!changes[1].snapshot);
+            assert_eq!(changes[1].frontier, 3);
+            assert_eq!(changes[1].entries, [(1, vec![WireValue::Int(5)])]);
+        }
+        assert_eq!(
+            count(cx, &mut observer).await,
+            (vec![vec![WireValue::Count(6)]], Outcome::Rows { seq: 3 })
+        );
+
+        client.close(cx).await.unwrap();
+        observer.close(cx).await.unwrap();
+        shutdown.trigger();
+        for mut task in tasks {
+            task.join(cx).await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn http2_rejects_ambiguous_or_foreign_carriers_before_fgp_authentication() {
     run(async |cx| {
         let (address, _, shutdown, tasks) = start(cx, "header-refusals").await;
@@ -953,6 +1179,49 @@ fn http2_tls_requires_h2_before_native_authentication_and_query() {
             .unwrap();
         assert_eq!(answer.rows, [vec![WireValue::Int(7)]]);
         assert_eq!(answer.outcome, Outcome::Rows { seq: 0 });
+        client.close(cx).await.unwrap();
+
+        // The production client uses the same established, verified TLS stream
+        // as the independent peer above, with the HTTPS carrier scheme.
+        let stream = tls_connector(b"h2")
+            .connect("localhost", TcpStream::connect(address).await.unwrap())
+            .await
+            .unwrap();
+        let target = Http2Target::new(address.to_string()).unwrap();
+        let mut client = Client::connect_http2_stream(
+            cx,
+            &target,
+            stream,
+            token(&grant(Rights::ReadWrite)),
+            true,
+        )
+        .await
+        .unwrap();
+        client.select(cx, "social").await.unwrap();
+        let committed = client
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "CREATE (:Person {age:7})",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            committed.outcome,
+            Outcome::WriteCommitted { seq: 1, .. }
+        ));
+        let answer = client
+            .execute(
+                cx,
+                ExecuteMode::Read,
+                "MATCH (n:Person) RETURN n.age AS age",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.rows, [vec![WireValue::Int(7)]]);
+        assert_eq!(answer.outcome, Outcome::Rows { seq: 1 });
         client.close(cx).await.unwrap();
         shutdown.trigger();
         for mut task in tasks {

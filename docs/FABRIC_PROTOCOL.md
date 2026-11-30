@@ -1031,6 +1031,24 @@ connection machine over one bidirectional HTTP/2 request stream. Clients send
 `:scheme` matching the actual transport. Cleartext uses HTTP/2 prior knowledge;
 TLS requires TLS 1.3 and `h2` ALPN. HTTP/1 Upgrade is not negotiated.
 
+The native CLI selects this carrier with `fgdb remote --http2 --addr <ip:port>`
+for all remote operations. `--http2-host host[:port]` overrides the authority,
+which otherwise comes from the dial address; it accepts no URL, path, query,
+userinfo or credential. `--http2` is mutually exclusive with `--websocket`.
+The ordinary paired `--tls-server-name` and `--tls-ca-file` flags enable TLS
+with required `h2` ALPN and no plaintext fallback. Rust clients construct an
+`Http2Target` and call `Client::connect_http2`, or supply an established verified
+transport to `Client::connect_http2_stream` with its actual secure flag.
+
+Client admission sends only the bounded HTTP/2 preface, settings and request
+headers until an exact HTTP 200 / `application/fgp` response is accepted.
+Informational responses, redirects, duplicate or conflicting framing headers,
+trailers and premature END_STREAM refuse before any FGP HELLO or credential.
+One thirty-second context-clock deadline spans carrier setup through AUTH_OK;
+cancellation and expiry also wake a blocked lower write, flush or read. Native
+database selection and all subsequent operations retain the existing client
+state machine. There is no reconnect, request retry or uncertain-write replay.
+
 The response is `:status: 200` with `content-type: application/fgp`. Each
 direction's DATA payloads concatenate into unchanged FGP bytes: DATA boundaries
 may split an FGP header or body, or contain several native frames. The HTTP
@@ -1059,26 +1077,33 @@ once. A sender blocked by stream or connection credit continues consuming
 bounded HTTP/2 control traffic. Ordinary FGP byte/row credit remains separate.
 
 At most one 16-KiB outgoing DATA frame retains its exact unacknowledged suffix.
-Every physical application write or flush remains under the native writer's
+Every physical server application write or flush remains under the native writer's
 fresh authorization check. Reads may drain incoming bytes while output is
 partial, but cannot emit or flush protected output. Guarded writes can service
 controls at complete DATA boundaries; controls never interleave into a partial
 frame. The TLS read fence defers opportunistic output with Pending, without
 self-waking or poisoning the duplex connection. HTTP/2 framing does not add an
 adapter retry or change an uncertain write into a successful result.
+Client TLS transports retain ordinary native-client cancellation and buffering
+behavior; they do not claim the server's authorization fence.
 
 One 30-second context-clock deadline spans the preface and request through the
 native READY flush, in addition to the existing bounded TLS handshake. Reset
 or connection failure uses native disconnect behavior and abandons an
 uncommitted workspace. Request END_STREAM closes only the input half after
 buffered bytes are consumed; normal peer GOAWAY can leave the admitted request
-running. Neither HTTP 200, END_STREAM, transport flush nor disconnect is a
+running. A client requires the server's GOAWAY last-stream ID to cover its
+locally initiated request; an excluded request fails without replay.
+Neither HTTP 200, END_STREAM, transport flush nor disconnect is a
 durable result ACK/release. Durable retention and resumption remain unimplemented.
 
 The optional `fgdb-protocol/http2` feature enables this carrier through the
 existing pinned foundation's `http2-streaming` support. Tests use an independent
-foundation-driven peer for authenticated queries, writes, prepared streams,
-transactions, flow-window turnover and TLS ALPN. Qualification remains open in
+foundation-driven peer and the production client for authenticated queries,
+writes, prepared streams, subscriptions, transactions, flow-window turnover
+and TLS ALPN. Client regression sources also exercise fragmented admission,
+credential withholding, context-clock expiry and cancellation in each blocked
+I/O lane. Qualification remains open in
 `IMPLEMENTATION_STATUS.md`; regression source is not a passing runtime verdict.
 
 ### WebSocket FGP

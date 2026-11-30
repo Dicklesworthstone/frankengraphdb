@@ -29,6 +29,16 @@ request streams, trailers and encoded bodies refuse. HTTP/1.1 JSON and
 WebSocket listeners remain separate. One context-clock establishment deadline
 covers the HTTP/2 preface through the final native READY flush.
 
+The native Rust client and `fgdb remote --http2` now open that carrier directly.
+`Http2Target` validates authority independently of the dial address and TLS
+identity. Verified TLS requires `h2` ALPN; the CLI's existing TLS options apply
+to every remote verb. The client waits for exact HTTP 200 / `application/fgp`
+admission before emitting any FGP byte or credential. Shared HTTP-carrier setup
+uses one context-clock deadline through AUTH_OK, with cancellation/deadline
+wakers even when the lower write, flush or read is permanently pending.
+Native operations reuse the existing client, including prepared streams,
+explicit transactions and live subscriptions, with no retry or write replay.
+
 Incoming DATA is bounded by a 65,535-byte window and one 16-KiB wire frame;
 header and control queues have separate fixed limits. Receive credit follows
 application consumption. Output retains at most one 16-KiB DATA frame and
@@ -43,13 +53,24 @@ Regression sources cover bounded framing, receive credit, large bidirectional
 traffic, crossing partial frames, TLS output fencing, setup expiry/drain,
 header rejection and an independent HTTP/2 peer running native query/write,
 prepared, scoped, cancellation and transaction commit/rollback operations.
-A TLS peer requires `h2` and rejects the other listeners' ALPN values.
-Pinned scoped formatting and whitespace checks pass; source reviews resolved
-constructor and partial-frame liveness defects. Native compilation/runtime
-qualification remains open: focused protocol checks exhausted imposed 3-GiB
-and 4-GiB process address-space limits in pinned `asupersync`, before any
-first-party type checking. These were controlled allocation failures, not
-passing compiler or test verdicts. This implements the served
+A TLS peer requires `h2` and rejects the other listeners' ALPN values. Added
+production-client sources cover authentication refusal, transaction isolation,
+90-KiB bidirectional traffic, two-row native credit, subscription cancellation
+and verified TLS. Unit sources cover response refusal before any DATA prefix,
+fragmented/coalesced handshakes, the single deadline through AUTH_OK, all three
+blocked I/O lanes and client GOAWAY last-stream admission. The CLI's frozen
+robot-schema fixture includes the deliberately added `remote.http2` contract.
+
+Pinned scoped formatting and whitespace checks pass; independent source
+reviews completed. Native compilation/runtime qualification remains open.
+Earlier focused protocol checks exhausted imposed 3-GiB and 4-GiB address-space
+limits in pinned `asupersync`. A later locked, single-job all-target check of
+`fgdb-protocol` with `http2`, `fgdb-gql`, `fgdb`, `fgdb-server` and `fgdb-cli`
+used an 8-GiB per-process address-space limit and a monitored 4.5-GiB aggregate
+RSS cap. It stopped its own Cargo group after 83.822 seconds at 4.51 GiB RSS,
+still compiling `asupersync`, without a Rust diagnostic or first-party verdict.
+No new regression test has run. These incomplete checks do not qualify the
+implementation. This implements the served
 ephemeral profile, not gRPC, HTTP/2 JSON routes, multiple HTTP/2 request streams,
 durable results or durable subscription resumption. Keep
 `fgdb-w10-adapters-b1f` and `fgdb-qualify-integrated-nov22-maz0p` open.

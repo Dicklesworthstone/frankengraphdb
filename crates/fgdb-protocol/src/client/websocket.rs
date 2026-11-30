@@ -4,26 +4,21 @@
 //! This module supplies the endpoint policy and completes the upgrade before
 //! handing any FGP bytes or credentials to the existing client state machine.
 
-use super::{CLIENT_MAX_FRAME, Client, ClientError};
+use super::{CLIENT_MAX_FRAME, Client, ClientError, establish, valid_authority};
 use crate::transport::{DuplexIo, TransportError};
 use crate::websocket::WebSocketIo;
 use asupersync::Cx;
 use asupersync::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use asupersync::net::TcpStream;
 use asupersync::net::websocket::{ClientHandshake, HttpResponse};
-use core::future::{Future, poll_fn};
-use core::pin::Pin;
-use core::task::Poll;
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::net::SocketAddr;
 
 const PATH: &str = "/v1/fgp";
 const SUBPROTOCOL: &str = "fgp.v1";
 const MAX_HEADERS: usize = 16 << 10;
 const MAX_HEADER_COUNT: usize = 128;
-const ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The HTTP authority for the native FGP WebSocket endpoint, /v1/fgp.
 ///
@@ -51,55 +46,6 @@ impl WebSocketTarget {
     pub fn authority(&self) -> &str {
         &self.authority
     }
-}
-
-fn valid_port(port: &str) -> bool {
-    !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port != 0)
-}
-
-fn valid_authority(authority: &str) -> bool {
-    // A DNS name is at most 253 ASCII bytes, plus an optional :65535. This
-    // also bounds every later request allocation independently of the caller.
-    if authority.is_empty() || authority.len() > 259 {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
-        if rest[..end].parse::<Ipv6Addr>().is_err() {
-            return false;
-        }
-        let suffix = &rest[end + 1..];
-        return suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port);
-    }
-    let (host, port) = authority
-        .split_once(':')
-        .map_or((authority, None), |(host, port)| (host, Some(port)));
-    if port.is_some_and(|port| !valid_port(port)) {
-        return false;
-    }
-    let host = host.strip_suffix('.').unwrap_or(host);
-    if host
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
-        return host.parse::<Ipv4Addr>().is_ok();
-    }
-    !host.is_empty()
-        && host.len() <= 253
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label.as_bytes()[0].is_ascii_alphanumeric()
-                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
 }
 
 impl Client {
@@ -139,38 +85,6 @@ impl Client {
     ) -> Result<Self, ClientError> {
         establish(cx, connect_upgraded(cx, target, stream, credential)).await
     }
-}
-
-async fn establish<T>(
-    cx: &Cx,
-    operation: impl Future<Output = Result<T, ClientError>>,
-) -> Result<T, ClientError> {
-    let deadline = cx
-        .now()
-        .saturating_add_nanos(ESTABLISHMENT_TIMEOUT.as_nanos() as u64);
-    let wake_at = cx
-        .budget()
-        .deadline
-        .map_or(deadline, |limit| limit.min(deadline));
-    let mut timer = asupersync::time::sleep_until(wake_at);
-    // Register a cancellation waker even if an embedding host polls outside
-    // a scheduler task and the lower stream is permanently backpressured.
-    let (_sender, mut receiver) = asupersync::channel::oneshot::channel::<()>();
-    let mut cancelled = core::pin::pin!(receiver.recv(cx));
-    let mut operation = core::pin::pin!(operation);
-    poll_fn(|task| {
-        if cx.checkpoint().is_err() || cancelled.as_mut().poll(task).is_ready() {
-            return Poll::Ready(Err(ClientError::Transport(TransportError::ContextStopped)));
-        }
-        // The timer uses this caller's clock/driver, including virtual time;
-        // the guard never crosses an await or becomes part of the connection.
-        let _current = Cx::set_current(Some(cx.clone()));
-        if Pin::new(&mut timer).poll(task).is_ready() {
-            return Poll::Ready(Err(ClientError::Io(io::ErrorKind::TimedOut)));
-        }
-        operation.as_mut().poll(task)
-    })
-    .await
 }
 
 async fn connect_upgraded(

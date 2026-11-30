@@ -25,7 +25,7 @@ use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 use fgdb_protocol::body::{BranchHead, ErrorCode, ExecuteMode, Outcome, WireValue};
-use fgdb_protocol::client::{Client, ClientError, WebSocketTarget};
+use fgdb_protocol::client::{Client, ClientError, Http2Target, WebSocketTarget};
 use fgdb_protocol::json::{argument, cell};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -55,6 +55,8 @@ struct RemoteOptions {
     tls: Option<RemoteTls>,
     /// Upgrade the selected transport before sending any FGP frame.
     websocket: Option<WebSocketTarget>,
+    /// Admit the dedicated HTTP/2 byte stream before sending any FGP frame.
+    http2: Option<Http2Target>,
     /// A complete typed argument file: one atomic write batch, or repeated
     /// prepared reads with one completed result block per argument set.
     rows_file: Option<PathBuf>,
@@ -103,6 +105,8 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
     let mut tls_ca_file = None;
     let mut websocket = false;
     let mut websocket_host = None;
+    let mut http2 = false;
+    let mut http2_host = None;
     let mut rows_file = None;
     let mut statements_file = None;
     let mut read_only_transaction = false;
@@ -137,6 +141,8 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
             "--database" if database.is_none() => database = Some(value()?),
             "--websocket" if !websocket => websocket = true,
             "--websocket-host" if websocket_host.is_none() => websocket_host = Some(value()?),
+            "--http2" if !http2 => http2 = true,
+            "--http2-host" if http2_host.is_none() => http2_host = Some(value()?),
             "--before" if before.is_none() => before = Some(diff::parse_cut(&value()?, flag)?),
             "--after" if after.is_none() => after = Some(diff::parse_cut(&value()?, flag)?),
             "--stream" if !stream => stream = true,
@@ -377,6 +383,24 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
         }
     };
     let addr = addr.ok_or_else(|| Failure::usage("remote needs --addr"))?;
+    if http2 && websocket {
+        return Err(Failure::usage(
+            "--http2 and --websocket are mutually exclusive",
+        ));
+    }
+    if http2_host.is_some() && !http2 {
+        return Err(Failure::usage("--http2-host requires --http2"));
+    }
+    let http2 = if http2 {
+        Some(
+            Http2Target::new(http2_host.unwrap_or_else(|| addr.to_string()))
+                .map_err(|_| {
+                    Failure::usage("--http2-host needs a hostname or bracketed IPv6 address, optionally followed by a numeric port")
+                })?,
+        )
+    } else {
+        None
+    };
     if websocket_host.is_some() && !websocket {
         return Err(Failure::usage("--websocket-host requires --websocket"));
     }
@@ -416,6 +440,7 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
         max_batches,
         tls,
         websocket,
+        http2,
         rows_file,
         statements_file,
         transaction: verb == "transaction",
@@ -496,13 +521,18 @@ async fn read_tls_connector(
 async fn connect(cx: &asupersync::Cx, options: &RemoteOptions) -> Result<Client, Failure> {
     let token = read_token(&options.token_file).await?;
     let Some(tls) = &options.tls else {
-        return match &options.websocket {
-            Some(target) => Client::connect_websocket(cx, target, options.addr, token).await,
-            None => Client::connect(cx, options.addr, token).await,
+        return match (&options.http2, &options.websocket) {
+            (Some(target), _) => Client::connect_http2(cx, target, options.addr, token).await,
+            (None, Some(target)) => {
+                Client::connect_websocket(cx, target, options.addr, token).await
+            }
+            (None, None) => Client::connect(cx, options.addr, token).await,
         }
         .map_err(failure);
     };
-    let alpn: &[u8] = if options.websocket.is_some() {
+    let alpn: &[u8] = if options.http2.is_some() {
+        b"h2"
+    } else if options.websocket.is_some() {
         b"http/1.1"
     } else {
         b"fgp/1"
@@ -524,9 +554,10 @@ async fn connect(cx: &asupersync::Cx, options: &RemoteOptions) -> Result<Client,
     .await?;
     // Cancellation or a TLS error drops the transport. In particular, there
     // is no retry that could send the credential or a write over plaintext.
-    match &options.websocket {
-        Some(target) => Client::connect_websocket_stream(cx, target, stream, token).await,
-        None => Client::connect_stream(cx, stream, token).await,
+    match (&options.http2, &options.websocket) {
+        (Some(target), _) => Client::connect_http2_stream(cx, target, stream, token, true).await,
+        (None, Some(target)) => Client::connect_websocket_stream(cx, target, stream, token).await,
+        (None, None) => Client::connect_stream(cx, stream, token).await,
     }
     .map_err(failure)
 }
@@ -1707,6 +1738,66 @@ mod tests {
         }
         let ipv6 = options("query", &["--websocket", "--websocket-host", "[::1]:8789"]).unwrap();
         assert_eq!(ipv6.websocket.unwrap().authority(), "[::1]:8789");
+    }
+
+    #[test]
+    fn http2_transport_is_explicit_exclusive_and_validates_authority() {
+        for verb in ["query", "write", "subscribe"] {
+            assert!(options(verb, &[]).unwrap().http2.is_none());
+            let cleartext = options(verb, &["--http2"]).unwrap();
+            assert_eq!(cleartext.http2.unwrap().authority(), "127.0.0.1:7688");
+            assert!(cleartext.websocket.is_none());
+            assert!(cleartext.tls.is_none());
+            let encrypted = options(
+                verb,
+                &[
+                    "--http2",
+                    "--http2-host",
+                    "graph.example:8443",
+                    "--tls-server-name",
+                    "graph.example",
+                    "--tls-ca-file",
+                    "ca.pem",
+                ],
+            )
+            .unwrap();
+            assert_eq!(encrypted.http2.unwrap().authority(), "graph.example:8443");
+            assert_eq!(encrypted.tls.unwrap().server_name, "graph.example");
+            for flags in [
+                vec!["--http2", "--http2"],
+                vec!["--http2", "--websocket"],
+                vec!["--websocket", "--http2"],
+                vec!["--http2-host", "graph.example"],
+                vec!["--http2", "--websocket-host", "graph.example"],
+                vec!["--websocket", "--http2-host", "graph.example"],
+                vec!["--http2", "--http2-host"],
+                vec!["--http2", "--http2-host", ""],
+                vec!["--http2", "--http2-host", "https://graph.example"],
+                vec!["--http2", "--http2-host", "graph.example/v1/fgp"],
+                vec!["--http2", "--http2-host", "user@graph.example"],
+                vec!["--http2", "--http2-host", "graph.example?token=x"],
+                vec!["--http2", "--http2-host", "graph.example:65536"],
+                vec!["--http2", "--http2-host", "graph.example:0"],
+                vec![
+                    "--http2",
+                    "--http2-host",
+                    "graph.example",
+                    "--http2-host",
+                    "other",
+                ],
+            ] {
+                assert_eq!(
+                    options(verb, &flags)
+                        .err()
+                        .expect("invalid HTTP/2 options")
+                        .code,
+                    2,
+                    "{flags:?}"
+                );
+            }
+        }
+        let ipv6 = options("query", &["--http2", "--http2-host", "[::1]:8791"]).unwrap();
+        assert_eq!(ipv6.http2.unwrap().authority(), "[::1]:8791");
     }
 
     #[test]

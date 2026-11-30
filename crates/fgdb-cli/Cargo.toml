@@ -22,7 +22,7 @@ fgdb-delta-types = { path = "../fgdb-delta-types" }
 fgdb-gql = { path = "../fgdb-gql" }
 fgdb-prism = { path = "../fgdb-prism" }
 # The FGP wire codec and client for `fgdb remote` (no engine types cross it).
-fgdb-protocol = { path = "../fgdb-protocol", features = ["transport"] }
+fgdb-protocol = { path = "../fgdb-protocol", features = ["transport", "http2"] }
 fgdb-strata = { path = "../fgdb-strata" }
 fgdb-types = { path = "../fgdb-types" }
 
