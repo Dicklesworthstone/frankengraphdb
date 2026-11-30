@@ -40,6 +40,7 @@
 //! target keeps its ordinary verification even when a packed copy is available.
 
 use super::{StoreError, read_bounded};
+use crate::tiered::memory::{MemoryCharge, MemoryError, MemoryPool};
 use asupersync::fs::{Vfs, VfsFile};
 use asupersync::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use fgdb_types::StorageReadCx;
@@ -60,6 +61,38 @@ const PACK_MAGIC: [u8; 4] = *b"FGPK";
 const PACK_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 12;
 const ENTRY_BYTES: usize = 44;
+
+// One charge per table occurrence, including older copies. This covers the
+// location maps' spare buckets and coexistence during growth, duplicate-copy
+// vectors, and the pack's two membership bitmaps. Existing entries keep their
+// allowance while a later pack grows either map. These are conservative
+// capacity bounds, not allocator/RSS measurements.
+const DISCOVERY_ENTRY_BYTES: usize = 256;
+const DISCOVERY_FILE_BYTES: usize = 4096;
+
+// The raw table and decoded entries coexist until index insertion completes.
+const DISCOVERY_DECODE_ENTRY_BYTES: usize =
+    2 * (ENTRY_BYTES + size_of::<(ObjectId, u64, u32)>());
+
+fn discovery_memory(error: MemoryError) -> StoreError {
+    StoreError::Extent(super::ExtentError::Memory(error))
+}
+
+fn discovery_path_bytes(path: &Path) -> Result<usize, StoreError> {
+    path.as_os_str()
+        .len()
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(DISCOVERY_FILE_BYTES))
+        .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))
+}
+
+struct AdmittedTable {
+    len: u64,
+    objects: PackEntries,
+    retained: Option<MemoryCharge>,
+    // Decoded entries drop before this temporary reservation.
+    _workspace: Option<MemoryCharge>,
+}
 
 /// Object identity, byte offset and byte length in canonical pack order.
 type PackEntries = Vec<(ObjectId, u64, u32)>;
@@ -416,6 +449,17 @@ struct Table {
     objects: HashMap<ObjectId, Location>,
     /// Older copies of an object some newer pack also holds.
     older: HashMap<ObjectId, Vec<Location>>,
+    // All index allocations above drop before their discovery reservations.
+    // Per-file allowance also covers this vector's geometric growth.
+    discovery_charges: Vec<MemoryCharge>,
+}
+
+impl Table {
+    fn retain_discovery(&mut self, charge: Option<MemoryCharge>) {
+        if let Some(charge) = charge {
+            self.discovery_charges.push(charge);
+        }
+    }
 }
 
 /// The packs of one block directory and where each packed object is.
@@ -436,6 +480,9 @@ pub(super) struct PackIndex {
     /// Whole-pack reads so far.
     #[cfg(test)]
     whole_reads: std::sync::atomic::AtomicUsize,
+    discovery_pool: Option<MemoryPool>,
+    // The directory path and empty-index bookkeeping outlive no charge.
+    _directory_charge: Option<MemoryCharge>,
 }
 
 impl PackIndex {
@@ -470,9 +517,72 @@ impl PackIndex {
             resident: Mutex::new(0),
             #[cfg(test)]
             whole_reads: std::sync::atomic::AtomicUsize::new(0),
+            discovery_pool: None,
+            _directory_charge: None,
         };
         index.refresh(cx, vfs).await?;
         Ok(index)
+    }
+
+    /// Discover physical pack locations under the buffered reader's pool.
+    /// Header/table decoding and retained directory/index metadata share the
+    /// same owner; no whole-pack payload cache is available on this index.
+    pub(super) async fn load_buffered_with_ecs<V: Vfs>(
+        cx: &impl StorageReadCx,
+        vfs: &V,
+        dir: PathBuf,
+        ecs: Option<(
+            super::ecs_extent::StrataEcsConfig,
+            fgdb_types::ids::DatabaseSecurityNamespaceId,
+        )>,
+        pool: MemoryPool,
+    ) -> Result<Self, StoreError> {
+        let directory_charge = pool
+            .reserve(cx, discovery_path_bytes(&dir)?)
+            .map_err(discovery_memory)?;
+        let index = Self {
+            dir,
+            table: RwLock::new(Table::default()),
+            ecs,
+            cache_reads: false,
+            resident: Mutex::new(0),
+            #[cfg(test)]
+            whole_reads: std::sync::atomic::AtomicUsize::new(0),
+            discovery_pool: Some(pool),
+            _directory_charge: Some(directory_charge),
+        };
+        index.refresh(cx, vfs).await?;
+        Ok(index)
+    }
+
+    fn reserve_discovery(
+        &self,
+        cx: &impl StorageReadCx,
+        bytes: usize,
+    ) -> Result<Option<MemoryCharge>, StoreError> {
+        self.discovery_pool
+            .as_ref()
+            .map(|pool| pool.reserve(cx, bytes))
+            .transpose()
+            .map_err(discovery_memory)
+    }
+
+    fn reserve_table(
+        &self,
+        cx: &impl StorageReadCx,
+        count: u64,
+    ) -> Result<(Option<MemoryCharge>, Option<MemoryCharge>), StoreError> {
+        let count = usize::try_from(count)
+            .map_err(|_| discovery_memory(MemoryError::SizeOverflow))?;
+        let retained = count
+            .checked_mul(DISCOVERY_ENTRY_BYTES)
+            .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
+        let temporary = count
+            .checked_mul(DISCOVERY_DECODE_ENTRY_BYTES)
+            .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
+        let retained = self.reserve_discovery(cx, retained)?;
+        let temporary = self.reserve_discovery(cx, temporary)?;
+        Ok((retained, temporary))
     }
 
     /// Re-admit the current on-disk tables without sharing location metadata
@@ -531,13 +641,25 @@ impl PackIndex {
                 continue;
             }
             let path = entry.path();
+            let name_charge = self.reserve_discovery(cx, discovery_path_bytes(&path)?)?;
             let admitted = self.read_table(cx, vfs, &path).await?;
             let mut table = self.table.write().expect("pack table");
-            if !table.seen.insert(file_name) {
+            if table.seen.contains(&file_name) {
+                // A competing discovery owns the retained copy. The losing
+                // reader drops its decoded table and refunds only its charges.
                 continue;
             }
-            if let Some((len, objects)) = admitted {
+            table.retain_discovery(name_charge);
+            table.seen.insert(file_name);
+            if let Some(AdmittedTable {
+                len,
+                objects,
+                retained,
+                _workspace,
+            }) = admitted
+            {
                 added |= !objects.is_empty();
+                table.retain_discovery(retained);
                 Self::insert(&mut table, path, len, objects);
             }
         }
@@ -550,63 +672,98 @@ impl PackIndex {
         cx: &impl StorageReadCx,
         vfs: &V,
         path: &Path,
-    ) -> Result<Option<(u64, PackEntries)>, StoreError> {
+    ) -> Result<Option<AdmittedTable>, StoreError> {
         if let Some((cfg, ns)) = &self.ecs {
             let Some(pack_id) = pack_id_from_path(path) else {
                 return Ok(None);
             };
             let file1 = cx.with_restriction_async(vfs.open_read(path)).await?;
-            let (logical_len, header) =
-                match super::ecs_extent::read_extent_range_with_len_from_file(
-                    cx,
-                    file1,
-                    cfg,
-                    *ns,
-                    super::ecs_extent::ExtentObjectKind::Pack,
-                    pack_id,
-                    0,
-                    HEADER_BYTES,
-                )
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(Ok(super::ecs_extent::ExtentError::AuthenticationFailed)) => {
-                        return Err(StoreError::Extent(
-                            super::ecs_extent::ExtentError::AuthenticationFailed,
-                        ));
-                    }
-                    Err(Ok(_)) => return Ok(None),
-                    Err(Err(io)) => return Err(StoreError::Io(io)),
-                };
-            let Ok(count) = header_count(&header, logical_len) else {
-                return Ok(None);
-            };
-            let table_bytes = usize::try_from(count).expect("bounded count") * ENTRY_BYTES;
-            let file2 = cx.with_restriction_async(vfs.open_read(path)).await?;
-            let table = match super::ecs_extent::read_extent_range_from_file(
-                cx,
-                file2,
-                cfg,
-                *ns,
-                super::ecs_extent::ExtentObjectKind::Pack,
-                pack_id,
-                HEADER_BYTES as u64,
-                table_bytes,
-            )
-            .await
-            {
-                Ok(t) => t,
-                Err(Ok(super::ecs_extent::ExtentError::AuthenticationFailed)) => {
-                    return Err(StoreError::Extent(
-                        super::ecs_extent::ExtentError::AuthenticationFailed,
-                    ));
+            let header = match self.discovery_pool.as_ref() {
+                Some(pool) => {
+                    super::ecs_extent::read_admitted_range_with_len(
+                        cx,
+                        file1,
+                        cfg,
+                        *ns,
+                        super::ecs_extent::ExtentObjectKind::Pack,
+                        pack_id,
+                        0,
+                        HEADER_BYTES,
+                        pool,
+                    )
+                    .await
                 }
+                None => {
+                    super::ecs_extent::read_extent_range_with_len_from_file(
+                        cx,
+                        file1,
+                        cfg,
+                        *ns,
+                        super::ecs_extent::ExtentObjectKind::Pack,
+                        pack_id,
+                        0,
+                        HEADER_BYTES,
+                    )
+                    .await
+                }
+            };
+            let (logical_len, header) = match header {
+                Ok(pair) => pair,
+                Err(Ok(error @ (super::ExtentError::AuthenticationFailed
+                    | super::ExtentError::Memory(_)))) => return Err(StoreError::Extent(error)),
                 Err(Ok(_)) => return Ok(None),
                 Err(Err(io)) => return Err(StoreError::Io(io)),
             };
-            return Ok(decode_table(&table, logical_len)
-                .ok()
-                .map(|objects| (logical_len, objects)));
+            let Ok(count) = header_count(&header, logical_len) else {
+                return Ok(None);
+            };
+            let (retained, workspace) = self.reserve_table(cx, count)?;
+            let table_bytes = usize::try_from(count).expect("bounded count") * ENTRY_BYTES;
+            let file2 = cx.with_restriction_async(vfs.open_read(path)).await?;
+            let table = match self.discovery_pool.as_ref() {
+                Some(pool) => {
+                    super::ecs_extent::read_admitted_range(
+                        cx,
+                        file2,
+                        cfg,
+                        *ns,
+                        super::ecs_extent::ExtentObjectKind::Pack,
+                        pack_id,
+                        HEADER_BYTES as u64,
+                        table_bytes,
+                        pool,
+                    )
+                    .await
+                }
+                None => {
+                    super::ecs_extent::read_extent_range_from_file(
+                        cx,
+                        file2,
+                        cfg,
+                        *ns,
+                        super::ecs_extent::ExtentObjectKind::Pack,
+                        pack_id,
+                        HEADER_BYTES as u64,
+                        table_bytes,
+                    )
+                    .await
+                }
+            };
+            let table = match table {
+                Ok(table) => table,
+                Err(Ok(error @ (super::ExtentError::AuthenticationFailed
+                    | super::ExtentError::Memory(_)))) => return Err(StoreError::Extent(error)),
+                Err(Ok(_)) => return Ok(None),
+                Err(Err(io)) => return Err(StoreError::Io(io)),
+            };
+            let objects = decode_table(&table, logical_len).ok();
+            drop(table);
+            return Ok(objects.map(|objects| AdmittedTable {
+                len: logical_len,
+                objects,
+                retained,
+                _workspace: workspace,
+            }));
         }
         cx.with_restriction_async(async {
             let mut file = vfs.open_read(path).await?;
@@ -624,9 +781,17 @@ impl PackIndex {
             let Ok(count) = header_count(&header, len) else {
                 return Ok(None);
             };
+            let (retained, workspace) = self.reserve_table(cx, count)?;
             let mut table = vec![0u8; usize::try_from(count).expect("bounded count") * ENTRY_BYTES];
             file.read_exact(&mut table).await?;
-            Ok(decode_table(&table, len).ok().map(|objects| (len, objects)))
+            let objects = decode_table(&table, len).ok();
+            drop(table);
+            Ok(objects.map(|objects| AdmittedTable {
+                len,
+                objects,
+                retained,
+                _workspace: workspace,
+            }))
         })
         .await
     }
@@ -665,22 +830,36 @@ impl PackIndex {
     }
 
     /// Register a pack this process just published under `path`.
-    pub(super) fn published(&self, path: PathBuf, bytes: &[u8]) {
+    pub(super) fn published(
+        &self,
+        cx: &impl StorageReadCx,
+        path: PathBuf,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let file_name = path
+            .file_name()
+            .expect("a pack path names a file")
+            .to_os_string();
+        if self.table.read().expect("pack table").seen.contains(&file_name) {
+            return Ok(());
+        }
+        let name_charge = self.reserve_discovery(cx, discovery_path_bytes(&path)?)?;
         let len = bytes.len() as u64;
         let count = header_count(&bytes[..HEADER_BYTES], len).expect("a pack this store encoded");
+        let (retained, _workspace) = self.reserve_table(cx, count)?;
         let objects = decode_table(
             &bytes[HEADER_BYTES..HEADER_BYTES + count as usize * ENTRY_BYTES],
             len,
         )
         .expect("a pack this store encoded");
-        let file_name = path
-            .file_name()
-            .expect("a pack path names a file")
-            .to_os_string();
         let mut table = self.table.write().expect("pack table");
-        if table.seen.insert(file_name) {
+        if !table.seen.contains(&file_name) {
+            table.retain_discovery(name_charge);
+            table.retain_discovery(retained);
+            table.seen.insert(file_name);
             Self::insert(&mut table, path, len, objects);
         }
+        Ok(())
     }
 
     /// Every packed copy of `id`, newest first.
@@ -816,6 +995,7 @@ impl PackIndex {
         location: Location,
         pool: Option<&crate::tiered::memory::MemoryPool>,
     ) -> Result<Vec<u8>, StoreError> {
+        let pool = pool.or(self.discovery_pool.as_ref());
         if let Some((cfg, ns)) = &self.ecs {
             let pack_id = pack_id_from_path(&pack.path).ok_or_else(|| {
                 StoreError::Io(std::io::Error::new(
@@ -1259,6 +1439,8 @@ mod tests {
             table: RwLock::new(table),
             resident: Mutex::new(0),
             whole_reads: std::sync::atomic::AtomicUsize::new(0),
+            discovery_pool: None,
+            _directory_charge: None,
         };
         match index.locate(id(1)) {
             Located::Several(all) => {
@@ -1287,7 +1469,7 @@ mod cancellation_tests {
     use std::future::{Future, pending, poll_fn};
     use std::io;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
     use std::task::{Context, Poll};
 
     // Park precisely one selected read. All other operations use the real
@@ -1295,11 +1477,14 @@ mod cancellation_tests {
     struct HeldVfs {
         phase: AtomicU8,
         entered: Arc<AtomicBool>,
+        read_bytes: Arc<AtomicUsize>,
     }
     struct HeldFile {
         inner: UnixVfsFile,
         park: bool,
+        park_after_header: bool,
         entered: Arc<AtomicBool>,
+        read_bytes: Arc<AtomicUsize>,
     }
     impl AsyncRead for HeldFile {
         fn poll_read(
@@ -1311,7 +1496,14 @@ mod cancellation_tests {
                 self.entered.store(true, SeqCst);
                 Poll::Pending
             } else {
-                Pin::new(&mut self.inner).poll_read(cx, buf)
+                let before = buf.filled().len();
+                let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+                let read = buf.filled().len() - before;
+                self.read_bytes.fetch_add(read, SeqCst);
+                if self.park_after_header && read != 0 {
+                    self.park = true;
+                }
+                result
             }
         }
     }
@@ -1367,7 +1559,9 @@ mod cancellation_tests {
             Ok(HeldFile {
                 inner: UnixVfs.open(path, opts).await?,
                 park: phase == 2,
+                park_after_header: phase == 3,
                 entered: Arc::clone(&self.entered),
+                read_bytes: Arc::clone(&self.read_bytes),
             })
         }
         async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
@@ -1453,14 +1647,328 @@ mod cancellation_tests {
                 cache_reads: true,
                 resident: Mutex::new(0),
                 whole_reads: std::sync::atomic::AtomicUsize::new(0),
+                discovery_pool: None,
+                _directory_charge: None,
             },
             HeldVfs {
                 phase: AtomicU8::new(0),
                 entered: Arc::new(AtomicBool::new(false)),
+                read_bytes: Arc::new(AtomicUsize::new(0)),
             },
             locations,
             bytes,
         )
+    }
+
+    fn discovery_fixture(count: usize) -> (PathBuf, HeldVfs, Vec<u8>) {
+        let (parent, vfs, _, _) = fixture();
+        let dir = parent.dir.join("discovery");
+        std::fs::create_dir_all(&dir).unwrap();
+        let objects: Vec<_> = (0..count)
+            .map(|at| {
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&(at as u64).to_le_bytes());
+                (ObjectId(id), b"member".as_slice())
+            })
+            .collect();
+        let bytes = encode(&objects);
+        std::fs::write(dir.join(name(&bytes)), &bytes).unwrap();
+        (dir, vfs, bytes)
+    }
+
+    #[test]
+    fn bounded_discovery_refuses_before_table_body_reads_and_refunds() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, _) = discovery_fixture(512);
+        let pool = MemoryPool::new(32 * 1024, 0).unwrap();
+        let unrelated = pool.reserve(&cx, 1024).unwrap();
+        assert!(matches!(
+            runtime.block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                None,
+                pool.clone(),
+            )),
+            Err(StoreError::Extent(super::super::ExtentError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            )))
+        ));
+        assert_eq!(vfs.read_bytes.load(SeqCst), HEADER_BYTES);
+        assert_eq!(pool.used(), unrelated.bytes());
+        drop(unrelated);
+        assert_eq!(pool.used(), 0);
+
+        let larger = MemoryPool::new(1024 * 1024, 0).unwrap();
+        let index = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir,
+                None,
+                larger.clone(),
+            ))
+            .unwrap();
+        assert_eq!(index.table.read().unwrap().objects.len(), 512);
+        assert!(larger.used() > 32 * 1024);
+        drop(index);
+        assert_eq!(larger.used(), 0);
+    }
+
+    #[test]
+    fn bounded_discovery_retains_copy_locations_until_the_last_owner_drops() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, _) = discovery_fixture(64);
+        let extra = encode(&[(ObjectId([0; 32]), b"member"), (ObjectId([99; 32]), b"other")]);
+        std::fs::write(dir.join(name(&extra)), &extra).unwrap();
+        let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
+        let index = Arc::new(
+            runtime
+                .block_on(PackIndex::load_buffered_with_ecs(
+                    &cx,
+                    &vfs,
+                    dir,
+                    None,
+                    pool.clone(),
+                ))
+                .unwrap(),
+        );
+        let location = match index.locate(ObjectId([0; 32])) {
+            Located::Several(copies) => {
+                assert_eq!(copies.len(), 2);
+                copies[0]
+            }
+            _ => panic!("both physical copies must remain available"),
+        };
+        assert_eq!(
+            runtime.block_on(index.read(&cx, &vfs, location, 64)).unwrap(),
+            b"member"
+        );
+        assert_eq!(index.whole_reads(), 0);
+        assert_eq!(*index.resident.lock().unwrap(), 0);
+        let retained = pool.used();
+        assert!(retained > 16 * 1024);
+        let clone = Arc::clone(&index);
+        drop(index);
+        assert_eq!(pool.used(), retained);
+        drop(clone);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn malformed_bounded_tables_release_entry_scratch_but_keep_seen_names_charged() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, mut bytes) = discovery_fixture(64);
+        let path = dir.join(name(&bytes));
+        let original = bytes.clone();
+        bytes[HEADER_BYTES + 32] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
+        let index = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                None,
+                pool.clone(),
+            ))
+            .unwrap();
+        assert!(matches!(index.locate(ObjectId([0; 32])), Located::None));
+        assert_eq!(index.table.read().unwrap().seen.len(), 1);
+        let invalid_retained = pool.used();
+        assert!(invalid_retained > 0);
+        let before = vfs.read_bytes.load(SeqCst);
+        assert!(!runtime.block_on(index.refresh(&cx, &vfs)).unwrap());
+        assert_eq!(vfs.read_bytes.load(SeqCst), before);
+        drop(index);
+        assert_eq!(pool.used(), 0);
+
+        std::fs::write(path, original).unwrap();
+        let valid = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir,
+                None,
+                pool.clone(),
+            ))
+            .unwrap();
+        assert_eq!(valid.table.read().unwrap().objects.len(), 64);
+        assert!(pool.used() > invalid_retained);
+        drop(valid);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn cancelled_bounded_discovery_refunds_header_table_and_directory_owners() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, _) = discovery_fixture(64);
+        let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
+        let unrelated = pool.reserve(&cx, 1024).unwrap();
+        for phase in [1, 2, 3] {
+            vfs.phase.store(phase, SeqCst);
+            vfs.entered.store(false, SeqCst);
+            let mut pending_read = Box::pin(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                None,
+                pool.clone(),
+            ));
+            runtime.block_on(poll_fn(|cx| {
+                assert!(pending_read.as_mut().poll(cx).is_pending());
+                if vfs.entered.load(SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
+            assert!(pool.used() > unrelated.bytes());
+            drop(pending_read);
+            assert_eq!(pool.used(), unrelated.bytes());
+        }
+        let index = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir,
+                None,
+                pool.clone(),
+            ))
+            .unwrap();
+        assert_eq!(index.table.read().unwrap().objects.len(), 64);
+        drop(index);
+        assert_eq!(pool.used(), unrelated.bytes());
+        drop(unrelated);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn bounded_pack_publication_refuses_before_changing_locations_and_can_retry() {
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, _) = discovery_fixture(1);
+        let pool = MemoryPool::new(64 * 1024, 0).unwrap();
+        let index = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                None,
+                pool.clone(),
+            ))
+            .unwrap();
+        let objects: Vec<_> = (1..=64)
+            .map(|at| (ObjectId([at; 32]), b"new".as_slice()))
+            .collect();
+        let bytes = encode(&objects);
+        let path = dir.join(name(&bytes));
+        std::fs::write(&path, &bytes).unwrap();
+        let held = pool.reserve(&cx, pool.available() - 1024).unwrap();
+        let before = pool.used();
+        assert!(matches!(
+            index.published(&cx, path.clone(), &bytes),
+            Err(StoreError::Extent(super::super::ExtentError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            )))
+        ));
+        assert_eq!(pool.used(), before);
+        assert_eq!(index.table.read().unwrap().seen.len(), 1);
+        assert_eq!(index.table.read().unwrap().objects.len(), 1);
+        assert!(matches!(index.locate(ObjectId([1; 32])), Located::None));
+        drop(held);
+        index.published(&cx, path, &bytes).unwrap();
+        assert_eq!(index.table.read().unwrap().objects.len(), 65);
+        assert!(matches!(index.locate(ObjectId([1; 32])), Located::One(_)));
+        drop(index);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn bounded_ecs_discovery_admits_header_and_repair_scratch() {
+        use super::super::ecs_extent::{ExtentObjectKind, StrataEcsConfig, encode_extent};
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let (dir, vfs, bytes) = discovery_fixture(64);
+        let path = dir.join(name(&bytes));
+        let config = StrataEcsConfig::new([0xa1; 32]);
+        let namespace = DatabaseSecurityNamespaceId([0xa2; 32]);
+        let mut encoded = encode_extent(
+            &config,
+            namespace,
+            ExtentObjectKind::Pack,
+            pack_id_from_path(&path).unwrap(),
+            &bytes,
+        )
+        .unwrap();
+        std::fs::write(&path, &encoded).unwrap();
+        let small = MemoryPool::new(32 * 1024, 0).unwrap();
+        assert!(matches!(
+            runtime.block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                Some((config.clone(), namespace)),
+                small.clone(),
+            )),
+            Err(StoreError::Extent(super::super::ExtentError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            )))
+        ));
+        assert_eq!(small.used(), 0);
+
+        let pool = MemoryPool::new(256 * 1024, 0).unwrap();
+        let healthy = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                Some((config.clone(), namespace)),
+                pool.clone(),
+            ))
+            .unwrap();
+        assert_eq!(healthy.table.read().unwrap().objects.len(), 64);
+        drop(healthy);
+        assert_eq!(pool.used(), 0);
+
+        // FGEC V1's first ciphertext follows its 128-byte header and 32-byte
+        // frame digest. Only that ciphertext changes; repair symbols survive.
+        encoded[128 + 32 + 3] ^= 0xff;
+        std::fs::write(&path, encoded).unwrap();
+        let control = runtime
+            .block_on(PackIndex::load_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                Some((config.clone(), namespace)),
+            ))
+            .unwrap();
+        assert_eq!(control.table.read().unwrap().objects.len(), 64);
+        assert!(matches!(
+            runtime.block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir,
+                Some((config, namespace)),
+                pool.clone(),
+            )),
+            Err(StoreError::Extent(super::super::ExtentError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            )))
+        ));
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]

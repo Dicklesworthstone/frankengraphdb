@@ -78,6 +78,7 @@ pub(crate) async fn read_admitted_object<F: VfsFile>(
         None,
     )
     .await
+    .map(|(_, bytes)| bytes)
 }
 
 /// Retain actual plaintext capacity beyond the I/O future. Unlike callers
@@ -97,7 +98,7 @@ pub(crate) async fn read_admitted_object_owned<F: VfsFile>(
     let mut charge = pool
         .reserve(cx, 0)
         .map_err(|error| Ok(ExtentError::Memory(error)))?;
-    let bytes = read(
+    let (_, bytes) = read(
         cx,
         file,
         config,
@@ -124,6 +125,28 @@ pub(crate) async fn read_admitted_range<F: VfsFile>(
     len: usize,
     pool: &MemoryPool,
 ) -> Result<Vec<u8>, Result<ExtentError, std::io::Error>> {
+    read_admitted_range_with_len(
+        cx, file, config, namespace, kind, object_id, offset, len, pool,
+    )
+    .await
+    .map(|(_, bytes)| bytes)
+}
+
+/// Read a range and its authenticated logical object length under the same
+/// reservation. Pack-table discovery uses the length to validate framing
+/// without performing an uncharged header or repair read first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_admitted_range_with_len<F: VfsFile>(
+    cx: &impl StorageReadCx,
+    file: F,
+    config: &StrataEcsConfig,
+    namespace: DatabaseSecurityNamespaceId,
+    kind: ExtentObjectKind,
+    object_id: ObjectId,
+    offset: u64,
+    len: usize,
+    pool: &MemoryPool,
+) -> Result<(u64, Vec<u8>), Result<ExtentError, std::io::Error>> {
     read(
         cx,
         file,
@@ -149,7 +172,7 @@ async fn read<F: VfsFile>(
     selection: Selection,
     pool: &MemoryPool,
     mut output_charge: Option<&mut MemoryCharge>,
-) -> Result<Vec<u8>, Result<ExtentError, std::io::Error>> {
+) -> Result<(u64, Vec<u8>), Result<ExtentError, std::io::Error>> {
     let coords = coord_transcript(config, namespace, kind, object_id);
     let frame_key = object_subkey("fgdb:strata-ecs:frame-key:v1", config, &coords);
     let nonce_key = object_subkey("fgdb:strata-ecs:frame-nonce:v1", config, &coords);
@@ -176,7 +199,7 @@ async fn read<F: VfsFile>(
             return Err(Ok(ExtentError::MalformedHeader));
         }
         if !full && len == 0 {
-            return Ok(Vec::new());
+            return Ok((header.plaintext_len, Vec::new()));
         }
         if let Some(charge) = output_charge.as_deref_mut() {
             charge
@@ -289,7 +312,7 @@ async fn read<F: VfsFile>(
         if full && compute_merkle_root(&leaves) != header.merkle_root {
             return Err(Ok(ExtentError::MerkleMismatch));
         }
-        Ok(out)
+        Ok((header.plaintext_len, out))
     };
     // Header probes and the boxed I/O future precede geometry admission. Use
     // the actual future size, including the caller's generic VfsFile state.

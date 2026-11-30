@@ -1053,13 +1053,23 @@ impl<V: Vfs> BlockStore<V> {
         cx: &impl StorageReadCx,
         config: StrataEcsConfig,
     ) -> Result<Self, StoreError> {
-        let packs = pack::PackIndex::load_with_ecs(
-            cx,
-            &self.vfs,
-            self.dir.join(PACK_DIR),
-            Some((config.clone(), self.namespace)),
-        )
-        .await?;
+        let coding = Some((config.clone(), self.namespace));
+        let packs = match &self.extent_read_pool {
+            Some(pool) => {
+                pack::PackIndex::load_buffered_with_ecs(
+                    cx,
+                    &self.vfs,
+                    self.dir.join(PACK_DIR),
+                    coding,
+                    pool.clone(),
+                )
+                .await?
+            }
+            None => {
+                pack::PackIndex::load_with_ecs(cx, &self.vfs, self.dir.join(PACK_DIR), coding)
+                    .await?
+            }
+        };
         self.packs = Arc::new(packs);
         self.ecs_coding = Some(config);
         Ok(self)
@@ -1307,6 +1317,43 @@ impl<V: Vfs> BlockStore<V> {
         namespace: DatabaseSecurityNamespaceId,
         ecs_coding: Option<StrataEcsConfig>,
     ) -> Result<Self, StoreError> {
+        Self::open_existing_read(cx, vfs, database_dir, k_oid, namespace, ecs_coding, None).await
+    }
+
+    /// Open an existing read-only store with pack discovery and subsequent
+    /// object reads admitted by the same pool. Location metadata retains its
+    /// reservation across store clones; failed or cancelled discovery refunds
+    /// its partial state. This creates no directories or durability barriers.
+    pub async fn open_existing_for_buffered_read_with_vfs_and_ecs(
+        cx: &CommitCx,
+        vfs: V,
+        database_dir: impl AsRef<Path>,
+        k_oid: impl Into<SharedSecret<32>>,
+        namespace: DatabaseSecurityNamespaceId,
+        ecs_coding: Option<StrataEcsConfig>,
+        pool: crate::tiered::memory::MemoryPool,
+    ) -> Result<Self, StoreError> {
+        Self::open_existing_read(
+            cx,
+            vfs,
+            database_dir,
+            k_oid,
+            namespace,
+            ecs_coding,
+            Some(pool),
+        )
+        .await
+    }
+
+    async fn open_existing_read(
+        cx: &CommitCx,
+        vfs: V,
+        database_dir: impl AsRef<Path>,
+        k_oid: impl Into<SharedSecret<32>>,
+        namespace: DatabaseSecurityNamespaceId,
+        ecs_coding: Option<StrataEcsConfig>,
+        pool: Option<crate::tiered::memory::MemoryPool>,
+    ) -> Result<Self, StoreError> {
         let dir = database_dir.as_ref().join(BLOCK_DIR);
         if !cx
             .with_restriction_async(vfs.symlink_metadata(&dir))
@@ -1320,15 +1367,22 @@ impl<V: Vfs> BlockStore<V> {
             )
             .into());
         }
-        let packs = Arc::new(
-            pack::PackIndex::load_with_ecs(
-                cx,
-                &vfs,
-                dir.join(PACK_DIR),
-                ecs_coding.as_ref().map(|cfg| (cfg.clone(), namespace)),
-            )
-            .await?,
-        );
+        let coding = ecs_coding.as_ref().map(|cfg| (cfg.clone(), namespace));
+        let packs = Arc::new(match &pool {
+            Some(pool) => {
+                pack::PackIndex::load_buffered_with_ecs(
+                    cx,
+                    &vfs,
+                    dir.join(PACK_DIR),
+                    coding,
+                    pool.clone(),
+                )
+                .await?
+            }
+            None => {
+                pack::PackIndex::load_with_ecs(cx, &vfs, dir.join(PACK_DIR), coding).await?
+            }
+        });
         Ok(Self {
             vfs,
             publication_lock_path: dir.join(PUBLICATION_LOCK_FILE),
@@ -1338,14 +1392,17 @@ impl<V: Vfs> BlockStore<V> {
             scalar_resolver: None,
             ecs_coding,
             packs,
-            direct_pack_reads: false,
-            extent_read_pool: None,
+            direct_pack_reads: pool.is_some(),
+            extent_read_pool: pool,
             root_run_presence: Arc::default(),
         })
     }
 
     /// Use direct member reads and charge coded frame and repair scratch to
     /// this reader. Other handles can still use their ordinary pack cache.
+    /// Existing location metadata remains owned by the source store. Standalone
+    /// readers must use `open_existing_for_buffered_read_with_vfs_and_ecs` to
+    /// admit discovery itself before any table or repair scratch is allocated.
     #[must_use]
     pub fn with_buffered_reads(mut self, pool: crate::tiered::memory::MemoryPool) -> Self {
         self.direct_pack_reads = true;
@@ -1369,15 +1426,31 @@ impl<V: Vfs> BlockStore<V> {
     where
         V: Clone,
     {
-        let packs = pack::PackIndex::load_for_verification_with_ecs(
-            cx,
-            &self.vfs,
-            self.dir.join(PACK_DIR),
-            self.ecs_coding
-                .as_ref()
-                .map(|cfg| (cfg.clone(), self.namespace)),
-        )
-        .await?;
+        let coding = self
+            .ecs_coding
+            .as_ref()
+            .map(|cfg| (cfg.clone(), self.namespace));
+        let packs = match &self.extent_read_pool {
+            Some(pool) => {
+                pack::PackIndex::load_buffered_with_ecs(
+                    cx,
+                    &self.vfs,
+                    self.dir.join(PACK_DIR),
+                    coding,
+                    pool.clone(),
+                )
+                .await?
+            }
+            None => {
+                pack::PackIndex::load_for_verification_with_ecs(
+                    cx,
+                    &self.vfs,
+                    self.dir.join(PACK_DIR),
+                    coding,
+                )
+                .await?
+            }
+        };
         Ok(Self {
             vfs: self.vfs.clone(),
             dir: self.dir.clone(),
@@ -5833,7 +5906,7 @@ impl<V: Vfs> BlockPublicationBatch<'_, V> {
             }
             Err(error) => return Err(error.into()),
         }
-        store.packs.published(path, &raw_pack_bytes);
+        store.packs.published(cx, path, &raw_pack_bytes)?;
         self.packed = true;
         Ok(())
     }
@@ -6129,6 +6202,112 @@ mod durability_tests {
     }
 
     #[test]
+    fn buffered_open_owns_pack_discovery_across_clones_and_integrity_readers() {
+        use super::{ExtentError, ExtentObjectKind, StrataEcsConfig, pack};
+        use crate::tiered::memory::MemoryPool;
+
+        under_lab(0xec5_9e02, move |cx| async move {
+            for coding in [None, Some(StrataEcsConfig::new([0x79; 32]))] {
+                let dir = scratch_dir(if coding.is_some() {
+                    "buffered-coded-pack-discovery"
+                } else {
+                    "buffered-plain-pack-discovery"
+                });
+                let publisher = BlockStore::open_with_vfs_and_ecs(
+                    &cx,
+                    UnixVfs::new(),
+                    &dir,
+                    K_OID,
+                    NAMESPACE,
+                    coding.clone(),
+                )
+                .await
+                .unwrap();
+                let objects: Vec<_> = (0_u64..64)
+                    .map(|value| {
+                        let bytes = value.to_le_bytes();
+                        (super::block_id(&K_OID, NAMESPACE, &bytes), bytes)
+                    })
+                    .collect();
+                let members: Vec<_> = objects
+                    .iter()
+                    .map(|(id, bytes)| (*id, bytes.as_slice()))
+                    .collect();
+                let packed = pack::encode(&members);
+                let pack_id = ObjectId(fgdb_crypto::blake3::hash(&packed).0);
+                let disk = publisher
+                    .encode_disk_bytes(ExtentObjectKind::Pack, pack_id, &packed)
+                    .unwrap();
+                std::fs::create_dir_all(publisher.packs.dir()).unwrap();
+                std::fs::write(publisher.packs.dir().join(pack::name(&packed)), disk).unwrap();
+                drop(publisher);
+
+                let refused = MemoryPool::new(1, 0).unwrap();
+                assert!(matches!(
+                    BlockStore::open_existing_for_buffered_read_with_vfs_and_ecs(
+                        &cx,
+                        UnixVfs::new(),
+                        &dir,
+                        K_OID,
+                        NAMESPACE,
+                        coding.clone(),
+                        refused.clone(),
+                    )
+                    .await,
+                    Err(StoreError::Extent(ExtentError::Memory(_)))
+                ));
+                assert_eq!(refused.used(), 0);
+
+                let pool = MemoryPool::new(8 * 1024 * 1024, 0).unwrap();
+                let reader = BlockStore::open_existing_for_buffered_read_with_vfs_and_ecs(
+                    &cx,
+                    UnixVfs::new(),
+                    &dir,
+                    K_OID,
+                    NAMESPACE,
+                    coding,
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let retained = pool.used();
+                assert!(retained > 0, "discovery metadata must retain its reservation");
+                for (id, bytes) in &objects {
+                    assert_eq!(
+                        reader.get_bytes(&cx, DeltaBlockVersion(*id)).await.unwrap(),
+                        bytes.as_slice()
+                    );
+                    assert_eq!(
+                        pool.used(),
+                        retained,
+                        "temporary decode charges are refunded"
+                    );
+                }
+                let shared = reader.clone();
+                drop(reader);
+                assert_eq!(pool.used(), retained, "the clone still owns the pack index");
+
+                let physical = shared.verification_reader(&cx).await.unwrap();
+                assert!(
+                    pool.used() > retained,
+                    "a fresh index needs its own admission"
+                );
+                assert_eq!(
+                    physical
+                        .get_bytes(&cx, DeltaBlockVersion(objects[0].0))
+                        .await
+                        .unwrap(),
+                    objects[0].1.as_slice()
+                );
+                drop(physical);
+                assert_eq!(pool.used(), retained);
+                drop(shared);
+                assert_eq!(pool.used(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn bounded_ecs_reads_do_not_discover_uncharged_repair_pack_tables() {
         use super::{ExtentError, ExtentObjectKind, StrataEcsConfig, ecs_extent, pack};
         use crate::tiered::memory::MemoryPool;
@@ -6263,7 +6442,7 @@ mod durability_tests {
                 std::fs::create_dir_all(store.packs.dir()).unwrap();
                 let path = store.packs.dir().join(pack::name(&packed));
                 std::fs::write(&path, disk).unwrap();
-                store.packs.published(path.clone(), &packed);
+                store.packs.published(&cx, path.clone(), &packed).unwrap();
                 let version = DeltaBlockVersion(id);
 
                 // An ordinary reader is still allowed to populate and use the

@@ -404,6 +404,111 @@ fn relation_rows(rows: &[(u128, u128, u128, i64)]) -> Vec<GraphValueRow> {
 }
 
 #[test]
+fn standalone_publication_charges_pack_discovery_before_selecting_graph_payloads() {
+    let ((), report) = run_async_under_lab(0xa6_0117, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let (vfs, db, old, current) = fixture(&commit, false).await;
+        drop(db);
+        let small = MemoryPool::new(4 * 1024 * 1024, 0).unwrap();
+        let before = Database::open_buffered_publication_with_vfs(
+            &commit,
+            vfs.clone(),
+            vfs.memory.database_dir(),
+            keys(),
+            small.clone(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        drop(before);
+        assert_eq!(small.used(), 0);
+
+        // Unreferenced objects still have physical location hints. Admission
+        // must cover their table before choosing any graph object to read.
+        const COUNT: u32 = 32_768;
+        let table_end = 12 + COUNT as usize * 44;
+        let mut packed = Vec::with_capacity(table_end + COUNT as usize);
+        packed.extend_from_slice(b"FGPK");
+        packed.extend_from_slice(&1_u16.to_le_bytes());
+        packed.extend_from_slice(&0_u16.to_le_bytes());
+        packed.extend_from_slice(&COUNT.to_le_bytes());
+        for at in 0..COUNT {
+            let mut id = [0x6a; 32];
+            id[..4].copy_from_slice(&at.to_le_bytes());
+            packed.extend_from_slice(&id);
+            packed.extend_from_slice(&(table_end as u64 + u64::from(at)).to_le_bytes());
+            packed.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        packed.resize(table_end + COUNT as usize, 0x5a);
+        let packs = vfs.memory.database_dir().join("strata-blocks").join("packs");
+        commit
+            .with_restriction_async(vfs.create_dir_all(&packs))
+            .await
+            .unwrap();
+        let name = format!("{}.pack", fgdb_crypto::blake3::hash(&packed).to_hex());
+        commit
+            .with_restriction_async(vfs.write(&packs.join(name), &packed))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            Database::open_buffered_publication_with_vfs(
+                &commit,
+                vfs.clone(),
+                vfs.memory.database_dir(),
+                keys(),
+                small.clone(),
+                limits(),
+            )
+            .await,
+            Err(BufferedOpenError::Open(fgdb::OpenError::Store(
+                fgdb_strata::store::StoreError::Extent(
+                    fgdb_strata::store::ExtentError::Memory(_)
+                )
+            )))
+        ));
+        assert_eq!(
+            small.used(),
+            0,
+            "failed discovery refunds selection and index state"
+        );
+        let pool = MemoryPool::new(64 * 1024 * 1024, 0).unwrap();
+        let mut view = Database::open_buffered_read_view_with_vfs(
+            &commit,
+            vfs.clone(),
+            vfs.memory.database_dir(),
+            keys(),
+            pool.clone(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.frontier(), current);
+        assert!(
+            pool.used() >= COUNT as usize * 32,
+            "locations remain charged after open"
+        );
+        for (cut, expected) in [(old, 1), (current, 11)] {
+            let row = view.vertex_at(&query, VId(1), cut).await.unwrap().unwrap();
+            assert_eq!(
+                row.props
+                    .iter()
+                    .find(|(key, _)| *key == P)
+                    .map(|(_, value)| value),
+                Some(&fgdb_types::CanonicalPropertyValue::Scalar(
+                    CanonicalScalar::Int(expected)
+                ))
+            );
+        }
+        drop(view);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn any_and_finite_relation_sources_preserve_occurrences_scopes_and_history() {
     let ((), report) = run_async_under_lab(0xa6_0111, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

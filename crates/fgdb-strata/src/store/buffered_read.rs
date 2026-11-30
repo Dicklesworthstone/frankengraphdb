@@ -3988,7 +3988,7 @@ mod tests {
             std::fs::create_dir_all(store.packs.dir()).unwrap();
             let path = store.packs.dir().join(crate::store::pack::name(&packed));
             std::fs::write(&path, &packed).unwrap();
-            store.packs.published(path, &packed);
+            store.packs.published(&commit, path, &packed).unwrap();
             let pool = MemoryPool::new(4 * 1024 * 1024, 0).unwrap();
             let limits = BufferedReadLimits {
                 max_root_bytes: 4096,

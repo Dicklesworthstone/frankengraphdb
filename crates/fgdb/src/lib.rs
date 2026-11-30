@@ -3350,7 +3350,7 @@ impl<V: Vfs + Clone> Database<V> {
         root_limits: Option<&fgdb_strata::store::RootReadLimits>,
         branch_sequence: Option<CommitSeq>,
     ) -> Result<(ReadGeneration<V>, Option<fgdb_types::MarkerRef>), OpenError> {
-        let Some(store) = open_block_store_for_read(cx, vfs, path, keys).await? else {
+        let Some(store) = open_block_store_for_read(cx, vfs, path, keys, None).await? else {
             return Ok((ReadGeneration::Unselected, None));
         };
         let probe = RootStore::with_vfs(vfs.clone(), path);
@@ -6999,17 +6999,34 @@ async fn open_block_store_for_read<V: Vfs + Clone>(
     vfs: &V,
     path: &Path,
     keys: &DatabaseKeys,
+    pool: Option<fgdb_strata::tiered::memory::MemoryPool>,
 ) -> Result<Option<BlockStore<V>>, OpenError> {
-    let store = match BlockStore::open_existing_for_read_with_vfs_and_ecs(
-        cx,
-        vfs.clone(),
-        path,
-        keys.k_oid.clone(),
-        keys.namespace,
-        keys.strata_ecs.clone(),
-    )
-    .await
-    {
+    let opened = match pool {
+        Some(pool) => {
+            BlockStore::open_existing_for_buffered_read_with_vfs_and_ecs(
+                cx,
+                vfs.clone(),
+                path,
+                keys.k_oid.clone(),
+                keys.namespace,
+                keys.strata_ecs.clone(),
+                pool,
+            )
+            .await
+        }
+        None => {
+            BlockStore::open_existing_for_read_with_vfs_and_ecs(
+                cx,
+                vfs.clone(),
+                path,
+                keys.k_oid.clone(),
+                keys.namespace,
+                keys.strata_ecs.clone(),
+            )
+            .await
+        }
+    };
+    let store = match opened {
         Ok(store) => store,
         Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);

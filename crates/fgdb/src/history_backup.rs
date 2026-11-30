@@ -455,7 +455,7 @@ impl<V: Vfs + Clone> Database<V> {
         crate::require_database_dir(cx, &vfs, source)
             .await
             .map_err(DatabaseBackupFailure::source)?;
-        let source_store = crate::open_block_store_for_read(cx, &vfs, source, &keys)
+        let source_store = crate::open_block_store_for_read(cx, &vfs, source, &keys, None)
             .await
             .map_err(DatabaseBackupFailure::source)?
             .ok_or_else(|| DatabaseBackupFailure::source(DatabaseBackupError::UnpublishedSource))?;

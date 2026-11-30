@@ -89,6 +89,8 @@ impl From<MemoryError> for BufferedOpenError {
 /// commits or compaction cannot change its selected root.
 ///
 /// The metadata and graph read allowances belong to the supplied MemoryPool.
+/// Standalone discovery also charges pack-location tables, their temporary
+/// decoding buffers and coded-frame repair scratch before allocating them.
 /// Chronicle's read-only scan remains outside that pool: it retains one bounded
 /// frame and the current head per distinct graph/branch while verifying the
 /// complete prefix, then releases them before graph admission. A cold open
@@ -790,10 +792,11 @@ impl<V: Vfs + Clone> Database<V> {
         // dropped. Refuse an impossible budget before reading pack tables.
         // The store checks frame counts before flattening V4 roots.
         let selection_charge = pool.reserve(cx, limits.metadata_bytes()?)?;
-        let Some(store) = open_block_store_for_read(cx, &vfs, path, &keys).await? else {
+        let Some(store) =
+            open_block_store_for_read(cx, &vfs, path, &keys, Some(pool.clone())).await?
+        else {
             return Err(BufferedOpenError::RecoveryRequired);
         };
-        let store = store.with_buffered_reads(pool.clone());
         let resolved = store
             .resolve_manifest_bounded(cx, manifest, limits, selection_charge)
             .await?;
