@@ -3710,27 +3710,28 @@ fn computed_relationship_merge_actions_copy_complete_endpoint_maps_atomically() 
     let ((), report) = run_async_under_lab(0x1a5e_c4d2, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
         let (commit, cx, txcx) = (contexts.commit(), contexts.query(), contexts.txn());
-        let write = async |db: &mut Database<MemVfs>, text: &str, params: &GqlParameters, limits| {
-            let (mut vertices, mut edges) = reserve(db, &cx, 0, 4);
-            db.query_write(
-                &txcx,
-                &cx,
-                &commit,
-                text,
-                params,
-                Catalog,
-                R,
-                limits,
-                |request| {
-                    Ok::<_, &'static str>(match request.request {
-                        GraphInsertRequest::Vertex { .. } => vertices.pop_front().unwrap(),
-                        GraphInsertRequest::Edge { .. } => edges.pop_front().unwrap(),
-                    })
-                },
-            )
-            .await
-            .map_err(|error| format!("{text}: {error}"))
-        };
+        let write =
+            async |db: &mut Database<MemVfs>, text: &str, params: &GqlParameters, limits| {
+                let (mut vertices, mut edges) = reserve(db, &cx, 0, 4);
+                db.query_write(
+                    &txcx,
+                    &cx,
+                    &commit,
+                    text,
+                    params,
+                    Catalog,
+                    R,
+                    limits,
+                    |request| {
+                        Ok::<_, &'static str>(match request.request {
+                            GraphInsertRequest::Vertex { .. } => vertices.pop_front().unwrap(),
+                            GraphInsertRequest::Edge { .. } => edges.pop_front().unwrap(),
+                        })
+                    },
+                )
+                .await
+                .map_err(|error| format!("{text}: {error}"))
+            };
         let rows = |result| {
             let QueryResult::Rows { rows, .. } = result else {
                 panic!("relationship MERGE RETURN must return rows");
@@ -3858,7 +3859,10 @@ fn computed_relationship_merge_actions_copy_complete_endpoint_maps_atomically() 
             "{prefix} MERGE (x)-[r:T]->(y) ON CREATE SET r=x{{.*,q:[x]}} RETURN r"
         ));
         for text in refusals {
-            assert!(write(&mut db, &text, &empty, policy()).await.is_err(), "{text}");
+            assert!(
+                write(&mut db, &text, &empty, policy()).await.is_err(),
+                "{text}"
+            );
             assert_eq!(
                 (
                     db.frontier().unwrap(),
@@ -3870,9 +3874,7 @@ fn computed_relationship_merge_actions_copy_complete_endpoint_maps_atomically() 
         }
         let mut limited = policy();
         limited.mutations.max_effects = 1;
-        let text = format!(
-            "{prefix} MERGE (x)-[r:T]->(y) ON CREATE SET r=x{{.*,q:7}} RETURN r"
-        );
+        let text = format!("{prefix} MERGE (x)-[r:T]->(y) ON CREATE SET r=x{{.*,q:7}} RETURN r");
         assert!(write(&mut db, &text, &empty, limited).await.is_err());
         assert_eq!(
             (

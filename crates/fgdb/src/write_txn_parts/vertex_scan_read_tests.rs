@@ -78,8 +78,8 @@ fn typed_vertex_deltas_cannot_erase_selective_scan_membership_witnesses() {
         let cx = contexts.commit();
         let txcx = contexts.txn();
         let query_cx = contexts.query();
-        let database = fixture(&cx).await;
-        let mut transaction = database.begin(&txcx).unwrap();
+        let mut database = fixture(&cx).await;
+        let transaction = database.begin(&txcx).unwrap();
         assert_eq!(select(&transaction, &database, &query_cx), vec![VId(1)]);
         assert!(transaction.point_reads.borrow().2[0].complete);
 

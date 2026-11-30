@@ -216,11 +216,7 @@ impl DeltaRow {
     ) -> Result<(), E> {
         match self {
             Self::CreateVertex { vid, .. }
-            | Self::DeleteVertex {
-                vid,
-                sorted_retired_incident_edges: _,
-                ..
-            }
+            | Self::DeleteVertex { vid, .. }
             | Self::LabelMembership { vid, .. } => {
                 visit(ElementId::Vertex(*vid))?;
                 if let Self::DeleteVertex {

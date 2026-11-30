@@ -448,10 +448,7 @@ fn complete_aggregate_admission_uses_final_groups_after_paging() {
         assert_eq!(pool.used(), 0);
 
         for (text, expected) in [
-            (
-                "MATCH (n:L) RETURN COUNT(*) AS rows",
-                vec![vec![Count(5)]],
-            ),
+            ("MATCH (n:L) RETURN COUNT(*) AS rows", vec![vec![Count(5)]]),
             (
                 "MATCH (n:L) RETURN n.p AS p,COUNT(*) AS rows GROUP BY n.p ORDER BY p SKIP 1 LIMIT 1",
                 vec![vec![Value(scalar(1)), Count(1)]],

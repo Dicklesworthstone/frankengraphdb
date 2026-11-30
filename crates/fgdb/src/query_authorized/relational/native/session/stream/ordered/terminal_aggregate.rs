@@ -469,7 +469,7 @@ impl<F, Backend> AuthorizedAggregateSpoolCursor<'_, F, Backend> {
             self.control
                 .as_mut()
                 .expect("open aggregate cursor owns its permit")(Control::Deliver(rows))
-                .map_err(authorized)
+            .map_err(authorized)
         });
         match outcome {
             Ok(()) => {
@@ -534,9 +534,11 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend>
         let outcome = match outcome {
             Ok(row) => {
                 guard.armed = true;
-                control(Control::Deliver(usize::from(row.is_some() && !self.rows_admitted)))
-                    .map(|()| row)
-                    .map_err(authorized)
+                control(Control::Deliver(usize::from(
+                    row.is_some() && !self.rows_admitted,
+                )))
+                .map(|()| row)
+                .map_err(authorized)
             }
             Err(error) => Err(error),
         };

@@ -85,7 +85,7 @@ mod tests {
                     edges
                         .iter()
                         .all(|&(u, v)| prices[u] + prices[v] <= 2)
-                        .then(|| prices.iter().sum())
+                        .then(|| prices.iter().sum::<u32>())
                 })
                 .max()
                 .unwrap();

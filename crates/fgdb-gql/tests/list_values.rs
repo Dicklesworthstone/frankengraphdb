@@ -1,5 +1,5 @@
 //! Ordered, heterogeneous list values retain element identities and boundaries.
-use fgdb_gql::algebra::GraphValue;
+use fgdb_gql::algebra::{GraphValue, GraphValueRow};
 use fgdb_types::CanonicalScalar;
 
 fn int(value: i64) -> GraphValue {
@@ -41,7 +41,10 @@ fn singleton_coalesce_preserves_the_whole_collection_argument() {
 
 #[test]
 fn singleton_coalesce_rebinds_lists_without_changing_the_template() {
-    use fgdb_gql::{GqlParameterType, GqlParameters, GqlQueryPolicy, PreparedGraphSetText};
+    use fgdb_gql::{
+        GqlParameterType, GqlParameters, GqlQueryError, GqlQueryExecution, GqlQueryPolicy,
+        PreparedGraphSetText,
+    };
 
     for statement in [
         "RETURN coalesce($xs) AS value",
@@ -68,12 +71,7 @@ fn singleton_coalesce_rebinds_lists_without_changing_the_template() {
                 .unwrap()
                 .execute_governed(
                     GqlQueryPolicy::new(100, 1000, 100_000, 100_000),
-                    |_,
-                     _|
-                     -> Result<
-                        fgdb_gql::GqlQueryExecution<Vec<fgdb_gql::algebra::GraphValueRow>>,
-                        (),
-                    > {
+                    |_, _| -> Result<GqlQueryExecution<GraphValueRow>, GqlQueryError<(), ()>> {
                         panic!("a parameter-only expression must not read a graph")
                     },
                     || Ok::<_, ()>(()),

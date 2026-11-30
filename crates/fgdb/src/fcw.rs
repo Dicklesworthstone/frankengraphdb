@@ -450,11 +450,9 @@ mod tests {
             .unwrap();
             ordinary.observe(&transition, CommitSeq(7));
             prepared_validator
-                .observe_prepared_row(
-                    &transition,
-                    CommitSeq(7),
-                    &mut || Ok::<_, core::convert::Infallible>(()),
-                )
+                .observe_prepared_row(&transition, CommitSeq(7), &mut || {
+                    Ok::<_, core::convert::Infallible>(())
+                })
                 .unwrap();
             for validator in [&mut ordinary, &mut prepared_validator] {
                 let refusal = validate(validator, &template(&[88]), 8)

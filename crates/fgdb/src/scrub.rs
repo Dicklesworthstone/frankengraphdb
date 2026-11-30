@@ -467,8 +467,18 @@ impl<V: Vfs + Clone> Database<V> {
         let root = crate::authenticated_root_store(cx, &vfs, path, &keys).await?;
         if matches!(replay, crate::OpenReplay::RepairDerived) {
             let store = crate::open_block_store(cx, &vfs, path, &keys).await?;
-            crate::require_repair_checkpoint(cx, coordinator.chain(), &store, &root, &keys, path)
-                .await?;
+            // Keep the nested checkpoint opener's Send proof inside the
+            // engine instead of expanding it in each restore caller.
+            let checkpoint: crate::SendFuture<'_, Result<(), crate::OpenError>> =
+                Box::pin(crate::require_repair_checkpoint(
+                    cx,
+                    coordinator.chain(),
+                    &store,
+                    &root,
+                    &keys,
+                    path,
+                ));
+            checkpoint.await?;
         }
         for object in recovered {
             checkpoint(cx).map_err(crate::OpenError::from)?;
