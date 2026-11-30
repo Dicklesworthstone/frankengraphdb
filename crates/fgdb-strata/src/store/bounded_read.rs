@@ -402,7 +402,7 @@ impl<V: Vfs> BlockStore<V> {
         }
         let mut resolved = Vec::with_capacity(records.len());
         for record in records {
-            let (root, _) = self
+            let (root, _, _) = self
                 .get_root_and_segments_limited(
                     cx,
                     record.root,
@@ -441,6 +441,7 @@ impl<V: Vfs> BlockStore<V> {
     ) -> Result<(crate::root::PartitionRoot, crate::root::SegmentCache), StoreError> {
         self.get_root_and_segments_limited(cx, id, maximum, usize::MAX, usize::MAX, None)
             .await
+            .map(|(root, segments, _)| (root, segments))
     }
 
     pub(super) async fn get_root_and_segments_limited(
@@ -451,7 +452,7 @@ impl<V: Vfs> BlockStore<V> {
         max_blocks: usize,
         max_patches: usize,
         metadata: Option<&mut crate::tiered::memory::MemoryCharge>,
-    ) -> Result<(crate::root::PartitionRoot, crate::root::SegmentCache), StoreError> {
+    ) -> Result<(crate::root::PartitionRoot, crate::root::SegmentCache, usize), StoreError> {
         let check = |resource, requested, limit| {
             if requested > limit {
                 Err(StoreError::RootReferenceLimit {
@@ -543,7 +544,7 @@ impl<V: Vfs> BlockStore<V> {
         let (frame, block_index, patch_index) = match decoded {
             crate::root::RootFrame::V6(_) => unreachable!("V6 membership normalized to V5"),
             crate::root::RootFrame::V3(root) => {
-                return Ok((root, crate::root::SegmentCache::default()));
+                return Ok((root, crate::root::SegmentCache::default(), size));
             }
             // Full segments and full index segments have fixed
             // cardinalities; refuse each list's declared total before
@@ -725,7 +726,7 @@ impl<V: Vfs> BlockStore<V> {
             }
             segments.attach_descriptors(descriptors);
         }
-        Ok((root, segments))
+        Ok((root, segments, size))
     }
 
     /// Authenticate a whole root under explicit source ceilings, retaining only

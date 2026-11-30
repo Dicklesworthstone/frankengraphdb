@@ -132,6 +132,17 @@ impl<V: Vfs> BufferedPartition<V> {
             .next_root(&self.blocks, candidates, &mut || work.step(cx, observe))
     }
 
+    // Membership reads reopen only the already authenticated top-level frame.
+    // Charge its decoder before I/O and cap the physical read at the same
+    // length. Child metadata contributed to the opening budget only.
+    fn reserve_run_root_decode(&mut self, cx: &QueryCx) -> Result<MemoryCharge, BufferedReadError> {
+        let bytes = self
+            .root_frame_bytes
+            .checked_mul(BufferedReadLimits::ROOT_DECODE_MULTIPLIER)
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        self.reserve_scan_bytes(cx, bytes)
+    }
+
     pub(crate) fn reserve_scan_bytes(
         &mut self,
         cx: &QueryCx,

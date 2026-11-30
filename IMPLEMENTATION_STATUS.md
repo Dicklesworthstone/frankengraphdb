@@ -12,6 +12,154 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Fixed server history-backup scheduling — qualification pending
+
+Each served writer can now configure an existing archive parent and a positive
+interval with `--history-backup-dir` and
+`--history-backup-interval-seconds`. The paired settings are independent per
+database, disabled by default, and rejected for fixed buffered read-only
+members. Before listeners bind, startup canonicalizes the parent, checks that
+it is a directory outside every served database, and retains that checked
+canonical path. Keys remain separately managed.
+
+The existing caller-owned maintenance task drives compaction, scrub, Beacon
+checkpointing and optional history backup with independent completion-based
+delays. The first archive waits a full interval. Operations do not overlap or
+catch up missed ticks; destination failures also wait before retry, while
+shutdown and cancellation retain the existing admission/drain behavior.
+Existing maintenance callbacks remain usable. Every archive uses Chronicle's
+create-new boundary and a fresh child name; collisions have a bounded retry
+budget and neither partial nor complete older archives are overwritten or
+deleted. Successful reports include the captured sequence, full marker hash
+and destination.
+
+Four scheduler regressions exercise clock arithmetic and ordering, two actual
+archives with independent history verification, delayed recovery from a
+destination failure, and bounded collision handling with source reuse.
+Configuration and startup regressions cover paired/positive settings,
+per-database scope, read-only refusal, every served source path and symlink
+aliases. Pinned formatting, whitespace checks, focused source review and
+static UBS completed. Compilation and runtime remain UNRUN; the integrated
+qualification and full normative backup/restore tasks remain open. This
+fixed operator policy does not implement adaptive maintenance or retention
+deletion.
+
+### Online committed-history archives — qualification pending
+
+The embedded engine now captures an owned `HistoryBackupSource` at an exact
+recorded branch head. `Server::backup_database` captures that descriptor under
+the ordinary maintenance admission and graph read guard, then releases the
+graph lock before archive I/O while retaining the source owner, operation and
+serving-generation authority. Ordinary reads and writes can continue without
+moving the selected cut or acquiring another writer lease.
+
+The copy uses the database-level catalog-complete archive owner: authenticated
+Chronicle markers and capsules, every referenced schema/catalog object,
+independent copied-content readback, and ordinary destination recovery before
+success. The receipt identifies the exact sequence, marker hash and new
+destination. Keys are not copied, existing destinations
+are never replaced, and origin/unrecorded heads refuse. The owned descriptor
+does not constitute a durable history-retention pin: its embedding owner must
+retain the selected immutable source history through the copy.
+
+One shared copy implementation now classifies source verification, destination
+failure and interruption. Missing or invalid committed source history
+synchronously fences only its originating server generation. The supervised
+recovery worker drains admitted operations, marks the database for full
+authoritative replay and uses its existing configured-donor recovery and
+maintained-index reconstruction. A stale result cannot fence a successor.
+Destination errors, cancellation, resource refusal and corrupt duplicate
+destination objects do not incorrectly poison a healthy source. Fixed
+buffered read-only members refuse this writer-owned operation.
+
+Six server regressions cover a captured prefix while writes and catalog changes
+advance, independent graph/history/catalog reopen, refusal and cancellation
+cleanup, generation fencing with donor repair, and using an online archive as
+a donor after restart. Five Chronicle fault-injection regressions cover partial
+destination writes, dropped futures, source corruption, duplicate destination
+revalidation and failure of independent destination readback.
+Pinned formatting, whitespace checks, independent source reviews and focused
+production/Chronicle static UBS completed. The final server-test static scan
+was not admitted after executor disconnection. Compilation and runtime remain
+UNRUN after earlier pinned dependency builds were killed before first-party
+compilation.
+
+This is the present native committed-history archive, not completion of the
+plan's authority-bearing BackupManifest, ordered durable pins, archive grants
+or release/restore lifecycle. Keep `fgdb-w11-backup-7aq`,
+`fgdb-w11-backup-publication-iat` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
+### Buffered carried-run suffixes by source family — qualification pending
+
+Buffered compressed-relation opening now loads a carried run's post-seal
+Tier-D suffix one complete source family at a time. It prunes authenticated
+routing metadata without payload reads, uses the existing charged family
+loader, folds winners into the shared overlay, and drops that family's source
+reservations before loading the next. Public buffered compressed analytics
+and sealed-order preparation use this same path.
+
+The eager and streamed overlay paths share winner reduction and retain exact
+envelope/horizon checks, last-publication precedence, base retirements and
+future versions. Distinct statements, both descriptor faces, property bytes
+and final images retain cumulative limits. Complete raw source admission
+still precedes payload I/O; pruning never resets source work or bypasses
+cancellation. The base run, retained overlay and output image keep their
+existing separate sealing limits. This does not establish a total RSS bound
+or make one oversized source family spillable.
+
+Five new regression sources cover a real carried run with 256 source families
+of 8 KiB payloads under 1.5 MiB of source headroom, eager-image equivalence at
+historical cuts, exact suffix-read counts, cancellation/refund/reuse,
+full-width identities, retirements, cumulative limits and malformed family
+order. Independent production and fixture/API reviews completed. Pinned
+nightly-2026-08-31 formatting, whitespace checks and focused static UBS
+completed successfully. Compilation and runtime remain UNRUN: the two
+available pinned build attempts were killed in asupersync before changed
+code was checked. No throughput or passing-test result is claimed. Keep
+`fgdb-rc1111-persistent-tier-r-7hsan`, `fgdb-w3-buffer-g2v`,
+`fgdb-w3-seal-compact-h3p` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
+### Catalog-complete exact-cut history backups — qualification pending
+
+`Database::backup_history_through` and its VFS counterpart now create an
+independently reopenable archive through a trusted sequence/chain commitment.
+The existing `backup-history` CLI command uses this database-level path. It
+authenticates the published source without acquiring its writer lease or
+repairing source files, copies the bounded Chronicle prefix, and retains every
+referenced schema transition and before/after catalog object with its original
+content identity. Existing schema succession checks audit the copied closure.
+
+Chronicle exposes a private-state prepared archive token: every copied capsule
+must pass independent readback before a non-replacing journal publication.
+Dropped or cancelled reads terminally fence the token, including cancellation
+at entry and after EOF. Schema dependencies are durable before `commits.log`
+becomes visible. A failure after that publication can leave a recoverable archive
+without a success receipt; it cannot make missing dependencies into success.
+The database adapter then uses ordinary recovery to reopen the destination and
+checks its frontier, chain commitment and final catalog before returning.
+
+The database API also accepts the authenticated origin cut. CLI cuts remain
+positive. Plain and ECS sources retain their existing key/namespace and storage
+profile; no private keys, subscriber identity, remote recovery authority or
+cloned database identity are copied. Copy/readback processes one capsule and
+the current catalog at a time; final ordinary recovery retains its existing
+resident-memory costs, so this is not a bounded-memory restore claim.
+
+Regression sources cover historical/current/origin cuts, full-width identities,
+persisted names and properties, parallel-edge deletion, independent reopen and
+append with the source unavailable, and byte-for-byte source preservation beside
+a live writer. Refusal/fault coverage includes keys and cuts, old schema objects,
+unread/changed pending journals, dropped/cancelled reads and publication faults.
+The CLI regression queries an archive in a separate process with its original
+source directory unavailable. Independent production and fixture source reviews
+completed; pinned nightly formatting and whitespace checks passed. The pinned
+all-targets check exited 101 when rustc compiling the exact asupersync revision
+received SIGKILL, before any first-party diagnostic. This leaves native
+compilation, Clippy, UBS, runtime tests and exact-tree qualification unrun. Keep
+`fgdb-w11-backup-7aq` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Computed physical edge endpoints in cold projections — qualification pending
 
 Computed `startNode(edge)` and `endNode(edge)` now execute through native
@@ -38,7 +186,8 @@ CLI delivery and direct/prepared FGP streams. Endpoint-derived fields use the
 same authorization and history adapters as explicit vertex bindings.
 
 Independent production and native/product regression source reviews completed.
-Compilation, Rust formatting, Clippy, UBS, runtime tests and exact-tree
+Pinned nightly formatting and whitespace checks passed. Compilation, Clippy,
+UBS, runtime tests and exact-tree
 qualification for this addition remain unrun. Keep `fgdb-w5-executor-olp` and
 `fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result
 is claimed.
@@ -71,8 +220,8 @@ updates and connection reuse after terminal cancellation.
 Independent source/API review completed. A separate JavaScript mathematical
 model matched SCC/nontrivial-member plus real-loop detection against Kahn
 elimination in 16,384 finite graph/selection/direction cases; this is not native
-implementation execution. The restored executor disconnected during pinned
-validation setup. Compilation, Rust formatting, Clippy, UBS, runtime tests and
+implementation execution. Pinned nightly formatting and whitespace checks
+passed after executor recovery. Compilation, Clippy, UBS, runtime tests and
 exact-tree qualification remain unrun. Keep
 `fgdb-scoped-maintained-analytics-s047k` and
 `fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result
@@ -4798,7 +4947,7 @@ RETURN person, core
 
 Use `fnx.triangles` with `YIELD vertex, triangles`, or `fnx.clustering_coefficient` with `YIELD vertex, score`, for the same selection. Both endpoints must carry the selected label; selected isolates retain zero-valued rows. Omitting `relations` includes all relation types, including types first added by later commits. Label additions/removals, edge changes and vertex cascades update the maintained topology before the existing exact analytics kernel consumes its derivative. Parallel and opposite edges contribute one neighbor, and vertex identities retain all 128 bits.
 
-`standing_native_query` reads the current accepted generation; `rebuild_standing_query` preserves the selection and output schema while rebuilding at the current frontier. A maintenance refusal fences the view without undoing a durable commit or blocking healthy siblings. The private topology is not charged as public result rows; snapshot, work and scratch bounds still apply, with work/scratch ceilings per registry node. This slice uses unit weights and simple undirected support; triangle and core calls require dropped self-loops. Registrations remain session-local and memory-resident, without a durable view catalog or spill.
+`standing_native_query` reads the current accepted generation; `rebuild_standing_query` preserves the selection and output schema while rebuilding at the current frontier. A maintenance refusal fences the view without undoing a durable commit or blocking healthy siblings. The private topology is not charged as public result rows; snapshot, work and scratch bounds still apply, with work/scratch ceilings per registry node. Core subscriptions accept `undirected`, `directed` and `reversed` projections with `parallel:'collapse'` and `self_loops:'drop'`. Directed core numbers use the sum of incoming and outgoing degree. A reciprocal pair contributes two, and parallel copies of the same arc contribute one until the last copy is retracted. Reversing every arc preserves total degree. Triangle calls in this profile use simple undirected support with dropped self-loops. Registrations remain session-local and memory-resident, without a durable view catalog or spill.
 
 The same maintainers also compose with an existing maintained row relation through `register_standing_triangle_counts_from_rows`, `register_standing_clustering_coefficients_from_rows` and `register_standing_core_numbers_from_rows`. Each accepts the source handle and two zero-based Vertex column indexes. For example, a maintained source can select enabled relationships with a property predicate:
 

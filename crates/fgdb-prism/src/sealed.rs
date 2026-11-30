@@ -823,7 +823,65 @@ pub struct SealedNeighborCursor<'a> {
     suspended: bool,
 }
 
+/// The final logical EOF still owes its live check and zero-fuel yield even
+/// after reduction has drained both physical faces. DFS ancestors can retain
+/// this token instead of the already exhausted compressed cursors. It carries
+/// no source identity or permission and cannot be made from a degree hint.
+#[derive(Clone, Copy)]
+pub(crate) struct SealedNeighborEnd {
+    finished: bool,
+    suspended: bool,
+}
+
+impl SealedNeighborEnd {
+    #[cfg(test)]
+    pub(crate) const fn pending_for_test() -> Self {
+        Self {
+            finished: false,
+            suspended: false,
+        }
+    }
+
+    pub(crate) fn next_budgeted<E>(
+        &mut self,
+        budget: &SealedScanBudget,
+        mut checkpoint: impl FnMut(SealedBuildEvent) -> Result<(), E>,
+    ) -> Result<SealedScanStep<(usize, f64)>, E> {
+        if self.finished {
+            return Ok(SealedScanStep::End);
+        }
+        let result = checkpoint(if self.suspended {
+            SealedBuildEvent::Scheduling
+        } else {
+            SealedBuildEvent::Work
+        })
+        .map(|()| {
+            if budget.remaining() == 0 {
+                SealedScanStep::Yield
+            } else {
+                SealedScanStep::End
+            }
+        });
+        self.suspended = matches!(&result, Ok(SealedScanStep::Yield));
+        if result.is_err() || matches!(&result, Ok(SealedScanStep::End)) {
+            self.finished = true;
+        }
+        result
+    }
+}
+
 impl<'a> SealedNeighborCursor<'a> {
+    /// Reduction reads raw EOF before emitting a row's last complete group.
+    /// Preserve the remaining logical pull, without retaining its dead faces.
+    pub(crate) fn drained_end(&self) -> Option<SealedNeighborEnd> {
+        (self.raw.is_finished() && self.pending.is_none() && self.accumulating.is_none()).then_some(
+            SealedNeighborEnd {
+                finished: self.finished,
+                suspended: self.suspended,
+            },
+        )
+    }
+
     fn empty(
         cx: &Control<'_, impl Guard>,
         vertices: &'a [VId],
@@ -955,6 +1013,12 @@ impl<'a> SealedNeighborCursor<'a> {
     ) -> Result<SealedScanStep<(usize, f64)>, SealedProjectionError> {
         if self.finished {
             return Ok(SealedScanStep::End);
+        }
+        if let Some(mut end) = self.drained_end() {
+            let result = end.next_budgeted(budget, |event| cx.checkpoint_event(event));
+            self.finished = end.finished;
+            self.suspended = end.suspended;
+            return result;
         }
         let result = self.next_inner(cx, budget, observe);
         self.suspended = matches!(&result, Ok(SealedScanStep::Yield));
@@ -1110,6 +1174,61 @@ mod tests {
     use fgdb_delta_types::{PropertyKeyId, RelationId};
     use fgdb_strata::AdjacencyEntry;
     use fgdb_types::{CanonicalList, CanonicalPropertyValue, CanonicalScalar};
+
+    #[test]
+    fn compact_end_preserves_live_checks_zero_fuel_and_terminal_failures() {
+        let mut end = SealedNeighborEnd::pending_for_test();
+        let mut events = Vec::new();
+        for (index, fuel) in [0, 0, 1, 0, 1].into_iter().enumerate() {
+            let result = end
+                .next_budgeted(&SealedScanBudget::new(fuel), |event| {
+                    events.push(event);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            if index < 2 {
+                assert!(matches!(result, SealedScanStep::Yield));
+            } else {
+                assert!(matches!(result, SealedScanStep::End));
+            }
+        }
+        assert_eq!(
+            events,
+            [
+                SealedBuildEvent::Work,
+                SealedBuildEvent::Scheduling,
+                SealedBuildEvent::Scheduling,
+            ]
+        );
+        assert!(end.finished);
+        for suspended in [false, true] {
+            let mut end = SealedNeighborEnd {
+                finished: false,
+                suspended,
+            };
+            assert!(matches!(
+                end.next_budgeted(&SealedScanBudget::new(0), |event| {
+                    assert_eq!(
+                        event,
+                        if suspended {
+                            SealedBuildEvent::Scheduling
+                        } else {
+                            SealedBuildEvent::Work
+                        }
+                    );
+                    Err::<(), _>(17)
+                }),
+                Err(17)
+            ));
+            assert!(matches!(
+                end.next_budgeted(&SealedScanBudget::new(1), |_| -> Result<(), i32> {
+                    panic!("a failed tail is terminal")
+                })
+                .unwrap(),
+                SealedScanStep::End
+            ));
+        }
+    }
 
     fn config() -> SealedProjectionSpec {
         SealedProjectionSpec {

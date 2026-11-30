@@ -9,6 +9,7 @@ use asupersync::Cx;
 use asupersync::types::Time;
 use core::future::{Future, poll_fn};
 use core::task::Poll;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Fixed delays between completed operations on one served database.
@@ -20,6 +21,62 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaintenanceSchedule {
     intervals: [Option<u64>; 3],
+}
+
+/// Operator-owned destination and fixed delay for native history archives.
+/// Every attempt chooses a fresh child directory. Existing complete and partial
+/// archives are retained; this schedule does not implement retention deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryBackupSchedule {
+    directory: PathBuf,
+    interval: u64,
+}
+
+impl HistoryBackupSchedule {
+    /// The destination parent must already exist outside the served database.
+    /// Intervals must be positive and fit the runtime's nanosecond clock.
+    pub fn new(
+        directory: impl Into<PathBuf>,
+        interval: Duration,
+    ) -> Result<Self, MaintenanceScheduleError> {
+        let directory = directory.into();
+        if directory.as_os_str().is_empty() {
+            return Err(MaintenanceScheduleError(
+                "history backup directory must not be empty",
+            ));
+        }
+        if interval.is_zero() {
+            return Err(MaintenanceScheduleError(
+                "maintenance intervals must be positive",
+            ));
+        }
+        let interval = u64::try_from(interval.as_nanos()).map_err(|_| {
+            MaintenanceScheduleError("maintenance interval exceeds the runtime clock")
+        })?;
+        Ok(Self {
+            directory,
+            interval,
+        })
+    }
+
+    #[must_use]
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    #[must_use]
+    pub fn interval(&self) -> Duration {
+        Duration::from_nanos(self.interval)
+    }
+
+    /// Validate the timer before the host admits a maintenance child.
+    pub fn validate(&self, cx: &Cx) -> Result<(), MaintenanceScheduleError> {
+        let timer = cx.timer_driver().ok_or(MaintenanceScheduleError(
+            "maintenance needs a runtime timer driver",
+        ))?;
+        ScheduleState::with_backups(MaintenanceSchedule::default(), Some(self), timer.now())?;
+        Ok(())
+    }
 }
 
 /// Invalid maintenance configuration or an unavailable runtime timer.
@@ -105,11 +162,20 @@ pub enum MaintenanceEvent {
     BeaconCheckpoint(Result<Vec<crate::BeaconCheckpointReport>, MaintenanceError>),
 }
 
+/// Outcomes from the extended scheduler. The existing MaintenanceEvent and
+/// run_maintenance callback remain unchanged for embedding hosts.
+#[derive(Debug)]
+pub enum ScheduledMaintenanceEvent {
+    Maintenance(MaintenanceEvent),
+    HistoryBackup(Result<crate::HistoryBackup, crate::BackupError>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Compact,
     Scrub,
     BeaconCheckpoint,
+    HistoryBackup,
 }
 
 impl Operation {
@@ -118,25 +184,40 @@ impl Operation {
             Self::Compact => 0,
             Self::Scrub => 1,
             Self::BeaconCheckpoint => 2,
+            Self::HistoryBackup => 3,
         }
     }
 }
 
 struct ScheduleState {
-    intervals: [Option<u64>; 3],
-    deadlines: [Option<Time>; 3],
+    intervals: [Option<u64>; 4],
+    deadlines: [Option<Time>; 4],
 }
 
 impl ScheduleState {
     fn new(schedule: MaintenanceSchedule, now: Time) -> Result<Self, MaintenanceScheduleError> {
+        Self::with_backups(schedule, None, now)
+    }
+
+    fn with_backups(
+        schedule: MaintenanceSchedule,
+        backups: Option<&HistoryBackupSchedule>,
+        now: Time,
+    ) -> Result<Self, MaintenanceScheduleError> {
         let mut state = Self {
-            intervals: schedule.intervals,
-            deadlines: [None; 3],
+            intervals: [
+                schedule.intervals[0],
+                schedule.intervals[1],
+                schedule.intervals[2],
+                backups.map(|backups| backups.interval),
+            ],
+            deadlines: [None; 4],
         };
         for operation in [
             Operation::Compact,
             Operation::Scrub,
             Operation::BeaconCheckpoint,
+            Operation::HistoryBackup,
         ] {
             state.completed(operation, now)?;
         }
@@ -167,12 +248,13 @@ impl ScheduleState {
             Operation::Compact,
             Operation::Scrub,
             Operation::BeaconCheckpoint,
+            Operation::HistoryBackup,
         ]
         .into_iter()
         .filter_map(|operation| {
             self.deadlines[operation.index()].map(|deadline| (operation, deadline))
         })
-        // Equal deadlines run compaction, scrub, then index checkpoint.
+        // Equal deadlines run compaction, scrub, index checkpoint, then backup.
         // Each completion moves only its own next tick forward.
         .min_by_key(|(operation, deadline)| (*deadline, operation.index()))
     }
@@ -201,25 +283,64 @@ impl Server {
         schedule: MaintenanceSchedule,
         mut report: impl FnMut(MaintenanceEvent) + Send,
     ) -> Result<(), MaintenanceScheduleError> {
+        self.run_maintenance_with_backups(cx, name, schedule, None, move |event| {
+            if let ScheduledMaintenanceEvent::Maintenance(event) = event {
+                report(event);
+            }
+        })
+        .await
+    }
+
+    /// Drive ordinary maintenance and optional history backups in one owned
+    /// task. Backups use the same completion-based delays, cancellation wakeup,
+    /// drain admission and nonoverlap law as the existing maintenance driver.
+    ///
+    /// Each backup captures its own exact committed cut and releases the graph
+    /// lock during archive I/O. A completed archive or a failed partial archive
+    /// is never overwritten or deleted. The observer receives success only
+    /// with the native completed-archive receipt.
+    pub async fn run_maintenance_with_backups(
+        &self,
+        cx: &Cx,
+        name: &str,
+        schedule: MaintenanceSchedule,
+        backups: Option<HistoryBackupSchedule>,
+        mut report: impl FnMut(ScheduledMaintenanceEvent) + Send,
+    ) -> Result<(), MaintenanceScheduleError> {
         if !self.databases.contains_key(name) {
             return Err(MaintenanceScheduleError(
                 "maintenance database is not served",
             ));
         }
         schedule.validate(cx)?;
-        let mut state = ScheduleState::new(schedule, cx.now())?;
+        if let Some(backups) = &backups {
+            backups.validate(cx)?;
+        }
+        let mut state = ScheduleState::with_backups(schedule, backups.as_ref(), cx.now())?;
+        let mut next_archive = 0_u64;
         while let Some((operation, deadline)) = state.next() {
             if !self.wait_for_maintenance(cx, deadline).await {
                 break;
             }
             let event = match operation {
-                Operation::Compact => {
-                    MaintenanceEvent::Compaction(self.compact_database(cx, name).await)
-                }
-                Operation::Scrub => MaintenanceEvent::Scrub(self.scrub_database(cx, name).await),
-                Operation::BeaconCheckpoint => MaintenanceEvent::BeaconCheckpoint(
-                    self.save_beacon_indexes(cx, name, false).await,
+                Operation::Compact => ScheduledMaintenanceEvent::Maintenance(
+                    MaintenanceEvent::Compaction(self.compact_database(cx, name).await),
                 ),
+                Operation::Scrub => ScheduledMaintenanceEvent::Maintenance(
+                    MaintenanceEvent::Scrub(self.scrub_database(cx, name).await),
+                ),
+                Operation::BeaconCheckpoint => {
+                    ScheduledMaintenanceEvent::Maintenance(MaintenanceEvent::BeaconCheckpoint(
+                        self.save_beacon_indexes(cx, name, false).await,
+                    ))
+                }
+                Operation::HistoryBackup => {
+                    let backups = backups.as_ref().expect("enabled backup has a destination");
+                    ScheduledMaintenanceEvent::HistoryBackup(
+                        self.scheduled_history_backup(cx, name, backups, &mut next_archive)
+                            .await?,
+                    )
+                }
             };
             let completed_at = cx.now();
             report(event);
@@ -229,6 +350,43 @@ impl Server {
             state.completed(operation, completed_at)?;
         }
         Ok(())
+    }
+
+    async fn scheduled_history_backup(
+        &self,
+        cx: &Cx,
+        name: &str,
+        backups: &HistoryBackupSchedule,
+        next_archive: &mut u64,
+    ) -> Result<Result<crate::HistoryBackup, crate::BackupError>, MaintenanceScheduleError> {
+        let started = cx.now().as_nanos();
+        let mut collisions = 0;
+        loop {
+            let serial = *next_archive;
+            *next_archive = serial.checked_add(1).ok_or(MaintenanceScheduleError(
+                "history backup destination counter exhausted",
+            ))?;
+            let destination = backups
+                .directory
+                .join(format!("history-{started:020}-{serial:020}"));
+            let result = self.backup_database(cx, name, &destination).await;
+            // Existing destinations may belong to another task or a previous
+            // process. Chronicle's create-new boundary is the final authority;
+            // never use an existence precheck or replace an existing archive.
+            let collision = matches!(
+                &result,
+                Err(crate::BackupError::History(fgdb::HistoryBackupError::Archive(
+                    fgdb_chronicle::commit::verify::HistoryVerificationError::Marker(
+                        fgdb_chronicle::commit::CommitError::Io(error),
+                    ),
+                ))) if error.kind() == std::io::ErrorKind::AlreadyExists
+            );
+            if collision && collisions < 31 {
+                collisions += 1;
+                continue;
+            }
+            return Ok(result);
+        }
     }
 
     async fn wait_for_maintenance(&self, cx: &Cx, deadline: Time) -> bool {

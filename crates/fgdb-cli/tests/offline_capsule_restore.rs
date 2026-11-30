@@ -117,6 +117,31 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
             .contains(r#""kind":"history_backup""#)
     );
     assert_eq!(fs::read(root.join("donor/commits.log")).unwrap(), history);
+    // The backup is a complete database, including immutable catalog objects.
+    // Make the original directory unavailable while a separate CLI process
+    // resolves persisted names and queries only the independently reopened cut.
+    fs::rename(root.join("graph"), root.join("source-unavailable")).unwrap();
+    let reopened = Command::new(env!("CARGO_BIN_EXE_fgdb"))
+        .current_dir(&root)
+        .args([
+            "--robot",
+            "query",
+            "--db",
+            "donor",
+            "--key-file",
+            "keys",
+            query[0],
+        ])
+        .output()
+        .unwrap();
+    fs::rename(root.join("source-unavailable"), root.join("graph")).unwrap();
+    assert!(
+        reopened.status.success(),
+        "independent backup reopen failed: {} {}",
+        String::from_utf8_lossy(&reopened.stdout),
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    assert_eq!(reopened.stdout, expected_rows);
     let first_backup = format!("donor/capsules/{oid}.capsule");
     let second_backup = format!("donor/capsules/{oid2}.capsule");
     fs::rename(&live, root.join("lost-original.capsule")).unwrap();

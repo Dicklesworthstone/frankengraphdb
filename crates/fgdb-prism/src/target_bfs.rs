@@ -15,7 +15,7 @@ use crate::{
 use fgdb_types::VId;
 use std::mem::size_of;
 
-fn trivial(source: usize, target: usize, cutoff: Option<usize>) -> bool {
+pub(crate) fn trivial(source: usize, target: usize, cutoff: Option<usize>) -> bool {
     source == target || cutoff == Some(0)
 }
 
@@ -71,6 +71,23 @@ pub(crate) fn estimated_work<C>(
         .checked_add(nodes)
         .and_then(|work| work.checked_add(arcs))
         .and_then(|work| work.checked_add(pass))
+        .and_then(|work| work.checked_add(columns))
+        .and_then(|work| work.checked_add(16))
+        .ok_or(FnxExecutionError::SizeOverflow)
+}
+
+/// A resolved self target or zero cutoff opens no row; a one-hop search
+/// drains just the source row. Neither path initializes population-sized
+/// state or scans the population when encoding its at-most-one result.
+/// Owners supply both identity lookups and, for compressed rows, the complete
+/// retained source history rather than its smaller visible degree.
+pub(crate) fn local_work<C>(
+    degree: usize,
+    source_work: usize,
+    columns: usize,
+) -> Result<usize, FnxExecutionError<C>> {
+    source_work
+        .checked_add(degree)
         .and_then(|work| work.checked_add(columns))
         .and_then(|work| work.checked_add(16))
         .ok_or(FnxExecutionError::SizeOverflow)

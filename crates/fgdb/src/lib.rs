@@ -138,6 +138,10 @@ mod fcw;
 pub use fcw::FirstCommitterWinsValidator;
 mod delta_replay;
 pub use delta_replay::{DeltaReplayCursor, DeltaReplayError};
+mod history_backup;
+pub use history_backup::{
+    DatabaseBackupError, HistoryBackup, HistoryBackupError, HistoryBackupSource,
+};
 mod pinned_tzdb;
 pub use pinned_tzdb::{PinnedTzdb, TzdbArtifactError, TzdbTransition, TzdbZone};
 

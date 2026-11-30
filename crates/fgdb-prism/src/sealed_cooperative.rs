@@ -76,6 +76,27 @@ where
         }
     }
 
+    /// A compact ancestor owes the same final logical EOF check as the live
+    /// cursor whose physical rows were already drained. In particular, zero
+    /// fuel still yields, and the resumed check remains a Scheduling event.
+    pub(super) async fn next_dfs_row(
+        &mut self,
+        row: super::components::DfsRow<'_, super::SealedRow<'_, G>>,
+    ) -> Result<Option<(usize, f64)>> {
+        match row {
+            super::components::DfsRow::Live(row) => self.next(&mut row.row).await,
+            super::components::DfsRow::End(end) => loop {
+                match end.next_budgeted(&self.fuel, |event| self.cx.checkpoint_event(event))? {
+                    SealedScanStep::End => return Ok(None),
+                    SealedScanStep::Yield => self.pause().await?,
+                    SealedScanStep::Item(_) => {
+                        return Err(ExecutionError::InvalidUpstreamResult.into());
+                    }
+                }
+            },
+        }
+    }
+
     pub(super) async fn reverse_projection<'graph>(
         &mut self,
         graph: &'graph SealedGraphView,
@@ -1442,7 +1463,7 @@ where
     YieldFuture: Future<Output = ()>,
 {
     use super::SealedRow;
-    use super::components::{Frame, FrameStack, reserved};
+    use super::components::{DfsStack, Frame, reserved};
 
     let n = graph.node_count();
     let mut workspace = 0;
@@ -1451,7 +1472,7 @@ where
     let mut on_stack = reserved(n, &mut workspace, max_workspace)?;
     let mut labels = reserved(n, &mut workspace, max_workspace)?;
     let mut members = reserved(n, &mut workspace, max_workspace)?;
-    let mut frames: FrameStack<SealedRow<'_, _>> = FrameStack::new(n, workspace, max_workspace)?;
+    let mut frames: DfsStack<SealedRow<'_, _>> = DfsStack::new(n, workspace, max_workspace)?;
     for _ in 0..n {
         control.tick().await?;
         indices.push(usize::MAX);
@@ -1484,10 +1505,17 @@ where
         frames.push(Frame { vertex: seed, row })?;
         witness.nodes_touched = add(witness.nodes_touched, 1)?;
         witness.queue_peak = witness.queue_peak.max(frames.len());
-        while let Some(frame) = frames.last_mut() {
+        while let Some(source) = frames.last_vertex() {
             control.tick().await?;
-            let source = frame.vertex;
-            match control.next(&mut frame.row.row).await? {
+            let next = control
+                .next_dfs_row(
+                    frames
+                        .last_row()
+                        .ok_or(ExecutionError::InvalidUpstreamResult)?,
+                )
+                .await?;
+            frames.compact_last();
+            match next {
                 Some((target, _)) => {
                     control.tick().await?;
                     let index = *indices
@@ -1539,8 +1567,8 @@ where
                         }
                         members.truncate(start);
                     }
-                    if let Some(parent) = frames.last() {
-                        lowlinks[parent.vertex] = lowlinks[parent.vertex].min(lowlinks[source]);
+                    if let Some(parent) = frames.last_vertex() {
+                        lowlinks[parent] = lowlinks[parent].min(lowlinks[source]);
                     }
                 }
             }

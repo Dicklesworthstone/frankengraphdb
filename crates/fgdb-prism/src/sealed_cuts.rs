@@ -1,9 +1,9 @@
 //! Cut vertices and bridges from fallible compressed rows. Active DFS cursors
 //! use the shared depth-bounded frame slabs; no decoded adjacency is retained.
 
-use super::components::{Frame, FrameStack, frame_minimum};
+use super::components::{DfsStack, Frame, frame_minimum};
 use super::{
-    Cursor, Delivery, ExecutionError, Finished, FnxAlgorithm, FnxCallSpec, FnxExecutionLimits,
+    Delivery, ExecutionError, Finished, FnxAlgorithm, FnxCallSpec, FnxExecutionLimits,
     FnxMemoryLimits, KernelOutput, Result, ResultAdmission, Rows, SealedGraphView, SealedRow,
     SealedRows, add, admit, checkpoint, directional_pass_work, finish, finish_encoded,
 };
@@ -52,7 +52,7 @@ fn run_rows(
     checkpoint()?;
     let n = graph.node_count();
     let mut state = Cuts::new::<Infallible>(n, bridges, workspace_limit, admission.max_rows)?;
-    let mut frames = FrameStack::new(n, state.workspace_bytes(), workspace_limit)?;
+    let mut frames = DfsStack::new(n, state.workspace_bytes(), workspace_limit)?;
     loop {
         checkpoint()?;
         match state.step::<Infallible>()? {
@@ -63,13 +63,12 @@ fn run_rows(
                 frames.push(Frame { vertex, row })?;
             }
             Step::Row(vertex) => {
-                let frame = frames
-                    .last_mut()
-                    .ok_or(ExecutionError::InvalidUpstreamResult)?;
-                if frame.vertex != vertex {
+                if frames.last_vertex() != Some(vertex) {
                     return Err(ExecutionError::InvalidUpstreamResult.into());
                 }
-                match frame.row.next()? {
+                let next = frames.next(checkpoint)?;
+                frames.compact_last();
+                match next {
                     Some((neighbor, _)) => state.visit::<Infallible>(neighbor)?,
                     None => {
                         state.end_row::<Infallible>()?;
@@ -143,7 +142,7 @@ where
     )?;
     // Wrap cooperative cursors in the SAME concrete frame layout used by the
     // immediate driver so both modes admit and report identical backing bytes.
-    let mut frames = FrameStack::new(
+    let mut frames = DfsStack::new(
         n,
         state.workspace_bytes(),
         memory.max_kernel_workspace_bytes,
@@ -161,13 +160,18 @@ where
                 frames.push(Frame { vertex, row })?;
             }
             Step::Row(vertex) => {
-                let frame = frames
-                    .last_mut()
-                    .ok_or(ExecutionError::InvalidUpstreamResult)?;
-                if frame.vertex != vertex {
+                if frames.last_vertex() != Some(vertex) {
                     return Err(ExecutionError::InvalidUpstreamResult.into());
                 }
-                match control.next(&mut frame.row.row).await? {
+                let next = control
+                    .next_dfs_row(
+                        frames
+                            .last_row()
+                            .ok_or(ExecutionError::InvalidUpstreamResult)?,
+                    )
+                    .await?;
+                frames.compact_last();
+                match next {
                     Some((neighbor, _)) => state.visit::<Infallible>(neighbor)?,
                     None => {
                         state.end_row::<Infallible>()?;
@@ -211,7 +215,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Error, KernelValues, SealedProjectionError};
+    use super::super::{Cursor, Error, KernelValues, SealedProjectionError};
     use super::*;
     use std::cell::Cell;
 

@@ -3,6 +3,164 @@
 use super::*;
 
 #[test]
+fn local_target_hops_fit_small_budgets_on_large_sealed_populations() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let contexts = PurposeContexts::narrow_runtime_root(&root);
+    runtime.block_on(async {
+        let cx = contexts.query();
+        let commit = contexts.commit();
+        let limits = FnxExecutionLimits {
+            max_iterations: 0,
+            max_result_rows: 1,
+            max_estimated_work: 512,
+        };
+        let bounded = FnxMemoryLimits {
+            max_kernel_workspace_bytes: 0,
+            ..memory()
+        };
+        for n in [513, 769] {
+            let mut db = small_database(&commit, n, true).await;
+            let mut edges = WriteBatch::new(RelationId(1));
+            for (id, source, target) in [(1, 0, 1), (2, 1, 2)] {
+                edges.add_edge(
+                    EId(id),
+                    VId(source),
+                    VId(target),
+                    vec![(PropertyKeyId(1), CanonicalScalar::Int(-7))],
+                );
+            }
+            db.write(&commit, edges).await.unwrap();
+            for direction in [
+                Directedness::Directed,
+                Directedness::Reversed,
+                Directedness::Undirected,
+            ] {
+                let opt = options(direction);
+                let graph = projection(&db, &cx, opt).await;
+                let decoded = db
+                    .read_session()
+                    .unwrap()
+                    .prism_projection_at(
+                        &cx,
+                        db.frontier().unwrap(),
+                        opt.selection,
+                        opt.projection,
+                        opt.projection_limits,
+                        opt.source_limits,
+                    )
+                    .unwrap();
+                for (target, cutoff) in [
+                    (VId(0), None),
+                    (VId(0), Some(0)),
+                    (VId(1), Some(0)),
+                    (VId(1), Some(1)),
+                    (VId(2), Some(1)),
+                    (VId((n - 1) as u128), Some(1)),
+                ] {
+                    let call = FnxCallSpec::shortest_path_length(VId(0), target, cutoff);
+                    let expected = call.execute(&decoded, limits, || cx.checkpoint()).unwrap();
+                    let actual = call.execute_sealed(&cx, &graph, limits, bounded).unwrap();
+                    assert_eq!(actual.rows, expected.rows);
+                    assert_eq!(
+                        actual.certificate.result_digest,
+                        expected.certificate.result_digest
+                    );
+                    assert_eq!(actual.certificate.kernel_workspace_bytes, 0);
+                    assert!(actual.certificate.estimated_work <= limits.max_estimated_work);
+                    let exact = FnxExecutionLimits {
+                        max_estimated_work: actual.certificate.estimated_work,
+                        ..limits
+                    };
+                    for q in [1, 7] {
+                        let cooperative = call
+                            .execute_sealed_cooperative(
+                                &cx,
+                                &graph,
+                                exact,
+                                bounded,
+                                quantum(q),
+                                yield_now,
+                            )
+                            .await
+                            .unwrap();
+                        compare_execution(&cooperative, &actual);
+                    }
+                    assert!(matches!(
+                        call.execute_sealed(
+                            &cx,
+                            &graph,
+                            FnxExecutionLimits {
+                                max_estimated_work: exact.max_estimated_work - 1,
+                                ..exact
+                            },
+                            bounded
+                        ),
+                        Err(FnxSealedExecutionError::Execution(
+                            FnxExecutionError::LimitExceeded {
+                                resource: "estimated work",
+                                ..
+                            }
+                        ))
+                    ));
+                }
+                // Searches that may open another row retain full-search admission.
+                assert!(matches!(
+                    FnxCallSpec::shortest_path_length(VId(0), VId(2), Some(2)).execute_sealed(
+                        &cx,
+                        &graph,
+                        limits,
+                        memory()
+                    ),
+                    Err(FnxSealedExecutionError::Execution(
+                        FnxExecutionError::LimitExceeded {
+                            resource: "estimated work",
+                            ..
+                        }
+                    ))
+                ));
+            }
+
+            // Excluded neighbors still occupy the source's compressed history.
+            // Their weights are never selected, but their physical pull cost
+            // cannot disappear from the one-hop admission model.
+            let mut hidden = WriteBatch::new(RelationId(1));
+            hidden.create_vertex(VId(n as u128), vec![LabelId(2)], vec![]);
+            for id in 10_000..10_064 {
+                hidden.add_edge(
+                    EId(id),
+                    VId(0),
+                    VId(n as u128),
+                    vec![(PropertyKeyId(1), CanonicalScalar::Bool(true))],
+                );
+            }
+            db.write(&commit, hidden).await.unwrap();
+            let opt = options(Directedness::Directed);
+            let graph = projection(&db, &cx, opt).await;
+            let call = FnxCallSpec::shortest_path_length(VId(0), VId(1), Some(1));
+            assert!(matches!(
+                call.execute_sealed(&cx, &graph, limits, bounded),
+                Err(FnxSealedExecutionError::Execution(
+                    FnxExecutionError::LimitExceeded {
+                        resource: "estimated work",
+                        ..
+                    }
+                ))
+            ));
+            let admitted = call
+                .execute_sealed(&cx, &graph, opt.execution_limits, bounded)
+                .unwrap();
+            assert_eq!(
+                admitted.rows,
+                vec![vec![FnxValue::Vertex(VId(1)), FnxValue::Integer(1)]]
+            );
+            assert_eq!(admitted.certificate.kernel_workspace_bytes, 0);
+        }
+        assert_eq!(contexts.outstanding_obligations(), 0);
+    });
+}
+
+#[test]
 fn target_hops_preserve_history_masks_directions_and_all_source_bfs_answers() {
     let runtime = RuntimeBuilder::current_thread().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);

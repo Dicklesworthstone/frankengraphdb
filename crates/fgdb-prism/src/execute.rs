@@ -528,10 +528,29 @@ pub(crate) fn shallow_admission_work<C>(
     neighborhood: Result<usize, shallow_bfs::Error>,
     incumbent: Option<usize>,
 ) -> Result<usize, FnxExecutionError<C>> {
-    match (neighborhood, incumbent) {
-        (Ok(work), Some(prior)) => Ok(work.min(prior)),
-        (Ok(work), None) | (Err(shallow_bfs::Error::SizeOverflow), Some(work)) => Ok(work),
-        (Err(error), _) => Err(error.into()),
+    local_admission_work(
+        neighborhood.map_err(Into::into),
+        incumbent.ok_or(FnxExecutionError::SizeOverflow),
+    )
+}
+
+fn local_admission_work<C>(
+    neighborhood: Result<usize, FnxExecutionError<C>>,
+    incumbent: Result<usize, FnxExecutionError<C>>,
+) -> Result<usize, FnxExecutionError<C>> {
+    fn finite<C>(
+        bound: Result<usize, FnxExecutionError<C>>,
+    ) -> Result<Option<usize>, FnxExecutionError<C>> {
+        match bound {
+            Ok(work) => Ok(Some(work)),
+            Err(FnxExecutionError::SizeOverflow) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    match (finite(neighborhood)?, finite(incumbent)?) {
+        (Some(work), Some(prior)) => Ok(work.min(prior)),
+        (Some(work), None) | (None, Some(work)) => Ok(work),
+        (None, None) => Err(FnxExecutionError::SizeOverflow),
     }
 }
 
@@ -1767,13 +1786,41 @@ impl FnxCallSpec {
             }
             _ => None,
         };
+        let local_target_degree = match algorithm {
+            FnxAlgorithm::ShortestPathLength {
+                source,
+                target,
+                cutoff,
+            } => match (graph.vertex_ordinal(source), graph.vertex_ordinal(target)) {
+                (Some(source), Some(target))
+                    if crate::target_bfs::trivial(source, target, cutoff) =>
+                {
+                    Some(0)
+                }
+                (Some(source), Some(target))
+                    if crate::target_bfs::one_hop(source, target, cutoff) =>
+                {
+                    Some(
+                        graph
+                            .neighbors_indices(source)
+                            .ok_or(FnxExecutionError::InvalidUpstreamResult)?
+                            .len(),
+                    )
+                }
+                // Preserve the ordinary error/admission path for unknown
+                // identities and every search that can expand another row.
+                _ => None,
+            },
+            _ => None,
+        };
         // The builder already checked every row boundary, and its final
         // immutable offset is the exact arc count (including both directions of
         // undirected edges, but only one incidence per self-loop). Retain the
         // scan's logical admission units and refusal order without reopening
         // every row on every CALL. A scalar meter still sees every unit.
-        // Shallow BFS has no population pass to charge.
-        if shallow_degree.is_none() {
+        // Shallow BFS and a resolved local target search have no population
+        // pass to charge. Their exact source row still spends every scan unit.
+        if shallow_degree.is_none() && local_target_degree.is_none() {
             charge_runs(n, &mut checkpoint)?;
         }
         let arcs = *graph
@@ -1830,7 +1877,16 @@ impl FnxCallSpec {
                 Some(crate::shortest_path::decoded_work::<C>(graph, arcs)?)
             }
             FnxAlgorithm::ShortestPathLength { .. } => {
-                if bidirectional_target {
+                if let Some(degree) = local_target_degree {
+                    let lookup = 4 * (usize::BITS - n.leading_zeros()) as usize;
+                    // Keep any previously admitted quota on small graphs;
+                    // the local model removes population initialization and
+                    // charges both endpoint resolutions and one source row.
+                    Some(local_admission_work(
+                        crate::target_bfs::local_work::<C>(degree, lookup, self.outputs().len()),
+                        crate::target_bfs::estimated_work::<C>(n, arcs, n, self.outputs().len()),
+                    )?)
+                } else if bidirectional_target {
                     crate::target_bidirectional::estimated_work(n, arcs, self.outputs().len())
                 } else {
                     Some(crate::target_bfs::estimated_work::<C>(

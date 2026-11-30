@@ -988,6 +988,7 @@ impl<V: Vfs + Clone> Database<V> {
                             cx,
                             definition,
                             policy,
+                            query.projection(),
                             query.has_value_rows(),
                         )?
                 } else {
@@ -995,6 +996,7 @@ impl<V: Vfs + Clone> Database<V> {
                         cx,
                         query.relation,
                         policy,
+                        query.projection(),
                         query.has_value_rows(),
                     )?
                 };

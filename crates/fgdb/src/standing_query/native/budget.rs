@@ -155,7 +155,7 @@ fn circuit(
             );
         }
         if let set::AnalyticSource::SelectedComponents { input, .. }
-        | set::AnalyticSource::SelectedCoreNumbers { input }
+        | set::AnalyticSource::SelectedCoreNumbers { input, .. }
         | set::AnalyticSource::SelectedTriangleCounts { input, .. } = source
         {
             let topology = match input {

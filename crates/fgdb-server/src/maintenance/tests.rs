@@ -529,6 +529,296 @@ fn beacon_checkpoint_interval_has_its_own_completion_clock() {
 }
 
 #[test]
+fn history_backup_schedule_checks_its_destination_and_independent_completion_clock() {
+    assert!(HistoryBackupSchedule::new("", Duration::from_secs(1)).is_err());
+    assert!(HistoryBackupSchedule::new("archives", Duration::ZERO).is_err());
+    assert!(HistoryBackupSchedule::new("archives", Duration::from_secs(u64::MAX)).is_err());
+    let maximal = HistoryBackupSchedule::new("archives", Duration::from_nanos(u64::MAX)).unwrap();
+    assert!(
+        ScheduleState::with_backups(
+            MaintenanceSchedule::default(),
+            Some(&maximal),
+            Time::from_nanos(1),
+        )
+        .is_err()
+    );
+    let backups = HistoryBackupSchedule::new("archives", Duration::from_secs(10)).unwrap();
+    assert_eq!(backups.directory(), std::path::Path::new("archives"));
+    assert_eq!(backups.interval(), Duration::from_secs(10));
+    let schedule =
+        MaintenanceSchedule::new(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))
+            .unwrap()
+            .with_beacon_checkpoints(Some(Duration::from_secs(10)))
+            .unwrap();
+    let mut state =
+        ScheduleState::with_backups(schedule, Some(&backups), Time::from_secs(7)).unwrap();
+    for (offset, operation) in [
+        Operation::Compact,
+        Operation::Scrub,
+        Operation::BeaconCheckpoint,
+        Operation::HistoryBackup,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(state.next(), Some((operation, Time::from_secs(17))));
+        state
+            .completed(operation, Time::from_secs(20 + offset as u64))
+            .unwrap();
+    }
+    assert_eq!(
+        state.next(),
+        Some((Operation::Compact, Time::from_secs(30)))
+    );
+    assert_eq!(
+        state.deadlines[Operation::HistoryBackup.index()],
+        Some(Time::from_secs(33))
+    );
+    let mut only_backup = ScheduleState::with_backups(
+        MaintenanceSchedule::default(),
+        Some(&backups),
+        Time::from_secs(7),
+    )
+    .unwrap();
+    assert_eq!(
+        only_backup.next(),
+        Some((Operation::HistoryBackup, Time::from_secs(17)))
+    );
+    // A long copy queues no missed intervals; failures use this same clock.
+    only_backup
+        .completed(Operation::HistoryBackup, Time::from_secs(120))
+        .unwrap();
+    assert_eq!(
+        only_backup.next(),
+        Some((Operation::HistoryBackup, Time::from_secs(130)))
+    );
+}
+
+#[test]
+fn scheduled_history_backups_publish_new_verified_archives_after_full_intervals() {
+    let report = run_timed_under_lab(0x79a0_ba10, |root| async move {
+        let (server, _, path) = served(&root, "periodic-history-backup").await;
+        let commit = PurposeContexts::narrow_runtime_root(&root).commit();
+        let marker = {
+            let mut writer = server.databases["test"].db.write(&root).await.unwrap();
+            writer.write(&commit, vertex(1)).await.unwrap();
+            writer.branch_head().unwrap().unwrap()
+        };
+        let journal = std::fs::read(path.join("commits.log")).unwrap();
+        let publication = std::fs::read(path.join("manifest.root")).unwrap();
+        let directory = path.with_extension("periodic-archives");
+        std::fs::create_dir(&directory).unwrap();
+        let backups = HistoryBackupSchedule::new(&directory, Duration::from_secs(2)).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let shutdown = server.shutdown();
+        let clock = root.clone();
+        let started = root.now();
+        let mut driver = Box::pin(server.run_maintenance_with_backups(
+            &root,
+            "test",
+            MaintenanceSchedule::default(),
+            Some(backups),
+            move |event| {
+                let mut events = recorded.lock().unwrap();
+                events.push((clock.now(), event));
+                if events.len() == 2 {
+                    shutdown.trigger();
+                }
+            },
+        ));
+        assert!(
+            driver
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        driver.await.unwrap();
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        assert_eq!(events.len(), 2);
+        assert!(events[0].0 >= started.saturating_add_nanos(2_000_000_000));
+        assert!(events[1].0 >= events[0].0.saturating_add_nanos(2_000_000_000));
+        let keys = fgdb::DatabaseKeys::new(
+            [0x91; 32],
+            fgdb_types::DatabaseSecurityNamespaceId([0x92; 32]),
+            [0x93; 32],
+        );
+        let mut destinations = std::collections::BTreeSet::new();
+        for (_, event) in events {
+            let ScheduledMaintenanceEvent::HistoryBackup(Ok(receipt)) = event else {
+                panic!("expected a completed history backup: {event:?}");
+            };
+            assert_eq!(receipt.marker, marker);
+            assert!(destinations.insert(receipt.destination.clone()));
+            assert_eq!(
+                std::fs::read(receipt.destination.join("commits.log")).unwrap(),
+                journal
+            );
+            let verified = fgdb_chronicle::CommitCoordinator::verify_history_through(
+                &commit,
+                &asupersync::fs::UnixVfs::new(),
+                &receipt.destination,
+                &keys.capsule_keys(),
+                std::num::NonZeroU64::new(marker.commit_seq.0).unwrap(),
+                fgdb::template_digest,
+            )
+            .await
+            .unwrap();
+            assert_eq!(verified.0, marker.marker_oid.0);
+        }
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        assert_eq!(std::fs::read(path.join("commits.log")).unwrap(), journal);
+        assert_eq!(
+            std::fs::read(path.join("manifest.root")).unwrap(),
+            publication
+        );
+        let (view, generation) = server.databases["test"].db.read_view(&root).await.unwrap();
+        assert_eq!(view.frontier(), CommitSeq(1));
+        assert!(view.vertex(VId(1)).unwrap().is_some());
+        generation.check().unwrap();
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn scheduled_backup_destination_failure_waits_before_retry_and_keeps_the_source_usable() {
+    let report = run_timed_under_lab(0x79a0_ba11, |root| async move {
+        let (server, _, path) = served(&root, "periodic-history-backup-retry").await;
+        let commit = PurposeContexts::narrow_runtime_root(&root).commit();
+        server.databases["test"]
+            .db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&commit, vertex(1))
+            .await
+            .unwrap();
+        let directory = path.with_extension("later-backup-parent");
+        let backups = HistoryBackupSchedule::new(&directory, Duration::from_secs(2)).unwrap();
+        let shutdown = server.shutdown();
+        let clock = root.clone();
+        let mut failed_at = None;
+        let mut receipt = None;
+        server
+            .run_maintenance_with_backups(
+                &root,
+                "test",
+                MaintenanceSchedule::default(),
+                Some(backups),
+                |event| match event {
+                    ScheduledMaintenanceEvent::HistoryBackup(Err(crate::BackupError::History(
+                        fgdb::HistoryBackupError::Archive(_),
+                    ))) if failed_at.is_none() => {
+                        failed_at = Some(clock.now());
+                        assert_eq!(
+                            server.database_status(&clock, "test"),
+                            Some(DatabaseStatus::Ready { generation: 1 })
+                        );
+                        std::fs::create_dir(&directory).unwrap();
+                    }
+                    ScheduledMaintenanceEvent::HistoryBackup(Ok(completed)) => {
+                        assert!(
+                            clock.now()
+                                >= failed_at
+                                    .expect("first attempt must fail")
+                                    .saturating_add_nanos(2_000_000_000)
+                        );
+                        receipt = Some(completed);
+                        shutdown.trigger();
+                    }
+                    unexpected => panic!("unexpected scheduled backup outcome: {unexpected:?}"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.unwrap().marker.commit_seq, CommitSeq(1));
+        assert_eq!(
+            server.database_status(&root, "test"),
+            Some(DatabaseStatus::Ready { generation: 1 })
+        );
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn scheduled_backup_collisions_are_bounded_and_preserve_operator_owned_directories() {
+    let ((), report) = asupersync::lab::run_async_under_lab(0x79a0_ba12, |root| async move {
+        let (server, _, path) = served(&root, "periodic-history-backup-collision").await;
+        let commit = PurposeContexts::narrow_runtime_root(&root).commit();
+        server.databases["test"]
+            .db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&commit, vertex(1))
+            .await
+            .unwrap();
+        let directory = path.with_extension("backup-collisions");
+        std::fs::create_dir(&directory).unwrap();
+        let backups = HistoryBackupSchedule::new(&directory, Duration::from_secs(2)).unwrap();
+        let now = root.now().as_nanos();
+        let occupied = |serial: u64| directory.join(format!("history-{now:020}-{serial:020}"));
+        for serial in 0..32 {
+            let destination = occupied(serial);
+            std::fs::create_dir(&destination).unwrap();
+            std::fs::write(destination.join("keep"), b"operator-owned archive").unwrap();
+        }
+        let mut serial = 0;
+        assert!(
+            server
+                .scheduled_history_backup(&root, "test", &backups, &mut serial)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            serial, 32,
+            "one interval must not retry collisions without a bound"
+        );
+        for old in 0..32 {
+            assert_eq!(
+                std::fs::read(occupied(old).join("keep")).unwrap(),
+                b"operator-owned archive"
+            );
+            assert!(!occupied(old).join("commits.log").exists());
+        }
+        let receipt = server
+            .scheduled_history_backup(&root, "test", &backups, &mut serial)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(serial, 33);
+        assert_eq!(receipt.destination, occupied(32));
+        assert_eq!(receipt.marker.commit_seq, CommitSeq(1));
+        assert_eq!(
+            server.databases["test"]
+                .db
+                .write(&root)
+                .await
+                .unwrap()
+                .write(&commit, vertex(2))
+                .await
+                .unwrap(),
+            CommitSeq(2)
+        );
+        let mut exhausted = u64::MAX;
+        assert!(
+            server
+                .scheduled_history_backup(&root, "test", &backups, &mut exhausted)
+                .await
+                .is_err()
+        );
+        assert!(!occupied(u64::MAX).exists());
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn fixed_delay_skips_missed_ticks_and_orders_equal_deadlines() {
     let schedule =
         MaintenanceSchedule::new(Some(Duration::from_secs(10)), Some(Duration::from_secs(10)))

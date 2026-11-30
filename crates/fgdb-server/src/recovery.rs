@@ -45,6 +45,8 @@ struct State {
     active: usize,
     stopping: bool,
     failure: Option<String>,
+    /// A backup proved source loss while no mutable database guard was held.
+    history_recovery_required: bool,
     published: Option<WeakEmbeddedReadView>,
     retired: Option<Box<subscriptions::Retirement>>,
     released_subscriptions: u64,
@@ -203,6 +205,7 @@ impl Shared {
                     active: 0,
                     stopping: false,
                     failure: None,
+                    history_recovery_required: false,
                     published,
                     retired: None,
                     released_subscriptions: 0,
@@ -255,12 +258,24 @@ impl Shared {
     }
 
     fn fence(&self) {
+        self.fence_generation(None);
+    }
+
+    fn fence_generation(&self, history_failure: Option<&Generation>) {
         let (changed, previous) = {
             let mut state = self
                 .gate
                 .state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            if let Some(generation) = history_failure {
+                if !Arc::ptr_eq(&self.gate, &generation.gate)
+                    || current(&state, generation.value).is_err()
+                {
+                    return;
+                }
+                state.history_recovery_required = true;
+            }
             let changed = if state.phase != Phase::Ready {
                 false
             } else if let Some(next) = state.generation.checked_add(1) {
@@ -554,6 +569,16 @@ impl DatabaseSlot {
         })
     }
 
+    /// A classified source loss must invalidate all retained serving views
+    /// before another await or caller cancellation can discard the evidence.
+    /// The admitted operation pins this owner until the worker can take it;
+    /// the originating generation prevents a late report fencing a successor.
+    pub(crate) fn history_verification_failed(&self, generation: &Generation) {
+        if self.fixed.is_none() {
+            self.shared.fence_generation(Some(generation));
+        }
+    }
+
     pub(crate) fn status(&self) -> DatabaseStatus {
         let state = self
             .shared
@@ -813,11 +838,20 @@ async fn recover(cx: &Cx, shared: Arc<Shared>, mut exit: WorkerExit) {
             Ok(mut guard) => guard.take(),
             Err(_) => return,
         };
-        let Some(candidate) = candidate else {
+        let Some(mut candidate) = candidate else {
             shared.failed("authoritative recovery has no database handle".to_owned());
             exit.finished = true;
             return;
         };
+        let history_recovery_required = shared
+            .gate
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .history_recovery_required;
+        if history_recovery_required {
+            candidate.require_history_recovery();
+        }
         let contexts = PurposeContexts::narrow_runtime_root(cx);
         let rebuild_indexes = !matches!(candidate.state(), DatabaseState::Healthy { .. });
         let recovery = match shared.capsule_donors.as_ref() {
@@ -889,6 +923,7 @@ async fn recover(cx: &Cx, shared: Arc<Shared>, mut exit: WorkerExit) {
                 state.released_subscriptions.saturating_add(released as u64);
             let retired = state.retired.take();
             state.beacon_indexes = beacon_indexes;
+            state.history_recovery_required = false;
             state.phase = Phase::Ready;
             let previous = if state.stopping {
                 state.published.take()

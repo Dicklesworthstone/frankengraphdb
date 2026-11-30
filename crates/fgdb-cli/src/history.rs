@@ -236,63 +236,63 @@ pub(super) fn run(
     let runtime = fgdb::runtime_builder().build().map_err(Failure::io)?;
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let contexts = PurposeContexts::narrow_runtime_root(&root);
-    let hash =
-        runtime.block_on(async {
-            let cx = contexts.commit();
-            let vfs = UnixVfs::new();
-            match options.source {
-                Source::Verified {
-                    key,
-                    passphrase,
-                    backup,
-                } => {
-                    let keys = read_keys(&contexts.query(), key, passphrase, false).await?;
-                    let capsule_keys = keys.capsule_keys();
-                    if let Some((destination, expected)) = backup {
-                        CommitCoordinator::backup_history_through(
-                            &cx,
-                            &vfs,
-                            options.db,
-                            destination,
-                            &capsule_keys,
-                            (options.through, expected),
-                            fgdb::template_digest,
-                        )
-                        .await
-                    } else {
-                        CommitCoordinator::verify_history_through(
-                            &cx,
-                            &vfs,
-                            options.db,
-                            &capsule_keys,
-                            options.through,
-                            fgdb::template_digest,
-                        )
-                        .await
-                    }
+    let hash = runtime.block_on(async {
+        let cx = contexts.commit();
+        let vfs = UnixVfs::new();
+        match options.source {
+            Source::Verified {
+                key,
+                passphrase,
+                backup,
+            } => {
+                let keys = read_keys(&contexts.query(), key, passphrase, false).await?;
+                let capsule_keys = keys.capsule_keys();
+                if let Some((destination, expected)) = backup {
+                    fgdb::Database::backup_history_through_with_vfs(
+                        &cx,
+                        vfs,
+                        options.db,
+                        destination,
+                        keys,
+                        (fgdb_types::CommitSeq(options.through.get()), expected),
+                    )
+                    .await
+                    .map_err(Failure::io)
+                } else {
+                    CommitCoordinator::verify_history_through(
+                        &cx,
+                        &vfs,
+                        options.db,
+                        &capsule_keys,
+                        options.through,
+                        fgdb::template_digest,
+                    )
+                    .await
+                    .map_err(Failure::io)
                 }
-                Source::List => CommitCoordinator::visit_capsule_refs_through(
-                    &cx,
-                    &vfs,
-                    options.db,
-                    options.through,
-                    |seq, id| {
-                        let seq = seq.0;
-                        let object = hex(&id.0);
-                        if robot {
-                            writeln!(
-                                out,
-                                r#"{{"v":1,"event":"capsule_ref","seq":{seq},"object":"{object}"}}"#
-                            )
-                        } else {
-                            writeln!(out, "{seq} {object}")
-                        }
-                    },
-                )
-                .await,
             }
-            .map_err(Failure::io)
-        })?;
+            Source::List => CommitCoordinator::visit_capsule_refs_through(
+                &cx,
+                &vfs,
+                options.db,
+                options.through,
+                |seq, id| {
+                    let seq = seq.0;
+                    let object = hex(&id.0);
+                    if robot {
+                        writeln!(
+                            out,
+                            r#"{{"v":1,"event":"capsule_ref","seq":{seq},"object":"{object}"}}"#
+                        )
+                    } else {
+                        writeln!(out, "{seq} {object}")
+                    }
+                },
+            )
+            .await
+            .map_err(Failure::io),
+        }
+    })?;
     let seq = options.through;
     if options.expected.is_some_and(|expected| expected != hash) {
         return Err(Failure::io(format!(
@@ -301,7 +301,10 @@ pub(super) fn run(
     }
     let hash = hex(&hash.0);
     let (kind, description) = match command {
-        Command::BackupHistory => ("history_backup", "backed up marker history and capsules"),
+        Command::BackupHistory => (
+            "history_backup",
+            "backed up and reopened database history and catalogs",
+        ),
         Command::VerifyHistory => ("verified_history", "verified marker history and capsules"),
         Command::ListCapsules => ("capsule_inventory", "listed marker capsule references"),
     };

@@ -6,7 +6,9 @@ mod rows;
 
 use super::*;
 use fgdb_delta_types::zset::committed::CommittedEdgeInput;
-use fgdb_delta_types::zset::components::kcore::{CoreError, IncrementalCoreNumbers};
+use fgdb_delta_types::zset::components::kcore::{
+    CoreError, CoreProjection, IncrementalCoreNumbers,
+};
 use fgdb_delta_types::zset::set::SetOperation;
 use fgdb_delta_types::{LimbLimit, ZWeight};
 
@@ -40,6 +42,10 @@ fn core_error(error: CoreError<StandingQueryFailure>) -> StandingQueryFailure {
     }
 }
 impl State {
+    pub(super) fn projection(&self) -> CoreProjection {
+        self.cores.projection()
+    }
+
     pub(super) fn has_value_rows(&self) -> bool {
         self.relational.is_some()
     }
@@ -193,19 +199,20 @@ impl State {
         source: &ZSet<GraphValueRow>,
         definition: components::relation::Definition,
         frontier: CommitSeq,
+        projection: CoreProjection,
         native_rows: bool,
         meter: &mut Meter<'_>,
     ) -> Result<Self, StandingQueryFailure> {
-        let projection = components::relation::project_rows(source, definition, meter)?;
+        let selected = components::relation::project_rows(source, definition, meter)?;
         let mut support = components::relation::VertexSupport::new(SetOperation::UnionDistinct);
         let vertices = support
-            .prepare(&projection.vertices, &ZSet::new(), LIMBS, &mut |event| {
+            .prepare(&selected.vertices, &ZSet::new(), LIMBS, &mut |event| {
                 meter.charge(event)
             })
             .map_err(components::relation::support_error)?;
-        let mut cores = IncrementalCoreNumbers::new();
+        let mut cores = IncrementalCoreNumbers::with_projection(projection);
         let pending = cores
-            .prepare(vertices.delta(), &projection.edges, LIMBS, &mut |event| {
+            .prepare(vertices.delta(), &selected.edges, LIMBS, &mut |event| {
                 meter.charge(event)
             })
             .map_err(core_error)?;
@@ -238,6 +245,7 @@ impl State {
     fn from_snapshot(
         snapshot: &crate::Snapshot,
         relation: Option<RelationId>,
+        projection: CoreProjection,
         native_rows: bool,
         meter: &mut Meter<'_>,
     ) -> Result<Self, StandingQueryFailure> {
@@ -246,7 +254,7 @@ impl State {
             vertices,
             edges,
         } = components::topology_input(snapshot, relation, meter)?;
-        let mut cores = IncrementalCoreNumbers::new();
+        let mut cores = IncrementalCoreNumbers::with_projection(projection);
         let pending = cores
             .prepare(&vertices, &edges, LIMBS, &mut |event| meter.charge(event))
             .map_err(core_error)?;
@@ -297,7 +305,13 @@ impl<V: Vfs + Clone> Database<V> {
         relation: RelationId,
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
-        let state = self.prepare_standing_core_numbers(cx, Some(relation), policy, false)?;
+        let state = self.prepare_standing_core_numbers(
+            cx,
+            Some(relation),
+            policy,
+            CoreProjection::Undirected,
+            false,
+        )?;
         Ok(self.store_standing_query(StandingQuery::CoreNumbers(Box::new(state))))
     }
 
@@ -337,7 +351,13 @@ impl<V: Vfs + Clone> Database<V> {
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
         let definition = self.admit_standing_topology_source(cx, source, endpoints)?;
-        let state = self.prepare_standing_selected_core_numbers(cx, definition, policy, true)?;
+        let state = self.prepare_standing_selected_core_numbers(
+            cx,
+            definition,
+            policy,
+            CoreProjection::Undirected,
+            true,
+        )?;
         // Native bootstrap admitted the fixed presentation copy. Retain the
         // typed and native sinks of this one owner without a projection node.
         let layout = Arc::new(native::Layout::Rows {
@@ -357,6 +377,7 @@ impl<V: Vfs + Clone> Database<V> {
         cx: &QueryCx,
         relation: Option<RelationId>,
         policy: GqlQueryPolicy,
+        projection: CoreProjection,
         native_rows: bool,
     ) -> Result<State, StandingQueryError> {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
@@ -371,8 +392,14 @@ impl<V: Vfs + Clone> Database<V> {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            State::from_snapshot(&self.snapshot, relation, native_rows, &mut meter)
-                .map_err(StandingQueryError::Maintenance)
+            State::from_snapshot(
+                &self.snapshot,
+                relation,
+                projection,
+                native_rows,
+                &mut meter,
+            )
+            .map_err(StandingQueryError::Maintenance)
         })
     }
 
@@ -381,6 +408,7 @@ impl<V: Vfs + Clone> Database<V> {
         cx: &QueryCx,
         definition: components::relation::Definition,
         policy: GqlQueryPolicy,
+        projection: CoreProjection,
         native_rows: bool,
     ) -> Result<State, StandingQueryError> {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
@@ -418,6 +446,7 @@ impl<V: Vfs + Clone> Database<V> {
                     rows,
                     definition,
                     self.registration_frontier(),
+                    projection,
                     native_rows,
                     &mut meter,
                 )

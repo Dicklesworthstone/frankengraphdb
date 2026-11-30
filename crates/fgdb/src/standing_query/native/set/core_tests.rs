@@ -466,8 +466,6 @@ fn core_projection_refusals_and_quotas_never_publish_partial_circuits() {
             "CALL fnx.core_number({relations:['R'],parallel:'collapse',self_loops:'reject'})".into(),
             "CALL fnx.core_number({relations:['R'],weight:'p',parallel:'collapse',self_loops:'drop'})".into(),
             "CALL fnx.core_number({relations:['R',7],parallel:'collapse',self_loops:'drop'})".into(),
-            "CALL fnx.core_number({relations:['R'],direction:'directed',parallel:'collapse',self_loops:'drop'})".into(),
-            "CALL fnx.core_number({relations:['R'],direction:'reversed',parallel:'collapse',self_loops:'drop'})".into(),
             "CALL fnx.core_number(relation => 'R',parallel => 'collapse',self_loops => 'drop')".into(),
             format!("CALL fnx.core_number({INPUT},7)"),
         ];
@@ -621,6 +619,59 @@ fn every_core_registration_and_rebuild_boundary_preserves_the_accepted_circuit()
                 db.standing_native_bag(&cx, &handle, policy()).unwrap(),
                 answer
             );
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn directed_core_calls_track_reciprocal_and_duplicate_arcs_across_rebuild() {
+    let ((), report) = run_async_under_lab(0x6e6b_6107, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let commit = contexts.commit();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let mut seed = WriteBatch::new(R);
+        for v in [0, 1, 2] {
+            seed.create_vertex(VId(v), vec![], vec![]);
+        }
+        for (id, a, b) in [(10, 0, 1), (11, 0, 1), (12, 1, 0), (13, 2, 2)] {
+            seed.add_edge(EId(id), VId(a), VId(b), vec![]);
+        }
+        db.write(&commit, seed).await.unwrap();
+        let params = GqlParameters::new();
+        let mut cases = Vec::new();
+        for (direction, relations) in [("directed", "['R']"), ("reversed", "['R','S']")] {
+            let text = format!(
+                "CALL fnx.core_number({{relations:{relations},direction:'{direction}',parallel:'collapse',self_loops:'drop'}}) YIELD vertex,core RETURN vertex,core"
+            );
+            let handle = db
+                .register_standing_native(&cx, &text, &params, symbols, policy())
+                .unwrap();
+            cases.push((text, handle));
+        }
+        for tick in 0..3 {
+            for (text, handle) in &cases {
+                let (at, rows) = db.standing_native_bag(&cx, handle, policy()).unwrap();
+                assert_eq!(at, db.frontier().unwrap());
+                assert_eq!(rows, eager(&db, &cx, text));
+                let number = if tick == 2 { 1 } else { 2 };
+                let row = vec![
+                    QueryValue::Value(GraphValue::Vertex(VId(0))),
+                    QueryValue::Value(GraphValue::Scalar(CanonicalScalar::Int(number))),
+                ];
+                assert_eq!(rows.weight(&row), Some(&ZWeight::ONE));
+                db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+                assert_eq!(
+                    db.standing_native_bag(&cx, handle, policy()).unwrap().1,
+                    rows
+                );
+            }
+            if tick < 2 {
+                let mut change = WriteBatch::new(R);
+                change.delete_edge(EId(10 + tick));
+                db.write(&commit, change).await.unwrap();
+            }
         }
     });
     assert!(report.lab_test_passed(), "{report:?}");

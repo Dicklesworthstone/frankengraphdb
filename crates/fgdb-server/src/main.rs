@@ -15,8 +15,9 @@ use fgdb_beacon::{DistanceMetric, HnswConfig, IndexConfig};
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
 use fgdb_gql::{GraphSymbol, GraphSymbolKind};
 use fgdb_server::{
-    BeaconIndexConfig, BufferedReadConfig, DatabaseConfig, MaintenanceEvent, MaintenanceSchedule,
-    OrderedReadConfig, Server, ServerLimits, Symbols, WebSocketConfig,
+    BeaconIndexConfig, BufferedReadConfig, DatabaseConfig, HistoryBackupSchedule, MaintenanceEvent,
+    MaintenanceSchedule, OrderedReadConfig, ScheduledMaintenanceEvent, Server, ServerLimits,
+    Symbols, WebSocketConfig,
 };
 use fgdb_strata::tiered::sealed::SealedLimits;
 use fgdb_warden::{Grant, QueryLimits, Restriction, Rights, Scope};
@@ -51,6 +52,7 @@ USAGE:
                   [--capsule-donor <native-database-directory>]
                   [--capsule-donor-fallback <native-database-directory>]...
                   [--beacon-checkpoint-interval-seconds <n>]
+                  [--history-backup-dir <existing-directory> --history-backup-interval-seconds <n>]
                   [--subscription-coalesce-ticks <n>]
                   [--label <name>=<u64>]... [--relation <name>=<u64>]... [--property <name>=<u64>]...
                   [--beacon-index <name> [--beacon-text <property>]
@@ -186,6 +188,19 @@ latency pacing. Existing read snapshots and the committed frontier survive
 healthy maintenance. Outcomes, including lost-object counts, go to stderr;
 lost data or ambiguous maintenance publication uses supervised recovery.
 Drain stops new maintenance and waits for an admitted operation to finish.
+
+--history-backup-dir and --history-backup-interval-seconds opt that database
+into verified committed-history archives while its live writer remains open.
+Both flags are required together; the interval must be positive. The parent
+directory must already exist outside every served database directory. Each
+attempt uses a fresh child directory; existing complete and partial archives
+are retained. Backups share the fixed-delay maintenance task and never overlap
+its compaction, scrub or checkpoint work. The graph lock is released during
+archive I/O, so ordinary reads and writes can continue. Success reports the
+exact captured sequence, chain hash and archive path. An empty origin has no
+recorded history to archive. Keep keys separately: archives contain committed
+markers and authenticated native capsules, and can supply --capsule-donor;
+they do not contain private keys or the full authority state of a deployment.
 
 --capsule-donor opts one database into a full local capsule scrub and history
 replay at startup and whenever its writer needs authoritative recovery. It
@@ -368,6 +383,8 @@ struct DatabaseOptions {
     query_limits: [Option<u64>; 4],
     /// Fixed compaction, scrub and Beacon-checkpoint delays; absent disables one.
     maintenance_intervals: [Option<Duration>; 3],
+    history_backup_dir: Option<PathBuf>,
+    history_backup_interval: Option<Duration>,
     subscription_coalesce_ticks: Option<NonZeroUsize>,
     symbols: Symbols,
     /// `--bindings-file`: more bindings, merged in before the database opens.
@@ -376,6 +393,20 @@ struct DatabaseOptions {
 }
 
 impl DatabaseOptions {
+    fn history_backup_schedule(&self) -> Result<Option<HistoryBackupSchedule>, Failure> {
+        match (&self.history_backup_dir, self.history_backup_interval) {
+            (None, None) => Ok(None),
+            (Some(directory), Some(interval)) => {
+                HistoryBackupSchedule::new(directory.clone(), interval)
+                    .map(Some)
+                    .map_err(Failure::usage)
+            }
+            _ => Err(Failure::usage(
+                "--history-backup-dir and --history-backup-interval-seconds must be supplied together",
+            )),
+        }
+    }
+
     fn buffered_read_config(&self) -> Option<BufferedReadConfig> {
         let memory = self.buffered_reads_memory_bytes?.get();
         let mut buffered = if self.buffered_read_only {
@@ -723,6 +754,8 @@ impl ServeOptions {
                         write_relation: 1,
                         query_limits: [None; 4],
                         maintenance_intervals: [None; 3],
+                        history_backup_dir: None,
+                        history_backup_interval: None,
                         subscription_coalesce_ticks: None,
                         symbols: Symbols::new(),
                         bindings_file: None,
@@ -848,6 +881,16 @@ impl ServeOptions {
                             db.query_limits[slot] =
                                 Some(number(value(args, &mut at, flag)?, flag)?);
                         }
+                        "--history-backup-dir" if db.history_backup_dir.is_none() => {
+                            db.history_backup_dir =
+                                Some(PathBuf::from(value(args, &mut at, flag)?));
+                        }
+                        "--history-backup-interval-seconds"
+                            if db.history_backup_interval.is_none() =>
+                        {
+                            let seconds = number(value(args, &mut at, flag)?, flag)?;
+                            db.history_backup_interval = Some(Duration::from_secs(seconds));
+                        }
                         "--compact-interval-seconds"
                         | "--scrub-interval-seconds"
                         | "--beacon-checkpoint-interval-seconds" => {
@@ -922,6 +965,8 @@ impl ServeOptions {
                     || db.capsule_donor.is_some()
                     || !db.beacon_indexes.is_empty()
                     || db.maintenance_intervals.iter().any(Option::is_some)
+                    || db.history_backup_dir.is_some()
+                    || db.history_backup_interval.is_some()
                 {
                     return Err(Failure::usage(
                         "--buffered-read-only is incompatible with live writer admission, capsule donors, Beacon indexes and scheduled maintenance",
@@ -974,6 +1019,7 @@ impl ServeOptions {
             MaintenanceSchedule::new(db.maintenance_intervals[0], db.maintenance_intervals[1])
                 .and_then(|schedule| schedule.with_beacon_checkpoints(db.maintenance_intervals[2]))
                 .map_err(Failure::usage)?;
+            db.history_backup_schedule()?;
             if db.key_file.is_none() || db.issuer_key_file.is_none() {
                 return Err(Failure::usage(format!(
                     "database {:?} needs --key-file and --issuer-key-file",
@@ -1048,11 +1094,61 @@ async fn configured_beacon_indexes(
     Ok((indexes, Some(catalog.frontier())))
 }
 
+async fn validate_history_backup_directories(
+    cx: &Cx,
+    databases: &[PathBuf],
+    jobs: &mut [(String, MaintenanceSchedule, Option<HistoryBackupSchedule>)],
+) -> Result<(), Failure> {
+    use asupersync::fs::Vfs as _;
+    if !jobs.iter().any(|(_, _, backups)| backups.is_some()) {
+        return Ok(());
+    }
+    let contexts = fgdb_types::PurposeContexts::narrow_runtime_root(cx);
+    contexts
+        .commit()
+        .with_restriction_async(async {
+            let vfs = asupersync::fs::UnixVfs::new();
+            let mut sources = Vec::with_capacity(databases.len());
+            for database in databases {
+                cx.checkpoint().map_err(Failure::io)?;
+                sources.push(vfs.canonicalize(database).await.map_err(Failure::open)?);
+            }
+            for (_, _, backups) in jobs {
+                let Some(backups) = backups else { continue };
+                cx.checkpoint().map_err(Failure::io)?;
+                let directory = vfs
+                    .canonicalize(backups.directory())
+                    .await
+                    .map_err(Failure::open)?;
+                if !vfs
+                    .symlink_metadata(&directory)
+                    .await
+                    .map_err(Failure::open)?
+                    .file_type()
+                    .is_dir()
+                {
+                    return Err(Failure::usage("history backup parent must be a directory"));
+                }
+                if sources.iter().any(|source| directory.starts_with(source)) {
+                    return Err(Failure::usage(
+                        "history backup directory must be outside every served database",
+                    ));
+                }
+                // Retain the checked canonical parent, not a startup symlink alias.
+                *backups = HistoryBackupSchedule::new(directory, backups.interval())
+                    .map_err(Failure::usage)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
     let mut limits = ServerLimits::default();
     if let Some(max) = options.max_connections {
         limits.max_connections = max;
     }
+    let database_paths: Vec<_> = options.databases.iter().map(|db| db.path.clone()).collect();
     let mut maintenance_jobs = Vec::new();
     for db in &options.databases {
         let schedule =
@@ -1060,8 +1156,12 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
                 .and_then(|schedule| schedule.with_beacon_checkpoints(db.maintenance_intervals[2]))
                 .map_err(Failure::usage)?;
         schedule.validate(cx).map_err(Failure::usage)?;
-        if schedule.is_enabled() {
-            maintenance_jobs.push((db.name.clone(), schedule));
+        let backups = db.history_backup_schedule()?;
+        if let Some(backups) = &backups {
+            backups.validate(cx).map_err(Failure::usage)?;
+        }
+        if schedule.is_enabled() || backups.is_some() {
+            maintenance_jobs.push((db.name.clone(), schedule, backups));
         }
     }
     let mut server = Server::new(cx, limits).map_err(Failure::usage)?;
@@ -1131,6 +1231,7 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
             .await
             .map_err(Failure::open)?;
     }
+    validate_history_backup_directories(cx, &database_paths, &mut maintenance_jobs).await?;
     let addr: std::net::SocketAddr = options
         .listen
         .parse()
@@ -1264,13 +1365,13 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
                 .map_err(|_| Failure::io("cannot start the Bolt listener"))?,
             );
         }
-        for (name, schedule) in maintenance_jobs {
+        for (name, schedule, backups) in maintenance_jobs {
             let server = Arc::clone(&server);
             workers.push(
                 cx.spawn(move |child| async move {
                     let result = server
-                        .run_maintenance(&child, &name, schedule, |event| {
-                            report_maintenance(&name, event);
+                        .run_maintenance_with_backups(&child, &name, schedule, backups, |event| {
+                            report_scheduled_maintenance(&name, event);
                         })
                         .await
                         .map_err(Failure::io);
@@ -1312,6 +1413,21 @@ struct DrainOnDrop(fgdb_server::Shutdown);
 impl Drop for DrainOnDrop {
     fn drop(&mut self) {
         self.0.trigger();
+    }
+}
+
+fn report_scheduled_maintenance(name: &str, event: ScheduledMaintenanceEvent) {
+    match event {
+        ScheduledMaintenanceEvent::Maintenance(event) => report_maintenance(name, event),
+        ScheduledMaintenanceEvent::HistoryBackup(Ok(receipt)) => eprintln!(
+            "fgdbd: database {name:?}: history backup completed: revision={}@{}, destination={:?}",
+            receipt.marker.commit_seq.0,
+            fgdb_protocol::json::hex(&receipt.marker.marker_oid.0),
+            receipt.destination,
+        ),
+        ScheduledMaintenanceEvent::HistoryBackup(Err(error)) => {
+            eprintln!("fgdbd: database {name:?}: history backup failed: {error}");
+        }
     }
 }
 
@@ -2735,6 +2851,203 @@ mod tests {
                 .collect();
             assert!(ServeOptions::parse(&misplaced).is_err());
         }
+    }
+
+    #[test]
+    fn history_backups_require_a_paired_positive_per_database_configuration() {
+        let base = [
+            "--listen",
+            "127.0.0.1:0",
+            "--database",
+            "first=first-db",
+            "--key-file",
+            "first.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ];
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = base.iter().chain(extra).map(|s| (*s).to_owned()).collect();
+            ServeOptions::parse(&args)
+        };
+        let defaults = parse(&[]).unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(
+            defaults.databases[0]
+                .history_backup_schedule()
+                .unwrap()
+                .is_none()
+        );
+        let configured = parse(&[
+            "--history-backup-interval-seconds",
+            "3600",
+            "--history-backup-dir",
+            "private archives",
+            "--database",
+            "second=second-db",
+            "--key-file",
+            "second.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ])
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let backups = configured.databases[0]
+            .history_backup_schedule()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            backups.directory(),
+            std::path::Path::new("private archives")
+        );
+        assert_eq!(backups.interval(), Duration::from_secs(3600));
+        assert!(
+            configured.databases[1]
+                .history_backup_schedule()
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse(&["--history-backup-dir", "archive"]).is_err());
+        assert!(parse(&["--history-backup-interval-seconds", "60"]).is_err());
+        assert!(
+            parse(&[
+                "--buffered-reads-memory-bytes",
+                "67108864",
+                "--buffered-read-only",
+                "--history-backup-dir",
+                "archive",
+                "--history-backup-interval-seconds",
+                "60",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--history-backup-dir",
+                "",
+                "--history-backup-interval-seconds",
+                "60"
+            ])
+            .is_err()
+        );
+        for invalid in [
+            "0",
+            "-1",
+            "1.5",
+            "18446744073709551615",
+            "18446744073709551616",
+        ] {
+            assert!(
+                parse(&[
+                    "--history-backup-dir",
+                    "archive",
+                    "--history-backup-interval-seconds",
+                    invalid
+                ])
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        for duplicate in [
+            ["--history-backup-dir", "second"],
+            ["--history-backup-interval-seconds", "120"],
+        ] {
+            let mut flags = vec![
+                "--history-backup-dir",
+                "archive",
+                "--history-backup-interval-seconds",
+                "60",
+            ];
+            flags.extend(duplicate);
+            assert!(parse(&flags).is_err());
+        }
+        for flag in ["--history-backup-dir", "--history-backup-interval-seconds"] {
+            assert!(parse(&[flag]).is_err());
+            let misplaced: Vec<String> = [flag, "1"]
+                .iter()
+                .chain(&base)
+                .map(|s| (*s).to_owned())
+                .collect();
+            assert!(ServeOptions::parse(&misplaced).is_err());
+        }
+    }
+
+    #[test]
+    fn history_backup_startup_checks_every_served_path_and_keeps_a_canonical_parent() {
+        let ((), report) = asupersync::lab::run_async_under_lab(0x7a8c_ba01, |root| async move {
+            let fixture = std::env::temp_dir()
+                .join(format!("fgdbd-backup-directories-{}", std::process::id()));
+            std::fs::create_dir(&fixture).unwrap();
+            let sources = [fixture.join("first"), fixture.join("second")];
+            for source in &sources {
+                std::fs::create_dir(source).unwrap();
+                std::fs::create_dir(source.join("nested")).unwrap();
+            }
+            let parent = fixture.join("archives");
+            std::fs::create_dir(&parent).unwrap();
+            let regular_file = fixture.join("regular-file");
+            std::fs::write(&regular_file, b"not an archive directory").unwrap();
+            let job = |directory: &std::path::Path| {
+                vec![(
+                    "first".to_owned(),
+                    MaintenanceSchedule::default(),
+                    Some(HistoryBackupSchedule::new(directory, Duration::from_secs(60)).unwrap()),
+                )]
+            };
+            for invalid in [
+                sources[0].clone(),
+                sources[0].join("nested"),
+                sources[1].clone(),
+                sources[1].join("nested"),
+                fixture.join("missing"),
+                regular_file.clone(),
+            ] {
+                assert!(
+                    validate_history_backup_directories(&root, &sources, &mut job(&invalid))
+                        .await
+                        .is_err(),
+                    "unexpectedly admitted {invalid:?}"
+                );
+            }
+            let mut jobs = job(&parent.join("."));
+            validate_history_backup_directories(&root, &sources, &mut jobs)
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            let canonical = std::fs::canonicalize(&parent).unwrap();
+            assert_eq!(jobs[0].2.as_ref().unwrap().directory(), canonical);
+            assert_eq!(
+                jobs[0].2.as_ref().unwrap().interval(),
+                Duration::from_secs(60)
+            );
+            assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read(&regular_file).unwrap(),
+                b"not an archive directory"
+            );
+            #[cfg(unix)]
+            {
+                let alias = fixture.join("archive-alias");
+                std::os::unix::fs::symlink(&parent, &alias).unwrap();
+                let mut aliased = job(&alias);
+                validate_history_backup_directories(&root, &sources, &mut aliased)
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.message));
+                assert_eq!(aliased[0].2.as_ref().unwrap().directory(), canonical);
+                let nested_alias = fixture.join("other-database-alias");
+                std::os::unix::fs::symlink(&sources[1], &nested_alias).unwrap();
+                assert!(
+                    validate_history_backup_directories(&root, &sources, &mut job(&nested_alias))
+                        .await
+                        .is_err()
+                );
+            }
+            // Disabled backup scheduling performs no path I/O at startup.
+            validate_history_backup_directories(
+                &root,
+                &[fixture.join("not-a-database")],
+                &mut [("disabled".to_owned(), MaintenanceSchedule::default(), None)],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
     }
 
     #[test]
