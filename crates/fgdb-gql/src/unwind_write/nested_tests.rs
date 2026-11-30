@@ -104,6 +104,39 @@ fn nested_paths_select_borrowed_leaves_and_bind_one_complete_program() {
 }
 
 #[test]
+fn map_assignments_use_the_expanded_alias_and_report_the_failing_occurrence() {
+    let statement = "UNWIND $rows AS row UNWIND row.items AS item \
+                     MATCH (n:Entity {id:row.id}) SET n += item.props";
+    let item = |key, value| object(vec![("props", object(vec![(key, int(value))]))]);
+    let group = |id, items| object(vec![("id", int(id)), ("items", list(items))]);
+    let input = |key| {
+        args(vec![
+            group(1, vec![]),
+            group(2, vec![item("name", 10), item("name", 20)]),
+            group(3, vec![item(key, 30)]),
+        ])
+    };
+    let parsed = GraphUnwindWriteText::parse(statement).unwrap();
+    let batch = parsed.bind(&input("name"), RelationId(1), resolve).unwrap();
+    assert_eq!(batch.argument_sets(), 3);
+    let explicit = statement.replace("n += item.props", "n += {name:item.props.name}");
+    let baseline = GraphUnwindWriteText::parse(&explicit)
+        .unwrap()
+        .bind(&input("name"), RelationId(1), resolve)
+        .unwrap();
+    assert_eq!(
+        batch.program().statements(),
+        baseline.program().statements()
+    );
+    assert!(matches!(
+        parsed.bind(&input("other"), RelationId(1), |_, _| panic!("catalog")),
+        Err(GraphUnwindWriteError::Row {
+            row: 2, offset, kind: GraphUnwindRowError::MapKeysDiffer,
+        }) if offset == statement.rfind("item.props").unwrap()
+    ));
+}
+
+#[test]
 fn absent_null_and_out_of_range_paths_propagate_null_without_index_overflow() {
     let row = document(3, GraphValue::Scalar(CanonicalScalar::Null));
     for path in [

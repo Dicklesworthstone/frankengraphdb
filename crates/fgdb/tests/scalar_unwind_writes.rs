@@ -2619,27 +2619,39 @@ fn a_row_map_assigned_with_plus_equals_writes_its_keys_and_keeps_other_fields() 
         let cx = contexts.query();
         let commit = contexts.commit();
         let txcx = contexts.txn();
-        let input = args(vec![
+        let records = vec![
             object(vec![("id", int(1)), ("p", int(10))]),
             object(vec![("id", int(2)), ("p", int(20))]),
-        ]);
+        ];
+        let input = args(records.clone());
+        let groups = args(vec![list(vec![]), list(records)]);
         let mut outcomes = Vec::new();
-        for (text, seeded) in [
+        for (text, seeded, parameters) in [
             (
                 "UNWIND $rows AS row MATCH (n:Entity {id: row.id}) SET n += row",
                 2,
+                &input,
             ),
             (
                 "UNWIND $rows AS row MATCH (n:Entity {id: row.id}) SET n.id = row.id, n.p = row.p",
                 2,
+                &input,
             ),
             (
                 "UNWIND $rows AS row MERGE (n:Entity {id: row.id}) SET n += row",
                 1,
+                &input,
             ),
             (
                 "UNWIND $rows AS row MERGE (n:Entity {id: row.id}) SET n.id = row.id, n.p = row.p",
                 1,
+                &input,
+            ),
+            (
+                "UNWIND $rows AS groupRows UNWIND groupRows AS row \
+                 MERGE (n:Entity {id: row.id}) SET n += row",
+                1,
+                &groups,
             ),
         ] {
             let mut db = Database::open_memory(&commit, keys()).await.unwrap();
@@ -2662,7 +2674,7 @@ fn a_row_map_assigned_with_plus_equals_writes_its_keys_and_keeps_other_fields() 
                 &mut db,
                 &cx,
                 text,
-                &input,
+                parameters,
                 symbols,
                 R,
                 policy(100, 10),
@@ -2680,6 +2692,7 @@ fn a_row_map_assigned_with_plus_equals_writes_its_keys_and_keeps_other_fields() 
         }
         assert_eq!(outcomes[0], outcomes[1], "MATCH SET += row");
         assert_eq!(outcomes[2], outcomes[3], "MERGE SET += row");
+        assert_eq!(outcomes[4], outcomes[3], "nested MERGE SET += row");
         let keep = Some(CanonicalScalar::ucs_basic_text("keep").unwrap().into());
         for (vertices, kept) in [(&outcomes[0], [true, true]), (&outcomes[2], [true, false])] {
             assert_eq!(vertices.len(), 2);

@@ -117,7 +117,7 @@ impl GraphUnwindWriteText {
         arguments: &GqlParameters,
         relation: RelationId,
         max_rows: usize,
-        mut resolve: impl crate::GraphSymbolResolver,
+        resolve: impl crate::GraphSymbolResolver,
         mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
     ) -> Result<BoundGraphWriteScriptBatch, GraphUnwindBindError<C>> {
         work(&mut control, 1)?;
@@ -152,13 +152,6 @@ impl GraphUnwindWriteText {
             }
             .into());
         }
-        if let Some(lowered) = self.with_map_fields(rows, &mut control)? {
-            // The lowered text has no map operand left, so this re-entry
-            // happens once, and the key fields bind as ordinary scalars.
-            return lowered.bind_with_limit_controlled_resolver(
-                arguments, relation, max_rows, resolve, control,
-            );
-        }
         if arguments.len() != self.external_parameters.len() + 1 {
             return Err(GraphUnwindWriteError::ArgumentNames.into());
         }
@@ -175,6 +168,22 @@ impl GraphUnwindWriteText {
             expansion::prepare_parameter_sources(self, arguments, &mut control)?;
         let rows =
             expansion::expand_with_parameters(self, rows, &parameter_sources, limit, &mut control)?;
+        let lowered = self.with_map_fields(&rows, &mut control)?;
+        lowered
+            .as_ref()
+            .unwrap_or(self)
+            .bind_expanded(arguments, relation, limit, &rows, resolve, control)
+    }
+
+    fn bind_expanded<C>(
+        &self,
+        arguments: &GqlParameters,
+        relation: RelationId,
+        limit: usize,
+        rows: &expansion::InputRows<'_>,
+        mut resolve: impl crate::GraphSymbolResolver,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<BoundGraphWriteScriptBatch, GraphUnwindBindError<C>> {
         work(&mut control, self.fields.len() as u64 + 1)?;
         let mut kinds = vec![CanonicalScalarKind::Null; self.fields.len()];
         for row_index in 0..rows.len() {
@@ -394,21 +403,19 @@ impl GraphUnwindWriteText {
     /// that literal map, one scalar field per key: `SET n += {k1: $f1, ...}`
     /// (fgdb-0s2pq). One native template serves every row, and a missing key
     /// would assign NULL where `+=` leaves a field unchanged, so differing key
-    /// sets refuse. Only root rows are inspected, before expansion; any other
-    /// use of a map keeps the scalar-field refusal.
+    /// sets refuse. Inspect the alias at each expanded occurrence, including
+    /// nested and independent list sources. No graph row is read here.
     fn with_map_fields<C>(
         &self,
-        rows: &[GraphValue],
+        rows: &expansion::InputRows<'_>,
         control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
     ) -> Result<Option<Self>, GraphUnwindBindError<C>> {
         let mut maps: Vec<(usize, Vec<Box<str>>)> = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
             work(control, 1)?;
-            if field.source != 0 {
-                continue;
-            }
             // An empty map has nothing to assign; it keeps the scalar refusal.
-            let Some((keys, _)) = field_value(&rows[0], &field.path, field.offset, 0, control)?
+            let first = rows.at(0, field.source);
+            let Some((keys, _)) = field_value(first, &field.path, field.offset, 0, control)?
                 .and_then(GraphValue::as_map)
                 .filter(|(keys, _)| !keys.is_empty())
             else {
@@ -423,8 +430,9 @@ impl GraphUnwindWriteText {
                 offset: field.offset,
                 kind,
             };
-            for (row_index, row) in rows.iter().enumerate().skip(1) {
+            for row_index in 1..rows.len() {
                 work(control, keys.len() as u64 + 1)?;
+                let row = rows.at(row_index, field.source);
                 let same = field_value(row, &field.path, field.offset, row_index, control)?
                     .and_then(GraphValue::as_map)
                     .is_some_and(|(actual, _)| actual == keys);
