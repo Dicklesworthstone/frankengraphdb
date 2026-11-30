@@ -41,15 +41,26 @@ identities, output acknowledgments or the registration definition itself;
 callers supply the same name and relation after reopening. Unsupported
 schema-changing suffixes retain conservative rebaseline behavior.
 
+Checkpoint saves sync staging bytes before atomic replacement, then sync the
+directory hierarchy. Admission or staging refusal preserves the prior named
+file; a later directory-sync error can leave the complete new checkpoint
+visible without confirming durability. Loading revalidates whichever optional
+checkpoint survives.
+
 Regression sources cover full-width IDs, isolates, self-loops, parallel support,
 empty-origin restore, exact-cut and suffix replay with zero snapshot allowance,
-cumulative quota refusal and retry, unchanged saved bytes on failed saves,
+cumulative quota refusal and retry, unchanged saved bytes on admission refusal,
+staging/directory-sync failures with authenticated zero-scan reopen and retry,
 future/forked history, and reauthenticated false core values or inner anchors.
 Scoped pinned formatting, whitespace checks and independent source reviews
 completed. Native compilation/runtime qualification remains pending: the
 focused test build was terminated by SIGKILL while compiling `syn`, and a
 single-job metadata-only check with debug information disabled was terminated
 by SIGKILL in pinned `asupersync`. Neither reached first-party compilation.
+The integrated local gate reported missing `shellcheck` and pre-existing
+workspace formatting differences, then was stopped at its 60-second limit
+during dependency fetching; it did not establish a passing compile, clippy
+or test verdict.
 Keep `fgdb-rc1111-durable-watermarks-c1g98` and
 `fgdb-qualify-integrated-nov22-maz0p` open.
 

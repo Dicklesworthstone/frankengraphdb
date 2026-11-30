@@ -5,8 +5,8 @@
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use asupersync::fs::{Metadata, OpenOptions, Permissions, ReadDir, Vfs, VfsFile};
@@ -176,8 +176,8 @@ async fn seed_core_checkpoint_graph(cx: &CommitCx, db: &mut Database<MemVfs>) ->
     db.write_atomic(cx, vec![selected, other]).await.unwrap()
 }
 
-fn assert_checkpoint_cores(
-    db: &Database<MemVfs>,
+fn assert_checkpoint_cores<V: Vfs + Clone>(
+    db: &Database<V>,
     cx: &QueryCx,
     handle: &StandingQueryHandle,
     expected: &[(u128, u64)],
@@ -651,26 +651,30 @@ fn core_checkpoints_cannot_replace_an_older_or_divergent_chronicle_history() {
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
-/// Report the size of a sparse file for derived checkpoints while preserving
-/// every byte of the real database. Reads are counted separately so the test
-/// detects rejection after an unbounded read as well as missing rejection.
+/// Inject derived-checkpoint metadata or one selected sync refusal while
+/// preserving the real database bytes. Counters witness the exercised fault.
 #[derive(Clone, Debug)]
-struct OversizedCheckpointVfs {
+struct CheckpointFaultVfs {
     inner: MemVfs,
-    metadata: Metadata,
+    metadata: Option<Metadata>,
     checkpoint_reads: Arc<AtomicUsize>,
     checkpoint_metadata: Arc<AtomicUsize>,
+    sync_failure_path: Arc<Mutex<Option<PathBuf>>>,
+    sync_failures: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
-struct OversizedCheckpointFile {
+struct CheckpointFaultFile {
     inner: <MemVfs as Vfs>::File,
     oversized: Option<Metadata>,
     checkpoint_reads: Arc<AtomicUsize>,
     checkpoint_metadata: Arc<AtomicUsize>,
+    path: PathBuf,
+    sync_failure_path: Arc<Mutex<Option<PathBuf>>>,
+    sync_failures: Arc<AtomicUsize>,
 }
 
-impl AsyncRead for OversizedCheckpointFile {
+impl AsyncRead for CheckpointFaultFile {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -684,7 +688,7 @@ impl AsyncRead for OversizedCheckpointFile {
     }
 }
 
-impl AsyncWrite for OversizedCheckpointFile {
+impl AsyncWrite for CheckpointFaultFile {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -702,7 +706,7 @@ impl AsyncWrite for OversizedCheckpointFile {
     }
 }
 
-impl AsyncSeek for OversizedCheckpointFile {
+impl AsyncSeek for CheckpointFaultFile {
     fn poll_seek(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -712,7 +716,7 @@ impl AsyncSeek for OversizedCheckpointFile {
     }
 }
 
-impl VfsFile for OversizedCheckpointFile {
+impl VfsFile for CheckpointFaultFile {
     async fn metadata(&self) -> io::Result<Metadata> {
         if let Some(metadata) = &self.oversized {
             self.checkpoint_metadata.fetch_add(1, Ordering::SeqCst);
@@ -723,6 +727,11 @@ impl VfsFile for OversizedCheckpointFile {
     }
 
     async fn sync_all(&self) -> io::Result<()> {
+        let fail = self.sync_failure_path.lock().unwrap().as_deref() == Some(self.path.as_path());
+        if fail {
+            self.sync_failures.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected checkpoint sync failure"));
+        }
         self.inner.sync_all().await
     }
 
@@ -739,19 +748,26 @@ impl VfsFile for OversizedCheckpointFile {
     }
 }
 
-impl Vfs for OversizedCheckpointVfs {
-    type File = OversizedCheckpointFile;
+impl Vfs for CheckpointFaultVfs {
+    type File = CheckpointFaultFile;
 
     async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<Self::File> {
         let is_checkpoint = path.starts_with(self.inner.database_dir().join("derived"))
             && path
                 .extension()
                 .is_some_and(|extension| extension == "fgec");
-        Ok(OversizedCheckpointFile {
+        Ok(CheckpointFaultFile {
             inner: self.inner.open(path, options).await?,
-            oversized: is_checkpoint.then(|| self.metadata.clone()),
+            oversized: if is_checkpoint {
+                self.metadata.clone()
+            } else {
+                None
+            },
             checkpoint_reads: Arc::clone(&self.checkpoint_reads),
             checkpoint_metadata: Arc::clone(&self.checkpoint_metadata),
+            path: path.to_path_buf(),
+            sync_failure_path: Arc::clone(&self.sync_failure_path),
+            sync_failures: Arc::clone(&self.sync_failures),
         })
     }
 
@@ -825,6 +841,149 @@ impl Vfs for OversizedCheckpointVfs {
 }
 
 #[test]
+fn core_checkpoint_sync_failures_leave_complete_old_or_new_files_and_allow_retry() {
+    let ((), report) = run_async_under_lab(0xc198_0018, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let memory = MemVfs::new().unwrap();
+        let path = memory.database_dir();
+        let mut original = Database::create_with_vfs(&commit, memory.clone(), &path, keys())
+            .await
+            .unwrap();
+        let watermark = seed_core_checkpoint_graph(&commit, &mut original).await;
+        let handle = original
+            .register_standing_core_numbers(&query, LINKS, rebuild_policy())
+            .unwrap();
+        original
+            .save_standing_core_numbers_checkpoint(&commit, &query, &handle, "sync_failure")
+            .await
+            .unwrap();
+        let checkpoint =
+            path.join(original.standing_core_numbers_checkpoint_relative_path("sync_failure"));
+        let old_bytes = memory.read(&checkpoint).await.unwrap();
+        drop(original);
+
+        let vfs = CheckpointFaultVfs {
+            inner: memory.clone(),
+            metadata: None,
+            checkpoint_reads: Arc::new(AtomicUsize::new(0)),
+            checkpoint_metadata: Arc::new(AtomicUsize::new(0)),
+            sync_failure_path: Arc::new(Mutex::new(None)),
+            sync_failures: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), &path, keys())
+            .await
+            .unwrap();
+        let (mut handle, _) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "sync_failure",
+                LINKS,
+                zero_scan_policy(),
+            )
+            .await
+            .unwrap();
+        let mut change = WriteBatch::new(LINKS);
+        change.delete_edge(EId(11));
+        change.delete_edge(EId(17));
+        let head = db.write(&commit, change).await.unwrap();
+        let expected = [(0, 2), (1, 2), (2, 2), (CORE_WIDE, 2), (u128::MAX, 0)];
+        assert_checkpoint_cores(&db, &query, &handle, &expected);
+        // The container authenticates its definition and Chronicle cut, not
+        // its filename. An independent successful save witnesses the complete
+        // replacement bytes before either failure is injected.
+        db.save_standing_core_numbers_checkpoint(&commit, &query, &handle, "sync_reference")
+            .await
+            .unwrap();
+        let new_bytes = memory
+            .read(&path.join(db.standing_core_numbers_checkpoint_relative_path("sync_reference")))
+            .await
+            .unwrap();
+        assert_ne!(old_bytes, new_bytes);
+
+        for (attempt, failure_path) in [
+            checkpoint.with_extension("staging"),
+            checkpoint.parent().unwrap().to_path_buf(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let window = db.delta_index().unwrap().clone();
+            let stats = *db
+                .standing_core_numbers(&query, &handle)
+                .unwrap()
+                .last_maintenance();
+            *vfs.sync_failure_path.lock().unwrap() = Some(failure_path);
+            assert!(matches!(
+                db.save_standing_core_numbers_checkpoint(&commit, &query, &handle, "sync_failure")
+                    .await,
+                Err(DerivedCheckpointError::Io(error))
+                    if error.to_string() == "injected checkpoint sync failure"
+            ));
+            assert_eq!(vfs.sync_failures.load(Ordering::SeqCst), attempt + 1);
+            *vfs.sync_failure_path.lock().unwrap() = None;
+
+            // Before rename, the previous named checkpoint survives exactly.
+            // A directory-sync error occurs after atomic replacement, so the
+            // complete new file is already visible despite the returned error.
+            assert_eq!(
+                memory.read(&checkpoint).await.unwrap(),
+                if attempt == 0 { &old_bytes } else { &new_bytes }.as_slice(),
+            );
+            assert_eq!(db.frontier().unwrap(), head);
+            assert_eq!(db.delta_index().unwrap(), &window);
+            assert_eq!(
+                db.standing_core_numbers(&query, &handle)
+                    .unwrap()
+                    .last_maintenance(),
+                &stats,
+            );
+            assert_checkpoint_cores(&db, &query, &handle, &expected);
+            drop(db);
+
+            // Reopen verifies visible-file authentication and restoration
+            // without a base scan after either failure. MemVfs does not model
+            // persistence across a power loss.
+            db = Database::open_with_vfs(&commit, vfs.clone(), &path, keys())
+                .await
+                .unwrap();
+            let (restored, outcome) = db
+                .load_or_rebuild_standing_core_numbers_checkpoint(
+                    &commit,
+                    &query,
+                    "sync_failure",
+                    LINKS,
+                    zero_scan_policy(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                DerivedCheckpointOutcome::CatchUp {
+                    watermark_seq: if attempt == 0 { watermark } else { head },
+                    head_seq: head,
+                    commits_replayed: if attempt == 0 { 1 } else { 0 },
+                    touched_vertices: 0,
+                    healed_by_raptorq: false,
+                },
+            );
+            assert_checkpoint_cores(&db, &query, &restored, &expected);
+            handle = restored;
+        }
+        assert_eq!(
+            db.save_standing_core_numbers_checkpoint(&commit, &query, &handle, "sync_failure")
+                .await
+                .unwrap(),
+            head,
+        );
+        assert_eq!(memory.read(&checkpoint).await.unwrap(), new_bytes);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn oversized_checkpoint_metadata_rebuilds_without_reading_payload_and_keeps_views_live() {
     let ((), report) = run_async_under_lab(0xc198_0003, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
@@ -861,11 +1020,13 @@ fn oversized_checkpoint_metadata_rebuilds_without_reading_payload_and_keeps_view
         sparse.set_len(1_u64 << 40).await.unwrap();
         let metadata = sparse.metadata().await.unwrap();
         drop(sparse);
-        let vfs = OversizedCheckpointVfs {
+        let vfs = CheckpointFaultVfs {
             inner: memory,
-            metadata,
+            metadata: Some(metadata),
             checkpoint_reads: Arc::new(AtomicUsize::new(0)),
             checkpoint_metadata: Arc::new(AtomicUsize::new(0)),
+            sync_failure_path: Arc::new(Mutex::new(None)),
+            sync_failures: Arc::new(AtomicUsize::new(0)),
         };
         let mut restored = Database::open_with_vfs(&commit, vfs.clone(), &path, keys())
             .await

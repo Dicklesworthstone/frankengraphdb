@@ -21,6 +21,12 @@
 //!    Neither restoration scans the complete graph. One batch, the affected
 //!    identities/arrangement and verification diagnostics retain their existing
 //!    bounds; this is not an O(delta) total-work or whole-handle memory claim.
+//!
+//! Saves sync the staged file, atomically replace the named checkpoint, then
+//! sync its directory hierarchy. A directory-sync error after replacement
+//! does not roll back publication or confirm durability: the complete new
+//! checkpoint can remain visible and is still revalidated as optional state
+//! on the next load.
 
 use std::path::{Path, PathBuf};
 
@@ -977,10 +983,12 @@ impl<V: Vfs + Clone> Database<V> {
     /// capability-dependent component circuits are outside this direct API.
     ///
     /// Saves require exclusive writer ownership and admit plaintext before
-    /// staging. A failed save preserves the previous named checkpoint. A name
-    /// is shared by weak/strong definitions; a later load validates its exact
-    /// mode and relation before using it. This persists derived state, not a
-    /// durable subscriber registration or acknowledged output cursor.
+    /// staging. Export and byte-budget refusals preserve the previous named
+    /// checkpoint. A directory-sync error after atomic replacement can leave
+    /// the complete new checkpoint visible without confirming its durability.
+    /// A name is shared by weak/strong definitions; a later load validates its
+    /// exact mode and relation before using it. This persists derived state,
+    /// not a durable subscriber registration or acknowledged output cursor.
     pub async fn save_standing_components_checkpoint(
         &mut self,
         cx: &CommitCx,
@@ -1178,8 +1186,10 @@ impl<V: Vfs + Clone> Database<V> {
     ///
     /// Row-derived, all-relation, directed, native-presentation and
     /// capability-contained registrations refuse. Saves require exclusive
-    /// writer ownership and admit plaintext before staging.
-    /// A failed save preserves the previous named checkpoint. This persists
+    /// writer ownership and admit plaintext before staging. Export and
+    /// byte-budget refusals preserve the previous named checkpoint. A
+    /// directory-sync error after atomic replacement can leave the complete
+    /// new checkpoint visible without confirming its durability. This persists
     /// derived state, not a subscriber registration or acknowledged cursor.
     pub async fn save_standing_core_numbers_checkpoint(
         &mut self,
