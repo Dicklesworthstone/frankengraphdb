@@ -138,6 +138,22 @@ fn circuit(
         });
     }
     if let Some((source, _)) = set::analytic_procedure(query, scoped)? {
+        if let set::AnalyticSource::Acyclic {
+            vertices,
+            edges,
+            keep_self_loops,
+        } = source
+        {
+            // Shared vertices/edges, two endpoint Semi joins, lifetime
+            // projection/union, SCC and its nontrivial-member selection,
+            // DISTINCT false witness, true singleton, Anti join, result
+            // union and YIELD. Retaining real loops adds their selection
+            // and a witness union, never another graph source.
+            return circuit(cx, &vertices, scoped)?.combine(
+                circuit(cx, &edges, scoped)?,
+                11 + 2 * u64::from(keep_self_loops),
+            );
+        }
         if let set::AnalyticSource::SelectedComponents { input, .. }
         | set::AnalyticSource::SelectedCoreNumbers { input }
         | set::AnalyticSource::SelectedTriangleCounts { input, .. } = source

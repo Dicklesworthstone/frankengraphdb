@@ -2782,6 +2782,131 @@ fn subscriptions_push_a_baseline_then_exact_deltas_until_cancelled() {
     });
 }
 
+
+#[test]
+fn directed_acyclic_subscriptions_follow_visible_cycle_support_and_reuse_the_connection() {
+    use fgdb_protocol::client::Change;
+    use std::sync::Mutex;
+
+    run(async |cx| {
+        let (addr, shutdown, mut server) = start(cx, "subscribe-directed-acyclic").await;
+        let mut writer = Client::connect(cx, addr, token(&grant(Rights::ReadWrite)))
+            .await
+            .unwrap();
+        writer.select(cx, "social").await.unwrap();
+        writer
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "CREATE (a:Person {name:'A'})-[:KNOWS {age:1}]->(b:Person {name:'B'}),(:Person {name:'Isolate'}),(hidden:Company {name:'Hidden'})-[:KNOWS {age:99}]->(hidden)",
+                vec![],
+            )
+            .await
+            .unwrap();
+        let call = "CALL fnx.is_directed_acyclic_graph({relations:['KNOWS'],parallel:'collapse',self_loops:'keep'}) YIELD acyclic RETURN acyclic";
+        let unscoped = writer.execute(cx, ExecuteMode::Read, call, vec![]).await.unwrap();
+        assert_eq!(unscoped.rows, [vec![WireValue::Bool(false)]]);
+
+        let changes: Arc<Mutex<Vec<Change>>> = Arc::default();
+        let seen = Arc::clone(&changes);
+        let scoped_token = token(&Grant {
+            labels: Scope::only([LabelId(1)]),
+            relations: Scope::only([RelationId(1)]),
+            properties: Scope::only([PropertyKeyId(1)]),
+            ..grant(Rights::Read)
+        });
+        let mut subscriber = cx
+            .spawn(move |child| async move {
+                let mut client = Client::connect(&child, addr, scoped_token).await.unwrap();
+                client.select(&child, "social").await.unwrap();
+                let end = client
+                    .subscribe(
+                        &child,
+                        "SUBSCRIBE TO CALL fnx.is_directed_acyclic_graph({relations:['KNOWS'],parallel:'collapse',self_loops:'keep'}) YIELD acyclic RETURN acyclic",
+                        vec![],
+                        |columns| assert_eq!(columns, ["acyclic"]),
+                        |change| {
+                            let finished = change.frontier >= 7;
+                            seen.lock().unwrap().push(change);
+                            Ok(!finished)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                // Terminal cancellation must release the registered circuit
+                // and leave the connection ready for an ordinary request.
+                client.ping(&child, 731).await.unwrap();
+                client.close(&child).await.unwrap();
+                end
+            })
+            .unwrap();
+        until(cx, || !changes.lock().unwrap().is_empty()).await;
+        {
+            let seen = changes.lock().unwrap();
+            assert_eq!(seen[0].frontier, 1);
+            assert!(seen[0].snapshot);
+            assert_eq!(seen[0].entries, [(1, vec![WireValue::Bool(true)])]);
+        }
+
+        for (offset, (statement, changed_to)) in [
+            (
+                "MATCH (a:Person {name:'A'}),(b:Person {name:'B'}) CREATE (b)-[:KNOWS {age:2}]->(a)",
+                Some(false),
+            ),
+            (
+                "MATCH (a:Person {name:'A'}),(b:Person {name:'B'}) CREATE (b)-[:KNOWS {age:3}]->(a)",
+                None,
+            ),
+            ("MATCH ()-[r:KNOWS {age:2}]->() DELETE r", None),
+            ("MATCH ()-[r:KNOWS {age:3}]->() DELETE r", Some(true)),
+            (
+                "MATCH (a:Person {name:'A'}) CREATE (a)-[:KNOWS {age:4}]->(a)",
+                Some(false),
+            ),
+            ("MATCH ()-[r:KNOWS {age:4}]->() DELETE r", Some(true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer
+                .execute(cx, ExecuteMode::Write, statement, vec![])
+                .await
+                .unwrap();
+            let frontier = offset as u64 + 2;
+            until(cx, || {
+                changes
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|change| change.frontier >= frontier)
+            })
+            .await;
+            let expected = match changed_to {
+                Some(false) => vec![
+                    (1, vec![WireValue::Bool(false)]),
+                    (-1, vec![WireValue::Bool(true)]),
+                ],
+                Some(true) => vec![
+                    (-1, vec![WireValue::Bool(false)]),
+                    (1, vec![WireValue::Bool(true)]),
+                ],
+                None => vec![],
+            };
+            let seen = changes.lock().unwrap();
+            let change = seen.last().unwrap();
+            assert_eq!(change.frontier, frontier);
+            assert!(!change.snapshot);
+            assert_eq!(change.entries, expected, "{statement}");
+        }
+        assert_eq!(subscriber.join(cx).await.unwrap(), 7);
+        let still_hidden = writer.execute(cx, ExecuteMode::Read, call, vec![]).await.unwrap();
+        assert_eq!(still_hidden.rows, [vec![WireValue::Bool(false)]]);
+        writer.close(cx).await.unwrap();
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+    });
+}
+
 #[test]
 fn subscriptions_reuse_served_slots_across_129_terminal_paths() {
     use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};

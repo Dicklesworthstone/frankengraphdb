@@ -3,6 +3,8 @@
 //! can borrow the database, await, or commit can expose a partially built circuit.
 //! Rebuild prepares a complete replacement suffix before swapping any old node.
 
+mod acyclic;
+
 use super::*;
 use fgdb_delta_types::{LabelId, SchemaSelection, zset::set::SetOperation};
 use fgdb_gql::PreparedGraphSetAggregate;
@@ -34,6 +36,11 @@ pub(super) enum AnalyticTopology {
 }
 
 pub(super) enum AnalyticSource {
+    Acyclic {
+        vertices: Box<PreparedGraphSet>,
+        edges: Box<PreparedGraphSet>,
+        keep_self_loops: bool,
+    },
     Components(components::ComponentRelation),
     SelectedComponents {
         input: AnalyticTopology,
@@ -85,6 +92,14 @@ fn analytic_topology(
             label,
         )?));
     }
+    let (vertices, edges) = topology_sources(relations, labels)?;
+    Ok(AnalyticTopology::Union { vertices, edges })
+}
+
+fn topology_sources(
+    relations: SchemaSelection<RelationId>,
+    labels: SchemaSelection<LabelId>,
+) -> Result<(Box<PreparedGraphSet>, Box<PreparedGraphSet>), StandingQueryError> {
     let vertices = match labels.members() {
         None => topology_vertices(None)?,
         Some(labels) => {
@@ -132,10 +147,7 @@ fn analytic_topology(
             edges
         }
     };
-    Ok(AnalyticTopology::Union {
-        vertices: Box::new(vertices),
-        edges: Box::new(edges),
-    })
+    Ok((Box::new(vertices), Box::new(edges)))
 }
 
 fn topology_vertices(label: Option<LabelId>) -> Result<PreparedGraphSet, StandingQueryError> {
@@ -281,6 +293,20 @@ pub(super) fn analytic_procedure(
     {
         return Err(StandingQueryError::Unsupported);
     }
+    if bound.algorithm() == FnxAlgorithm::IsDirectedAcyclicGraph {
+        // The SCC lifetime union includes synthetic self-pairs. Preserve its
+        // separate real edge source so only an actual retained loop is cyclic.
+        let (vertices, edges) = topology_sources(relations, labels)?;
+        let output = acyclic::output_projection(query, &bound)?;
+        return Ok(Some((
+            AnalyticSource::Acyclic {
+                vertices,
+                edges,
+                keep_self_loops: options.projection.self_loops == SelfLoopPolicy::Keep,
+            },
+            output,
+        )));
+    }
     if !labels.is_all()
         && !matches!(
             bound.algorithm(),
@@ -423,60 +449,72 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             AnalyticTopology::Pattern(input) => {
                 self.compile_group_input(cx, input, policy, checkpoint)
             }
-            AnalyticTopology::Union { vertices, edges } => {
-                let vertices = self.compile_group_input(cx, vertices, policy, checkpoint)?;
-                let mut edges = self.compile_group_input(cx, edges, policy, checkpoint)?;
-                for endpoint in [0, 1] {
-                    let spec = RowJoinSpec::new(
-                        &[GraphSetColumnType::Vertex, GraphSetColumnType::Vertex],
-                        &[GraphSetColumnType::Vertex],
-                        &[(endpoint, 0)],
-                    )
-                    .map_err(StandingQueryError::JoinSchema)?
-                    .with_kind(RowJoinKind::Semi);
-                    let state = self.database.prepare_standing_join_spec(
-                        cx,
-                        [edges, vertices],
-                        &spec,
-                        policy,
-                        self.database.standing_queries.len(),
-                    )?;
-                    edges = self.append_private(StandingQuery::Join(Box::new(state)));
-                    checkpoint()?;
-                }
-                let spec = RowProjectionSpec::new(
-                    vec![GraphSetColumnType::Vertex],
-                    vec![
-                        GraphSetProjection::new("a", GraphSetValue::Column(0)),
-                        GraphSetProjection::new("b", GraphSetValue::Column(0)),
-                    ],
-                    GraphSetQuantifier::All,
-                )
-                .map_err(StandingQueryError::ProjectionSchema)?;
-                let state = self.database.prepare_standing_projection(
-                    cx,
-                    vertices,
-                    spec,
-                    policy,
-                    self.database.standing_queries.len(),
-                )?;
-                let lifetimes = self.append_private(StandingQuery::Projection(Box::new(state)));
-                checkpoint()?;
-                // Positional union retains the lifetime branch's a,b schema.
-                // Semijoins preserve exact left multiplicity; a label overlap
-                // never multiplies edge support, and isolated vertices remain.
-                let state = self.database.prepare_standing_set(
-                    cx,
-                    [lifetimes, edges],
-                    SetOperation::UnionAll,
-                    policy,
-                    self.database.standing_queries.len(),
-                )?;
-                let input = self.append_private(StandingQuery::Set(Box::new(state)));
-                checkpoint()?;
-                Ok(input)
-            }
+            AnalyticTopology::Union { vertices, edges } => self
+                .compile_topology_union(cx, (vertices, edges), policy, checkpoint)
+                .map(|(topology, _)| topology),
         }
+    }
+
+    fn compile_topology_union(
+        &mut self,
+        cx: &QueryCx,
+        sources: (&PreparedGraphSet, &PreparedGraphSet),
+        policy: GqlQueryPolicy,
+        checkpoint: &mut impl FnMut() -> Result<(), StandingQueryError>,
+    ) -> Result<(usize, usize), StandingQueryError> {
+        let vertices = self.compile_group_input(cx, sources.0, policy, checkpoint)?;
+        let mut edges = self.compile_group_input(cx, sources.1, policy, checkpoint)?;
+        for endpoint in [0, 1] {
+            let spec = RowJoinSpec::new(
+                &[GraphSetColumnType::Vertex, GraphSetColumnType::Vertex],
+                &[GraphSetColumnType::Vertex],
+                &[(endpoint, 0)],
+            )
+            .map_err(StandingQueryError::JoinSchema)?
+            .with_kind(RowJoinKind::Semi);
+            let state = self.database.prepare_standing_join_spec(
+                cx,
+                [edges, vertices],
+                &spec,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            edges = self.append_private(StandingQuery::Join(Box::new(state)));
+            checkpoint()?;
+        }
+        let spec = RowProjectionSpec::new(
+            vec![GraphSetColumnType::Vertex],
+            vec![
+                GraphSetProjection::new("a", GraphSetValue::Column(0)),
+                GraphSetProjection::new("b", GraphSetValue::Column(0)),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .map_err(StandingQueryError::ProjectionSchema)?;
+        let state = self.database.prepare_standing_projection(
+            cx,
+            vertices,
+            spec,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        let lifetimes = self.append_private(StandingQuery::Projection(Box::new(state)));
+        checkpoint()?;
+        // Positional union retains the lifetime branch's a,b schema.
+        // Semijoins preserve exact left multiplicity; a label overlap
+        // never multiplies edge support, and isolated vertices remain.
+        let state = self.database.prepare_standing_set(
+            cx,
+            [lifetimes, edges],
+            SetOperation::UnionAll,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        let input = self.append_private(StandingQuery::Set(Box::new(state)));
+        checkpoint()?;
+        // Keep the actual selected edges distinct from synthetic lifetime
+        // self-pairs for operators whose semantics distinguish real loops.
+        Ok((input, edges))
     }
 
     // Internal consumers need the selected bag; native delivery also needs
@@ -872,6 +910,17 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             analytic_procedure(query, self.database.active_registration_scope.is_some())?
         {
             let state = match source {
+                AnalyticSource::Acyclic {
+                    vertices,
+                    edges,
+                    keep_self_loops,
+                } => StandingQuery::Set(Box::new(self.compile_acyclic(
+                    cx,
+                    (&vertices, &edges),
+                    keep_self_loops,
+                    policy,
+                    checkpoint,
+                )?)),
                 AnalyticSource::Components(relation) => StandingQuery::Components(Box::new(
                     self.database
                         .prepare_standing_components(cx, relation, policy)?,
@@ -1956,6 +2005,9 @@ mod selected_join_tests;
 
 #[cfg(test)]
 mod component_tests;
+
+#[cfg(test)]
+mod acyclic_tests;
 
 #[cfg(test)]
 mod core_tests;

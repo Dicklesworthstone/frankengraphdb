@@ -12,6 +12,41 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Maintained directed acyclicity — qualification pending
+
+`CALL fnx.is_directed_acyclic_graph` now compiles into native standing queries
+and subscriptions. The existing deletion-safe SCC owner detects nontrivial
+cycles; a separately retained actual-edge source detects real self-loops.
+Synthetic vertex-lifetime self-pairs never become cycle witnesses. Existing
+DISTINCT support, a singleton/Anti join and UNION ALL produce exactly one
+Boolean, including true for an empty graph. No new graph evaluator is added.
+
+The selected vertex and edge subtrees are shared across endpoint semijoins,
+lifetime membership and self-loop detection. Directed/reversed inputs, finite
+label/relation unions, capability masking, parallel collapse and keep/drop
+self-loop policies retain their existing semantics. Unsupported graph,
+weight and rejection policies refuse before source admission. Footprint
+admission counts every additional private owner. Public maintenance admits
+one result row; a Boolean replacement can deliver two signed occurrences.
+
+Three native regression sources cover an independent indegree-elimination
+oracle, parallel/SCC/self-loop deletions, full-width identities, replay/ACK and
+rebuild, overlapping selectors, sixteen-way unions, a dense 144-edge input
+under a one-row result allowance, quota refusal and every staged cancellation
+boundary. The FGP regression covers a hidden cyclic component, a visible
+isolate, cycle insertion/removal, parallel support, exact signed Boolean
+updates and connection reuse after terminal cancellation.
+
+Independent source/API review completed. A separate JavaScript mathematical
+model matched SCC/nontrivial-member plus real-loop detection against Kahn
+elimination in 16,384 finite graph/selection/direction cases; this is not native
+implementation execution. The restored executor disconnected during pinned
+validation setup. Compilation, Rust formatting, Clippy, UBS, runtime tests and
+exact-tree qualification remain unrun. Keep
+`fgdb-scoped-maintained-analytics-s047k` and
+`fgdb-qualify-integrated-nov22-maz0p` open; no native pass or performance result
+is claimed.
+
 ### Bounded property reads through computed element values — qualification pending
 
 Computed vertex, single-edge and fixed-hop source projections now prove
