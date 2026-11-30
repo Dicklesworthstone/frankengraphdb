@@ -4094,6 +4094,62 @@ fn zoned_scalar(expression: &str) -> Result<CanonicalScalar, String> {
         .ok_or_else(|| "not a scalar".to_owned())
 }
 
+#[test]
+fn named_zone_duration_separates_calendar_units_from_elapsed_time() {
+    let before_spring = "datetime('1984-03-24T12:00[Europe/Stockholm]')";
+    let after_spring = "datetime('1984-03-25T12:00[Europe/Stockholm]')";
+    let before_fall = "datetime('1984-09-29T12:00[Europe/Stockholm]')";
+    let after_fall = "datetime('1984-09-30T12:00[Europe/Stockholm]')";
+    for (function, from, to, expected) in [
+        ("inDays", before_spring, after_spring, "P1D"),
+        ("between", after_spring, before_spring, "P-1D"),
+        ("inSeconds", before_spring, after_spring, "PT23H"),
+        ("between", before_fall, after_fall, "P1D"),
+        ("inSeconds", after_fall, before_fall, "PT-25H"),
+        (
+            "between",
+            before_spring,
+            "datetime('1984-03-25T10:30Z')",
+            "P1DT30M",
+        ),
+        (
+            "inMonths",
+            "date('1984-02-25')",
+            "datetime('1984-03-25T00:00[Europe/Stockholm]')",
+            "P1M",
+        ),
+        // An unzoned time in a spring gap is shifted forward to 03:30.
+        (
+            "inSeconds",
+            "localdatetime('1984-03-25T02:30')",
+            "datetime('1984-03-25T03:30[Europe/Stockholm]')",
+            "PT0S",
+        ),
+        // Both occurrences of the same wall time keep their actual instants.
+        (
+            "between",
+            "datetime('1984-09-30T02:30+02:00[Europe/Stockholm]')",
+            "datetime('1984-09-30T02:30+01:00[Europe/Stockholm]')",
+            "PT1H",
+        ),
+        // Moving back a day into an overlap keeps the starting offset.
+        (
+            "between",
+            "datetime('1984-10-01T02:30[Europe/Stockholm]')",
+            "datetime('1984-09-30T02:30+01:00[Europe/Stockholm]')",
+            "P-1D",
+        ),
+    ] {
+        let expression = format!("duration.{function}({from}, {to})");
+        let expected = fgdb_types::CanonicalDuration::parse_iso(expected).unwrap();
+        assert_eq!(
+            zoned_scalar(&expression),
+            Ok(CanonicalScalar::Duration(expected)),
+            "{expression}",
+        );
+    }
+}
+
 /// fgdb-txbg9: a named zone (`timezone: 'Europe/Stockholm'`, a text value's
 /// `[zone]` suffix) resolves only through the statement's pinned tzdb, by
 /// java.time's rules: the offset in force at that local time, the earlier

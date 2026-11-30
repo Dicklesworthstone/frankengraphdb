@@ -326,6 +326,32 @@ struct Moment {
     offset: Option<i32>,
 }
 
+impl Moment {
+    /// Time-only operands borrow the other date, and unzoned operands borrow
+    /// the other zone. Resolve a borrowed named zone at this operand's wall
+    /// time so gaps and overlaps follow the constructor's pinned rules.
+    fn instant(
+        &self,
+        other: &Self,
+        other_value: &GraphValue,
+        zones: Option<&GqlTimeZones>,
+    ) -> Result<i128, GraphIntegerErrorKind> {
+        let epoch_day = self.date.or(other.date).map_or(0, |date| date.epoch_day());
+        let wall = i128::from(epoch_day) * i128::from(NANOS_PER_DAY)
+            + i128::from(self.time.nanos_of_day());
+        if self.offset.is_none()
+            && let Some(zone) = named_zone(other_value, zones)?
+        {
+            return zones
+                .and_then(|zones| zones.local(zone, wall))
+                .map(|(instant, _)| instant)
+                .ok_or(Invalid);
+        }
+        let offset = self.offset.or(other.offset).unwrap_or(0);
+        Ok(wall - i128::from(offset) * NANOS_PER_SECOND)
+    }
+}
+
 fn moment(value: &GraphValue) -> Result<Moment, GraphIntegerErrorKind> {
     let (date, time, offset) = match value {
         GraphValue::Scalar(CanonicalScalar::Date(day)) => {
@@ -352,8 +378,8 @@ fn moment(value: &GraphValue) -> Result<Moment, GraphIntegerErrorKind> {
 }
 
 /// `duration.between(a, b)` and its `inMonths`, `inDays` and `inSeconds`
-/// projections; NULL for a NULL side. When both sides have an offset, `b`
-/// is read at `a`'s offset, the same instant. When both have a date,
+/// projections; NULL for a NULL side. Calendar counts read both instants
+/// in the starting zone, using its offset at each instant. When both have a date,
 /// `between` counts the whole months from `a` that do not pass `b` (a
 /// month added to the 31st stops at the month's last day), then the whole
 /// days, then the time left, all of one sign; `inMonths` is those months,
@@ -378,68 +404,63 @@ fn between(
     {
         return Ok(CanonicalScalar::Null);
     }
-    let (mut from, mut to) = (moment(left)?, moment(right)?);
-    if to.offset.is_none()
-        && let Some(zone) = named_zone(left, zones)?
-    {
-        let date = to.date.or(from.date).ok_or(Invalid)?;
-        to.offset = Some(offset_in_zone(zone, date, to.time, zones)?);
-    }
-    if from.offset.is_none()
-        && let Some(zone) = named_zone(right, zones)?
-    {
-        let date = from.date.or(to.date).ok_or(Invalid)?;
-        from.offset = Some(offset_in_zone(zone, date, from.time, zones)?);
-    }
-    let second = NANOS_PER_SECOND;
-    let shift = match (from.offset, to.offset) {
-        (Some(from), Some(to)) => i128::from(from) - i128::from(to),
-        _ => 0,
-    };
-    let (months, days, nanos) = match (from.date, to.date) {
-        (Some(from_date), Some(to_date)) => {
-            let start = point(from_date, from.time);
-            let end = point(to_date, to.time) + shift * second;
-            let span = |months: i64| -> Result<(i64, i64, i128), GraphIntegerErrorKind> {
-                let day = i128::from(NANOS_PER_DAY);
-                let after_months = add_months(start, months)?;
-                let mut days = i64::try_from((end - after_months) / day).map_err(|_| Invalid)?;
-                // Days that overshoot `end` once the time of day counts.
-                let landed = after_months + i128::from(days) * day;
-                if end >= start && landed > end {
-                    days -= 1;
-                } else if end < start && landed < end {
-                    days += 1;
-                }
-                let rest = end - (after_months + i128::from(days) * day);
-                Ok((months, days, rest))
-            };
-            match function {
-                GraphTemporalFunction::InDays => {
-                    let days = i64::try_from((end - start) / i128::from(NANOS_PER_DAY))
-                        .map_err(|_| Invalid)?;
-                    (0, days, 0)
-                }
-                GraphTemporalFunction::InSeconds => (0, 0, end - start),
-                _ => {
-                    let months = whole_months(start, end)?;
-                    let (months, days, rest) = span(months)?;
-                    if function == GraphTemporalFunction::InMonths {
-                        (months, 0, 0)
-                    } else {
-                        (months, days, rest)
-                    }
-                }
+    let (from, to) = (moment(left)?, moment(right)?);
+    let start = from.instant(&to, right, zones)?;
+    let end = to.instant(&from, left, zones)?;
+    let (months, days, nanos) = if function == GraphTemporalFunction::InSeconds {
+        (0, 0, end - start)
+    } else if from.date.is_none() || to.date.is_none() {
+        (
+            0,
+            0,
+            if function == GraphTemporalFunction::Between {
+                end - start
+            } else {
+                0
+            },
+        )
+    } else {
+        let zone_source = if from.offset.is_some() { left } else { right };
+        let zone = named_zone(zone_source, zones)?;
+        let offset_at = |instant| match zone {
+            Some(name) => zones
+                .and_then(|zones| zones.offset_at(name, instant))
+                .ok_or(Invalid),
+            None => Ok(from.offset.or(to.offset).unwrap_or(0)),
+        };
+        let wall = |instant| -> Result<i128, GraphIntegerErrorKind> {
+            Ok(instant + i128::from(offset_at(instant)?) * NANOS_PER_SECOND)
+        };
+        // Calendar moves retain the previous offset when the destination is
+        // ambiguous. Only consult the local transition rule when it changed.
+        let move_to = |wall, prior| -> Result<i128, GraphIntegerErrorKind> {
+            let preferred = offset_at(prior)?;
+            let candidate = wall - i128::from(preferred) * NANOS_PER_SECOND;
+            if offset_at(candidate)? == preferred {
+                return Ok(candidate);
+            }
+            zone.and_then(|name| zones?.local(name, wall))
+                .map(|(instant, _)| instant)
+                .ok_or(Invalid)
+        };
+        let start_wall = wall(start)?;
+        let end_wall = wall(end)?;
+        let day = i128::from(NANOS_PER_DAY);
+        let days_from = |wall| i64::try_from((end_wall - wall) / day).map_err(|_| Invalid);
+        if function == GraphTemporalFunction::InDays {
+            (0, days_from(start_wall)?, 0)
+        } else {
+            let months = whole_months(start_wall, end_wall)?;
+            if function == GraphTemporalFunction::InMonths {
+                (months, 0, 0)
+            } else {
+                let after_months = move_to(add_months(start_wall, months)?, start)?;
+                let month_wall = wall(after_months)?;
+                let days = days_from(month_wall)?;
+                let after_days = move_to(month_wall + i128::from(days) * day, after_months)?;
+                (months, days, end - after_days)
             }
         }
-        _ => match function {
-            GraphTemporalFunction::Between | GraphTemporalFunction::InSeconds => {
-                let start = i128::from(from.time.nanos_of_day());
-                let end = i128::from(to.time.nanos_of_day()) + shift * second;
-                (0, 0, end - start)
-            }
-            _ => (0, 0, 0),
-        },
     };
     CanonicalDuration::new(months, days, nanos)
         .map(CanonicalScalar::Duration)
@@ -460,20 +481,6 @@ fn named_zone<'v>(
         }
         _ => Ok(None),
     }
-}
-
-/// The offset `zone` has at the wall time `date` `time`.
-fn offset_in_zone(
-    zone: &str,
-    date: CanonicalDate,
-    time: CanonicalLocalTime,
-    zones: Option<&GqlTimeZones>,
-) -> Result<i32, GraphIntegerErrorKind> {
-    let (_, offset) = zones
-        .ok_or(Invalid)?
-        .local(zone, point(date, time))
-        .ok_or(Invalid)?;
-    Ok(offset)
 }
 
 /// A local date and time as nanoseconds since 1970-01-01T00:00.
