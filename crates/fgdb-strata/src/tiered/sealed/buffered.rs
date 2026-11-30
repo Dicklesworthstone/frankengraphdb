@@ -78,10 +78,12 @@ impl<V: Vfs> BufferedPartition<V> {
     /// failure refunds all transient source reservations and leaves the reader
     /// usable. A single large source history may still exceed source admission.
     ///
-    /// A stale run's complete selected suffix remains source-pool charged
-    /// until the delta overlay is built; its peak can exceed one family and
-    /// refuse the same finite pool. Run decoding and completed images retain
-    /// the separate sealing limits. Reuse earns no new durable authority.
+    /// A stale run's selected suffix uses the same family-at-a-time source
+    /// admission. Each family's winning statements enter the shared delta
+    /// overlay before its charged payloads drop; statement, descriptor and
+    /// property allowances remain cumulative across all families. The base
+    /// run, retained overlay and completed image keep their separate sealing
+    /// limits. Reuse earns no new durable authority.
     pub async fn seal_relation(
         &mut self,
         cx: &QueryCx,
@@ -154,26 +156,36 @@ impl<V: Vfs> BufferedPartition<V> {
                         .map_err(map_error)?;
                     return Ok(run.into_partition());
                 }
-                let source = self
-                    .post_seal_relation_source(cx, &mut sources, verified_through)
-                    .await
+                self.retain_post_seal_relation_sources(cx, &mut sources, verified_through)
                     .map_err(buffered_error)
                     .map_err(map_error)?;
-                let overlay = SealedDeltaOverlay::from_post_seal_blocks(
+                let mut builder = overlay::SealedDeltaBuilder::new(
                     cx,
                     run,
                     scope.source_root,
                     scope.publication,
                     verified_through,
                     floor,
-                    &source.blocks,
-                    &source.properties,
                     limits,
                 )
                 .map_err(map_error)?;
-                drop(source);
+                while let Some(source) = self
+                    .next_sealed_relation_source(cx, &mut sources)
+                    .await
+                    .map_err(buffered_error)
+                    .map_err(map_error)?
+                {
+                    builder
+                        .push_source(cx, &source.blocks, &source.properties)
+                        .map_err(map_error)?;
+                    drop(source);
+                }
                 drop(sources);
-                return overlay.materialize_partition(cx, limits).map_err(map_error);
+                return builder
+                    .finish(cx)
+                    .map_err(map_error)?
+                    .materialize_partition(cx, limits)
+                    .map_err(map_error);
             }
             let mut builder = image::ImageBuilder::new(limits).map_err(map_error)?;
             let mut checkpoint = || cx.checkpoint().map_err(SealedError::Interrupted);

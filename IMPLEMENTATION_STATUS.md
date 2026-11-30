@@ -12,6 +12,37 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Buffered carried-run suffixes by source family — qualification pending
+
+Buffered compressed-relation opening now loads a carried run's post-seal
+Tier-D suffix one complete source family at a time. It prunes authenticated
+routing metadata without payload reads, uses the existing charged family
+loader, folds winners into the shared overlay, and drops that family's source
+reservations before loading the next. Public buffered compressed analytics
+and sealed-order preparation use this same path.
+
+The eager and streamed overlay paths share winner reduction and retain exact
+envelope/horizon checks, last-publication precedence, base retirements and
+future versions. Distinct statements, both descriptor faces, property bytes
+and final images retain cumulative limits. Complete raw source admission
+still precedes payload I/O; pruning never resets source work or bypasses
+cancellation. The base run, retained overlay and output image keep their
+existing separate sealing limits. This does not establish a total RSS bound
+or make one oversized source family spillable.
+
+Five new regression sources cover a real carried run with 256 source families
+of 8 KiB payloads under 1.5 MiB of source headroom, eager-image equivalence at
+historical cuts, exact suffix-read counts, cancellation/refund/reuse,
+full-width identities, retirements, cumulative limits and malformed family
+order. Independent production and fixture/API reviews completed. Pinned
+nightly-2026-08-31 formatting, whitespace checks and focused static UBS
+completed successfully. Compilation and runtime remain UNRUN: the two
+available pinned build attempts were killed in asupersync before changed
+code was checked. No throughput or passing-test result is claimed. Keep
+`fgdb-rc1111-persistent-tier-r-7hsan`, `fgdb-w3-buffer-g2v`,
+`fgdb-w3-seal-compact-h3p` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Catalog-complete exact-cut history backups — qualification pending
 
 `Database::backup_history_through` and its VFS counterpart now create an

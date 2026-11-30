@@ -630,6 +630,290 @@ fn post_seal_overlay_cancellation_is_terminal_and_private_builds_are_reusable() 
     });
 }
 
+/// Group the admitted fixture's singleton blocks by complete source, retaining
+/// their original publication order inside each family.
+fn family_overlay(
+    cx: &QueryCx,
+    base: &AdjRunSegment,
+    suffix: &crate::store::PostSealBlocks,
+    as_of: CommitSeq,
+    limits: SealedLimits,
+) -> Result<super::super::SealedDeltaOverlay, SealedError> {
+    let mut builder = super::super::overlay::SealedDeltaBuilder::new(
+        cx,
+        base.clone(),
+        suffix.source_root,
+        suffix.publication,
+        suffix.after_seq,
+        as_of,
+        limits,
+    )?;
+    let mut sources = BTreeMap::new();
+    for (block, props) in suffix.blocks.iter().zip(&suffix.props) {
+        let source = block.first().unwrap().src;
+        let family = sources
+            .entry(source)
+            .or_insert_with(|| (Vec::new(), Vec::new()));
+        family.0.push(block.clone());
+        family.1.push(props.clone());
+    }
+    for (blocks, props) in sources.into_values() {
+        builder.push_source(cx, &blocks, &props)?;
+    }
+    builder.finish(cx)
+}
+
+#[test]
+fn source_family_overlay_matches_eager_winners_cursors_and_retained_images() {
+    run(0x5ea1_2035, |cx| {
+        let limits = SealedLimits::default();
+        let (_, _, original) = source(false);
+        let property = |value| vec![(PropertyKeyId(1), CanonicalScalar::Int(value).into())];
+        let mut later = original.iter().find(|row| row.0.eid == EId(11)).unwrap().0;
+        later.retired_at = Some(CommitSeq(7));
+        let mut current = original.iter().find(|row| row.0.eid == EId(12)).unwrap().0;
+        current.retired_at = Some(CommitSeq(5));
+        let born = overlay_entry(100, 1, 2, 5);
+        let mut retired = born;
+        retired.retired_at = Some(CommitSeq(6));
+        let high = (1_u128 << 127) + 19;
+        let looped = overlay_entry(103, high, high, 5);
+        let mut loop_retired = looped;
+        loop_retired.retired_at = Some(CommitSeq(8));
+        // Interleaved families, repeated statements, base retirements, a
+        // future delta birth, and a full-width self-loop exercise both faces.
+        let rows = vec![
+            (overlay_entry(101, 8, 1, 5), property(101)),
+            (born, property(100)),
+            (overlay_entry(102, 8, 9, 7), property(102)),
+            (later, property(11)),
+            (looped, property(103)),
+            (current, property(12)),
+            (retired, property(100)),
+            (loop_retired, property(103)),
+        ];
+        let (base, suffix) = overlay_fixture(&cx, rows);
+        let collect_cursor = |mut cursor: super::super::StrataNeighborCursor<'_>| -> Rows {
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next(&cx).unwrap() {
+                rows.push((row.entry, row.properties.to_vec()));
+            }
+            rows
+        };
+        for as_of in [5, 6, 7, 8] {
+            let eager = super::super::SealedDeltaOverlay::build(
+                &cx,
+                base.clone(),
+                suffix.source_root,
+                suffix.after_seq,
+                CommitSeq(as_of),
+                &suffix,
+                limits,
+            )
+            .unwrap();
+            let streamed = family_overlay(&cx, &base, &suffix, CommitSeq(as_of), limits).unwrap();
+            assert_eq!(streamed.retired_base_count(), eager.retired_base_count());
+            assert_eq!(streamed.visible_delta_count(), eager.visible_delta_count());
+            let expected = eager.materialize_partition(&cx, limits).unwrap();
+            let image = streamed.materialize_partition(&cx, limits).unwrap();
+            assert_eq!(image.anchor(), expected.anchor());
+            assert_eq!(
+                image.encode(&cx, limits).unwrap(),
+                expected.encode(&cx, limits).unwrap()
+            );
+            for vertex in [VId(1), VId(2), VId(8), VId(9), VId(high), VId(u128::MAX)] {
+                assert_eq!(
+                    collect_cursor(streamed.outgoing_cursor(&cx, vertex).unwrap()),
+                    collect_cursor(eager.outgoing_cursor(&cx, vertex).unwrap())
+                );
+                assert_eq!(
+                    collect_cursor(streamed.incoming_cursor(&cx, vertex).unwrap()),
+                    collect_cursor(eager.incoming_cursor(&cx, vertex).unwrap())
+                );
+                for cut in as_of..=8 {
+                    assert_eq!(
+                        collect(&cx, &image, vertex, cut),
+                        collect(&cx, &expected, vertex, cut)
+                    );
+                }
+            }
+        }
+        // A later envelope need not contain a mutation of this relation.
+        let (base, empty) = overlay_fixture(&cx, Vec::new());
+        let eager = overlay_at_five(&cx, &base, &empty, limits).unwrap();
+        let streamed = family_overlay(&cx, &base, &empty, CommitSeq(5), limits).unwrap();
+        assert_eq!(
+            streamed
+                .materialize_partition(&cx, limits)
+                .unwrap()
+                .encode(&cx, limits)
+                .unwrap(),
+            eager
+                .materialize_partition(&cx, limits)
+                .unwrap()
+                .encode(&cx, limits)
+                .unwrap()
+        );
+    });
+}
+
+#[test]
+fn source_family_overlay_keeps_cumulative_statement_descriptor_and_property_limits() {
+    run(0x5ea1_2036, |cx| {
+        let limits = SealedLimits::default();
+        let rows: Rows = (0..15)
+            .flat_map(|at| {
+                let row = (overlay_entry(100 + at, 1 + at / 5, 9, 5), Vec::new());
+                // Physical restatements consume one winner slot in the family.
+                [row.clone(), row]
+            })
+            .collect();
+        let (base, suffix) = overlay_fixture(&cx, rows);
+        let tight = SealedLimits {
+            max_incidences: 14,
+            ..limits
+        };
+        assert!(matches!(
+            family_overlay(&cx, &base, &suffix, CommitSeq(5), tight),
+            Err(SealedError::Limit {
+                resource: "overlay statements",
+                requested: 15,
+                limit: 14,
+            })
+        ));
+        let exact = family_overlay(
+            &cx,
+            &base,
+            &suffix,
+            CommitSeq(5),
+            SealedLimits {
+                max_incidences: 15,
+                ..limits
+            },
+        )
+        .unwrap();
+        assert_eq!(exact.visible_delta_count(), 15);
+
+        for created in [5, 7] {
+            let rows = (0..3)
+                .map(|at| {
+                    (
+                        overlay_entry(100 + at, 10 + at, 20 + at, created),
+                        Vec::new(),
+                    )
+                })
+                .collect();
+            let (base, suffix) = overlay_fixture(&cx, rows);
+            assert!(matches!(
+                family_overlay(
+                    &cx,
+                    &base,
+                    &suffix,
+                    CommitSeq(5),
+                    SealedLimits {
+                        max_rows: 2,
+                        ..limits
+                    },
+                ),
+                Err(SealedError::Limit {
+                    resource: "overlay descriptors",
+                    requested: 3,
+                    limit: 2,
+                })
+            ));
+        }
+
+        let property = vec![(PropertyKeyId(1), CanonicalScalar::Int(7).into())];
+        let (base, suffix) = overlay_fixture(
+            &cx,
+            vec![
+                (overlay_entry(100, 1, 2, 5), property.clone()),
+                (overlay_entry(101, 8, 3, 7), property),
+            ],
+        );
+        assert!(matches!(
+            family_overlay(
+                &cx,
+                &base,
+                &suffix,
+                CommitSeq(5),
+                SealedLimits {
+                    max_property_bytes: 49,
+                    ..limits
+                },
+            ),
+            Err(SealedError::Limit {
+                resource: "overlay property bytes",
+                requested: 50,
+                limit: 49,
+            })
+        ));
+        assert_eq!(
+            family_overlay(
+                &cx,
+                &base,
+                &suffix,
+                CommitSeq(5),
+                SealedLimits {
+                    max_property_bytes: 50,
+                    ..limits
+                },
+            )
+            .unwrap()
+            .visible_delta_count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn source_family_overlay_refuses_repeated_or_mixed_family_batches() {
+    run(0x5ea1_2037, |cx| {
+        let (base, suffix) = overlay_fixture(
+            &cx,
+            vec![
+                (overlay_entry(100, 1, 2, 5), Vec::new()),
+                (overlay_entry(101, 8, 3, 5), Vec::new()),
+            ],
+        );
+        let builder = || {
+            super::super::overlay::SealedDeltaBuilder::new(
+                &cx,
+                base.clone(),
+                suffix.source_root,
+                suffix.publication,
+                suffix.after_seq,
+                CommitSeq(5),
+                SealedLimits::default(),
+            )
+            .unwrap()
+        };
+        let mut mixed = builder();
+        assert!(matches!(
+            mixed.push_source(&cx, &suffix.blocks, &suffix.props),
+            Err(SealedError::ImageMismatch)
+        ));
+        for (first, second) in [(0, 0), (1, 0)] {
+            let mut out_of_order = builder();
+            out_of_order
+                .push_source(
+                    &cx,
+                    &suffix.blocks[first..=first],
+                    &suffix.props[first..=first],
+                )
+                .unwrap();
+            assert!(matches!(
+                out_of_order.push_source(
+                    &cx,
+                    &suffix.blocks[second..=second],
+                    &suffix.props[second..=second],
+                ),
+                Err(SealedError::ImageMismatch)
+            ));
+        }
+    });
+}
+
 #[derive(Default)]
 struct DecodeAdmission {
     encoded: Vec<usize>,

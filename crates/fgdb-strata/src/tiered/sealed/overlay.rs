@@ -146,6 +146,316 @@ pub struct SealedDeltaOverlay {
     delta_retained_from_as_of: BTreeMap<VId, Vec<OverlayEntryRow>>,
 }
 
+/// Check the store-minted envelope before constructing an index or copying a
+/// suffix. Keeping this shared preserves the eager and family-streamed scopes.
+fn admit_overlay_base(
+    base: &AdjRunSegment,
+    envelope_root: PartitionRootVersion,
+    envelope_publication: CommitSeq,
+    verified_through: CommitSeq,
+    as_of: CommitSeq,
+) -> Result<RelationId, SealedError> {
+    let relation = base.header().relation;
+    let anchor = base.partition().anchor();
+    // The base and suffix must have been admitted under the SAME root.
+    // A relation name and caller-supplied horizon do not prove ancestry:
+    // another root can carry a different run for that relation at the
+    // same sequence. Check the opaque store-minted envelope before any
+    // incoming-index construction or suffix materialization. The original
+    // run's source root may differ legitimately after intervening writes.
+    if anchor.relation() != Some(relation)
+        || anchor.admitted_envelope_root() != Some(envelope_root)
+        || anchor.admitted_publication() != envelope_publication
+        || anchor.verified_through() != verified_through
+        || anchor.scope().publication > verified_through
+        || verified_through >= envelope_publication
+    {
+        return Err(SealedError::ImageMismatch);
+    }
+    let floor = anchor.scope().floor;
+    if as_of < floor || as_of <= verified_through || as_of > envelope_publication {
+        return Err(SealedError::SnapshotOutsideAnchor {
+            requested: as_of,
+            floor,
+            publication: envelope_publication,
+        });
+    }
+    Ok(relation)
+}
+
+/// Collapse one already-admitted group in original publication order. The
+/// caller can additionally require a complete source family; eager callers
+/// retain the same relation-only selection and last-block-wins behavior.
+fn winning_delta_rows<'a>(
+    cx: &QueryCx,
+    relation: RelationId,
+    blocks: &[Vec<AdjacencyEntry>],
+    properties: &'a [Option<impl Borrow<BlockProps>>],
+    admitted_statements: usize,
+    max_statements: usize,
+    mut admit_entry: impl FnMut(&AdjacencyEntry) -> Result<(), SealedError>,
+) -> Result<BTreeMap<(EId, CommitSeq), BorrowedOverlayRow<'a>>, SealedError> {
+    if blocks.len() != properties.len() {
+        return Err(SealedError::History(RootError::BlockPropsArity {
+            blocks: blocks.len(),
+            props: properties.len(),
+        }));
+    }
+    let mut winning = BTreeMap::new();
+    for (block, props) in blocks.iter().zip(properties) {
+        cx.checkpoint().map_err(SealedError::Interrupted)?;
+        let props_ref = props.as_ref().map(Borrow::borrow);
+        for (index, entry) in block.iter().enumerate() {
+            if index.is_multiple_of(128) {
+                cx.checkpoint().map_err(SealedError::Interrupted)?;
+            }
+            if entry.relation != relation {
+                continue;
+            }
+            admit_entry(entry)?;
+            let key = (entry.eid, entry.created_at);
+            if !winning.contains_key(&key) {
+                let requested = admitted_statements
+                    .checked_add(winning.len())
+                    .and_then(|count| count.checked_add(1))
+                    .ok_or(SealedError::SizeOverflow)?;
+                check_limit("overlay statements", requested, max_statements)?;
+            }
+            let row = props_ref.map_or(&[][..], |properties| properties.props_ref(index));
+            winning.insert(key, (*entry, row));
+        }
+    }
+    Ok(winning)
+}
+
+/// Build the same overlay while dropping each source's charged Tier-D payloads
+/// before the next source is loaded. Complete root admission fixes every EId's
+/// source/relation, so strictly increasing complete families have disjoint
+/// statement keys. Final overlay populations and property bytes remain
+/// cumulative under the ordinary sealing limits.
+pub(super) struct SealedDeltaBuilder {
+    overlay: SealedDeltaOverlay,
+    limits: SealedLimits,
+    statements: usize,
+    property_bytes: usize,
+    last_source: Option<VId>,
+}
+
+impl SealedDeltaBuilder {
+    pub(super) fn new(
+        cx: &QueryCx,
+        base: AdjRunSegment,
+        envelope_root: PartitionRootVersion,
+        envelope_publication: CommitSeq,
+        verified_through: CommitSeq,
+        as_of: CommitSeq,
+        limits: SealedLimits,
+    ) -> Result<Self, SealedError> {
+        cx.checkpoint().map_err(SealedError::Interrupted)?;
+        admit_overlay_base(
+            &base,
+            envelope_root,
+            envelope_publication,
+            verified_through,
+            as_of,
+        )?;
+        Self::from_admitted_base(
+            cx,
+            base,
+            envelope_root,
+            envelope_publication,
+            verified_through,
+            as_of,
+            limits,
+        )
+    }
+
+    fn from_admitted_base(
+        cx: &QueryCx,
+        base: AdjRunSegment,
+        envelope_root: PartitionRootVersion,
+        envelope_publication: CommitSeq,
+        verified_through: CommitSeq,
+        as_of: CommitSeq,
+        limits: SealedLimits,
+    ) -> Result<Self, SealedError> {
+        let base_incoming = base.partition().incoming_index(
+            cx,
+            IncomingIndexLimits {
+                max_rows: limits.max_rows,
+                max_incidences: limits.max_incidences,
+                max_workspace_bytes: usize::MAX / 2,
+            },
+        )?;
+        let relation = base.header().relation;
+        Ok(Self {
+            overlay: SealedDeltaOverlay {
+                base,
+                base_incoming,
+                relation,
+                envelope_root,
+                envelope_publication,
+                verified_through,
+                as_of,
+                retired_base_at_as_of: BTreeSet::new(),
+                base_retirements_after_as_of: BTreeMap::new(),
+                delta_out_at_as_of: BTreeMap::new(),
+                delta_in_at_as_of: BTreeMap::new(),
+                delta_retained_from_as_of: BTreeMap::new(),
+            },
+            limits,
+            statements: 0,
+            property_bytes: 0,
+            last_source: None,
+        })
+    }
+
+    /// Consume a complete source's suffix in original root publication order.
+    /// An error abandons this private builder; no partial overlay is exposed.
+    pub(super) fn push_source(
+        &mut self,
+        cx: &QueryCx,
+        blocks: &[Vec<AdjacencyEntry>],
+        properties: &[Option<impl Borrow<BlockProps>>],
+    ) -> Result<(), SealedError> {
+        let mut source = None;
+        let previous = self.last_source;
+        let winning = winning_delta_rows(
+            cx,
+            self.overlay.relation,
+            blocks,
+            properties,
+            self.statements,
+            self.limits.max_incidences,
+            |entry| {
+                if previous.is_some_and(|previous| previous >= entry.src)
+                    || source.is_some_and(|source| source != entry.src)
+                {
+                    return Err(SealedError::ImageMismatch);
+                }
+                source = Some(entry.src);
+                Ok(())
+            },
+        )?;
+        self.push_winning(cx, winning)?;
+        if source.is_some() {
+            self.last_source = source;
+        }
+        Ok(())
+    }
+
+    fn push_winning(
+        &mut self,
+        cx: &QueryCx,
+        winning: BTreeMap<(EId, CommitSeq), BorrowedOverlayRow<'_>>,
+    ) -> Result<(), SealedError> {
+        self.statements = self
+            .statements
+            .checked_add(winning.len())
+            .ok_or(SealedError::SizeOverflow)?;
+        let overlay = &mut self.overlay;
+        let limits = self.limits;
+        let verified_through = overlay.verified_through;
+        let as_of = overlay.as_of;
+        for (step, ((eid, created_at), (entry, row))) in winning.into_iter().enumerate() {
+            if step.is_multiple_of(128) {
+                cx.checkpoint().map_err(SealedError::Interrupted)?;
+            }
+            if created_at <= verified_through {
+                if let Some(retired) = entry.retired_at
+                    && retired > verified_through
+                {
+                    if retired <= as_of {
+                        overlay.retired_base_at_as_of.insert((eid, created_at));
+                    } else {
+                        overlay
+                            .base_retirements_after_as_of
+                            .insert((eid, created_at), retired);
+                    }
+                }
+            } else if entry.retired_at.is_none_or(|retired| retired > as_of) {
+                // Admission precedes both the recursive copy and descriptor
+                // allocation. Future retained versions count too, even though
+                // neither visible cursor will yield them at this cut.
+                admit_delta_descriptor(
+                    &overlay.delta_retained_from_as_of,
+                    entry.src,
+                    limits.max_rows,
+                )?;
+                let visible = entry.visible_at(as_of);
+                if visible {
+                    admit_delta_descriptor(
+                        &overlay.delta_out_at_as_of,
+                        entry.src,
+                        limits.max_rows,
+                    )?;
+                    admit_delta_descriptor(&overlay.delta_in_at_as_of, entry.dst, limits.max_rows)?;
+                }
+                let bytes = usize::try_from(
+                    admitted_row_bytes(row)
+                        .map_err(|error| SealedError::History(RootError::PropertyPatch(error)))?,
+                )
+                .map_err(|_| SealedError::SizeOverflow)?;
+                self.property_bytes = self
+                    .property_bytes
+                    .checked_add(bytes)
+                    .ok_or(SealedError::SizeOverflow)?;
+                check_limit(
+                    "overlay property bytes",
+                    self.property_bytes,
+                    limits.max_property_bytes,
+                )?;
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(row.len())
+                    .map_err(|_| SealedError::AllocationFailed)?;
+                owned.extend(row.iter().cloned());
+                let row = Arc::new(owned);
+                if visible {
+                    push_delta(
+                        &mut overlay.delta_out_at_as_of,
+                        entry.src,
+                        entry,
+                        Arc::clone(&row),
+                    )?;
+                    push_delta(
+                        &mut overlay.delta_in_at_as_of,
+                        entry.dst,
+                        entry,
+                        Arc::clone(&row),
+                    )?;
+                }
+                push_delta(
+                    &mut overlay.delta_retained_from_as_of,
+                    entry.src,
+                    entry,
+                    row,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, cx: &QueryCx) -> Result<SealedDeltaOverlay, SealedError> {
+        for rows in self.overlay.delta_out_at_as_of.values_mut() {
+            cx.checkpoint().map_err(SealedError::Interrupted)?;
+            rows.sort_unstable_by_key(|(entry, _)| (entry.dst, entry.eid, entry.created_at));
+        }
+        for rows in self.overlay.delta_in_at_as_of.values_mut() {
+            cx.checkpoint().map_err(SealedError::Interrupted)?;
+            rows.sort_unstable_by_key(|(entry, _)| (entry.src, entry.eid, entry.created_at));
+        }
+        for rows in self.overlay.delta_retained_from_as_of.values_mut() {
+            cx.checkpoint().map_err(SealedError::Interrupted)?;
+            rows.sort_unstable_by_key(|(entry, _)| (entry.dst, entry.eid, entry.created_at));
+        }
+
+        cx.checkpoint().map_err(SealedError::Interrupted)?;
+        Ok(self.overlay)
+    }
+}
+
 impl SealedDeltaOverlay {
     /// Construct an authenticated post-seal delta overlay from an admitted base
     /// run and a store-minted [`crate::store::PostSealBlocks`] receipt.
@@ -202,158 +512,35 @@ impl SealedDeltaOverlay {
         limits: SealedLimits,
     ) -> Result<Self, SealedError> {
         cx.checkpoint().map_err(SealedError::Interrupted)?;
-        let relation = base.header().relation;
-        let anchor = base.partition().anchor();
-        // The base and suffix must have been admitted under the SAME root.
-        // A relation name and caller-supplied horizon do not prove ancestry:
-        // another root can carry a different run for that relation at the
-        // same sequence. Check the opaque store-minted envelope before any
-        // incoming-index construction or suffix materialization. The original
-        // run's source root may differ legitimately after intervening writes.
-        if anchor.relation() != Some(relation)
-            || anchor.admitted_envelope_root() != Some(envelope_root)
-            || anchor.admitted_publication() != envelope_publication
-            || anchor.verified_through() != verified_through
-            || anchor.scope().publication > verified_through
-            || verified_through >= envelope_publication
-        {
-            return Err(SealedError::ImageMismatch);
-        }
-        let floor = anchor.scope().floor;
-        if as_of < floor || as_of <= verified_through || as_of > envelope_publication {
-            return Err(SealedError::SnapshotOutsideAnchor {
-                requested: as_of,
-                floor,
-                publication: envelope_publication,
-            });
-        }
-        if post_seal_blocks.len() != post_seal_props.len() {
-            return Err(SealedError::History(RootError::BlockPropsArity {
-                blocks: post_seal_blocks.len(),
-                props: post_seal_props.len(),
-            }));
-        }
-
-        // Collapse statements under the canonical last-block-wins rule.
-        // Retain borrowed property rows until winners and their allowances
-        // are known; a superseded statement never makes a recursive copy.
-        let mut winning: BTreeMap<(EId, CommitSeq), BorrowedOverlayRow<'_>> = BTreeMap::new();
-        for (block, props) in post_seal_blocks.iter().zip(post_seal_props) {
-            cx.checkpoint().map_err(SealedError::Interrupted)?;
-            let props_ref = props.as_ref().map(Borrow::borrow);
-            for (index, entry) in block.iter().enumerate() {
-                if index.is_multiple_of(128) {
-                    cx.checkpoint().map_err(SealedError::Interrupted)?;
-                }
-                if entry.relation != relation {
-                    continue;
-                }
-                let key = (entry.eid, entry.created_at);
-                if !winning.contains_key(&key) {
-                    let requested = winning
-                        .len()
-                        .checked_add(1)
-                        .ok_or(SealedError::SizeOverflow)?;
-                    check_limit("overlay statements", requested, limits.max_incidences)?;
-                }
-                let row = props_ref.map_or(&[][..], |properties| properties.props_ref(index));
-                winning.insert(key, (*entry, row));
-            }
-        }
-
-        let base_incoming = base.partition().incoming_index(
-            cx,
-            IncomingIndexLimits {
-                max_rows: limits.max_rows,
-                max_incidences: limits.max_incidences,
-                max_workspace_bytes: usize::MAX / 2,
-            },
-        )?;
-        let mut retired_base_at_as_of = BTreeSet::new();
-        let mut base_retirements_after_as_of = BTreeMap::new();
-        let mut delta_out_at_as_of: BTreeMap<VId, Vec<OverlayEntryRow>> = BTreeMap::new();
-        let mut delta_in_at_as_of: BTreeMap<VId, Vec<OverlayEntryRow>> = BTreeMap::new();
-        let mut delta_retained_from_as_of: BTreeMap<VId, Vec<OverlayEntryRow>> = BTreeMap::new();
-        let mut property_bytes = 0usize;
-
-        for (step, ((eid, created_at), (entry, row))) in winning.into_iter().enumerate() {
-            if step.is_multiple_of(128) {
-                cx.checkpoint().map_err(SealedError::Interrupted)?;
-            }
-            if created_at <= verified_through {
-                if let Some(retired) = entry.retired_at
-                    && retired > verified_through
-                {
-                    if retired <= as_of {
-                        retired_base_at_as_of.insert((eid, created_at));
-                    } else {
-                        base_retirements_after_as_of.insert((eid, created_at), retired);
-                    }
-                }
-            } else if entry.retired_at.is_none_or(|retired| retired > as_of) {
-                // Admission precedes both the recursive copy and descriptor
-                // allocation. Future retained versions count too, even though
-                // neither visible cursor will yield them at this cut.
-                admit_delta_descriptor(&delta_retained_from_as_of, entry.src, limits.max_rows)?;
-                let visible = entry.visible_at(as_of);
-                if visible {
-                    admit_delta_descriptor(&delta_out_at_as_of, entry.src, limits.max_rows)?;
-                    admit_delta_descriptor(&delta_in_at_as_of, entry.dst, limits.max_rows)?;
-                }
-                let bytes = usize::try_from(
-                    admitted_row_bytes(row)
-                        .map_err(|error| SealedError::History(RootError::PropertyPatch(error)))?,
-                )
-                .map_err(|_| SealedError::SizeOverflow)?;
-                property_bytes = property_bytes
-                    .checked_add(bytes)
-                    .ok_or(SealedError::SizeOverflow)?;
-                check_limit(
-                    "overlay property bytes",
-                    property_bytes,
-                    limits.max_property_bytes,
-                )?;
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(row.len())
-                    .map_err(|_| SealedError::AllocationFailed)?;
-                owned.extend(row.iter().cloned());
-                let row = Arc::new(owned);
-                if visible {
-                    push_delta(&mut delta_out_at_as_of, entry.src, entry, Arc::clone(&row))?;
-                    push_delta(&mut delta_in_at_as_of, entry.dst, entry, Arc::clone(&row))?;
-                }
-                push_delta(&mut delta_retained_from_as_of, entry.src, entry, row)?;
-            }
-        }
-
-        for rows in delta_out_at_as_of.values_mut() {
-            cx.checkpoint().map_err(SealedError::Interrupted)?;
-            rows.sort_unstable_by_key(|(entry, _)| (entry.dst, entry.eid, entry.created_at));
-        }
-        for rows in delta_in_at_as_of.values_mut() {
-            cx.checkpoint().map_err(SealedError::Interrupted)?;
-            rows.sort_unstable_by_key(|(entry, _)| (entry.src, entry.eid, entry.created_at));
-        }
-        for rows in delta_retained_from_as_of.values_mut() {
-            cx.checkpoint().map_err(SealedError::Interrupted)?;
-            rows.sort_unstable_by_key(|(entry, _)| (entry.dst, entry.eid, entry.created_at));
-        }
-
-        Ok(Self {
-            base,
-            base_incoming,
-            relation,
+        let relation = admit_overlay_base(
+            &base,
             envelope_root,
             envelope_publication,
             verified_through,
             as_of,
-            retired_base_at_as_of,
-            base_retirements_after_as_of,
-            delta_out_at_as_of,
-            delta_in_at_as_of,
-            delta_retained_from_as_of,
-        })
+        )?;
+        // Preserve eager preflight: all statement slots are admitted before
+        // the base incoming index or any owned suffix property is constructed.
+        let winning = winning_delta_rows(
+            cx,
+            relation,
+            post_seal_blocks,
+            post_seal_props,
+            0,
+            limits.max_incidences,
+            |_| Ok(()),
+        )?;
+        let mut builder = SealedDeltaBuilder::from_admitted_base(
+            cx,
+            base,
+            envelope_root,
+            envelope_publication,
+            verified_through,
+            as_of,
+            limits,
+        )?;
+        builder.push_winning(cx, winning)?;
+        builder.finish(cx)
     }
 
     pub const fn relation(&self) -> RelationId {

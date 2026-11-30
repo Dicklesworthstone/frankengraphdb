@@ -174,16 +174,15 @@ impl<V: Vfs> BufferedPartition<V> {
     /// retired after sealing remains in this overlay. The raw source count
     /// was already admitted before this physical pruning.
     ///
-    /// Unlike family-at-a-time legacy sealing, this retains the complete
-    /// suffix until overlay construction finishes. Its owner vectors and
-    /// every decoded block keep the ordinary source-pool reservations; an
-    /// oversized suffix refuses rather than escaping the pool or resealing.
-    pub(crate) async fn post_seal_relation_source(
+    /// Keep the charged routing vector in canonical source/publication order.
+    /// The ordinary family loader then faults one complete source at a time;
+    /// pruning neither resets its cumulative work nor faults a payload.
+    pub(crate) fn retain_post_seal_relation_sources(
         &mut self,
         cx: &QueryCx,
         sources: &mut SealedSources,
         verified_through: CommitSeq,
-    ) -> Result<SealedSource, BufferedReadError> {
+    ) -> Result<(), BufferedReadError> {
         let maximum = self.limits.max_work;
         let mut retained = 0;
         for position in sources.next..sources.blocks.len() {
@@ -197,8 +196,7 @@ impl<V: Vfs> BufferedPartition<V> {
         }
         sources.blocks.truncate(retained);
         sources.next = 0;
-        self.load_sealed_relation_source(cx, sources, 0, retained)
-            .await
+        Ok(())
     }
 
     async fn load_sealed_relation_source(
