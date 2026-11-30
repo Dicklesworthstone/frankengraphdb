@@ -22,7 +22,7 @@ fgdb-crypto = { path = "../fgdb-crypto" }
 fgdb-delta-types = { path = "../fgdb-delta-types" }
 fgdb-gql = { path = "../fgdb-gql" }
 fgdb-order = { path = "../fgdb-order" }
-fgdb-protocol = { path = "../fgdb-protocol", features = ["transport"] }
+fgdb-protocol = { path = "../fgdb-protocol", features = ["transport", "http2"] }
 fgdb-repl = { path = "../fgdb-repl" }
 fgdb-resource = { path = "../fgdb-resource" }
 fgdb-strata = { path = "../fgdb-strata" }

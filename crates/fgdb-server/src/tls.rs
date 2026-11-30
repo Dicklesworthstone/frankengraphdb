@@ -95,6 +95,7 @@ impl Establishment {
 pub(crate) enum Protocol {
     Fgp,
     Http,
+    Http2,
     Bolt,
 }
 
@@ -104,6 +105,7 @@ pub(crate) enum Protocol {
 pub struct TlsConfig {
     fgp: TlsAcceptor,
     http: TlsAcceptor,
+    http2: TlsAcceptor,
     bolt: TlsAcceptor,
 }
 
@@ -176,6 +178,7 @@ impl TlsConfig {
         Ok(Self {
             fgp: acceptor(Some(b"fgp/1"))?,
             http: acceptor(Some(b"http/1.1"))?,
+            http2: acceptor(Some(b"h2"))?,
             bolt: acceptor(None)?,
         })
     }
@@ -184,6 +187,7 @@ impl TlsConfig {
         match protocol {
             Protocol::Fgp => &self.fgp,
             Protocol::Http => &self.http,
+            Protocol::Http2 => &self.http2,
             Protocol::Bolt => &self.bolt,
         }
     }
@@ -283,10 +287,12 @@ impl<T> CiphertextIo<T> {
             ONE_WRITE => Poll::Ready(Ok(())),
             READ_ONLY => {
                 self.allowance.store(READ_ONLY, Ordering::Release);
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a TLS read cannot flush protected output",
-                )))
+                // The foundation may opportunistically flush pending TLS
+                // records after its socket read returns Pending. Keep those
+                // records blocked without poisoning the full-duplex stream:
+                // read readiness is already armed, and an authorized writer
+                // can later renew the allowance. Do not self-wake here.
+                Poll::Pending
             }
             _ => {
                 task.waker().wake_by_ref();
@@ -518,6 +524,12 @@ mod tests {
             Protocol::Fgp => crate::connection::run(cx, server, stream),
             Protocol::Bolt => Box::pin(crate::bolt::run(cx, server, stream, None)),
             Protocol::Http => unreachable!("HTTP owns its existing idle timeout"),
+            Protocol::Http2 => {
+                let config = crate::Http2Config::new(vec!["localhost".into()]).unwrap();
+                let stream =
+                    fgdb_protocol::http2::Http2Io::server(cx, stream, config, false).unwrap();
+                crate::connection::run(cx, server, Box::new(stream))
+            }
         }
     }
 
@@ -566,7 +578,7 @@ mod tests {
                 bytes.extend_from_slice(&[0; 12]);
                 bytes
             }
-            Protocol::Http => unreachable!(),
+            Protocol::Http | Protocol::Http2 => unreachable!(),
         }
     }
 
@@ -646,7 +658,7 @@ mod tests {
 
     #[test]
     fn pending_protocol_setup_wakes_on_drain_and_cancellation() {
-        for protocol in [Protocol::Fgp, Protocol::Bolt] {
+        for protocol in [Protocol::Fgp, Protocol::Http2, Protocol::Bolt] {
             for cancel in [false, true] {
                 with_setup_clock(|cx, _, timer| {
                     let server = crate::Server::new(cx, crate::ServerLimits::default()).unwrap();
@@ -768,7 +780,7 @@ mod tests {
                             bolt_success(&wire);
                             None
                         }
-                        Protocol::Http => unreachable!(),
+                        Protocol::Http | Protocol::Http2 => unreachable!(),
                     };
                     assert_eq!(timer.pending_count(), usize::from(block_final_flush));
                     clock.advance_to(Time::from_secs(3_600));
@@ -870,7 +882,12 @@ mod tests {
 
     #[test]
     fn every_listener_preserves_read_readiness_while_tcp_output_is_backpressured() {
-        for protocol in [Protocol::Fgp, Protocol::Http, Protocol::Bolt] {
+        for protocol in [
+            Protocol::Fgp,
+            Protocol::Http,
+            Protocol::Http2,
+            Protocol::Bolt,
+        ] {
             let (mut io, mut peer) = plain_connection(protocol);
             let (read_waker, read_wakes) = wake_signal();
             let mut byte = [0];
@@ -913,7 +930,12 @@ mod tests {
 
     #[test]
     fn every_listener_keeps_inbound_tcp_open_after_write_shutdown() {
-        for protocol in [Protocol::Fgp, Protocol::Http, Protocol::Bolt] {
+        for protocol in [
+            Protocol::Fgp,
+            Protocol::Http,
+            Protocol::Http2,
+            Protocol::Bolt,
+        ] {
             let (mut io, mut peer) = plain_connection(protocol);
             assert!(matches!(
                 Pin::new(io.as_mut()).poll_shutdown(&mut Context::from_waker(Waker::noop())),
@@ -977,18 +999,27 @@ mod tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         allowance.store(READ_ONLY, Ordering::Release);
+        let wakes = Arc::new(crate::recovery::tests::WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut task = Context::from_waker(&waker);
         for _ in 0..3 {
             assert!(
-                matches!(Pin::new(&mut io).poll_write(&mut task, b"pending protected record"), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+                Pin::new(&mut io)
+                    .poll_write(&mut task, b"pending protected record")
+                    .is_pending()
             );
-            assert!(
-                matches!(Pin::new(&mut io).poll_flush(&mut task), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-            );
-            assert!(
-                matches!(Pin::new(&mut io).poll_shutdown(&mut task), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-            );
+            assert!(Pin::new(&mut io).poll_flush(&mut task).is_pending());
+            assert!(Pin::new(&mut io).poll_shutdown(&mut task).is_pending());
+            assert_eq!(allowance.load(Ordering::Acquire), READ_ONLY);
         }
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        allowance.store(ONE_WRITE, Ordering::Release);
+        assert!(matches!(
+            Pin::new(&mut io).poll_write(&mut task, b"resumed record"),
+            Poll::Ready(Ok(14))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     const WEBSOCKET_UPGRADE: &[u8] = b"GET /v1/fgp HTTP/1.1\r\n\
@@ -998,6 +1029,40 @@ Connection: Upgrade\r\n\
 Sec-WebSocket-Version: 13\r\n\
 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
 Sec-WebSocket-Protocol: fgp.v1\r\n\r\n";
+
+    #[test]
+    fn http2_preface_progress_cannot_renew_native_fgp_setup_deadline() {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        for fragmented in [false, true] {
+            with_setup_clock(|cx, clock, timer| {
+                let server = crate::Server::new(cx, crate::ServerLimits::default()).unwrap();
+                let wire = Arc::new(SetupWire::default());
+                if fragmented {
+                    wire.feed(&PREFACE[..PREFACE.len() - 1]);
+                }
+                let mut connection = setup_connection(Protocol::Http2, cx, &server, &wire);
+                let wakes = Arc::new(crate::recovery::tests::WakeCounter::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut task = Context::from_waker(&waker);
+                assert!(connection.as_mut().poll(&mut task).is_pending());
+                assert_eq!(timer.pending_count(), 1);
+
+                clock.advance_to(Time::from_secs(29));
+                if fragmented {
+                    wire.feed(&PREFACE[PREFACE.len() - 1..]);
+                }
+                assert!(connection.as_mut().poll(&mut task).is_pending());
+                let before = wakes.0.load(Ordering::Relaxed);
+                clock.advance_to(Time::from_secs(30));
+                assert_eq!(timer.process_timers(), 1);
+                assert!(wakes.0.load(Ordering::Relaxed) > before);
+                assert!(connection.as_mut().poll(&mut task).is_ready());
+                drop(connection);
+                assert!(wire.dropped.load(Ordering::Acquire));
+                assert_eq!(timer.pending_count(), 0);
+            });
+        }
+    }
 
     #[test]
     fn websocket_upgrade_and_fgp_share_one_absolute_setup_deadline() {

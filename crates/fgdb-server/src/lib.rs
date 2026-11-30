@@ -27,6 +27,11 @@
 //!   One 30-second establishment budget covers upgrade through READY; TLS
 //!   configuration applies with HTTP/1.1 ALPN. Fragmented and coalesced binary
 //!   messages preserve the FGP byte stream, while text messages refuse.
+//! - Native FGP over one bidirectional HTTP/2 POST at `/v1/fgp`, with
+//!   `application/fgp` bodies and an explicit authority allowlist. Native FGP
+//!   streams, credit and authorization remain inside that one transport stream.
+//!   TLS uses `h2` ALPN; cleartext requires HTTP/2 prior knowledge. One setup
+//!   deadline covers the HTTP/2 preface through the FGP READY flush.
 //! - `EXECUTE` of one GQL read (`Read`, `ReadStream`, or `ReadOrdered` when
 //!   `--query-scratch-dir` is configured), one autocommit write program
 //!   (`Write`), or one live changefeed subscription (`Subscribe` delivering
@@ -75,7 +80,7 @@
 //! Not served, and refused with a typed error rather than approximated: the
 //! durable `PublishedResultStream` class with `RESULT_ACK`/`RESULT_RELEASE`,
 //! durable transaction ownership/reattachment, durable subscriptions, and
-//! HTTP/2 and gRPC adapters.
+//! gRPC, HTTP/2 JSON routes, and HTTP/2 transport-stream multiplexing.
 //! Results are ephemeral. Autocommit results follow native completion, while
 //! explicit transaction rows are provisional until `COMMIT`. Disconnect can
 //! lose undelivered rows and abandons an uncommitted explicit workspace; it
@@ -115,6 +120,7 @@ pub use aegis::{AegisReplicaCoordinator, SingleMemberPublisher};
 pub use backup::{BackupError, HistoryBackup};
 pub use beacon::{BeaconCheckpointReport, BeaconIndexConfig, BeaconIndexStatus};
 pub use buffered::BufferedReadConfig;
+pub use fgdb_protocol::http2::Http2Config;
 pub use fgdb_resource::{
     Admitted as AdmittedResources, ResourceAxis, ResourceCeiling, ResourceError, ResourceVector,
 };
@@ -991,6 +997,58 @@ impl Server {
                     let config = config.clone();
                     Box::pin(async move {
                         websocket::run(&child, &server, stream, &config).await;
+                    })
+                },
+            )
+            .await;
+        self.shutdown.trigger();
+        let connections = match connections {
+            Ok(connections) => connections,
+            Err(error) => {
+                self.join_database_workers(cx).await;
+                return Err(error);
+            }
+        };
+        for mut handle in connections {
+            let _ = handle.join(cx).await;
+        }
+        self.join_database_workers(cx).await;
+        Ok(())
+    }
+
+    /// Serve native FGP on one bidirectional HTTP/2 POST to `/v1/fgp` per
+    /// connection, with `application/fgp` request and response bodies. FGP
+    /// retains its own multiplexed streams, authentication, credit, transaction
+    /// and cancellation owners inside that transport stream.
+    ///
+    /// Cleartext clients use HTTP/2 prior knowledge; TLS-enabled servers require
+    /// TLS 1.3 and `h2` ALPN. HTTP/1 upgrade, browser Origin, additional HTTP/2
+    /// streams and JSON routes are outside this listener's profile. The explicit
+    /// authority allowlist grants no database rights. One setup deadline covers
+    /// the HTTP/2 preface and request through the native FGP READY flush.
+    pub async fn serve_http2(
+        self: Arc<Self>,
+        cx: &Cx,
+        listener: TcpListener,
+        config: Http2Config,
+    ) -> Result<(), ServerError> {
+        let connections = self
+            .accept(
+                cx,
+                &listener,
+                tls::Protocol::Http2,
+                move |server, child, stream, _local| {
+                    let config = config.clone();
+                    Box::pin(async move {
+                        let Ok(stream) = fgdb_protocol::http2::Http2Io::server(
+                            &child,
+                            stream,
+                            config,
+                            server.tls.is_some(),
+                        ) else {
+                            return;
+                        };
+                        connection::run(&child, &server, Box::new(stream)).await;
                     })
                 },
             )

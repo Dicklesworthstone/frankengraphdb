@@ -31,6 +31,10 @@ pub mod transport;
 #[cfg(feature = "transport")]
 pub mod websocket;
 
+/// Bounded HTTP/2 DATA transport over the foundation connection machine.
+#[cfg(feature = "http2")]
+pub mod http2;
+
 /// A TCP client for the operations `fgdbd` serves.
 #[cfg(feature = "transport")]
 pub mod client;
