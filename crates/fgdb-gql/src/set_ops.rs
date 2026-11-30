@@ -2210,8 +2210,9 @@ impl core::fmt::Debug for GraphSetRowPull {
 
 impl GraphSetRowPull {
     /// Collect every possible VM field lookup before opening the source.
-    /// Only direct columns containing this pattern's root vertex may read
-    /// graph properties; lazy operands and private ranking cells participate.
+    /// Receivers must derive only from this pattern's root vertex or stored
+    /// values. Container selection and lexical aliases preserve that proof;
+    /// lazy operands and private ranking cells participate before masking.
     pub(crate) fn vertex_projection_properties(
         &self,
     ) -> Option<fgdb_delta_types::PropertySelection> {
@@ -2225,9 +2226,10 @@ impl GraphSetRowPull {
         Some(keys)
     }
 
-    /// Edge and endpoint fields of direct bound element columns. The complete
-    /// edge compiler still proves that those bindings belong to its source;
-    /// lists, map lookups and other indirect receivers cannot request fields.
+    /// Edge and endpoint fields of current bound elements, including values
+    /// selected from containers and lexical aliases. The complete edge
+    /// compiler still proves that those bindings belong to its retained frame.
+    /// An unproved origin cannot acquire a field through an indirect receiver.
     pub(crate) fn edge_projection_properties(
         &self,
     ) -> Option<crate::edge_stream::EdgeScanPropertySelection> {
@@ -2246,122 +2248,296 @@ impl GraphSetRowPull {
         Some(selected)
     }
 
-    // One exhaustive effect walk for both source profiles, including every
-    // lazy operand and compiler-private cell. Each profile owns its receiver
-    // and bounded-key admission; this walk never evaluates an expression.
+    // One exhaustive preparation-time effect/provenance walk for both source
+    // profiles. Origins name native input columns, not arbitrary identities.
+    // Nested origins are transitive: extracting one container member retains
+    // their conservative union at both depths, so another index/map lookup
+    // cannot erase an element hidden in a deeper container. This is a demand
+    // proof only; it never evaluates, folds or moves an expression.
     fn projection_properties(
         &self,
         mut keys: impl FnMut(&ValueProjection, fgdb_delta_types::PropertyKeyId) -> Option<()>,
     ) -> Option<()> {
+        #[derive(Clone, Default)]
+        struct Origins {
+            columns: std::collections::BTreeSet<usize>,
+            unknown: bool,
+        }
+        impl Origins {
+            fn include(&mut self, other: &Self) {
+                self.columns.extend(other.columns.iter().copied());
+                self.unknown |= other.unknown;
+            }
+        }
+        #[derive(Clone, Default)]
+        struct Provenance {
+            direct: Origins,
+            nested: Origins,
+        }
+        impl Provenance {
+            fn unknown() -> Self {
+                let origins = Origins {
+                    columns: std::collections::BTreeSet::new(),
+                    unknown: true,
+                };
+                Self {
+                    direct: origins.clone(),
+                    nested: origins,
+                }
+            }
+
+            fn include(&mut self, other: &Self) {
+                self.direct.include(&other.direct);
+                self.nested.include(&other.nested);
+            }
+
+            fn contain(&mut self, other: &Self) {
+                self.nested.include(&other.direct);
+                self.nested.include(&other.nested);
+            }
+
+            fn extracted(&self) -> Self {
+                Self {
+                    direct: self.nested.clone(),
+                    nested: self.nested.clone(),
+                }
+            }
+        }
+
         fn include(
             value: &GraphSetValue,
             columns: &[ValueProjection],
+            locals: &mut Vec<Provenance>,
             keys: &mut impl FnMut(&ValueProjection, fgdb_delta_types::PropertyKeyId) -> Option<()>,
-        ) -> Option<()> {
+        ) -> Option<Provenance> {
             use GraphSetValue as V;
+            let mut output = Provenance::default();
             match value {
-                V::Column(_)
-                | V::Literal(_)
-                | V::TypedNull(_)
-                | V::Integer(_)
-                | V::Value(_)
-                | V::Local(_) => {}
+                V::Column(column) => {
+                    use crate::algebra::GraphPathFunction as Path;
+                    match columns.get(*column)? {
+                        ValueProjection::Vertex { .. }
+                        | ValueProjection::Path {
+                            function: Path::Edge,
+                            ..
+                        } => {
+                            output.direct.columns.insert(*column);
+                        }
+                        // These values can carry identities outside the
+                        // retained binding frame; no finite field proof is
+                        // implied by their being native output columns.
+                        ValueProjection::Collected { .. }
+                        | ValueProjection::Path {
+                            function: Path::Value | Path::Nodes | Path::Edges,
+                            ..
+                        } => output = Provenance::unknown(),
+                        ValueProjection::Property { .. }
+                        | ValueProjection::EdgeProperty { .. }
+                        | ValueProjection::Labels { .. }
+                        | ValueProjection::Type { .. }
+                        | ValueProjection::Properties { .. }
+                        | ValueProjection::EdgeProperties { .. }
+                        | ValueProjection::Path {
+                            function: Path::Length | Path::Labels | Path::Type | Path::Properties,
+                            ..
+                        } => {}
+                    }
+                }
+                V::Literal(_) | V::TypedNull(_) => {}
+                V::Integer(expression) => {
+                    // The checked scalar VM can concatenate a list or map
+                    // loaded from a column/local. Its only composite output
+                    // is an owned list; preserve every possible nested input
+                    // origin instead of treating all arithmetic as scalar.
+                    if expression.joins_values() {
+                        for column in expression.scalar_columns() {
+                            output.contain(&include(&V::Column(column), columns, locals, keys)?);
+                        }
+                        for offset in expression.referenced_locals() {
+                            output.contain(&include(&V::Local(offset), columns, locals, keys)?);
+                        }
+                    }
+                }
+                V::Value(value) => {
+                    // Includes every nested literal. Possessing an identity
+                    // literal is not proof that its record belongs to this
+                    // cursor, even if it happens to equal a current binding.
+                    if !value.is_stored_value() {
+                        output = Provenance::unknown();
+                    }
+                }
+                V::Local(offset) => {
+                    let distance = offset.checked_add(1)?;
+                    output = locals.get(locals.len().checked_sub(distance)?)?.clone();
+                }
                 V::ElementMetadata { .. } | V::Random { .. } => return None,
                 V::MapGet { map, property, .. } => {
+                    let receiver = include(map, columns, locals, keys)?;
                     if let crate::GraphElementKey::Property(key) = property {
-                        let V::Column(column) = map.as_ref() else {
+                        if receiver.direct.unknown {
                             return None;
-                        };
-                        keys(columns.get(*column)?, *key)?;
+                        }
+                        for column in &receiver.direct.columns {
+                            keys(columns.get(*column)?, *key)?;
+                        }
                     }
-                    include(map, columns, keys)?;
+                    // A graph field is a canonical stored value and contains
+                    // no identities. A map entry can contain graph values;
+                    // only the receiver's nested origins survive this read.
+                    output = receiver.extracted();
                 }
                 V::List(values) => {
                     for value in values {
-                        include(value, columns, keys)?;
+                        output.contain(&include(value, columns, locals, keys)?);
                     }
                 }
                 V::Size(value)
                 | V::Keys(value)
                 | V::Temporal {
                     argument: value, ..
+                } => {
+                    include(value, columns, locals, keys)?;
                 }
-                | V::Function {
-                    argument: value, ..
-                } => include(value, columns, keys)?,
+                V::Function {
+                    function: GraphValueFunction::Coalesce,
+                    argument,
+                } => match argument.as_ref() {
+                    V::List(values) => {
+                        // Each syntactic argument may be selected. Do not
+                        // interpret a runtime list as an argument vector.
+                        for value in values {
+                            output.include(&include(value, columns, locals, keys)?);
+                        }
+                    }
+                    single => output = include(single, columns, locals, keys)?,
+                },
+                V::Function { function, argument } => {
+                    let input = include(argument, columns, locals, keys)?;
+                    match function {
+                        GraphValueFunction::Reverse => output.nested = input.nested,
+                        GraphValueFunction::Add => output.contain(&input),
+                        GraphValueFunction::PathNodes | GraphValueFunction::PathRelationships => {
+                            output.contain(&input);
+                        }
+                        GraphValueFunction::Split
+                        | GraphValueFunction::Subtract
+                        | GraphValueFunction::PercentileDisc
+                        | GraphValueFunction::PercentileCont
+                        | GraphValueFunction::StDev
+                        | GraphValueFunction::StDevP => {}
+                        GraphValueFunction::Coalesce => {
+                            unreachable!("coalesce arguments keep their syntactic scope above")
+                        }
+                    }
+                }
                 V::Index { list, index } => {
-                    include(list, columns, keys)?;
-                    include(index, columns, keys)?;
+                    output = include(list, columns, locals, keys)?.extracted();
+                    include(index, columns, locals, keys)?;
                 }
                 V::In { value, list } => {
-                    include(value, columns, keys)?;
-                    include(list, columns, keys)?;
+                    include(value, columns, locals, keys)?;
+                    include(list, columns, locals, keys)?;
                 }
                 V::Equal { left, right } | V::Ordered { left, right, .. } => {
-                    include(left, columns, keys)?;
-                    include(right, columns, keys)?;
+                    include(left, columns, locals, keys)?;
+                    include(right, columns, locals, keys)?;
                 }
                 V::Comprehension { list, filter, map } => {
-                    include(list, columns, keys)?;
-                    for value in [filter.as_deref(), map.as_deref()].into_iter().flatten() {
-                        include(value, columns, keys)?;
+                    let member = include(list, columns, locals, keys)?.extracted();
+                    locals.push(member.clone());
+                    if let Some(filter) = filter {
+                        include(filter, columns, locals, keys)?;
                     }
+                    let mapped = match map {
+                        Some(map) => include(map, columns, locals, keys)?,
+                        None => member,
+                    };
+                    locals.pop();
+                    output.contain(&mapped);
                 }
                 V::Quantifier {
                     list, predicate, ..
                 } => {
-                    include(list, columns, keys)?;
-                    include(predicate, columns, keys)?;
+                    let member = include(list, columns, locals, keys)?.extracted();
+                    locals.push(member);
+                    include(predicate, columns, locals, keys)?;
+                    locals.pop();
                 }
                 V::Slice { list, from, to } => {
-                    include(list, columns, keys)?;
+                    output.nested = include(list, columns, locals, keys)?.nested;
                     for value in [from.as_deref(), to.as_deref()].into_iter().flatten() {
-                        include(value, columns, keys)?;
+                        include(value, columns, locals, keys)?;
                     }
                 }
                 V::Range { start, end, step } => {
-                    include(start, columns, keys)?;
-                    include(end, columns, keys)?;
+                    include(start, columns, locals, keys)?;
+                    include(end, columns, locals, keys)?;
                     if let Some(step) = step {
-                        include(step, columns, keys)?;
+                        include(step, columns, locals, keys)?;
                     }
                 }
                 V::Reduce { init, list, expr } => {
-                    include(init, columns, keys)?;
-                    include(list, columns, keys)?;
-                    include(expr, columns, keys)?;
+                    include(init, columns, locals, keys)?;
+                    let member = include(list, columns, locals, keys)?.extracted();
+                    // The accumulator changes on every iteration. Without a
+                    // fixed-point proof it cannot supply a graph receiver;
+                    // ordinary scalar reductions and member reads still use
+                    // their original VM and cumulative execution meter.
+                    locals.push(Provenance::unknown());
+                    locals.push(member);
+                    include(expr, columns, locals, keys)?;
+                    locals.pop();
+                    locals.pop();
+                    output = Provenance::unknown();
                 }
                 V::MapLiteral { values, guard, .. } => {
                     for value in values {
-                        include(value, columns, keys)?;
+                        output.contain(&include(value, columns, locals, keys)?);
                     }
                     if let Some(guard) = guard {
-                        include(guard, columns, keys)?;
+                        include(guard, columns, locals, keys)?;
                     }
                 }
-                V::MapOverlay { base, values, .. } | V::Let { body: base, values } => {
-                    include(base, columns, keys)?;
+                V::MapOverlay { base, values, .. } => {
+                    output.nested = include(base, columns, locals, keys)?.nested;
                     for value in values {
-                        include(value, columns, keys)?;
+                        output.contain(&include(value, columns, locals, keys)?);
                     }
+                }
+                V::Let { body, values } => {
+                    // Every initializer reads the enclosing scope. Appending
+                    // them one at a time would rebind later Local offsets.
+                    let bindings = values
+                        .iter()
+                        .map(|value| include(value, columns, locals, keys))
+                        .collect::<Option<Vec<_>>>()?;
+                    let start = locals.len();
+                    locals.extend(bindings);
+                    output = include(body, columns, locals, keys)?;
+                    locals.truncate(start);
                 }
                 V::Case { arms, otherwise } => {
                     for (condition, value) in arms {
-                        include(condition, columns, keys)?;
-                        include(value, columns, keys)?;
+                        include(condition, columns, locals, keys)?;
+                        output.include(&include(value, columns, locals, keys)?);
                     }
                     if let Some(value) = otherwise {
-                        include(value, columns, keys)?;
+                        output.include(&include(value, columns, locals, keys)?);
                     }
                 }
             }
-            Some(())
+            Some(output)
         }
         for cell in &self.projection {
             if !cell.value().is_element_scan_local() {
                 return None;
             }
-            include(cell.value(), self.pattern.value_columns(), &mut keys)?;
+            include(
+                cell.value(),
+                self.pattern.value_columns(),
+                &mut Vec::new(),
+                &mut keys,
+            )?;
         }
         Some(())
     }

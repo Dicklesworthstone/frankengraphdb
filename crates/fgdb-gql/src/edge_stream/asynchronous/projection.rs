@@ -17,8 +17,9 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 /// including any private keys, before a source can be opened.
 ///
 /// All native predicates and outer VM cells contribute bounded edge/endpoint
-/// property demands. Direct bound element columns may read those fields;
-/// indirect receivers, metadata, joins and unproved source order refuse.
+/// property demands. Container selection, conditionals and lexical locals may
+/// read fields only when their complete provenance is the retained edge or its
+/// endpoints. Unknown receivers, metadata, joins and unproved order refuse.
 #[derive(Clone)]
 pub struct AsyncEdgeProjectionPlan {
     input: AsyncEdgeScanPlan,

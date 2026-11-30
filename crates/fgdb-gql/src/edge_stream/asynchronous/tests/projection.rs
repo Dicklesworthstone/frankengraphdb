@@ -106,7 +106,7 @@ fn computed_edge_reads_match_independent_orientation_oracle_without_another_hist
 }
 
 #[test]
-fn computed_edge_demand_is_complete_bounded_and_rejects_indirect_or_joined_reads() {
+fn computed_edge_demand_is_complete_bounded_and_rejects_unproved_or_joined_reads() {
     let make = |overflow: Option<usize>| {
         let mut cells = vec![
             GraphSetProjection::new("r", GraphSetValue::Column(0)),
@@ -167,7 +167,15 @@ fn computed_edge_demand_is_complete_bounded_and_rejects_indirect_or_joined_reads
             GraphSetQuantifier::All,
         )
         .unwrap();
-    assert!(AsyncEdgeProjectionPlan::compile(&indirect).is_err());
+    assert_eq!(
+        AsyncEdgeProjectionPlan::compile(&indirect)
+            .unwrap()
+            .selected_property_demand(),
+        EdgeScanPropertySelection {
+            edge: PropertySelection::one(P),
+            endpoints: PropertySelection::EMPTY,
+        }
+    );
     for text in [
         "MATCH (a)-[r:R]->(b) RETURN r.p + 1 AS cost ORDER BY r",
         "MATCH (a)-[r:R]->(b) RETURN r, r.p + 1 AS cost ORDER BY r DESC",
@@ -255,4 +263,143 @@ fn computed_edge_suffix_errors_and_pending_drop_preserve_the_orientation_owner()
     assert!(run(cursor.next()).is_none());
     drop(held);
     assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn indirect_edge_and_endpoint_receivers_keep_orientation_and_source_ownership() {
+    let field = |receiver| GraphSetValue::MapGet {
+        map: Box::new(receiver),
+        key: "p".into(),
+        property: GraphElementKey::Property(P),
+    };
+    for direction in [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ] {
+        for any in [false, true] {
+            let (left, right) = match direction {
+                GlaDirection::Forward => ("-", "->"),
+                GlaDirection::Reverse => ("<-", "-"),
+                GlaDirection::Undirected => ("-", "-"),
+            };
+            let relation = if any { "" } else { ":R" };
+            let query = root(&format!(
+                "MATCH (a){left}[r{relation}]{right}(b) RETURN r,a,b"
+            ))
+            .project(
+                vec![
+                    GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                    GraphSetProjection::new("a", GraphSetValue::Column(1)),
+                    GraphSetProjection::new("b", GraphSetValue::Column(2)),
+                    GraphSetProjection::new(
+                        "ep",
+                        field(GraphSetValue::Function {
+                            function: crate::GraphValueFunction::Coalesce,
+                            argument: Box::new(GraphSetValue::List(vec![
+                                GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Null)),
+                                GraphSetValue::Column(0),
+                            ])),
+                        }),
+                    ),
+                    GraphSetProjection::new(
+                        "ap",
+                        field(GraphSetValue::Index {
+                            list: Box::new(GraphSetValue::List(vec![
+                                GraphSetValue::Column(1),
+                                GraphSetValue::Column(2),
+                            ])),
+                            index: Box::new(GraphSetValue::Value(GraphValue::Scalar(
+                                CanonicalScalar::Int(0),
+                            ))),
+                        }),
+                    ),
+                    GraphSetProjection::new(
+                        "bp",
+                        field(GraphSetValue::Case {
+                            arms: vec![(
+                                GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Bool(
+                                    false,
+                                ))),
+                                GraphSetValue::Column(1),
+                            )],
+                            otherwise: Some(Box::new(GraphSetValue::Column(2))),
+                        }),
+                    ),
+                ],
+                GraphSetQuantifier::All,
+            )
+            .unwrap();
+            let plan = AsyncEdgeProjectionPlan::compile(&query).unwrap();
+            assert_eq!(
+                plan.selected_property_demand(),
+                EdgeScanPropertySelection {
+                    edge: PropertySelection::one(P),
+                    endpoints: PropertySelection::one(P),
+                }
+            );
+            let input = inputs();
+            let expected = oracle(&input, direction, any, 0, 0, usize::MAX);
+            let input_len = input.len();
+            let mut source = Source::new(input);
+            source.expected_columns = 3;
+            let counts = source.counts.clone();
+            let mut cursor = AsyncEdgeProjectionCursor::new(source, plan, policy(), ok);
+            let mut rows = Vec::new();
+            while let Some(row) = run(cursor.next()) {
+                rows.push(row.unwrap());
+            }
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.values().to_vec())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(cursor.row_stats().snapshot_records, input_len as u64);
+            assert_eq!(counts.reads.load(Ordering::SeqCst), input_len + 1);
+            assert_eq!(counts.maximum_records.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+            drop(rows);
+            assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[test]
+fn conditional_receiver_demands_both_element_kinds_even_when_one_arm_is_unselected() {
+    let key = PropertyKeyId(19);
+    let query = root("MATCH (a)-[r:R]->(b) RETURN r,a,b")
+        .project(
+            vec![
+                GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                GraphSetProjection::new(
+                    "choice",
+                    GraphSetValue::MapGet {
+                        map: Box::new(GraphSetValue::Case {
+                            arms: vec![(
+                                GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Bool(
+                                    true,
+                                ))),
+                                GraphSetValue::Column(0),
+                            )],
+                            otherwise: Some(Box::new(GraphSetValue::Column(1))),
+                        }),
+                        key: "p19".into(),
+                        property: GraphElementKey::Property(key),
+                    },
+                ),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    assert_eq!(
+        AsyncEdgeProjectionPlan::compile(&query.with_page(0, Some(0)))
+            .unwrap()
+            .selected_property_demand(),
+        EdgeScanPropertySelection {
+            edge: PropertySelection::one(key),
+            endpoints: PropertySelection::one(key),
+        }
+    );
 }
