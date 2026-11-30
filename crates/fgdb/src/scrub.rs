@@ -664,35 +664,37 @@ impl<V: Vfs + Clone> Database<V> {
                 error => std::io::Error::other(error),
             })
         })?;
-        // Catalog generations are immutable transaction dependencies, not
-        // reconstructible graph blocks. Verify every retained transition and
-        // both of its catalog roots so a healthy sweep also promises that full
-        // Chronicle recovery can resolve the schema history. Lost capsules
-        // already fence the handle; never infer their hidden dependencies.
+        // Each readable marker can independently name a schema transition.
+        // A lost capsule fences the handle, but does not hide dependencies
+        // declared by earlier or later authenticated capsules.
+        let lost_capsules: BTreeSet<_> = summary.lost.iter().map(|lost| lost.object_id).collect();
         let mut transitions = BTreeSet::new();
-        if summary.lost.is_empty() {
-            for entry in self.coordinator.chain().entries() {
-                if entry.marker.commit_seq > self.snapshot.frontier.0 {
-                    break;
+        for entry in self.coordinator.chain().entries() {
+            if entry.marker.commit_seq > self.snapshot.frontier.0 {
+                break;
+            }
+            checkpoint(cx)?;
+            let fgdb_chronicle::marker::EffectSource::Local { capsule_ref, .. } =
+                entry.marker.effect_source;
+            if lost_capsules.contains(&capsule_ref) {
+                continue;
+            }
+            let batch = crate::read_delta_batch(
+                cx,
+                &self.coordinator,
+                &self.keys,
+                entry,
+                &mut self.crypto_verification_events,
+            )
+            .await
+            .map_err(|error| CommitError::Io(std::io::Error::other(error)))?;
+            for coordinate in batch.coordinate_entries() {
+                if (coordinate.graph, coordinate.branch) != (crate::GRAPH, crate::BRANCH) {
+                    continue;
                 }
-                checkpoint(cx)?;
-                let batch = crate::read_delta_batch(
-                    cx,
-                    &self.coordinator,
-                    &self.keys,
-                    entry,
-                    &mut self.crypto_verification_events,
-                )
-                .await
-                .map_err(|error| CommitError::Io(std::io::Error::other(error)))?;
-                for coordinate in batch.coordinate_entries() {
-                    if (coordinate.graph, coordinate.branch) != (crate::GRAPH, crate::BRANCH) {
-                        continue;
-                    }
-                    for row in &coordinate.rows {
-                        if let fgdb_delta_types::DeltaRow::Schema { transition_oid, .. } = row {
-                            transitions.insert(*transition_oid);
-                        }
+                for row in &coordinate.rows {
+                    if let fgdb_delta_types::DeltaRow::Schema { transition_oid, .. } = row {
+                        transitions.insert(*transition_oid);
                     }
                 }
             }

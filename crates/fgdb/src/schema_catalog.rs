@@ -2216,7 +2216,7 @@ mod tests {
         let ((), report) = run_async_under_lab(0x5ca1_0006, |root| async move {
             let contexts = PurposeContexts::narrow_runtime_root(&root);
             let cx = contexts.commit();
-            for target in 0..3 {
+            for target in 0..4 {
                 for missing in [false, true] {
                     let vfs = MemVfs::new().unwrap();
                     let path = vfs.database_dir();
@@ -2265,7 +2265,31 @@ mod tests {
                         .await
                         .unwrap();
                     }
+                    // A lost data capsule between the two schema commits
+                    // must not suppress either surviving commit's metadata.
+                    let lost_capsule = if target == 3 {
+                        let EffectSource::Local { capsule_ref, .. } =
+                            db.coordinator.chain().entries()[1].marker.effect_source;
+                        let name: String =
+                            capsule_ref.0.iter().map(|b| format!("{b:02x}")).collect();
+                        let capsule = path.join(CAPSULE_DIR).join(format!("{name}.capsule"));
+                        let unavailable = capsule.with_extension("lost");
+                        cx.with_restriction_async(vfs.rename(&capsule, &unavailable))
+                            .await
+                            .unwrap();
+                        Some(capsule_ref)
+                    } else {
+                        None
+                    };
                     let summary = db.scrub(&cx).await.unwrap();
+                    if let Some(capsule) = lost_capsule {
+                        assert_eq!(summary.lost.len(), 1);
+                        assert_eq!(summary.lost[0].object_id, capsule);
+                        assert!(summary.metadata_clean.contains(&first.root.0));
+                        assert!(summary.metadata_clean.contains(&latest.root.0));
+                    } else {
+                        assert!(summary.lost.is_empty());
+                    }
                     assert!(
                         summary
                             .metadata_lost
