@@ -122,7 +122,10 @@ pub use keys::{
     KeyFileError, parse_key_lines, read_database_keys, read_database_keys_with_options,
     read_issuer_key, read_passphrase_file,
 };
-pub use maintenance::{MaintenanceEvent, MaintenanceSchedule, MaintenanceScheduleError};
+pub use maintenance::{
+    HistoryBackupSchedule, MaintenanceEvent, MaintenanceSchedule, MaintenanceScheduleError,
+    ScheduledMaintenanceEvent,
+};
 pub use ordered::OrderedReadConfig;
 pub use recovery::DatabaseStatus;
 pub use shutdown::Shutdown;

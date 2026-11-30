@@ -12,6 +12,38 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Fixed server history-backup scheduling — qualification pending
+
+Each served writer can now configure an existing archive parent and a positive
+interval with `--history-backup-dir` and
+`--history-backup-interval-seconds`. The paired settings are independent per
+database, disabled by default, and rejected for fixed buffered read-only
+members. Before listeners bind, startup canonicalizes the parent, checks that
+it is a directory outside every served database, and retains that checked
+canonical path. Keys remain separately managed.
+
+The existing caller-owned maintenance task drives compaction, scrub, Beacon
+checkpointing and optional history backup with independent completion-based
+delays. The first archive waits a full interval. Operations do not overlap or
+catch up missed ticks; destination failures also wait before retry, while
+shutdown and cancellation retain the existing admission/drain behavior.
+Existing maintenance callbacks remain usable. Every archive uses Chronicle's
+create-new boundary and a fresh child name; collisions have a bounded retry
+budget and neither partial nor complete older archives are overwritten or
+deleted. Successful reports include the captured sequence, full marker hash
+and destination.
+
+Four scheduler regressions exercise clock arithmetic and ordering, two actual
+archives with independent history verification, delayed recovery from a
+destination failure, and bounded collision handling with source reuse.
+Configuration and startup regressions cover paired/positive settings,
+per-database scope, read-only refusal, every served source path and symlink
+aliases. Pinned formatting, whitespace checks, focused source review and
+static UBS completed. Compilation and runtime remain UNRUN; the integrated
+qualification and full normative backup/restore tasks remain open. This
+fixed operator policy does not implement adaptive maintenance or retention
+deletion.
+
 ### Online committed-history archives — qualification pending
 
 The embedded engine now captures an owned `HistoryBackupSource` at an exact
