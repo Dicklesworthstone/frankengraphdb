@@ -14,6 +14,7 @@
 //! Logical work/scratch admission is not a byte bound; arbitrary key code and
 //! standard allocation retain the parent Z-set panic/allocation boundary.
 
+pub mod checkpoint;
 pub mod kcore;
 pub mod strong;
 

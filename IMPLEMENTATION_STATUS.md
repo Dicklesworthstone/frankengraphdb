@@ -12,6 +12,42 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Durable direct component checkpoints — qualification pending
+
+Direct weak- and strong-component registrations now have named authenticated
+checkpoints through `save_standing_components_checkpoint`,
+`load_or_rebuild_standing_components_checkpoint` and
+`load_or_rebuild_standing_strong_components_checkpoint`. The additive FGDC kind
+3 wraps a versioned FGCC v1 payload in the existing FGEC container. It retains
+full-width vertex and edge identities, all relation epochs and edge support,
+isolates, exact marker/template identity and canonical component membership.
+
+Restore reconstructs the existing component kernel privately from the saved
+topology, verifies its membership, then authenticates and applies the committed
+suffix one batch at a time under one cumulative work/scratch allowance. It checks
+both replay boundaries and installs the native handle only after complete
+success. A restored baseline has no stale last-tick derivative; later real
+commits use the existing signed native membership updates. A valid restore
+avoids scanning base Strata records, but rebuilding the kernel still costs work
+proportional to the saved topology: no O(delta) total-work claim is made.
+
+Missing or incompatible optional checkpoints follow the ordinary rebuild path.
+Quota, cancellation and authoritative replay failures remain terminal. The
+direct API excludes all-relation definitions, capability-selected inputs and
+arbitrary circuits; it does not persist subscriber identities or acknowledgments.
+Schema-changing suffixes retain the strict existing rebaseline behavior.
+
+Seven new regression sources and the extended replay fault harness cover bounded
+codec admission, restart/zero-tick restore, SCC splits, parallel support,
+cross-relation vertex cascades, full-width native rows, exact subsequent
+derivatives, reauthenticated internal corruption, cumulative quota refusal and
+late cancellation/drop without partial publication. Two independent source/API
+reviews found no remaining concrete blocker. Native compilation, formatting,
+Clippy, UBS, runtime and performance qualification remain unrun because the
+executor is unavailable. No passing Rust result is claimed. Keep
+`fgdb-rc1111-durable-watermarks-c1g98` and
+`fgdb-qualify-integrated-nov22-maz0p` open for qualification and broader scope.
+
 ### Path-ordered computed walk kernel — qualification pending
 
 The native computed-row API now admits a single bounded DFS walk whose complete

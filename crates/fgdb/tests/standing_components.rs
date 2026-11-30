@@ -368,3 +368,259 @@ fn compaction_reopen_and_handle_kind_checks_preserve_current_state_boundaries() 
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+// An independent all-source BFS oracle for directed SCCs. Component kernels,
+// checkpoint bytes and maintained rows never participate in expected answers.
+fn checkpoint_oracle(
+    db: &Database<MemVfs>,
+    relation: RelationId,
+    strong: bool,
+) -> BTreeMap<VId, VId> {
+    if !strong {
+        return oracle(db, relation);
+    }
+    let vertices: BTreeSet<_> = db.vertices().unwrap().iter().map(|row| row.vid).collect();
+    let edges = db.edges().unwrap();
+    let mut reachable = BTreeMap::new();
+    for &start in &vertices {
+        let mut seen = BTreeSet::from([start]);
+        let mut pending = vec![start];
+        while let Some(vertex) = pending.pop() {
+            for edge in &edges {
+                if edge.entry.relation == relation
+                    && edge.entry.src == vertex
+                    && seen.insert(edge.entry.dst)
+                {
+                    pending.push(edge.entry.dst);
+                }
+            }
+        }
+        reachable.insert(start, seen);
+    }
+    vertices.iter().map(|&vertex| {
+        let representative = vertices.iter().copied().find(|candidate| {
+            reachable[&vertex].contains(candidate) && reachable[candidate].contains(&vertex)
+        }).unwrap();
+        (vertex, representative)
+    }).collect()
+}
+
+fn check_checkpoint(
+    db: &Database<MemVfs>,
+    query: &QueryCx,
+    handle: &StandingQueryHandle,
+    strong: bool,
+) {
+    let view = db.standing_components(query, handle).unwrap();
+    let actual: BTreeMap<_, _> = view.rows().iter().map(|(pair, weight)| {
+        assert_eq!(weight, &ZWeight::ONE);
+        *pair
+    }).collect();
+    assert_eq!(actual, checkpoint_oracle(db, R, strong));
+    assert_eq!(view.frontier(), db.frontier().unwrap());
+    let native: BTreeMap<_, _> = db.standing_component_rows(query, handle).unwrap()
+        .rows().iter().map(|(row, weight)| {
+            assert_eq!(weight, &ZWeight::ONE);
+            match row.values() {
+                [fgdb_gql::algebra::GraphValue::Vertex(vertex),
+                 fgdb_gql::algebra::GraphValue::Vertex(component)] => (*vertex, *component),
+                _ => panic!("component restore narrowed a native vertex identity"),
+            }
+        }).collect();
+    assert_eq!(native, actual);
+    assert_eq!(db.standing_native_columns(query, handle).unwrap(), &["vertex", "component"]);
+}
+
+fn check_checkpoint_delta(
+    db: &Database<MemVfs>,
+    query: &QueryCx,
+    handle: &StandingQueryHandle,
+    strong: bool,
+    before: &BTreeMap<VId, VId>,
+) {
+    let after = checkpoint_oracle(db, R, strong);
+    let mut expected = BTreeMap::new();
+    for (&vertex, &component) in before {
+        if after.get(&vertex) != Some(&component) {
+            expected.insert((vertex, component), -1_i128);
+        }
+    }
+    for (&vertex, &component) in &after {
+        if before.get(&vertex) != Some(&component) {
+            expected.insert((vertex, component), 1_i128);
+        }
+    }
+    let actual: BTreeMap<_, _> = db.standing_component_delta(query, handle).unwrap()
+        .expect("a real successor must publish its derivative")
+        .rows().iter().map(|(row, weight)| match row.values() {
+            [fgdb_gql::algebra::GraphValue::Vertex(vertex),
+             fgdb_gql::algebra::GraphValue::Vertex(component)] =>
+                ((*vertex, *component), weight.to_i128().unwrap()),
+            _ => panic!("component derivative lost its native identity schema"),
+        }).collect();
+    assert_eq!(actual, expected);
+}
+
+async fn load_components(
+    db: &mut Database<MemVfs>,
+    commit: &fgdb_types::CommitCx,
+    query: &QueryCx,
+    name: &str,
+    strong: bool,
+    policy: GqlQueryPolicy,
+) -> Result<(StandingQueryHandle, fgdb::DerivedCheckpointOutcome), fgdb::DerivedCheckpointError> {
+    if strong {
+        db.load_or_rebuild_standing_strong_components_checkpoint(
+            commit, query, name, R, policy,
+        ).await
+    } else {
+        db.load_or_rebuild_standing_components_checkpoint(
+            commit, query, name, R, policy,
+        ).await
+    }
+}
+
+#[test]
+fn named_component_checkpoints_resume_parallel_support_and_scc_splits_after_restart() {
+    let ((), report) = run_async_under_lab(0x6363_6410, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        for strong in [false, true] {
+            let vfs = MemVfs::new().unwrap();
+            let path = vfs.database_dir();
+            let mut db = Database::create_with_vfs(&commit, vfs.clone(), &path, keys()).await.unwrap();
+            let wide = 1_u128 << 100;
+            let mut seed = WriteBatch::new(R);
+            for vertex in [0, 1, 2, 9, wide] {
+                seed.create_vertex(VId(vertex), vec![], vec![]);
+            }
+            for (id, src, dst) in [(1, 0, 1), (2, 0, 1), (3, 1, 2), (4, 2, 0), (5, 2, wide)] {
+                seed.add_edge(EId(id), VId(src), VId(dst), vec![]);
+            }
+            let mut other = WriteBatch::new(S);
+            other.add_edge(EId(wide), VId(wide), VId(9), vec![]);
+            db.write_atomic(&commit, vec![seed, other]).await.unwrap();
+            let handle = if strong {
+                db.register_standing_strong_components(&query, R, policy()).unwrap()
+            } else {
+                db.register_standing_components(&query, R, policy()).unwrap()
+            };
+            let saved = db.save_standing_components_checkpoint(
+                &commit, &query, &handle, "components",
+            ).await.unwrap();
+            let mut partial = WriteBatch::new(R);
+            partial.delete_edge(EId(1));
+            db.write(&commit, partial).await.unwrap();
+            let mut property_only = WriteBatch::new(S);
+            property_only.set_vertex_property(VId(9), PropertyKeyId(1), Some(CanonicalScalar::Int(7)));
+            let head = db.write(&commit, property_only).await.unwrap();
+            db.compact(&commit).await.unwrap();
+            drop(db);
+
+            let mut db = Database::open_with_vfs(&commit, vfs.clone(), &path, keys()).await.unwrap();
+            let before_window = db.delta_index().unwrap().clone();
+            let no_scan = GqlQueryPolicy::new(0, 100, 10_000_000, 10_000_000);
+            let (restored, outcome) = load_components(
+                &mut db, &commit, &query, "components", strong, no_scan,
+            ).await.unwrap();
+            assert!(matches!(outcome, fgdb::DerivedCheckpointOutcome::CatchUp {
+                watermark_seq, head_seq, commits_replayed: 2, ..
+            } if watermark_seq == saved && head_seq == head));
+            assert_eq!(db.delta_index().unwrap(), &before_window);
+            assert!(db.standing_component_delta(&query, &restored).unwrap().is_none());
+            check_checkpoint(&db, &query, &restored, strong);
+
+            // Exact cumulative restore budgets include kernel reconstruction
+            // and both replay ticks, not a fresh allowance for each phase.
+            let used = *db.standing_components(&query, &restored).unwrap().last_maintenance();
+            for tight in [
+                GqlQueryPolicy::new(0, 100, used.work_units - 1, used.scratch_entries),
+                GqlQueryPolicy::new(0, 100, used.work_units, used.scratch_entries - 1),
+                GqlQueryPolicy::new(0, 4, used.work_units, used.scratch_entries),
+            ] {
+                assert!(load_components(
+                    &mut db, &commit, &query, "components", strong, tight,
+                ).await.is_err());
+                check_checkpoint(&db, &query, &restored, strong);
+            }
+            let (exact, _) = load_components(
+                &mut db, &commit, &query, "components", strong,
+                GqlQueryPolicy::new(0, 100, used.work_units, used.scratch_entries),
+            ).await.unwrap();
+            check_checkpoint(&db, &query, &exact, strong);
+
+            let before_split = checkpoint_oracle(&db, R, strong);
+            let mut last_support = WriteBatch::new(R);
+            last_support.delete_edge(EId(2));
+            db.write(&commit, last_support).await.unwrap();
+            check_checkpoint(&db, &query, &restored, strong);
+            check_checkpoint_delta(&db, &query, &restored, strong, &before_split);
+            // A cascade also retracts the unselected-relation EId retained by
+            // the checkpoint. Losing that input would fail this later tick.
+            let mut cascade = WriteBatch::new(S);
+            cascade.delete_vertex(VId(wide));
+            db.write(&commit, cascade).await.unwrap();
+            check_checkpoint(&db, &query, &restored, strong);
+            db.save_standing_components_checkpoint(
+                &commit, &query, &restored, "components",
+            ).await.unwrap();
+            let expected = checkpoint_oracle(&db, R, strong);
+            drop(db);
+            let mut db = Database::open_with_vfs(&commit, vfs, &path, keys()).await.unwrap();
+            let (restored, outcome) = load_components(
+                &mut db, &commit, &query, "components", strong, no_scan,
+            ).await.unwrap();
+            assert!(matches!(outcome, fgdb::DerivedCheckpointOutcome::CatchUp {
+                commits_replayed: 0, ..
+            }));
+            assert_eq!(checkpoint_oracle(&db, R, strong), expected);
+            assert!(db.standing_component_delta(&query, &restored).unwrap().is_none());
+            check_checkpoint(&db, &query, &restored, strong);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn component_checkpoint_modes_relations_and_missing_files_rebuild_explicitly() {
+    let ((), report) = run_async_under_lab(0x6363_6411, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let mut seed = WriteBatch::new(R);
+        seed.create_vertex(VId(1), vec![], vec![]);
+        seed.create_vertex(VId(2), vec![], vec![]);
+        seed.add_edge(EId(1), VId(1), VId(2), vec![]);
+        db.write(&commit, seed).await.unwrap();
+        let (weak, missing) = load_components(
+            &mut db, &commit, &query, "missing", false, policy(),
+        ).await.unwrap();
+        assert_eq!(missing, fgdb::DerivedCheckpointOutcome::RebuiltFromChronicle {
+            reason: fgdb::DerivedRebuildReason::Missing,
+        });
+        db.save_standing_components_checkpoint(&commit, &query, &weak, "same").await.unwrap();
+        let (strong, mismatched) = load_components(
+            &mut db, &commit, &query, "same", true, policy(),
+        ).await.unwrap();
+        assert_eq!(mismatched, fgdb::DerivedCheckpointOutcome::RebuiltFromChronicle {
+            reason: fgdb::DerivedRebuildReason::CorruptOrIncompatible,
+        });
+        check_checkpoint(&db, &query, &strong, true);
+        let (_, mismatch) = db.load_or_rebuild_standing_components_checkpoint(
+            &commit, &query, "same", S, policy(),
+        ).await.unwrap();
+        assert_eq!(mismatch, fgdb::DerivedCheckpointOutcome::RebuiltFromChronicle {
+            reason: fgdb::DerivedRebuildReason::CorruptOrIncompatible,
+        });
+        let reachability = db.register_standing_reachability(&query, R, policy()).unwrap();
+        assert!(matches!(db.save_standing_components_checkpoint(
+            &commit, &query, &reachability, "wrong-kind",
+        ).await, Err(fgdb::DerivedCheckpointError::Standing(StandingQueryError::Unsupported))));
+        assert!(matches!(db.save_standing_components_checkpoint(
+            &commit, &query, &weak, "",
+        ).await, Err(fgdb::DerivedCheckpointError::EmptyName)));
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
