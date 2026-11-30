@@ -15,6 +15,8 @@
 //! Work/scratch count logical events, not bytes or arbitrary key comparison/
 //! cloning costs. Standard allocation/panic has the parent Z-set boundary.
 
+pub mod checkpoint;
+
 use super::{ComponentError, ComponentUpdate, IncrementalComponents};
 use crate::zset::{ZSet, ZSetError, ZSetEvent, event};
 use crate::{LimbLimit, ZWeight};
