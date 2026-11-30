@@ -47,6 +47,18 @@ fn local_computed_join_delivery_preserves_temporal_markers_and_reports_late_fail
                 false,
             ),
             (
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN r,s,head([r,s]).p+coalesce(NULL,s).p+$by AS cost ORDER BY r,s",
+                2,
+                2,
+                false,
+            ),
+            (
+                "MATCH (a)-[r:R]->(b)-[s:R]->(c) FOR SYSTEM_TIME AS OF SEQ $cut RETURN {first:r,second:s,weights:[edge IN [r,s] | edge.p+$by]} AS doc ORDER BY r,s SKIP $skip LIMIT $take",
+                1,
+                1,
+                true,
+            ),
+            (
                 "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN $by AS repeated ORDER BY r,s",
                 2,
                 2,

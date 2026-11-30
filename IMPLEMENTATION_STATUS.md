@@ -12,6 +12,44 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Bounded property reads through computed element values — qualification pending
+
+Computed vertex, single-edge and fixed-hop source projections now prove
+property demand through element values selected from finite containers and
+lexical bindings. Expressions such as `head([r,s]).score`,
+`coalesce(NULL,s).score` and `[edge IN [r,s] | edge.score]` reuse the
+existing row VM and the exact records retained by the native cursor.
+The same proof serves embedded buffered reads, CLI buffered queries and
+authorized direct/prepared FGP source streams. The concurrent native
+path-ordered walk kernel also shares this proof for its retained endpoint
+bindings; identities extracted from native path collections remain unproved.
+
+The preparation-time analysis tracks current-binding origins through lists,
+constructed maps, indexing, slicing, reversal, CASE/coalesce, comprehensions
+and LET. Nested extraction and the scalar VM's list concatenation retain
+transitive origins. Every lazy branch and private ranking cell contributes to
+the bounded edge/endpoint field union before capability masking and storage
+admission. Literal or otherwise unproved graph identities, metadata reads,
+changing reduction accumulators and unsupported physical sources retain their
+refusals. No additional graph lookup or storage evaluator was introduced.
+
+Native regression sources exercise provenance, lazy demand bounds, lexical
+scope and invalid-origin refusal. Product regressions cover vertex/edge/join
+history, both edge orientations and self-loops, private ordering keys, CLI
+delivery, prepared FGP rebinding and masked fields, LIMIT-zero suffix failures,
+and independent output reservations after join backtracking and reader drop.
+Independent production and regression-source reviews completed. Changed Rust
+sources passed pinned nightly formatting and whitespace checks. Scoped UBS
+scans completed with zero critical findings; assertion/fixture warnings were
+reviewed without an actionable provenance defect. The separate CLI whole-file
+scan was partial because an analyzer could not handle an existing callable;
+the CLI production change is help text only. Pinned all-targets and reduced-debug
+library checks both exited 101 when
+rustc compiling the exact asupersync revision received SIGKILL, before any
+first-party diagnostic. Runtime, Clippy and exact-tree qualification remain
+unrun; no passing Rust test result is claimed. Keep `fgdb-w5-executor-olp` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Durable direct component checkpoints — qualification pending
 
 Direct weak- and strong-component registrations now have named authenticated

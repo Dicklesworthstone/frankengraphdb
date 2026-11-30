@@ -297,12 +297,133 @@ fn computed_dfs_order_matches_independent_routes_without_sorting() {
 }
 
 #[test]
+fn endpoint_aliases_keep_zero_hop_and_retained_route_properties() {
+    let select = |list, index| GraphSetValue::Index {
+        list: Box::new(list),
+        index: Box::new(GraphSetValue::Value(GraphValue::Scalar(
+            CanonicalScalar::Int(index),
+        ))),
+    };
+    let field = |map| GraphSetValue::MapGet {
+        map: Box::new(map),
+        key: "p".into(),
+        property: GraphElementKey::Property(P),
+    };
+    for mask in [0, 31] {
+        for direction in [
+            GlaDirection::Forward,
+            GlaDirection::Reverse,
+            GlaDirection::Undirected,
+        ] {
+            for (minimum, maximum) in [(0, 0), (0, 2), (1, 2)] {
+                let text = text(direction, minimum, maximum);
+                let endpoints =
+                    GraphSetValue::List(vec![GraphSetValue::Column(1), GraphSetValue::Column(2)]);
+                let query = input(&text, GraphWalkSearch::All, true)
+                    .project(
+                        vec![
+                            GraphSetProjection::new("route", GraphSetValue::Column(0)),
+                            GraphSetProjection::new("first", field(select(endpoints.clone(), 0))),
+                            GraphSetProjection::new(
+                                "last",
+                                field(GraphSetValue::Let {
+                                    values: vec![endpoints],
+                                    body: Box::new(select(GraphSetValue::Local(0), -1)),
+                                }),
+                            ),
+                        ],
+                        GraphSetQuantifier::All,
+                    )
+                    .unwrap();
+                let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
+                assert_eq!(
+                    plan.selected_property_demand(),
+                    EdgeScanPropertySelection {
+                        edge: PropertySelection::EMPTY,
+                        endpoints: PropertySelection::one(P),
+                    }
+                );
+                let mut source = ProjectionSource::new(mask);
+                // The shared route oracle expects the fixture's field to be
+                // present. Compute its paths first, then independently model
+                // the one missing field by each route's endpoint identity.
+                let mut expected: Vec<_> = oracle(
+                    &source.source.data,
+                    direction,
+                    minimum,
+                    maximum,
+                    GraphWalkSearch::All,
+                    true,
+                )
+                .into_iter()
+                .map(|row| {
+                    let field = |endpoint: usize, value: usize| {
+                        if row[endpoint] == GraphValue::Vertex(IDS[1]) {
+                            GraphValue::Scalar(CanonicalScalar::Null)
+                        } else {
+                            row[value].clone()
+                        }
+                    };
+                    vec![row[2].clone(), field(0, 6), field(1, 7)]
+                })
+                .collect();
+                expected.sort();
+                // A retained identity with a missing field must remain NULL,
+                // including when it is both ends of an empty path.
+                Arc::get_mut(&mut source.source.data)
+                    .unwrap()
+                    .vertices
+                    .get_mut(&IDS[1])
+                    .unwrap()
+                    .clear();
+                let counts = source.source.counts.clone();
+                let copied = source.copied.clone();
+                let mut cursor = AsyncGraphWalkProjectionCursor::new(source, plan, wide(), ok);
+                let mut actual = Vec::new();
+                while let Some(row) = run(cursor.next()) {
+                    actual.push(row.unwrap().values().to_vec());
+                }
+                assert_eq!(actual, expected, "{mask} {text}");
+                assert_eq!(cursor.state(), EdgeScanState::Exhausted);
+                assert!(counts.peak.load(Ordering::SeqCst) <= maximum as usize + 2);
+                assert_released(&counts, &copied);
+
+                // The aliases borrow the same current frame: no additional
+                // root or incident history is opened to resolve a receiver.
+                let baseline = Source::new(mask);
+                let baseline_counts = baseline.counts.clone();
+                let plan =
+                    AsyncGraphWalkPlan::compile_path_ordered(prepared(&text).plan()).unwrap();
+                let mut baseline = AsyncGraphWalkCursor::new(baseline, plan, wide(), ok);
+                while let Some(row) = run(baseline.next()) {
+                    row.unwrap();
+                }
+                assert_eq!(
+                    cursor.row_stats().snapshot_records,
+                    baseline.row_stats().snapshot_records
+                );
+                assert_eq!(
+                    counts.roots.load(Ordering::SeqCst),
+                    baseline_counts.roots.load(Ordering::SeqCst)
+                );
+                assert_eq!(
+                    counts.seeks.load(Ordering::SeqCst),
+                    baseline_counts.seeks.load(Ordering::SeqCst)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hidden_path_order_keeps_duplicate_values_and_the_complete_source_intake() {
     let text = text(GlaDirection::Undirected, 0, 2);
     let native = prepared(&text);
     let mut baseline = AsyncGraphWalkCursor::new(
         Source::new(31),
-        AsyncGraphWalkPlan::compile_sort_input(native.plan()).unwrap().0,
+        AsyncGraphWalkPlan::compile_sort_input(native.plan())
+            .unwrap()
+            .0,
         wide(),
         ok,
     );
@@ -374,11 +495,8 @@ fn hidden_path_order_keeps_duplicate_values_and_the_complete_source_intake() {
 #[test]
 fn property_demand_covers_native_predicates_and_all_lazy_operands() {
     let make = |overflow| {
-        let fields = GraphSetValue::List(
-            (0..16)
-                .map(|key| property(2, PropertyKeyId(key)))
-                .collect(),
-        );
+        let fields =
+            GraphSetValue::List((0..16).map(|key| property(2, PropertyKeyId(key))).collect());
         let value = if overflow {
             GraphSetValue::Case {
                 arms: vec![(
@@ -414,33 +532,60 @@ fn property_demand_covers_native_predicates_and_all_lazy_operands() {
     let indirect = GraphSetValue::MapGet {
         map: Box::new(GraphSetValue::Index {
             list: Box::new(GraphSetValue::Column(4)),
-            index: Box::new(GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Int(0)))),
+            index: Box::new(GraphSetValue::Value(GraphValue::Scalar(
+                CanonicalScalar::Int(0),
+            ))),
         }),
         key: "p".into(),
         property: GraphElementKey::Property(P),
     };
-    let query = input(&text(GlaDirection::Forward, 0, 2), GraphWalkSearch::All, true)
-        .project(
-            vec![
-                GraphSetProjection::new("route", GraphSetValue::Column(0)),
-                GraphSetProjection::new("outside_binding", indirect),
-            ],
-            GraphSetQuantifier::All,
-        )
-        .unwrap();
+    let query = input(
+        &text(GlaDirection::Forward, 0, 2),
+        GraphWalkSearch::All,
+        true,
+    )
+    .project(
+        vec![
+            GraphSetProjection::new("route", GraphSetValue::Column(0)),
+            GraphSetProjection::new("outside_binding", indirect),
+        ],
+        GraphSetQuantifier::All,
+    )
+    .unwrap();
     assert!(AsyncGraphWalkProjectionPlan::compile(&query).is_err());
 }
 
 #[test]
 fn unproved_source_and_output_order_refuse_even_with_an_empty_page() {
     for (native, search) in [
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN a,p,b", GraphWalkSearch::All),
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN length(p),p", GraphWalkSearch::All),
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN p,a ORDER BY p DESC", GraphWalkSearch::All),
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN p,a LIMIT 1", GraphWalkSearch::All),
-        ("MATCH p=(a)-[:R*0..]->(b) RETURN p,a", GraphWalkSearch::Trail),
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN p,a", GraphWalkSearch::AnyShortest),
-        ("MATCH p=(a)-[:R*0..2]->(b) RETURN p,a", GraphWalkSearch::AllShortest),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN a,p,b",
+            GraphWalkSearch::All,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN length(p),p",
+            GraphWalkSearch::All,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN p,a ORDER BY p DESC",
+            GraphWalkSearch::All,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN p,a LIMIT 1",
+            GraphWalkSearch::All,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..]->(b) RETURN p,a",
+            GraphWalkSearch::Trail,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN p,a",
+            GraphWalkSearch::AnyShortest,
+        ),
+        (
+            "MATCH p=(a)-[:R*0..2]->(b) RETURN p,a",
+            GraphWalkSearch::AllShortest,
+        ),
     ] {
         let query = input(native, search, true)
             .project(
@@ -449,7 +594,10 @@ fn unproved_source_and_output_order_refuse_even_with_an_empty_page() {
             )
             .unwrap()
             .with_page(0, Some(0));
-        assert!(AsyncGraphWalkProjectionPlan::compile(&query).is_err(), "{native}");
+        assert!(
+            AsyncGraphWalkProjectionPlan::compile(&query).is_err(),
+            "{native}"
+        );
     }
     let native = input(
         "MATCH p=(a)-[:R*0..2]->(b) RETURN p,a",
@@ -527,7 +675,10 @@ fn skipped_and_suffix_expression_failures_keep_native_ordinals() {
                 error,
             }))) if error.kind == crate::GraphIntegerErrorKind::DivisionByZero
         ));
-        assert_eq!(cursor.row_stats().result_rows, u64::from(offset == 0 && count == 1));
+        assert_eq!(
+            cursor.row_stats().result_rows,
+            u64::from(offset == 0 && count == 1)
+        );
         assert_eq!(cursor.state(), EdgeScanState::Failed);
         assert!(run(cursor.next()).is_none());
         assert_released(&counts, &copied);
@@ -536,7 +687,11 @@ fn skipped_and_suffix_expression_failures_keep_native_ordinals() {
 
 #[test]
 fn output_copies_stay_charged_after_close_and_refuse_before_copying() {
-    let query = computed(&text(GlaDirection::Forward, 0, 2), GraphWalkSearch::All, true);
+    let query = computed(
+        &text(GlaDirection::Forward, 0, 2),
+        GraphWalkSearch::All,
+        true,
+    );
     let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
     let source = ProjectionSource::new(31);
     let counts = source.source.counts.clone();
@@ -562,9 +717,9 @@ fn output_copies_stay_charged_after_close_and_refuse_before_copying() {
     let mut cursor = AsyncGraphWalkProjectionCursor::new(source, plan, wide(), ok);
     assert!(matches!(
         run(cursor.next()),
-        Some(Err(GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(
-            "computed output reservation refused"
-        )))))
+        Some(Err(GqlQueryError::Source(ScanError::Edge(
+            EdgeScanError::Source("computed output reservation refused")
+        ))))
     ));
     assert_eq!(cursor.state(), EdgeScanState::Failed);
     assert!(run(cursor.next()).is_none());
@@ -573,7 +728,11 @@ fn output_copies_stay_charged_after_close_and_refuse_before_copying() {
 
 #[test]
 fn dropping_a_pending_computed_walk_releases_the_root_and_source() {
-    let query = computed(&text(GlaDirection::Forward, 1, 2), GraphWalkSearch::All, true);
+    let query = computed(
+        &text(GlaDirection::Forward, 1, 2),
+        GraphWalkSearch::All,
+        true,
+    );
     let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
     let mut source = ProjectionSource::new(31);
     source.source.edge_fault = Fault::Pending;
@@ -601,8 +760,12 @@ fn dropping_a_pending_computed_walk_releases_the_root_and_source() {
 
 #[test]
 fn computed_pages_share_exact_budgets_and_cancel_at_every_checkpoint() {
-    let query = computed(&text(GlaDirection::Forward, 0, 1), GraphWalkSearch::All, true)
-        .with_page(1, Some(1));
+    let query = computed(
+        &text(GlaDirection::Forward, 0, 1),
+        GraphWalkSearch::All,
+        true,
+    )
+    .with_page(1, Some(1));
     let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let count = seen.clone();
@@ -628,16 +791,12 @@ fn computed_pages_share_exact_budgets_and_cancel_at_every_checkpoint() {
         let counts = source.source.counts.clone();
         let copied = source.copied.clone();
         let mut called = 0;
-        let mut cursor = AsyncGraphWalkProjectionCursor::new(
-            source,
-            plan.clone(),
-            wide(),
-            move || {
+        let mut cursor =
+            AsyncGraphWalkProjectionCursor::new(source, plan.clone(), wide(), move || {
                 let at = called;
                 called += 1;
                 if at == stop { Err(at) } else { Ok(()) }
-            },
-        );
+            });
         let mut failure = None;
         while let Some(row) = run(cursor.next()) {
             if let Err(error) = row {
@@ -686,8 +845,12 @@ fn computed_pages_share_exact_budgets_and_cancel_at_every_checkpoint() {
 
 #[test]
 fn source_failure_after_the_selected_page_is_not_successful_exhaustion() {
-    let query = computed(&text(GlaDirection::Forward, 0, 2), GraphWalkSearch::All, true)
-        .with_page(0, Some(1));
+    let query = computed(
+        &text(GlaDirection::Forward, 0, 2),
+        GraphWalkSearch::All,
+        true,
+    )
+    .with_page(0, Some(1));
     let plan = AsyncGraphWalkProjectionPlan::compile(&query).unwrap();
     let mut source = ProjectionSource::new(31);
     source.source.edge_fault = Fault::Io;
@@ -698,9 +861,9 @@ fn source_failure_after_the_selected_page_is_not_successful_exhaustion() {
     assert_eq!(cursor.row_stats().result_rows, 1);
     assert!(matches!(
         run(cursor.next()),
-        Some(Err(GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(
-            "edge read"
-        )))))
+        Some(Err(GqlQueryError::Source(ScanError::Edge(
+            EdgeScanError::Source("edge read")
+        ))))
     ));
     assert_eq!(cursor.state(), EdgeScanState::Failed);
     assert!(run(cursor.next()).is_none());

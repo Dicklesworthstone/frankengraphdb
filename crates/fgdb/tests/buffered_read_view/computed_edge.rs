@@ -57,6 +57,8 @@ fn local_computed_edges_preserve_endpoint_history_orientation_and_loop_multiplic
                 "MATCH (a)<-[r:R]-(b) RETURN r AS id,a.p-b.p+r.p+$by AS cost ORDER BY id",
                 "MATCH (a)-[r:R]-(b) RETURN r AS id,a AS origin,r.p+a.p+$by AS cost ORDER BY id,origin",
                 "MATCH (a)-[r:R]-(b) RETURN {edge:r,origin:a,cost:r.p+a.p+b.p+$by,missing:b.missing} AS doc ORDER BY r,a SKIP 1 LIMIT 3",
+                "MATCH (a)-[r:R]-(b) RETURN r,a,head([r]).p+head([a,b]).p+last([a,b]).p+$by AS cost ORDER BY r,a",
+                "MATCH (a)<-[r:R]-(b) RETURN r,[node IN [a,b] | node.p+$by] AS values,coalesce(NULL,r).p AS weight ORDER BY r",
                 "MATCH (a)-[r:R]-(b) RETURN $by AS repeated ORDER BY r,a",
                 "MATCH (a)-[r:R]->(b) RETURN r AS id,r.p+a.p+$by AS cost ORDER BY id LIMIT 0",
             ] {

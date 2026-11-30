@@ -343,10 +343,12 @@ input and output prove ascending identity order, including private ordering keys
   MATCH (a)-[r:KNOWS]->(b)-[s:KNOWS]->(c) RETURN r,s,r.age+s.age AS cost ORDER BY r,s
 Joins require every traversed edge identity in order; an undirected root also
 requires its source vertex immediately after the first edge identity.
-Properties come from the current vertex, bound edges or endpoints. Every row is
-evaluated before final SKIP/LIMIT, including the suffix and a LIMIT 0 query.
+Properties come from the current vertex, bound edges or endpoints, including
+proved receivers selected through lists, maps and lexical bindings. Every row
+is evaluated before final SKIP/LIMIT, including the suffix and a LIMIT 0 query.
 Projection allocations stay charged through row flush. Other computed source
-shapes, indirect property reads and unproved ordering refuse before graph open.
+shapes, unproved property receivers and unproved ordering refuse before graph
+open.
 --buffer-memory-bytes (default 67108864) bounds graph admission, cache, scan,
 evaluation and retained native rows; --buffer-source-bytes (default 1073741824)
 bounds admission reads including birth-patch refaults. The root byte ceiling is

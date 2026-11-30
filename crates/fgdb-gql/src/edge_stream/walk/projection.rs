@@ -19,10 +19,12 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 ///
 /// Native predicates, projected fields and every outer VM operand contribute
 /// to finite edge/endpoint property unions before source authorization.
-/// Direct current-binding element columns may read those admitted fields.
-/// Indirect receivers, metadata, additional atoms, OPTIONAL, shortest breadth
-/// searches and unproved order refuse. Lists, maps and lazy expressions keep
-/// their ordinary VM semantics without collecting all matching paths.
+/// Current-binding element columns and aliases whose origins are completely
+/// proved may read those fields. Native path/vertex/edge collections cannot
+/// supply field receivers. Unproved origins, metadata, additional atoms,
+/// OPTIONAL, shortest breadth searches and unproved order refuse. Lists, maps
+/// and lazy expressions keep their ordinary VM semantics without collecting
+/// all matching paths.
 #[derive(Clone)]
 pub struct AsyncGraphWalkProjectionPlan {
     input: AsyncGraphWalkPlan,
