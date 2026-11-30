@@ -576,7 +576,8 @@ impl GraphSetValue {
     }
 
     /// The same row-local VM with property reads through the scan's admitted
-    /// source. Metadata and random draws still require their own host/order
+    /// source. Stored edge endpoints use the same retained-record proof.
+    /// Catalog metadata and random draws still require their own host/order
     /// contract, including when they occur in an unevaluated lazy branch.
     pub(crate) fn is_element_scan_local(&self) -> bool {
         self.is_scan_value(true)
@@ -593,6 +594,11 @@ impl GraphSetValue {
             | Self::Local(_) => true,
             // The reader-free profile remains conservative even for maps.
             Self::MapGet { map, .. } => properties && accepts(map),
+            Self::ElementMetadata {
+                kind: GraphElementMetadata::StartNode | GraphElementMetadata::EndNode,
+                value,
+                ..
+            } => properties && accepts(value),
             Self::ElementMetadata { .. } | Self::Random { .. } => false,
             Self::List(values) => values.iter().all(accepts),
             Self::Size(value)

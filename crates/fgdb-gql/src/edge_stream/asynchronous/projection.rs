@@ -19,7 +19,8 @@ type ProjectionResult<T, E, C> = Result<T, GqlQueryError<ScanError<E>, C>>;
 /// All native predicates and outer VM cells contribute bounded edge/endpoint
 /// property demands. Container selection, conditionals and lexical locals may
 /// read fields only when their complete provenance is the retained edge or its
-/// endpoints. Unknown receivers, metadata, joins and unproved order refuse.
+/// endpoints. Stored edge endpoints use the same retained record. Unknown
+/// receivers, catalog metadata, joins and unproved order refuse.
 #[derive(Clone)]
 pub struct AsyncEdgeProjectionPlan {
     input: AsyncEdgeScanPlan,
@@ -213,44 +214,58 @@ impl<S: AsyncEdgeScanSource, F> AsyncEdgeProjectionCursor<S, F> {
                         GqlQueryError::Source(ScanError::Edge(EdgeScanError::Source(error)))
                     })
                 };
-                self.pull.project_with_properties(
+                self.pull.project_with_elements(
                     &row,
                     ordinal,
                     &mut |event| charge(event),
-                    &mut |element, key| {
-                        charge(GlaExecutionEvent::Work)?;
-                        let edge = record.edge();
-                        let properties = match element {
-                            ElementId::Edge(requested) if requested == eid => edge.properties,
-                            ElementId::Vertex(vid) if vid == edge.source || vid == edge.target => {
-                                record
-                                    .vertex(vid)
-                                    .ok_or_else(|| {
-                                        GqlQueryError::Source(ScanError::Edge(
-                                            EdgeScanError::DanglingEndpoint,
-                                        ))
-                                    })?
-                                    .properties
-                            }
-                            _ => {
-                                return Err(GqlQueryError::Source(ScanError::Edge(
-                                    EdgeScanError::Plan(EdgeScanBuildError { operator: 0 }),
-                                )));
-                            }
-                        };
-                        for (field, value) in properties {
+                    &mut crate::with_element_metadata(
+                        |element, key| {
                             charge(GlaExecutionEvent::Work)?;
-                            if *field == key {
-                                // Canonical copy admission precedes clone;
-                                // the VM separately admits its owned conversion.
-                                GraphValue::charge_property_value(value, &mut |event| {
-                                    charge(event)
-                                })?;
-                                return Ok(Some(value.clone()));
+                            let edge = record.edge();
+                            let properties = match element {
+                                ElementId::Edge(requested) if requested == eid => edge.properties,
+                                ElementId::Vertex(vid)
+                                    if vid == edge.source || vid == edge.target =>
+                                {
+                                    record
+                                        .vertex(vid)
+                                        .ok_or_else(|| {
+                                            GqlQueryError::Source(ScanError::Edge(
+                                                EdgeScanError::DanglingEndpoint,
+                                            ))
+                                        })?
+                                        .properties
+                                }
+                                _ => {
+                                    return Err(GqlQueryError::Source(ScanError::Edge(
+                                        EdgeScanError::Plan(EdgeScanBuildError { operator: 0 }),
+                                    )));
+                                }
+                            };
+                            for (field, value) in properties {
+                                charge(GlaExecutionEvent::Work)?;
+                                if *field == key {
+                                    // Canonical copy admission precedes clone;
+                                    // the VM separately admits its owned conversion.
+                                    GraphValue::charge_property_value(value, &mut |event| {
+                                        charge(event)
+                                    })?;
+                                    return Ok(Some(value.clone()));
+                                }
                             }
-                        }
-                        Ok(None)
-                    },
+                            Ok(None)
+                        },
+                        |element, kind, _catalog, control| {
+                            endpoint_metadata::<S::Error, C>(
+                                element,
+                                kind,
+                                control,
+                                |requested, _| {
+                                    Ok((requested == eid).then(|| record.edge()))
+                                },
+                            )
+                        },
+                    ),
                     |column, error| {
                         GqlQueryError::Source(ScanError::Projection {
                             row: ordinal,

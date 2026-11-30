@@ -403,3 +403,334 @@ fn conditional_receiver_demands_both_element_kinds_even_when_one_arm_is_unselect
         }
     );
 }
+
+fn endpoint_scalar(value: CanonicalScalar) -> GraphSetValue {
+    GraphSetValue::Value(GraphValue::Scalar(value))
+}
+
+fn stored_endpoint(kind: crate::GraphElementMetadata, value: GraphSetValue) -> GraphSetValue {
+    GraphSetValue::ElementMetadata {
+        kind,
+        value: Box::new(value),
+        catalog: None,
+    }
+}
+
+fn endpoint_field(value: GraphSetValue, key: PropertyKeyId) -> GraphSetValue {
+    GraphSetValue::MapGet {
+        map: Box::new(value),
+        key: format!("p{}", key.0).into(),
+        property: GraphElementKey::Property(key),
+    }
+}
+
+#[test]
+fn stored_endpoints_follow_physical_edges_through_reverse_aliases_and_owned_outputs() {
+    use crate::GraphElementMetadata::{EndNode, StartNode};
+
+    for direction in [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ] {
+        for any in [false, true] {
+            for page in [None, Some((1, 2))] {
+                let (left, right) = match direction {
+                    GlaDirection::Forward => ("-", "->"),
+                    GlaDirection::Reverse => ("<-", "-"),
+                    GlaDirection::Undirected => ("-", "-"),
+                };
+                let relation = if any { "" } else { ":R" };
+                let mut query = root(&format!(
+                    "MATCH (a){left}[r{relation}]{right}(b) RETURN r,a,b"
+                ))
+                .project(
+                    vec![
+                        GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                        GraphSetProjection::new("a", GraphSetValue::Column(1)),
+                        GraphSetProjection::new("b", GraphSetValue::Column(2)),
+                        GraphSetProjection::new(
+                            "from",
+                            stored_endpoint(
+                                StartNode,
+                                GraphSetValue::Index {
+                                    list: Box::new(GraphSetValue::List(vec![
+                                        GraphSetValue::Column(0),
+                                    ])),
+                                    index: Box::new(endpoint_scalar(
+                                        CanonicalScalar::Int(0),
+                                    )),
+                                },
+                            ),
+                        ),
+                        GraphSetProjection::new(
+                            "to",
+                            GraphSetValue::Let {
+                                values: vec![GraphSetValue::Column(0)],
+                                body: Box::new(stored_endpoint(EndNode, GraphSetValue::Local(0))),
+                            },
+                        ),
+                        GraphSetProjection::new(
+                            "from_fields",
+                            GraphSetValue::Comprehension {
+                                list: Box::new(GraphSetValue::List(vec![GraphSetValue::Column(0)])),
+                                filter: None,
+                                map: Some(Box::new(endpoint_field(
+                                    stored_endpoint(StartNode, GraphSetValue::Local(0)),
+                                    P,
+                                ))),
+                            },
+                        ),
+                        GraphSetProjection::new(
+                            "to_field",
+                            endpoint_field(
+                                GraphSetValue::Index {
+                                    list: Box::new(GraphSetValue::List(vec![stored_endpoint(
+                                        EndNode,
+                                        GraphSetValue::Column(0),
+                                    )])),
+                                    index: Box::new(endpoint_scalar(
+                                        CanonicalScalar::Int(0),
+                                    )),
+                                },
+                                P,
+                            ),
+                        ),
+                    ],
+                    GraphSetQuantifier::All,
+                )
+                .unwrap();
+                if let Some((offset, count)) = page {
+                    query = query.with_page(offset, Some(count));
+                }
+                let plan = AsyncEdgeProjectionPlan::compile(&query).unwrap();
+                assert_eq!(
+                    plan.selected_property_demand(),
+                    EdgeScanPropertySelection {
+                        edge: PropertySelection::EMPTY,
+                        endpoints: PropertySelection::one(P),
+                    }
+                );
+                let input = inputs();
+                let mut expected = oracle(
+                    &input,
+                    direction,
+                    any,
+                    0,
+                    page.map_or(0, |(offset, _)| offset as usize),
+                    page.map_or(usize::MAX, |(_, count)| count as usize),
+                );
+                for row in &mut expected {
+                    let GraphValue::Edge(eid) = row[0] else {
+                        panic!("independent edge identity");
+                    };
+                    let image = input
+                        .iter()
+                        .find(|(id, _)| *id == eid)
+                        .unwrap()
+                        .1
+                        .as_ref()
+                        .unwrap();
+                    let field = |vid| {
+                        let vertex = image.vertices.iter().find(|vertex| vertex.id == vid).unwrap();
+                        scalar(
+                            vertex.properties.first().map(|(_, value)| value.as_scalar().unwrap()),
+                        )
+                    };
+                    row.truncate(3);
+                    row.extend([
+                        GraphValue::Vertex(image.source),
+                        GraphValue::Vertex(image.target),
+                        GraphValue::List(vec![field(image.source)].into()),
+                        field(image.target),
+                    ]);
+                }
+                let input_len = input.len();
+                let mut source = Source::new(input);
+                source.expected_columns = 3;
+                let counts = source.counts.clone();
+                let mut cursor = AsyncEdgeProjectionCursor::new(source, plan, policy(), ok);
+                let mut rows = Vec::new();
+                while let Some(row) = run(cursor.next()) {
+                    rows.push(row.unwrap());
+                }
+                assert_eq!(
+                    rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+                    expected,
+                    "{direction:?}, any {any}, page {page:?}"
+                );
+                assert_eq!(counts.reads.load(Ordering::SeqCst), input_len + 1);
+                assert_eq!(counts.built.load(Ordering::SeqCst), input_len - 1);
+                assert_eq!(counts.maximum_records.load(Ordering::SeqCst), 1);
+                assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+                assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+                assert_eq!(counts.guards.load(Ordering::SeqCst), rows.len());
+                drop(cursor);
+                assert_eq!(
+                    rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+                    expected
+                );
+                drop(rows);
+                assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_demands_keep_edge_and_vertex_domains_and_scan_every_lazy_operand() {
+    use crate::GraphElementMetadata::{EndNode, StartNode};
+
+    let make = |overflow| {
+        let fields = GraphSetValue::List(
+            (0..16)
+                .map(|key| {
+                    endpoint_field(
+                        stored_endpoint(StartNode, GraphSetValue::Column(0)),
+                        PropertyKeyId(key),
+                    )
+                })
+                .collect(),
+        );
+        let fields = if overflow {
+            GraphSetValue::Case {
+                arms: vec![(endpoint_scalar(CanonicalScalar::Bool(true)), fields)],
+                otherwise: Some(Box::new(endpoint_field(
+                    stored_endpoint(EndNode, GraphSetValue::Column(0)),
+                    PropertyKeyId(16),
+                ))),
+            }
+        } else {
+            fields
+        };
+        root("MATCH (a)-[r:R]->(b) RETURN r,a,b")
+            .project(
+                vec![
+                    GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                    GraphSetProjection::new("fields", fields),
+                    GraphSetProjection::new("edge_field", property(0, PropertyKeyId(99))),
+                ],
+                GraphSetQuantifier::All,
+            )
+            .unwrap()
+            .with_page(0, Some(0))
+    };
+    let selected = AsyncEdgeProjectionPlan::compile(&make(false))
+        .unwrap()
+        .selected_property_demand();
+    assert_eq!(selected.edge, PropertySelection::one(PropertyKeyId(99)));
+    assert_eq!(selected.endpoints.len(), 16);
+    assert!(AsyncEdgeProjectionPlan::compile(&make(true)).is_err());
+
+    let mixed_key = PropertyKeyId(99);
+    let mixed = root("MATCH (a)-[r:R]->(b) RETURN r,a,b")
+        .project(
+            vec![
+                GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                GraphSetProjection::new(
+                    "field",
+                    endpoint_field(
+                        GraphSetValue::Case {
+                            arms: vec![(
+                                endpoint_scalar(CanonicalScalar::Bool(true)),
+                                GraphSetValue::Column(0),
+                            )],
+                            otherwise: Some(Box::new(stored_endpoint(
+                                StartNode,
+                                GraphSetValue::Column(0),
+                            ))),
+                        },
+                        mixed_key,
+                    ),
+                ),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .with_page(0, Some(0));
+    assert_eq!(
+        AsyncEdgeProjectionPlan::compile(&mixed).unwrap().selected_property_demand(),
+        EdgeScanPropertySelection {
+            edge: PropertySelection::one(mixed_key),
+            endpoints: PropertySelection::one(mixed_key),
+        }
+    );
+
+    for receiver in [
+        GraphSetValue::Value(GraphValue::Edge(EId(1))),
+        GraphSetValue::Index {
+            list: Box::new(GraphSetValue::Value(GraphValue::List(
+                vec![GraphValue::Edge(EId(1))].into(),
+            ))),
+            index: Box::new(endpoint_scalar(CanonicalScalar::Int(0))),
+        },
+        GraphSetValue::Case {
+            arms: vec![(
+                endpoint_scalar(CanonicalScalar::Bool(true)),
+                GraphSetValue::Column(0),
+            )],
+            otherwise: Some(Box::new(GraphSetValue::Value(GraphValue::Edge(EId(1))))),
+        },
+    ] {
+        let query = root("MATCH (a)-[r:R]->(b) RETURN r,a,b")
+            .project(
+                vec![
+                    GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                    GraphSetProjection::new("outside", stored_endpoint(StartNode, receiver)),
+                ],
+                GraphSetQuantifier::All,
+            )
+            .unwrap()
+            .with_page(0, Some(0));
+        assert!(AsyncEdgeProjectionPlan::compile(&query).is_err());
+    }
+}
+
+#[test]
+fn endpoint_null_and_wrong_type_keep_skipped_and_suffix_failures() {
+    use crate::GraphElementMetadata::StartNode;
+
+    for (offset, count) in [(0, 0), (0, 1), (2, 1)] {
+        let query = root("MATCH (a)-[r:R]->(b) RETURN r,a,b")
+            .project(
+                vec![
+                    GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                    GraphSetProjection::new("from", stored_endpoint(StartNode, property(0, P))),
+                ],
+                GraphSetQuantifier::All,
+            )
+            .unwrap()
+            .with_page(offset, Some(count));
+        let plan = AsyncEdgeProjectionPlan::compile(&query).unwrap();
+        let mut input = inputs();
+        input.truncate(3);
+        let mut missing = (**input[1].1.as_ref().unwrap()).clone();
+        missing.properties.clear();
+        input[1].1 = Some(Arc::new(missing));
+        let mut source = Source::new(input);
+        source.expected_columns = 3;
+        let counts = source.counts.clone();
+        let mut cursor = AsyncEdgeProjectionCursor::new(source, plan, policy(), ok);
+        if offset == 0 && count == 1 {
+            let first = run(cursor.next()).unwrap().unwrap();
+            assert_eq!(first.values()[1], GraphValue::Scalar(CanonicalScalar::Null));
+        }
+        assert!(matches!(
+            run(cursor.next()),
+            Some(Err(GqlQueryError::Source(ScanError::Projection {
+                row: 1,
+                column: 1,
+                error,
+            }))) if error.kind == crate::GraphIntegerErrorKind::IncompatibleOperands
+        ));
+        assert_eq!(
+            cursor.row_stats().result_rows,
+            u64::from(offset == 0 && count == 1)
+        );
+        assert_eq!(cursor.state(), EdgeScanState::Failed);
+        assert!(run(cursor.next()).is_none());
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+    }
+}

@@ -59,6 +59,9 @@ fn local_computed_edges_preserve_endpoint_history_orientation_and_loop_multiplic
                 "MATCH (a)-[r:R]-(b) RETURN {edge:r,origin:a,cost:r.p+a.p+b.p+$by,missing:b.missing} AS doc ORDER BY r,a SKIP 1 LIMIT 3",
                 "MATCH (a)-[r:R]-(b) RETURN r,a,head([r]).p+head([a,b]).p+last([a,b]).p+$by AS cost ORDER BY r,a",
                 "MATCH (a)<-[r:R]-(b) RETURN r,[node IN [a,b] | node.p+$by] AS values,coalesce(NULL,r).p AS weight ORDER BY r",
+                "MATCH (a)-[r:R]->(b) RETURN r,startNode(r),endNode(r),startNode(r).p+endNode(r).p+$by AS cost ORDER BY r",
+                "MATCH (a)<-[r:R]-(b) RETURN r,startNode(head([r])).p+$by AS physical_from,endNode(coalesce(NULL,r)).p AS physical_to ORDER BY r",
+                "MATCH (a)-[r:R]-(b) RETURN r,a,[edge IN [r,r] | [startNode(edge),endNode(edge),startNode(edge).p+$by,endNode(edge).missing]] AS endpoints ORDER BY r,a",
                 "MATCH (a)-[r:R]-(b) RETURN $by AS repeated ORDER BY r,a",
                 "MATCH (a)-[r:R]->(b) RETURN r AS id,r.p+a.p+$by AS cost ORDER BY id LIMIT 0",
             ] {
@@ -158,34 +161,36 @@ fn local_computed_edge_refusals_precede_faults_and_final_pages_validate_every_or
             assert_eq!(view.buffer_stats(), before);
             assert_eq!(pool.used(), baseline);
         }
-        for count in [0, 1] {
-            let prepared = projection(
-                &format!(
-                    "MATCH (a)-[r:R]-(b) RETURN r AS id,a AS origin,12/(r.p-5) AS cost ORDER BY id,origin LIMIT {count}",
-                ),
-                &args,
-            );
-            let mut policy = query_policy();
-            policy.rows = GqlExecutionBudget::new(100, count);
-            let mut cursor = view
-                .stream_graph_projection_governed(&cx, &prepared, policy)
-                .unwrap();
-            if count == 1 {
-                let row = cursor.next().await.unwrap().unwrap();
-                assert_eq!(row.values()[0], GraphValue::Edge(EId(101)));
+        for expression in ["12/(r.p-5)", "12/(22-startNode(r).p)"] {
+            for count in [0, 1] {
+                let prepared = projection(
+                    &format!(
+                        "MATCH (a)-[r:R]-(b) RETURN r AS id,a AS origin,{expression} AS cost ORDER BY id,origin LIMIT {count}",
+                    ),
+                    &args,
+                );
+                let mut policy = query_policy();
+                policy.rows = GqlExecutionBudget::new(100, count);
+                let mut cursor = view
+                    .stream_graph_projection_governed(&cx, &prepared, policy)
+                    .unwrap();
+                if count == 1 {
+                    let row = cursor.next().await.unwrap().unwrap();
+                    assert_eq!(row.values()[0], GraphValue::Edge(EId(101)));
+                }
+                assert!(matches!(
+                    cursor.next().await,
+                    Some(Err(GqlQueryError::Source(ScanError::Projection {
+                        row: 4,
+                        column: 2,
+                        ..
+                    })))
+                ));
+                assert_eq!(cursor.row_stats().result_rows, count);
+                assert_eq!(cursor.row_stats().snapshot_records, 3);
+                assert_eq!(cursor.state(), VertexScanState::Failed);
+                assert!(cursor.next().await.is_none());
             }
-            assert!(matches!(
-                cursor.next().await,
-                Some(Err(GqlQueryError::Source(ScanError::Projection {
-                    row: 4,
-                    column: 2,
-                    ..
-                })))
-            ));
-            assert_eq!(cursor.row_stats().result_rows, count);
-            assert_eq!(cursor.row_stats().snapshot_records, 3);
-            assert_eq!(cursor.state(), VertexScanState::Failed);
-            assert!(cursor.next().await.is_none());
         }
         for count in [0, 1] {
             let prepared = projection(

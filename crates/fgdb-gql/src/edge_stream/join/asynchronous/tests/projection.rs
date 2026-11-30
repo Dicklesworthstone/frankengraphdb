@@ -418,3 +418,131 @@ fn indirect_join_receivers_read_every_retained_binding_without_reopening_history
         );
     }
 }
+
+#[test]
+fn stored_endpoints_of_every_join_binding_ignore_traversal_orientation() {
+    use crate::GraphElementMetadata::{EndNode, StartNode};
+
+    let endpoint = |kind, column| GraphSetValue::ElementMetadata {
+        kind,
+        value: Box::new(GraphSetValue::Let {
+            values: vec![GraphSetValue::Column(column)],
+            body: Box::new(GraphSetValue::Local(0)),
+        }),
+        catalog: None,
+    };
+    let field = |value| GraphSetValue::MapGet {
+        map: Box::new(value),
+        key: "p".into(),
+        property: GraphElementKey::Property(P),
+    };
+    for (shape, directions, any) in [
+        (0, [GlaDirection::Forward; 2], false),
+        (0, [GlaDirection::Reverse; 2], false),
+        (0, [GlaDirection::Undirected; 2], false),
+        (1, [GlaDirection::Undirected; 2], true),
+        (2, [GlaDirection::Undirected; 2], false),
+        (0, [GlaDirection::Forward, GlaDirection::Reverse], true),
+    ] {
+        let first = format!("MATCH (a){}", atom("r", "b", directions[0], any));
+        let next = match shape {
+            1 => format!(", (a){}", atom("s", "c", directions[1], any)),
+            2 => atom("s", "a", directions[1], any),
+            _ => atom("s", "c", directions[1], any),
+        };
+        let end = if shape == 2 { "a AS c" } else { "c" };
+        let text = format!("{first}{next} RETURN r,a,s,b,{end}");
+        let baseline = Source::new(63);
+        let baseline_counts = baseline.counts.clone();
+        let mut baseline = AsyncEdgeJoinCursor::new(baseline, plan(&text), policy(), ok);
+        while let Some(row) = run(baseline.next()) {
+            row.unwrap();
+        }
+        let endpoints = [
+            (StartNode, 0),
+            (EndNode, 0),
+            (StartNode, 2),
+            (EndNode, 2),
+        ]
+        .into_iter()
+        .map(|(kind, column)| endpoint(kind, column))
+        .collect::<Vec<_>>();
+        let query = root(&text)
+            .project(
+                vec![
+                    GraphSetProjection::new("r", GraphSetValue::Column(0)),
+                    GraphSetProjection::new("a", GraphSetValue::Column(1)),
+                    GraphSetProjection::new("s", GraphSetValue::Column(2)),
+                    GraphSetProjection::new("b", GraphSetValue::Column(3)),
+                    GraphSetProjection::new("c", GraphSetValue::Column(4)),
+                    GraphSetProjection::new("endpoints", GraphSetValue::List(endpoints.clone())),
+                    GraphSetProjection::new(
+                        "fields",
+                        GraphSetValue::List(endpoints.into_iter().map(field).collect()),
+                    ),
+                ],
+                GraphSetQuantifier::All,
+            )
+            .unwrap();
+        let compiled = AsyncEdgeJoinProjectionPlan::compile(&query).unwrap();
+        assert_eq!(
+            compiled.selected_property_demand(),
+            EdgeScanPropertySelection {
+                edge: PropertySelection::EMPTY,
+                endpoints: PropertySelection::one(P),
+            }
+        );
+        let source = Source::new(63);
+        let mut expected = oracle(&source, shape, directions, any, false, 0, usize::MAX);
+        for row in &mut expected {
+            let mut endpoints = Vec::new();
+            let mut fields = Vec::new();
+            for column in [0, 2] {
+                let GraphValue::Edge(eid) = row[column] else {
+                    panic!("independent bound edge");
+                };
+                let image = &source.images[&eid];
+                for vid in [image.from, image.to] {
+                    endpoints.push(GraphValue::Vertex(vid));
+                    fields.push(GraphValue::Scalar(if vid == IDS[0] {
+                        CanonicalScalar::Int(4)
+                    } else if vid == IDS[1] {
+                        CanonicalScalar::Int(7)
+                    } else {
+                        CanonicalScalar::Null
+                    }));
+                }
+            }
+            row.truncate(5);
+            row.push(GraphValue::List(endpoints.into()));
+            row.push(GraphValue::List(fields.into()));
+        }
+        let counts = source.counts.clone();
+        let mut cursor = AsyncEdgeJoinProjectionCursor::new(source, compiled, policy(), ok);
+        let mut rows = Vec::new();
+        while let Some(row) = run(cursor.next()) {
+            rows.push(row.unwrap());
+        }
+        assert_eq!(
+            rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(),
+            expected,
+            "{text}"
+        );
+        assert_eq!(cursor.row_stats().snapshot_records, baseline.row_stats().snapshot_records);
+        assert_eq!(
+            counts.roots.load(Ordering::SeqCst),
+            baseline_counts.roots.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            counts.seeks.load(Ordering::SeqCst),
+            baseline_counts.seeks.load(Ordering::SeqCst)
+        );
+        assert!(counts.peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(counts.records.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), rows.len());
+        drop(cursor);
+        drop(rows);
+        assert_eq!(counts.guards.load(Ordering::SeqCst), 0);
+    }
+}

@@ -65,7 +65,10 @@ fn computed_cold_joins_preserve_scoped_occurrences_across_directions_branches_an
             let statement = format!(
                 "MATCH {mode}{pattern} RETURN {identities},b AS middle,{finish} AS finish,\
                  r.age+s.age+$by AS cost,a.age+$by AS start_age,b.age+$by AS middle_age,\
-                 {finish}.age+$by AS finish_age,{finish}.name+$by AS masked ORDER BY {order}"
+                 {finish}.age+$by AS finish_age,{finish}.name+$by AS masked,\
+                 startNode(r).age+$by AS physical_from,endNode(r).age+$by AS physical_to,\
+                 startNode(last([r,s])).age+$by AS child_from,endNode(last([r,s])).age+$by AS child_to,\
+                 startNode(r).name+$by AS hidden_origin ORDER BY {order}"
             );
             let args = |by| vec![("by".into(), WireValue::Int(by))];
             let handle = reader.prepare_read(cx, &statement, args(2)).await.unwrap();
@@ -93,16 +96,30 @@ fn computed_cold_joins_preserve_scoped_occurrences_across_directions_branches_an
                     .iter()
                     .map(|row| {
                         assert_eq!(row[9], WireValue::Null);
+                        assert_eq!(row[14], WireValue::Null);
                         [
                             integer(&row[5]),
                             integer(&row[6]),
                             integer(&row[7]),
                             integer(&row[8]),
+                            integer(&row[10]),
+                            integer(&row[11]),
+                            integer(&row[12]),
+                            integer(&row[13]),
                         ]
                     })
                     .collect::<Vec<_>>();
                 let mut expected = Vec::new();
                 let ages = [Some(4), Some(9), None];
+                // Function endpoints follow each stored edge, independently
+                // of the orientation chosen for either pattern occurrence.
+                let physical_endpoints = |weight| match weight {
+                    1 | 2 => (0, 1),
+                    3 => (1, 0),
+                    4 => (0, 0),
+                    5 => (0, 2),
+                    _ => panic!("unknown physical edge weight"),
+                };
                 for (r, a, b) in oriented_edges(direction) {
                     for (s, from, c) in oriented_edges(direction) {
                         if (!repeatable && r == s)
@@ -111,11 +128,17 @@ fn computed_cold_joins_preserve_scoped_occurrences_across_directions_branches_an
                         {
                             continue;
                         }
+                        let (from_r, to_r) = physical_endpoints(r);
+                        let (from_s, to_s) = physical_endpoints(s);
                         expected.push([
                             Some(r + s + by),
                             ages[a].map(|age| age + by),
                             ages[b].map(|age| age + by),
                             ages[c].map(|age| age + by),
+                            ages[from_r].map(|age| age + by),
+                            ages[to_r].map(|age| age + by),
+                            ages[from_s].map(|age| age + by),
+                            ages[to_s].map(|age| age + by),
                         ]);
                     }
                 }
