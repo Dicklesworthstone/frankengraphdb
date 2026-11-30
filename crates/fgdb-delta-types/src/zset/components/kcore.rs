@@ -1,9 +1,9 @@
 //! Exact core numbers over the component maintainer's prospective topology.
 //!
 //! A vertex's core number is the greatest k for which it belongs to the k-core
-//! of the undirected SIMPLE support graph. Parallel/opposite edges count as one
-//! neighbor and self-loops count as none. Every live isolate has core number 0.
-//! This projection is explicit; these are not multigraph or directed cores.
+//! of the simple support graph. The undirected profile collapses opposite arcs;
+//! the directed profile counts in-degree plus out-degree. Both collapse parallel
+//! copies of an arc, drop self-loops and assign zero to live isolates.
 //!
 //! The existing component guard validates vertices, endpoints, multiplicities
 //! and cascades, and identifies complete affected components. This operator
@@ -49,11 +49,22 @@ impl<E: core::fmt::Display> core::fmt::Display for CoreError<E> {
 }
 impl<E: core::error::Error + 'static> core::error::Error for CoreError<E> {}
 
+/// Degree definition for simple-graph core decomposition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreProjection {
+    Undirected,
+    Directed,
+}
+
 /// The topology has one owner. Only per-vertex core numbers are retained here;
 /// a single accepted tick publishes both the component and core arrangements.
 #[derive(PartialEq, Eq)]
 pub struct IncrementalCoreNumbers<V: Ord> {
     topology: IncrementalComponents<V>,
+    // Directed input retains the exact multiplicity per orientation. Weak
+    // topology integrates only each orientation's presence, so its weights
+    // give the number of distinct arcs between endpoints (one or two).
+    arcs: Option<ZSet<(V, V)>>,
     numbers: BTreeMap<V, u64>,
 }
 impl<V: Ord> Default for IncrementalCoreNumbers<V> {
@@ -63,9 +74,20 @@ impl<V: Ord> Default for IncrementalCoreNumbers<V> {
 }
 impl<V: Ord> IncrementalCoreNumbers<V> {
     pub fn new() -> Self {
+        Self::with_projection(CoreProjection::Undirected)
+    }
+    pub fn with_projection(projection: CoreProjection) -> Self {
         Self {
             topology: IncrementalComponents::new(),
+            arcs: (projection == CoreProjection::Directed).then(ZSet::new),
             numbers: BTreeMap::new(),
+        }
+    }
+    pub fn projection(&self) -> CoreProjection {
+        if self.arcs.is_some() {
+            CoreProjection::Directed
+        } else {
+            CoreProjection::Undirected
         }
     }
     pub fn vertex_count(&self) -> usize {
@@ -111,8 +133,31 @@ fn retained<V: Ord>(topology: &ComponentUpdate<'_, V>, vertex: &V, neighbor: &V)
             .is_some_and(|row| row.contains(neighbor))
 }
 
+fn incidence<V: Ord + Clone, E>(
+    topology: &ComponentUpdate<'_, V>,
+    projection: CoreProjection,
+    vertex: &V,
+    neighbor: &V,
+) -> Result<u64, CoreError<E>> {
+    if projection == CoreProjection::Undirected {
+        return Ok(1);
+    }
+    let pair = super::canonical(vertex, neighbor);
+    match topology
+        .edges
+        .get(&pair)
+        .or_else(|| topology.owner.edges.weight(&pair))
+        .and_then(ZWeight::to_i128)
+    {
+        Some(1) => Ok(1),
+        Some(2) => Ok(2),
+        _ => Err(CoreError::InconsistentTopology),
+    }
+}
+
 fn peel<V: Ord + Clone, E>(
     topology: &ComponentUpdate<'_, V>,
+    projection: CoreProjection,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<BTreeMap<V, u64>, CoreError<E>> {
     let mut degrees = BTreeMap::<V, u64>::new();
@@ -129,7 +174,9 @@ fn peel<V: Ord + Clone, E>(
             if !topology.labels.contains_key(neighbor) {
                 return Err(CoreError::InconsistentTopology);
             }
-            degree = degree.checked_add(1).ok_or(CoreError::DegreeOverflow)?;
+            degree = degree
+                .checked_add(incidence(topology, projection, vertex, neighbor)?)
+                .ok_or(CoreError::DegreeOverflow)?;
         }
         event(control, ZSetEvent::ScratchEntry)?;
         degrees.insert(vertex.clone(), degree);
@@ -160,7 +207,8 @@ fn peel<V: Ord + Clone, E>(
                     if !queue.remove(&(*old, neighbor.clone())) {
                         return Err(CoreError::InconsistentTopology);
                     }
-                    *old -= 1;
+                    let arcs = incidence(topology, projection, &vertex, neighbor)?;
+                    *old = old.saturating_sub(arcs).max(degree);
                     queue.insert((*old, neighbor.clone()));
                 }
             }
@@ -181,8 +229,42 @@ impl<V: Ord + Clone> IncrementalCoreNumbers<V> {
         limbs: LimbLimit,
         control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
     ) -> Result<CoreUpdate<'_, V>, CoreError<E>> {
-        let topology = self.topology.prepare(vertices, edges, limbs, control)?;
-        let replacements = peel(&topology, control)?;
+        let projection = self.projection();
+        let mut crossings = ZSet::new();
+        let mut arc_update = None;
+        let topology_delta = if let Some(arcs) = self.arcs.as_mut() {
+            let replacements = arcs.prepare_integration(edges, limbs, control)?;
+            for (arc, next) in &replacements {
+                event(control, ZSetEvent::Work)?;
+                if next < &ZWeight::ZERO {
+                    return Err(CoreError::Topology(
+                        ComponentError::NegativeEdgeMultiplicity,
+                    ));
+                }
+                let present = !next.is_zero();
+                if present != arcs.weight(arc).is_some() {
+                    let change = if present { 1 } else { -1 };
+                    crossings.accumulate(
+                        arc.clone(),
+                        ZWeight::from_i128(change),
+                        limbs,
+                        control,
+                    )?;
+                }
+            }
+            arc_update = Some((arcs, replacements));
+            &crossings
+        } else {
+            edges
+        };
+        let topology = self.topology.prepare_topology(
+            vertices,
+            topology_delta,
+            projection == CoreProjection::Directed,
+            limbs,
+            control,
+        )?;
+        let replacements = peel(&topology, projection, control)?;
         let mut delta = ZSet::new();
         for vertex in &topology.candidates {
             event(control, ZSetEvent::Work)?;
@@ -206,6 +288,7 @@ impl<V: Ord + Clone> IncrementalCoreNumbers<V> {
         event(control, ZSetEvent::Work)?;
         Ok(CoreUpdate {
             topology,
+            arc_update,
             numbers: &mut self.numbers,
             replacements,
             delta,
@@ -236,9 +319,12 @@ impl<V: Ord + Clone> IncrementalCoreNumbers<V> {
     }
 }
 
+type ArcUpdate<'a, V> = (&'a mut ZSet<(V, V)>, BTreeMap<(V, V), ZWeight>);
+
 #[must_use = "dropping a core update aborts topology, membership and core-number changes"]
 pub struct CoreUpdate<'a, V: Ord> {
     topology: ComponentUpdate<'a, V>,
+    arc_update: Option<ArcUpdate<'a, V>>,
     numbers: &'a mut BTreeMap<V, u64>,
     replacements: BTreeMap<V, u64>,
     delta: ZSet<(V, u64)>,
@@ -268,6 +354,7 @@ impl<V: Ord + Clone> CoreUpdate<'_, V> {
     pub fn commit(self) -> ZSet<(V, u64)> {
         let Self {
             topology,
+            arc_update,
             numbers,
             replacements,
             delta,
@@ -276,6 +363,9 @@ impl<V: Ord + Clone> CoreUpdate<'_, V> {
             numbers.remove(vertex);
         }
         numbers.extend(replacements);
+        if let Some((arcs, replacements)) = arc_update {
+            arcs.publish(replacements);
+        }
         let _ = topology.commit();
         delta
     }

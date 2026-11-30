@@ -316,3 +316,95 @@ fn unrelated_components_do_not_increase_update_work_or_scratch() {
     assert_eq!(measured[0], measured[1]);
     assert_eq!(measured[0], measured[2]);
 }
+
+#[test]
+fn directed_transitions_match_induced_subset_minimum_total_degree() {
+    let arcs = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
+    let input = |mask: u64| {
+        z(arcs
+            .iter()
+            .enumerate()
+            .filter_map(|(bit, &arc)| (mask & (1 << bit) != 0).then_some((arc, 1))))
+    };
+    let expected = |mask: u64| {
+        let mut cores = [0; 3];
+        for subset in 1_u8..8 {
+            let members = (0..3).filter(|v| subset & (1 << v) != 0);
+            let minimum = members
+                .clone()
+                .map(|v| {
+                    arcs.iter()
+                        .enumerate()
+                        .filter(|(bit, (a, b))| {
+                            mask & (1 << bit) != 0
+                                && (v == *a || v == *b)
+                                && subset & (1 << a) != 0
+                                && subset & (1 << b) != 0
+                        })
+                        .count() as u64
+                })
+                .min()
+                .unwrap();
+            for v in members {
+                cores[v] = cores[v].max(minimum);
+            }
+        }
+        cores
+    };
+    for before in 0..64 {
+        let base = input(before);
+        for after in 0..64 {
+            let mut state = IncrementalCoreNumbers::with_projection(CoreProjection::Directed);
+            state
+                .apply(&z([(0, 1), (1, 1), (2, 1)]), &base, LIMBS, &mut allow)
+                .unwrap();
+            let change = input(after).minus(&base, LIMBS, &mut allow).unwrap();
+            state
+                .apply(&ZSet::new(), &change, LIMBS, &mut allow)
+                .unwrap();
+            let actual: Vec<_> = state.numbers().map(|(_, &core)| core).collect();
+            assert_eq!(actual, expected(after), "{before} -> {after}");
+        }
+    }
+}
+
+#[test]
+fn directed_duplicates_and_cancelled_reciprocal_transitions_preserve_counts() {
+    let mut state = IncrementalCoreNumbers::with_projection(CoreProjection::Directed);
+    state
+        .apply(
+            &vertices([0, 1, 2]),
+            &z([((0, 1), 2), ((0, 0), 1)]),
+            LIMBS,
+            &mut allow,
+        )
+        .unwrap();
+    let reciprocal = z([((1, 0), 1)]);
+    let pending = state
+        .prepare(&ZSet::new(), &reciprocal, LIMBS, &mut allow)
+        .unwrap();
+    assert_eq!(pending.core_number(&0), Some(2));
+    assert_eq!(pending.affected_vertices(), 2);
+    drop(pending);
+    assert_eq!(state.core_number(&0), Some(1));
+    state
+        .apply(&ZSet::new(), &reciprocal, LIMBS, &mut allow)
+        .unwrap();
+    let partial = z([((0, 1), -1)]);
+    let pending = state
+        .prepare(&ZSet::new(), &partial, LIMBS, &mut allow)
+        .unwrap();
+    assert_eq!(pending.affected_vertices(), 0);
+    assert!(pending.commit().is_empty());
+    state
+        .apply(&ZSet::new(), &partial, LIMBS, &mut allow)
+        .unwrap();
+    assert_eq!(state.core_number(&0), Some(1));
+    assert!(matches!(
+        state.apply(&ZSet::new(), &partial, LIMBS, &mut allow),
+        Err(CoreError::Topology(
+            ComponentError::NegativeEdgeMultiplicity
+        ))
+    ));
+    assert_eq!(state.core_number(&2), Some(0));
+}

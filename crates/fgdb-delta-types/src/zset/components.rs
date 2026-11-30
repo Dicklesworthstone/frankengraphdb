@@ -160,6 +160,19 @@ impl<V: Ord + Clone> IncrementalComponents<V> {
         limbs: LimbLimit,
         control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
     ) -> Result<ComponentUpdate<'_, V>, ComponentError<E>> {
+        self.prepare_topology(vertex_delta, edge_delta, false, limbs, control)
+    }
+
+    // Core peeling can depend on a reciprocal pair's incidence changing
+    // between one and two, even while weak connectivity stays the same.
+    fn prepare_topology<E>(
+        &mut self,
+        vertex_delta: &ZSet<V>,
+        edge_delta: &ZSet<(V, V)>,
+        track_incidence: bool,
+        limbs: LimbLimit,
+        control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
+    ) -> Result<ComponentUpdate<'_, V>, ComponentError<E>> {
         event(control, ZSetEvent::Work)?;
         let vertices = self
             .vertices
@@ -209,6 +222,10 @@ impl<V: Ord + Clone> IncrementalComponents<V> {
                 return Err(ComponentError::MissingEndpoint);
             }
             if live == self.edges.weight(&(a.clone(), b.clone())).is_some() {
+                if track_incidence && a != b {
+                    insert(&mut touched, a, control)?;
+                    insert(&mut touched, b, control)?;
+                }
                 continue;
             }
             insert(&mut touched, a, control)?;
