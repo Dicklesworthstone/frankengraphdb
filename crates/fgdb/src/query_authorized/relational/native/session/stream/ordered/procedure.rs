@@ -17,7 +17,7 @@ use fgdb_strata::tiered::memory::{MemoryCharge, MemoryPool};
 // Inspect every registered source before any graph or scratch demand. Value,
 // domain and parameter-combination errors remain lazy at the reached call;
 // in particular, an inactive correlated body never evaluates its arguments.
-pub(super) fn admit(source: &SpillSetProcedurePlan) -> bool {
+pub(in super::super) fn admit(source: &SpillSetProcedurePlan) -> bool {
     use fgdb_gql::ProcedureGraphDirection;
 
     let call = source.call();
@@ -107,20 +107,24 @@ pub(super) fn admit(source: &SpillSetProcedurePlan) -> bool {
     })
 }
 
-fn procedure_error(error: GqlQueryError<GqlError, QueryError>) -> NativeSpoolError {
+pub(in super::super) fn procedure_error(
+    error: GqlQueryError<GqlError, QueryError>,
+) -> NativeSpoolError {
     authorized(crate::query::authorized::relational::set_error(
         error.map_source(fgdb_gql::GraphSetExecutionError::Source),
     ))
 }
 
-fn argument_error(error: SpillSetRowError<NativeSpoolError>) -> NativeSpoolError {
+pub(in super::super) fn argument_error(
+    error: SpillSetRowError<NativeSpoolError>,
+) -> NativeSpoolError {
     match error {
         SpillSetRowError::Control(error) => error,
         SpillSetRowError::Native(error) => stage_error(NativeSpoolError::SetExecution(error)),
     }
 }
 
-fn reserve_values<T>(
+pub(in super::super) fn reserve_values<T>(
     pool: &MemoryPool,
     cx: &QueryCx,
     width: usize,
@@ -286,13 +290,48 @@ where
     })?;
     drop(arguments);
     drop(argument_charge);
+    spool_completed(
+        source,
+        cursor,
+        rows,
+        evaluator,
+        snapshot,
+        cx,
+        execution,
+        charge,
+        destination,
+        limits,
+    )
+    .await
+}
+
+/// Both resident and cold sources transfer only a completed, privately owned
+/// result to this drain. The same prepaid pull pass and live permission checks
+/// apply, while the ordinary final cursor alone spends signed result rows.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) async fn spool_completed<'q, C, F>(
+    source: &SpillSetProcedurePlan,
+    cursor: ProcedureRows,
+    rows: GqlExecutionStats,
+    evaluator: GlaExecutionStats,
+    snapshot: CommitSeq,
+    cx: &QueryCx,
+    execution: Shared<'q, C>,
+    charge: MemoryCharge,
+    destination: &mut SpillFile<F>,
+    limits: ExternalOrderLimits,
+) -> Result<(NativeResultSpool, u64)>
+where
+    C: FnMut() -> u64 + Send,
+    F: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send,
+{
     let cursor = ProcedureInput {
         cursor,
         _charge: charge,
-        pool,
+        pool: destination.memory_pool().clone(),
         cx,
         execution,
-        width,
+        width: source.columns().len(),
         snapshot,
         rows,
         evaluator,

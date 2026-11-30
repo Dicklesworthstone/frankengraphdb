@@ -329,6 +329,32 @@ pub(super) fn execute_rows<Clock: FnMut() -> u64>(
     retained.ok_or(Error::Execution(FnxExecutionError::InvalidUpstreamResult))
 }
 
+/// Run an already capability-masked projection inside the current authorized
+/// operation. Cold sources own their staged admission and cannot reuse the
+/// resident snapshot cache. Kernel work, deferred-charge settlement and the
+/// retained result owner remain exactly the same as the resident CALL path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_projected_rows<Clock: FnMut() -> u64>(
+    graph: &SnapshotGraphView,
+    call: &FnxCallSpec,
+    options: FnxReadOptions,
+    scope: &PlannerPredicates,
+    execution: &RefCell<Execution<'_, '_, Clock>>,
+    observe: impl Observe,
+) -> Result<FnxRowCursor, Error> {
+    let mut retained = None;
+    execute_projected_with_sink(
+        graph,
+        call,
+        options,
+        scope,
+        execution,
+        &RefCell::new(observe),
+        ResultSink::Retained(&mut retained),
+    )?;
+    retained.ok_or(Error::Execution(FnxExecutionError::InvalidUpstreamResult))
+}
+
 /// Charge the complete visible-vertex pull pass to both meters, before any
 /// consumer. Sparse distances still inspect unreachable visible vertices.
 /// Real pulls use fresh uncharged permission/cancellation checks; they must
@@ -566,6 +592,19 @@ fn execute_with_sink<Clock: FnMut() -> u64>(
             }
         })
     })?;
+    execute_projected_with_sink(&graph, call, options, scope, execution, &observe, sink)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_projected_with_sink<Clock: FnMut() -> u64>(
+    graph: &SnapshotGraphView,
+    call: &FnxCallSpec,
+    options: FnxReadOptions,
+    scope: &PlannerPredicates,
+    execution: &RefCell<Execution<'_, '_, Clock>>,
+    observe: &RefCell<impl Observe>,
+    sink: ResultSink<'_>,
+) -> Result<Vec<Vec<FnxValue>>, Error> {
     let signed_rows = sink.signed_row_limit(scope);
     let mut limits = options.execution_limits;
     if let Some(signed_rows) = signed_rows {
@@ -584,13 +623,11 @@ fn execute_with_sink<Clock: FnMut() -> u64>(
         };
         match sink {
             ResultSink::Mapped(sink) => call
-                .execute_into(&graph, limits, meter, sink)
+                .execute_into(graph, limits, meter, sink)
                 .map(|_| Vec::new()),
-            ResultSink::Collected => call
-                .execute(&graph, limits, meter)
-                .map(|result| result.rows),
+            ResultSink::Collected => call.execute(graph, limits, meter).map(|result| result.rows),
             ResultSink::Retained(retained) => {
-                call.execute_rows(&graph, limits, meter).map(|cursor| {
+                call.execute_rows(graph, limits, meter).map(|cursor| {
                     *retained = Some(cursor);
                     Vec::new()
                 })

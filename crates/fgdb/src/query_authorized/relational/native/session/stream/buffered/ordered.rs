@@ -23,6 +23,8 @@ use fgdb_types::{CanonicalPropertyValue, CanonicalScalarResolver};
 
 #[path = "ordered/elements.rs"]
 mod elements;
+#[path = "ordered/procedure.rs"]
+mod procedure;
 
 type Result<T> = core::result::Result<T, NativeSpoolError>;
 
@@ -51,8 +53,13 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// real vertices and isolates; shortest and repetition modes retain their
     /// native semantics. All route occurrences reach the external ordering
     /// owner before DISTINCT, SKIP or LIMIT can determine final output.
-    /// Complete element metadata, procedures and unproved nested scopes refuse
-    /// recursively before candidate or scratch access.
+    /// Registered FnX leaves build a bounded DECODED_CACHE projection of the
+    /// capability-induced graph and run the existing signed native kernels.
+    /// Selected IDs/weights and projection scratch retain their own finite
+    /// source/projection limits; the extent pool owns cold payloads and output
+    /// rows. This is not an external-memory kernel or a combined RSS bound.
+    /// Complete element metadata and unproved nested scopes refuse recursively
+    /// before candidate or scratch access, including procedure arguments.
     /// Selected leaf properties, including both endpoints of a single edge,
     /// retain the same staged visibility admission before value decoding.
     /// This is an explicit cold execution capability, not a server default or
@@ -305,7 +312,13 @@ fn admit(plan: &AsyncSpillSetPlan, facade: crate::NativeReadClass) -> Result<()>
             }
             admit(plan.input(), facade)
         }
-        AsyncSpillSetSourcePlan::Procedure(_) => Err(unsupported(facade)),
+        AsyncSpillSetSourcePlan::Procedure(source) => {
+            if procedure::admit(source) {
+                Ok(())
+            } else {
+                Err(unsupported(facade))
+            }
+        }
     }
 }
 
@@ -341,7 +354,9 @@ fn bind_relation(
                 .map_err(QueryError::SetText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_with_bounded_walks(&query),
+                AsyncSpillSetPlan::compile_with_bounded_walks(&query).or_else(|_| {
+                    AsyncSpillSetPlan::compile_with_repeated_procedures_and_bounded_walks(&query)
+                }),
                 default,
             )
         }
@@ -351,7 +366,11 @@ fn bind_relation(
                 .map_err(QueryError::TemporalSetText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_with_bounded_walks(bound.query()),
+                AsyncSpillSetPlan::compile_with_bounded_walks(bound.query()).or_else(|_| {
+                    AsyncSpillSetPlan::compile_with_repeated_procedures_and_bounded_walks(
+                        bound.query(),
+                    )
+                }),
                 bound.as_of(),
             )
         }
@@ -724,7 +743,7 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> ExternalOrderHost for Host<'_, V,
     fn leaf<'q, A, B>(
         &'q mut self,
         plan: &'q AsyncSpillSetPlan,
-        _arguments: Option<&'q GraphValueRow>,
+        arguments: Option<&'q GraphValueRow>,
         snapshot: CommitSeq,
         cx: &'q QueryCx,
         policy: GqlQueryPolicy,
@@ -740,6 +759,19 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> ExternalOrderHost for Host<'_, V,
         Box::pin(async move {
             self.checkpoint()?;
             self.check_snapshot(snapshot)?;
+            if let AsyncSpillSetSourcePlan::Procedure(source) = plan.source() {
+                return procedure::execute(
+                    self,
+                    source,
+                    arguments,
+                    snapshot,
+                    cx,
+                    policy,
+                    destination,
+                    limits,
+                )
+                .await;
+            }
             let input = self.input(plan, policy)?;
             ordered_input(
                 cx,

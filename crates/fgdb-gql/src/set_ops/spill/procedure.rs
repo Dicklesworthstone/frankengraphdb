@@ -46,6 +46,21 @@ impl SpillSetProcedurePlan {
         self.call.arguments.len()
     }
 
+    /// Whether a reached argument can read a carried element. A host can keep
+    /// reader-free calls off its point-source path without evaluating arguments.
+    pub fn arguments_may_read_elements(&self) -> bool {
+        self.reads_elements
+    }
+
+    /// Whether any argument child requests complete element metadata, including
+    /// inside a lazy branch. Selected-property hosts must refuse this capability
+    /// before opening any graph or scratch source.
+    pub fn arguments_may_read_element_metadata(&self) -> bool {
+        self.call.arguments.iter().any(|argument| {
+            argument.element_read_effect() == projection::ElementReadEffect::Metadata
+        })
+    }
+
     /// Evaluate the original arguments once per reached invocation. Constant
     /// calls use the unit row; correlated calls require their owning Apply's
     /// imported frame. Compilation never evaluates them:

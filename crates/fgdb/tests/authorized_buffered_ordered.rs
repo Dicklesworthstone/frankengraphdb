@@ -39,6 +39,9 @@ use std::task::{Context, Poll};
 #[path = "authorized_buffered_ordered/walks.rs"]
 mod walks;
 
+#[path = "authorized_buffered_ordered/prism.rs"]
+mod prism;
+
 const NS: DatabaseSecurityNamespaceId = DatabaseSecurityNamespaceId([0xa8; 32]);
 const L: LabelId = LabelId(1);
 const H: LabelId = LabelId(2);

@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 #[path = "ordered/procedure.rs"]
-mod procedure;
+pub(super) mod procedure;
 #[path = "ordered/terminal_aggregate.rs"]
 mod terminal_aggregate;
 pub use terminal_aggregate::{AuthorizedAggregateOrderExecution, AuthorizedAggregateSpoolCursor};
