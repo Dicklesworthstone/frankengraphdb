@@ -1,8 +1,8 @@
 //! Connectivity without incoming rows or a decoded adjacency cache.
 //! WCC uses union-by-size; SCC retains one resumable cursor per active DFS
-//! frame. Cursor backing follows the maximum DFS depth in fixed-size slabs,
-//! so a shallow graph does not reserve a fat compressed cursor for every
-//! vertex. Both publish the minimum snapshot-local ordinal of each component,
+//! frame that can still read a physical incidence. Exhausted ancestors keep
+//! compact logical-EOF tokens, while cursor backing follows the maximum live
+//! row count in fixed-size slabs. Both publish the minimum snapshot-local ordinal of each component,
 //! which the CALL boundary maps back to the full stable VId.
 //! WCC over fully admitted adjacency stops reading once unions prove the
 //! entire population connected. Unknown providers are scanned completely so
@@ -19,6 +19,8 @@ use super::{
     ComplexityWitness, Cursor, ExecutionError, KernelOutput, KernelValues, Result, ResultAdmission,
     Rows, SealedRow, add, admit, mul, reserve,
 };
+use crate::sealed::SealedNeighborEnd;
+use fgdb_strata::tiered::sealed::{SealedScanBudget, SealedScanStep};
 use std::mem::size_of;
 
 // Both scheduling modes retain this exact frame, so workspace admission uses
@@ -181,6 +183,201 @@ impl<C> FrameStack<C> {
         }?;
         self.len = index;
         Some(frame)
+    }
+}
+
+/// Borrow either a still-live row or the exact final logical EOF obligation.
+/// The latter exists only after the physical row has already reported EOF;
+/// it never suppresses a deferred source read or moves one ahead of a child.
+pub(super) enum DfsRow<'a, C> {
+    Live(&'a mut C),
+    End(&'a mut SealedNeighborEnd),
+}
+
+enum DfsBacking<C> {
+    Plain(FrameStack<C>),
+    Compact {
+        rows: FrameStack<C>,
+        ancestors: FrameStack<Option<SealedNeighborEnd>>,
+    },
+}
+
+/// Keep small ancestor entries separately from rows that still own compressed
+/// decoder state. Both stores reuse the same checked slab allocator. Their
+/// limits are narrowed against one another before every possible growth, so
+/// the sum of actual retained capacities, including both slab directories,
+/// remains inside the original workspace allowance.
+///
+/// Unknown cursors retain the original backing. Small graphs and allowances
+/// that fit the old complete stack but not the compact stack's full-depth
+/// overhead also retain it; compaction is not permission to weaken admission.
+pub(super) struct DfsStack<C> {
+    backing: DfsBacking<C>,
+    base: usize,
+    limit: usize,
+}
+
+impl<C: Cursor> DfsStack<C> {
+    pub(super) fn new(n: usize, base: usize, limit: usize) -> Result<Self> {
+        let available = limit.checked_sub(base);
+        let minimum = frame_minimum::<C>(n)
+            .ok()
+            .zip(frame_minimum::<Option<SealedNeighborEnd>>(n).ok())
+            .and_then(|(rows, ancestors)| rows.checked_add(ancestors));
+        let plain_full = n.checked_mul(size_of::<Frame<C>>());
+        let compact_full = plain_full.and_then(|rows| {
+            n.checked_mul(size_of::<Frame<Option<SealedNeighborEnd>>>())
+                .and_then(|ancestors| rows.checked_add(ancestors))
+                .and_then(|bytes| {
+                    n.div_ceil(FRAME_SLAB)
+                        .checked_mul(2 * size_of::<Vec<Frame<C>>>())
+                        .and_then(|directory| bytes.checked_add(directory))
+                })
+        });
+        let compact = C::COMPACT_END
+            && n > FRAME_SLAB
+            && available.zip(minimum).is_some_and(|(room, minimum)| {
+                minimum <= room
+                    && !(plain_full.is_some_and(|bytes| bytes <= room)
+                        && compact_full.is_none_or(|bytes| bytes > room))
+            });
+        let backing = if compact {
+            let room = available.ok_or(ExecutionError::SizeOverflow)?;
+            let row_minimum = frame_minimum::<C>(n)?;
+            let ancestor_minimum = frame_minimum::<Option<SealedNeighborEnd>>(n)?;
+            let rows = FrameStack::new(n, 0, room - ancestor_minimum)?;
+            let ancestors = FrameStack::new(n, 0, room - row_minimum.max(rows.workspace()))?;
+            DfsBacking::Compact { rows, ancestors }
+        } else {
+            DfsBacking::Plain(FrameStack::new(n, base, limit)?)
+        };
+        Ok(Self {
+            backing,
+            base,
+            limit,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match &self.backing {
+            DfsBacking::Plain(frames) => frames.len(),
+            DfsBacking::Compact { ancestors, .. } => ancestors.len(),
+        }
+    }
+
+    pub(super) fn workspace(&self) -> usize {
+        match &self.backing {
+            DfsBacking::Plain(frames) => frames.workspace(),
+            DfsBacking::Compact { rows, ancestors } => {
+                // Every allocation was admitted beside the other store.
+                self.base + rows.workspace() + ancestors.workspace()
+            }
+        }
+    }
+
+    pub(super) fn algorithm(&self) -> &'static str {
+        match &self.backing {
+            DfsBacking::Plain(frames) => frames.algorithm(),
+            DfsBacking::Compact { .. } => {
+                "strongly_connected_components_iterative_tarjan_compact_ends_v1"
+            }
+        }
+    }
+
+    pub(super) fn last_vertex(&self) -> Option<usize> {
+        match &self.backing {
+            DfsBacking::Plain(frames) => frames.last().map(|frame| frame.vertex),
+            DfsBacking::Compact { ancestors, .. } => ancestors.last().map(|frame| frame.vertex),
+        }
+    }
+
+    pub(super) fn last_row(&mut self) -> Option<DfsRow<'_, C>> {
+        match &mut self.backing {
+            DfsBacking::Plain(frames) => {
+                frames.last_mut().map(|frame| DfsRow::Live(&mut frame.row))
+            }
+            DfsBacking::Compact { rows, ancestors } => {
+                let ancestor = ancestors.last_mut()?;
+                match &mut ancestor.row {
+                    Some(end) => Some(DfsRow::End(end)),
+                    None => {
+                        let frame = rows.last_mut()?;
+                        debug_assert_eq!(frame.vertex, ancestor.vertex);
+                        Some(DfsRow::Live(&mut frame.row))
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn next(
+        &mut self,
+        checkpoint: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Option<(usize, f64)>> {
+        match self
+            .last_row()
+            .ok_or(ExecutionError::InvalidUpstreamResult)?
+        {
+            DfsRow::Live(row) => row.next(),
+            DfsRow::End(end) => {
+                // Synchronous pulls cannot leave a scheduling suspension.
+                // The live guard still runs at the original final EOF point.
+                match end.next_budgeted(&SealedScanBudget::new(usize::MAX), |_| checkpoint())? {
+                    SealedScanStep::End => Ok(None),
+                    SealedScanStep::Item(_) | SealedScanStep::Yield => {
+                        Err(ExecutionError::InvalidUpstreamResult.into())
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn push(&mut self, frame: Frame<C>) -> Result<()> {
+        match &mut self.backing {
+            DfsBacking::Plain(frames) => frames.push(frame),
+            DfsBacking::Compact { rows, ancestors } => {
+                if ancestors.len() >= ancestors.nodes {
+                    return Err(ExecutionError::InvalidUpstreamResult.into());
+                }
+                let vertex = frame.vertex;
+                rows.limit = self.limit - self.base - ancestors.workspace();
+                rows.push(frame)?;
+                ancestors.limit = self.limit - self.base - rows.workspace();
+                if let Err(error) = ancestors.push(Frame { vertex, row: None }) {
+                    rows.pop();
+                    return Err(error);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Call only after a successful row pull. This moves no source work and
+    /// allocates nothing: a proved tail replaces its exhausted live row.
+    pub(super) fn compact_last(&mut self) {
+        if let DfsBacking::Compact { rows, ancestors } = &mut self.backing
+            && let Some(ancestor) = ancestors.last_mut()
+            && ancestor.row.is_none()
+            && let Some(end) = rows.last().and_then(|frame| frame.row.drained_end())
+        {
+            let frame = rows.pop().expect("the live row supplied its EOF token");
+            debug_assert_eq!(frame.vertex, ancestor.vertex);
+            ancestor.row = Some(end);
+        }
+    }
+
+    pub(super) fn pop(&mut self) -> Option<usize> {
+        match &mut self.backing {
+            DfsBacking::Plain(frames) => frames.pop().map(|frame| frame.vertex),
+            DfsBacking::Compact { rows, ancestors } => {
+                let frame = ancestors.pop()?;
+                if frame.row.is_none() {
+                    let row = rows.pop()?;
+                    debug_assert_eq!(row.vertex, frame.vertex);
+                }
+                Some(frame.vertex)
+            }
+        }
     }
 }
 
@@ -365,7 +562,7 @@ pub(super) fn strong<G: Rows>(
     let mut on_stack = reserved(n, &mut workspace, max_workspace)?;
     let mut labels = reserved(n, &mut workspace, max_workspace)?;
     let mut members = reserved(n, &mut workspace, max_workspace)?;
-    let mut frames: FrameStack<G::Cursor<'_>> = FrameStack::new(n, workspace, max_workspace)?;
+    let mut frames: DfsStack<G::Cursor<'_>> = DfsStack::new(n, workspace, max_workspace)?;
     for _ in 0..n {
         checkpoint()?;
         indices.push(usize::MAX);
@@ -396,10 +593,11 @@ pub(super) fn strong<G: Rows>(
         frames.push(Frame { vertex: seed, row })?;
         witness.nodes_touched = add(witness.nodes_touched, 1)?;
         witness.queue_peak = witness.queue_peak.max(frames.len());
-        while let Some(frame) = frames.last_mut() {
+        while let Some(source) = frames.last_vertex() {
             checkpoint()?;
-            let source = frame.vertex;
-            match frame.row.next()? {
+            let next = frames.next(checkpoint)?;
+            frames.compact_last();
+            match next {
                 Some((target, _)) => {
                     checkpoint()?;
                     let index = *indices
@@ -449,8 +647,8 @@ pub(super) fn strong<G: Rows>(
                         }
                         members.truncate(start);
                     }
-                    if let Some(parent) = frames.last() {
-                        lowlinks[parent.vertex] = lowlinks[parent.vertex].min(lowlinks[source]);
+                    if let Some(parent) = frames.last_vertex() {
+                        lowlinks[parent] = lowlinks[parent].min(lowlinks[source]);
                     }
                 }
             }
@@ -476,7 +674,271 @@ pub(super) fn strong<G: Rows>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct DfsTrace {
+        events: RefCell<Vec<(u8, usize)>>,
+        failure: Cell<Option<usize>>,
+    }
+
+    impl DfsTrace {
+        fn event(&self, kind: u8, source: usize) -> Result<()> {
+            let mut events = self.events.borrow_mut();
+            events.push((kind, source));
+            if self.failure.get() == Some(events.len()) {
+                Err(super::super::Error::Source(
+                    crate::SealedProjectionError::UnknownOrdinal(events.len()),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn checkpoint(&self) -> Result<()> {
+            self.event(0, usize::MAX)
+        }
+
+        fn reset(&self, failure: Option<usize>) {
+            self.events.borrow_mut().clear();
+            self.failure.set(failure);
+        }
+    }
+
+    struct DrainedRows<const COMPACT: bool> {
+        rows: Vec<Vec<usize>>,
+        trace: DfsTrace,
+    }
+
+    struct DrainedRow<'a, const COMPACT: bool> {
+        source: usize,
+        row: std::slice::Iter<'a, usize>,
+        trace: &'a DfsTrace,
+        raw_finished: bool,
+        finished: bool,
+        // Represent the sizeable physical decoder that a real compressed
+        // cursor retains, independently of the compact stack's own layout.
+        _decoder: [u8; 384],
+    }
+
+    impl<const COMPACT: bool> Cursor for DrainedRow<'_, COMPACT> {
+        const COMPACT_END: bool = COMPACT;
+
+        fn drained_end(&self) -> Option<SealedNeighborEnd> {
+            (self.raw_finished && !self.finished).then_some(SealedNeighborEnd::pending_for_test())
+        }
+
+        fn next(&mut self) -> Result<Option<(usize, f64)>> {
+            if self.finished {
+                return Ok(None);
+            }
+            self.trace.checkpoint()?;
+            if let Some(&target) = self.row.next() {
+                self.trace.event(1, self.source)?;
+                if self.row.len() == 0 {
+                    // A complete reduced neighbor requires physical EOF
+                    // before it can escape. The later logical EOF pull is a
+                    // separate live checkpoint, just as in the real cursor.
+                    self.trace.event(2, self.source)?;
+                    self.raw_finished = true;
+                }
+                Ok(Some((target, 1.0)))
+            } else {
+                if !self.raw_finished {
+                    self.trace.event(2, self.source)?;
+                    self.raw_finished = true;
+                }
+                self.finished = true;
+                Ok(None)
+            }
+        }
+    }
+
+    impl<const COMPACT: bool> Rows for DrainedRows<COMPACT> {
+        type Cursor<'a> = DrainedRow<'a, COMPACT>;
+
+        fn node_count(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn degree(&self, source: usize) -> Option<usize> {
+            self.rows.get(source).map(Vec::len)
+        }
+
+        fn open(&self, source: usize) -> Result<Self::Cursor<'_>> {
+            self.trace.event(3, source)?;
+            Ok(DrainedRow {
+                source,
+                row: self.rows[source].iter(),
+                trace: &self.trace,
+                raw_finished: false,
+                finished: false,
+                _decoder: [0; 384],
+            })
+        }
+    }
+
+    fn drained_chain<const COMPACT: bool>(n: usize, cycle: bool) -> DrainedRows<COMPACT> {
+        DrainedRows {
+            rows: (0..n)
+                .map(|source| {
+                    if source + 1 < n {
+                        vec![source + 1]
+                    } else if cycle && n != 0 {
+                        vec![0]
+                    } else {
+                        vec![]
+                    }
+                })
+                .collect(),
+            trace: DfsTrace::default(),
+        }
+    }
+
+    #[test]
+    fn compact_scc_preserves_the_entire_dfs_trace_and_reuses_one_live_cursor_slab() {
+        let n = 257;
+        for cycle in [false, true] {
+            let plain = drained_chain::<false>(n, cycle);
+            let compact = drained_chain::<true>(n, cycle);
+            let (expected, old_peak) =
+                strong(&plain, &strong_admission(n), usize::MAX, &mut || {
+                    plain.trace.checkpoint()
+                })
+                .unwrap();
+            let (actual, peak) = strong(&compact, &strong_admission(n), usize::MAX, &mut || {
+                compact.trace.checkpoint()
+            })
+            .unwrap();
+            assert_eq!(*compact.trace.events.borrow(), *plain.trace.events.borrow());
+            let KernelValues::Components(expected) = expected.values else {
+                panic!("components")
+            };
+            let KernelValues::Components(actual_labels) = actual.values else {
+                panic!("components")
+            };
+            assert_eq!(actual_labels, expected);
+            assert_eq!(actual_labels, strong_reference(&compact.rows));
+            assert_eq!(actual.witness.queue_peak, n);
+            assert!(actual.witness.algorithm.ends_with("_compact_ends_v1"));
+            assert!(peak * 2 < old_peak, "compact={peak}, old={old_peak}");
+
+            // The allowance is an upper bound, not a promise to use one
+            // backing layout. A tighter cap may select flat ancestor storage
+            // and save its slab directory, so peak - 1 may validly succeed.
+            for limit in [peak, peak - 1] {
+                compact.trace.reset(None);
+                match strong(&compact, &strong_admission(n), limit, &mut || {
+                    compact.trace.checkpoint()
+                }) {
+                    Ok((bounded, bounded_peak)) => {
+                        assert!(bounded_peak <= limit);
+                        let KernelValues::Components(labels) = bounded.values else {
+                            panic!("components")
+                        };
+                        assert_eq!(labels, expected);
+                        assert_eq!(bounded.witness.queue_peak, n);
+                        assert_eq!(*compact.trace.events.borrow(), *plain.trace.events.borrow());
+                    }
+                    Err(super::super::Error::Execution(ExecutionError::LimitExceeded {
+                        resource: "kernel workspace bytes",
+                        ..
+                    })) if limit < peak => {}
+                    Err(error) => panic!("unexpected bounded-stack refusal: {error:?}"),
+                }
+            }
+            compact.trace.reset(None);
+            // These four usize arrays and one Boolean array are mandatory
+            // under every stack layout. Refuse before any source row opens.
+            let array_minimum = n * (4 * size_of::<usize>() + size_of::<bool>());
+            assert!(matches!(
+                strong(
+                    &compact,
+                    &strong_admission(n),
+                    array_minimum - 1,
+                    &mut || compact.trace.checkpoint()
+                ),
+                Err(super::super::Error::Execution(
+                    ExecutionError::LimitExceeded {
+                        resource: "kernel workspace bytes",
+                        ..
+                    }
+                ))
+            ));
+            assert!(
+                compact
+                    .trace
+                    .events
+                    .borrow()
+                    .iter()
+                    .all(|&(kind, _)| kind != 3)
+            );
+        }
+    }
+
+    #[test]
+    fn compact_scc_keeps_live_branch_rows_and_every_source_or_checkpoint_refusal() {
+        let n = 65;
+        let mut plain = drained_chain::<false>(n, true);
+        // The first row retains unread work across a deep child. Other rows
+        // mix already visited neighbors with the last new child, so both live
+        // and compact ancestors must resume in the original DFS order.
+        plain.rows[0].push(n - 1);
+        for source in (4..n - 1).step_by(7) {
+            plain.rows[source].insert(0, source - 3);
+        }
+        let compact = DrainedRows::<true> {
+            rows: plain.rows.clone(),
+            trace: DfsTrace::default(),
+        };
+        let (expected, _) = strong(&plain, &strong_admission(n), usize::MAX, &mut || {
+            plain.trace.checkpoint()
+        })
+        .unwrap();
+        let (actual, _) = strong(&compact, &strong_admission(n), usize::MAX, &mut || {
+            compact.trace.checkpoint()
+        })
+        .unwrap();
+        assert_eq!(*compact.trace.events.borrow(), *plain.trace.events.borrow());
+        let KernelValues::Components(expected) = expected.values else {
+            panic!("components")
+        };
+        let KernelValues::Components(actual) = actual.values else {
+            panic!("components")
+        };
+        assert_eq!(actual, expected);
+        assert_eq!(actual, strong_reference(&compact.rows));
+        let checkpoints = compact.trace.events.borrow().len();
+        for failure in 1..=checkpoints {
+            plain.trace.reset(Some(failure));
+            compact.trace.reset(Some(failure));
+            for result in [
+                strong(&plain, &strong_admission(n), usize::MAX, &mut || {
+                    plain.trace.checkpoint()
+                }),
+                strong(&compact, &strong_admission(n), usize::MAX, &mut || {
+                    compact.trace.checkpoint()
+                }),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(super::super::Error::Source(
+                        crate::SealedProjectionError::UnknownOrdinal(at)
+                    )) if at == failure
+                ));
+            }
+            assert_eq!(*compact.trace.events.borrow(), *plain.trace.events.borrow());
+        }
+        compact.trace.reset(None);
+        let (reused, _) = strong(&compact, &strong_admission(n), usize::MAX, &mut || {
+            compact.trace.checkpoint()
+        })
+        .unwrap();
+        let KernelValues::Components(reused) = reused.values else {
+            panic!("components")
+        };
+        assert_eq!(reused, expected);
+    }
 
     struct CountedRows {
         rows: Vec<Vec<usize>>,

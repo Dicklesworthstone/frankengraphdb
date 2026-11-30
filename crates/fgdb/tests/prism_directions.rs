@@ -3057,3 +3057,242 @@ fn opposite_faces_borrow_large_identity_prefixes_and_keep_hidden_relations_empty
         assert_eq!(contexts.outstanding_obligations(), 0);
     });
 }
+
+#[test]
+fn sealed_dfs_ancestors_fit_bounded_memory_across_history_direction_and_cutsets() {
+    const CHAIN: usize = 257;
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let contexts = PurposeContexts::narrow_runtime_root(&root);
+    runtime.block_on(async {
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let mut db = Database::<MemVfs>::open_memory(&commit, keys())
+            .await
+            .unwrap();
+        let vertices: Vec<_> = (0..CHAIN)
+            .map(|index| VId((1_u128 << 100) + index as u128 * 17))
+            .collect();
+        let isolate = VId(u128::MAX);
+        let hidden = VId(u128::MAX - 1);
+        let mut batch = WriteBatch::new(RelationId(1));
+        for &vertex in &vertices {
+            batch.create_vertex(vertex, vec![LabelId(1)], vec![]);
+        }
+        batch.create_vertex(isolate, vec![LabelId(1)], vec![]);
+        batch.create_vertex(hidden, vec![LabelId(2)], vec![]);
+        for (index, endpoints) in vertices.windows(2).enumerate() {
+            // Two physical identities reduce to one neighbor. A compact tail
+            // must follow complete reduction, not a guessed edge count.
+            for duplicate in 0..2_u128 {
+                batch.add_edge(
+                    EId((1_u128 << 110) + index as u128 * 2 + duplicate),
+                    endpoints[0],
+                    endpoints[1],
+                    vec![(PropertyKeyId(1), CanonicalScalar::Int(1))],
+                );
+            }
+            if index % 32 == 0 {
+                // These higher identities remain physical suffixes after the
+                // final visible child. Exclusion must precede weight reads.
+                batch.add_edge(
+                    EId((1_u128 << 111) + index as u128),
+                    endpoints[0],
+                    hidden,
+                    vec![(PropertyKeyId(1), CanonicalScalar::Bool(true))],
+                );
+            }
+        }
+        let historical = db.write(&commit, batch).await.unwrap();
+        let mut cycle = WriteBatch::new(RelationId(1));
+        cycle.delete_edge(EId((1_u128 << 110) + 1));
+        cycle.add_edge(
+            EId(u128::MAX),
+            vertices[CHAIN - 1],
+            vertices[0],
+            vec![(PropertyKeyId(1), CanonicalScalar::Int(1))],
+        );
+        let current = db.write(&commit, cycle).await.unwrap();
+
+        // This permits a small cursor working set and per-vertex integers,
+        // but cannot retain even one public compressed cursor per ancestor.
+        // It is a functional admission limit, not a throughput measurement.
+        let cursor_bytes = size_of::<SealedNeighborCursor<'_>>();
+        let ceiling = 96 * cursor_bytes + 128 * (CHAIN + 1);
+        assert!(ceiling < CHAIN * cursor_bytes);
+        let bounded = FnxMemoryLimits {
+            max_kernel_workspace_bytes: ceiling,
+            ..memory()
+        };
+        for at in [historical, current] {
+            for direction in [
+                Directedness::Directed,
+                Directedness::Reversed,
+                Directedness::Undirected,
+            ] {
+                let mut opt = options(direction);
+                opt.as_of = Some(at);
+                opt.projection.self_loops = SelfLoopPolicy::Drop;
+                opt.projection_limits.max_vertices = CHAIN + 1;
+                opt.execution_limits.max_result_rows = CHAIN + 1;
+                let graph = project(&db, &query, opt).await;
+                assert_eq!(graph.node_count(), CHAIN + 1);
+                assert_eq!(graph.vertex_ids().last(), Some(&isolate));
+                assert_eq!(graph.vertex_ordinal(hidden), None);
+                let calls = if direction == Directedness::Undirected {
+                    vec![FnxCallSpec::articulation_points(), FnxCallSpec::bridges()]
+                } else {
+                    vec![
+                        FnxCallSpec::strongly_connected_components(),
+                        FnxCallSpec::topological_sort(),
+                        FnxCallSpec::is_directed_acyclic_graph(),
+                    ]
+                };
+                for procedure in calls {
+                    if at == current && procedure.algorithm() == FnxAlgorithm::TopologicalSort {
+                        assert!(matches!(
+                            procedure
+                                .execute_sealed(&query, &graph, opt.execution_limits, bounded,),
+                            Err(FnxSealedExecutionError::Execution(
+                                FnxExecutionError::DirectedCycle
+                            ))
+                        ));
+                        continue;
+                    }
+                    let expected = db.execute_fnx(&query, &procedure, opt).unwrap();
+                    let actual = procedure
+                        .execute_sealed(&query, &graph, opt.execution_limits, bounded)
+                        .unwrap();
+                    assert_eq!(actual.rows, expected.analytics.rows);
+                    assert_eq!(
+                        actual.certificate.result_digest,
+                        expected.analytics.certificate.result_digest
+                    );
+                    assert_eq!(actual.certificate.snapshot, graph.binding());
+                    assert_eq!(actual.certificate.projection_digest, graph.digest());
+                    match procedure.algorithm() {
+                        FnxAlgorithm::StronglyConnectedComponents => {
+                            for (index, result) in actual.rows.iter().enumerate() {
+                                let vertex = graph.vertex_ids()[index];
+                                let representative = if at == current && vertex != isolate {
+                                    vertices[0]
+                                } else {
+                                    vertex
+                                };
+                                assert_eq!(
+                                    result,
+                                    &[FnxValue::Vertex(vertex), FnxValue::Vertex(representative)]
+                                );
+                            }
+                        }
+                        FnxAlgorithm::IsDirectedAcyclicGraph => {
+                            assert_eq!(actual.rows, vec![vec![FnxValue::Boolean(at == historical)]])
+                        }
+                        FnxAlgorithm::ArticulationPoints => {
+                            let expected: Vec<_> = if at == historical {
+                                vertices[1..CHAIN - 1]
+                                    .iter()
+                                    .map(|&vertex| vec![FnxValue::Vertex(vertex)])
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            assert_eq!(actual.rows, expected);
+                        }
+                        FnxAlgorithm::Bridges => {
+                            let expected: Vec<_> = if at == historical {
+                                vertices
+                                    .windows(2)
+                                    .map(|pair| {
+                                        vec![FnxValue::Vertex(pair[0]), FnxValue::Vertex(pair[1])]
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            assert_eq!(actual.rows, expected);
+                        }
+                        FnxAlgorithm::TopologicalSort => assert_eq!(actual.rows.len(), CHAIN + 1),
+                        _ => unreachable!("the fixture owns a closed DFS call set"),
+                    }
+                    let peak = actual.certificate.kernel_workspace_bytes;
+                    assert!(peak > 0 && peak <= ceiling);
+                    let exact = FnxMemoryLimits {
+                        max_kernel_workspace_bytes: peak,
+                        ..bounded
+                    };
+                    let rerun = procedure
+                        .execute_sealed(&query, &graph, opt.execution_limits, exact)
+                        .unwrap();
+                    same_workspace_answer(&rerun, &actual);
+                    assert!(rerun.certificate.kernel_workspace_bytes <= peak);
+                    let below = FnxMemoryLimits {
+                        max_kernel_workspace_bytes: peak - 1,
+                        ..exact
+                    };
+                    // A tighter allowance may select flat ancestor storage
+                    // and save its slab directory, so a measured peak is not
+                    // an invariant lower bound across backing choices.
+                    match procedure.execute_sealed(
+                        &query,
+                        &graph,
+                        opt.execution_limits,
+                        below,
+                    ) {
+                        Ok(smaller) => {
+                            same_workspace_answer(&smaller, &actual);
+                            assert!(smaller.certificate.kernel_workspace_bytes < peak);
+                        }
+                        Err(FnxSealedExecutionError::Execution(
+                            FnxExecutionError::LimitExceeded {
+                                resource: "kernel workspace bytes",
+                                limit,
+                                ..
+                            },
+                        )) => assert_eq!(limit, peak - 1),
+                        Err(error) => panic!("unexpected tighter DFS admission: {error:?}"),
+                    }
+                    // Every selected DFS kernel needs at least one complete
+                    // per-vertex integer array, independently of frame layout.
+                    let below_arrays = FnxMemoryLimits {
+                        max_kernel_workspace_bytes: graph.node_count() * size_of::<usize>() - 1,
+                        ..bounded
+                    };
+                    assert!(matches!(
+                        procedure.execute_sealed(&query, &graph, opt.execution_limits, below_arrays),
+                        Err(FnxSealedExecutionError::Execution(
+                            FnxExecutionError::LimitExceeded {
+                                resource: "kernel workspace bytes", limit, ..
+                            }
+                        )) if limit == below_arrays.max_kernel_workspace_bytes
+                    ));
+                    for quantum in [1, 257] {
+                        let cooperative = procedure
+                            .execute_sealed_cooperative(
+                                &query,
+                                &graph,
+                                opt.execution_limits,
+                                exact,
+                                std::num::NonZeroUsize::new(quantum).unwrap(),
+                                asupersync::runtime::yield_now::yield_now,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(cooperative.rows, actual.rows);
+                        assert_eq!(
+                            cooperative.certificate.result_digest,
+                            actual.certificate.result_digest
+                        );
+                        assert_eq!(cooperative.certificate.witness, rerun.certificate.witness);
+                        assert_eq!(
+                            cooperative.certificate.kernel_workspace_bytes,
+                            rerun.certificate.kernel_workspace_bytes
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(db.frontier().unwrap(), current);
+        assert_eq!(contexts.outstanding_obligations(), 0);
+    });
+}

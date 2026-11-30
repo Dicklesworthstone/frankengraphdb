@@ -199,6 +199,12 @@ fn reserve<T>(length: usize) -> Result<Vec<T>> {
 // promise. Production uses Strata; tests can run the identical cursor kernels
 // over independently built decoded projections without forging a Strata anchor.
 trait Cursor {
+    /// Only a cursor that has already observed physical EOF may replace its
+    /// remaining logical EOF pull with the shared compact tail protocol.
+    const COMPACT_END: bool = false;
+    fn drained_end(&self) -> Option<crate::sealed::SealedNeighborEnd> {
+        None
+    }
     fn next(&mut self) -> Result<Option<(usize, f64)>>;
 }
 trait Rows {
@@ -252,6 +258,10 @@ struct SealedRow<'a, G: Guard = GuardFn> {
     row: SealedNeighborCursor<'a>,
 }
 impl<G: Guard> Cursor for SealedRow<'_, G> {
+    const COMPACT_END: bool = true;
+    fn drained_end(&self) -> Option<crate::sealed::SealedNeighborEnd> {
+        self.row.drained_end()
+    }
     fn next(&mut self) -> Result<Option<(usize, f64)>> {
         self.row.next_controlled(self.cx).map_err(Into::into)
     }

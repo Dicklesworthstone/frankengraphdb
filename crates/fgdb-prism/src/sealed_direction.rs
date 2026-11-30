@@ -22,6 +22,12 @@ pub(super) struct Incidences<'a> {
 }
 
 impl<'a> Incidences<'a> {
+    /// True only after both physical faces and their lookahead reached EOF.
+    /// A projected degree is not a substitute for this observation.
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     /// An empty face keeps the ordinary first-pull live check and scan-budget
     /// protocol without opening a descriptor or visiting retained history.
     pub(super) fn empty(source: VId, undirected: bool) -> Self {
