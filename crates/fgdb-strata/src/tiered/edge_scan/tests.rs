@@ -4142,3 +4142,414 @@ fn admitted_native_incidence_selects_children_without_advancing_root() {
         assert_eq!(pool.used(), 0);
     });
 }
+
+
+/// Publish one floor-zero base, then authenticated copies of the same suffix
+/// content births. Every copy has its own chain position and property locators;
+/// EId order deliberately differs from adjacency/sidecar order.
+async fn repeated_native_suffix_fixture(
+    contexts: &PurposeContexts,
+    path: &Path,
+    repetitions: usize,
+) -> (
+    BlockStore,
+    PartitionRootVersion,
+    crate::tiered::sealed::SealedLimits,
+    DeltaBlockVersion,
+) {
+    use crate::manifest::ManifestRecord;
+    use crate::root::AdjRunRef;
+    use crate::store::PublishReceipts;
+    use crate::tiered::sealed::{AdjRunSegment, OriginBirthOrder, SealedLimits};
+    use fgdb_crypto::Digest;
+
+    async fn append(
+        store: &BlockStore,
+        cx: &fgdb_types::CommitCx,
+        root: &mut PartitionRoot,
+        mut rows: Vec<(AdjacencyEntry, Option<i64>)>,
+    ) -> DeltaBlockVersion {
+        rows.sort_by_key(|(entry, _)| (entry.dst, entry.eid, entry.created_at));
+        let mut entries = Vec::new();
+        let mut locators = Vec::new();
+        let mut properties = Vec::new();
+        for (entry, value) in rows {
+            entries.push(entry);
+            locators.push(value.map_or(0, |value| {
+                properties.push(vec![(P, CanonicalScalar::Int(value).into())]);
+                properties.len() as u8
+            }));
+        }
+        let patch = store
+            .put_edge_property_patch(cx, &encode_property_patch(&properties).unwrap())
+            .await
+            .unwrap();
+        let predecessor = root
+            .blocks
+            .last()
+            .map(|block| DeltaBlockVersion(block.block_id));
+        let bytes = encode_block_with_properties(
+            0,
+            predecessor,
+            &entries,
+            patch.0,
+            &locators,
+            &properties,
+        )
+        .unwrap();
+        let block = store.put(cx, &bytes).await.unwrap();
+        root.blocks.push(BlockRef {
+            block_id: block.0,
+            first_seq: entries.iter().map(|entry| entry.created_at).min().unwrap(),
+            last_seq: entries
+                .iter()
+                .map(|entry| entry.retired_at.unwrap_or(entry.created_at))
+                .max()
+                .unwrap(),
+        });
+        block
+    }
+
+    let commit = contexts.commit();
+    let cx = contexts.query();
+    let store = BlockStore::open(
+        &commit,
+        path,
+        [0x37; 32],
+        DatabaseSecurityNamespaceId([0x63; 32]),
+    )
+    .await
+    .unwrap();
+    let vertices: Vec<_> = (1..=6).map(|id| vertex(id, 1, None, id as i64)).collect();
+    let patch = store
+        .put_patch(&commit, &encode_patch(&vertices).unwrap())
+        .await
+        .unwrap();
+    let mut root = PartitionRoot {
+        graph: GraphId(1),
+        branch: BranchId(2),
+        partition: 0,
+        published_at: CommitSeq(1),
+        blocks: Vec::new(),
+        vertex_patches: vec![PatchRef {
+            patch_id: patch.0,
+            first_seq: CommitSeq(1),
+            last_seq: CommitSeq(1),
+        }],
+    };
+    append(
+        &store,
+        &commit,
+        &mut root,
+        vec![(entry(1000, 1, 2, R, 1, None), Some(1000))],
+    )
+    .await;
+    let base_root = store.put_root(&commit, &root).await.unwrap();
+    let run_limits = SealedLimits {
+        max_rows: 8,
+        max_incidences: 1 + repetitions * 128 + 5,
+        max_image_bytes: 32 * 1024,
+        max_property_bytes: 128,
+    };
+    let sealed = store
+        .seal_relation(&cx, base_root, CommitSeq(0), R, run_limits)
+        .await
+        .unwrap();
+    let origins = [(
+        EId(1000),
+        OriginBirthOrder::new(CommitSeq(1), 0, 0, EId(1000)),
+    )]
+    .into_iter()
+    .collect();
+    let run = AdjRunSegment::from_sealed(&cx, &sealed, &origins, run_limits).unwrap();
+    let (_, run_id, _, _) = store
+        .publish_adj_run(
+            &commit,
+            &cx,
+            base_root,
+            &run,
+            run_limits,
+            Digest([0x74; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    for _ in 0..repetitions {
+        append(
+            &store,
+            &commit,
+            &mut root,
+            (0..128)
+                .map(|eid| {
+                    (
+                        entry(eid, 1, 2 + eid % 5, R, 2, None),
+                        Some(eid as i64 + 10),
+                    )
+                })
+                .collect(),
+        )
+        .await;
+    }
+    append(
+        &store,
+        &commit,
+        &mut root,
+        vec![
+            (entry(0, 1, 2, R, 2, Some(4)), Some(10)),
+            (entry(0, 1, 2, R, 4, None), None),
+            (entry(1, 1, 3, R, 2, Some(5)), Some(11)),
+            (entry(1000, 1, 2, R, 1, Some(3)), Some(1000)),
+        ],
+    )
+    .await;
+    let last = append(
+        &store,
+        &commit,
+        &mut root,
+        vec![(entry(u128::MAX, 1, 6, R, 6, None), Some(99))],
+    )
+    .await;
+    root.published_at = CommitSeq(6);
+    let reference = AdjRunRef::carried(
+        R,
+        run_id.0,
+        base_root.0,
+        CommitSeq(0),
+        CommitSeq(1),
+        CommitSeq(1),
+    );
+    let mut receipts = PublishReceipts::new();
+    let mut verified = store
+        .verify_root(&commit, &root, &mut receipts)
+        .await
+        .unwrap();
+    store
+        .attach_runs_to_verified_root(&mut verified, &[reference])
+        .unwrap();
+    let carried = verified.id();
+    store
+        .publish_root_and_manifest(
+            &commit,
+            verified,
+            &[ManifestRecord {
+                graph: root.graph,
+                branch: root.branch,
+                partition: root.partition,
+                root: carried,
+                published_chain_hash: Digest([0x75; 32]),
+                schema: None,
+            }],
+            &mut receipts,
+        )
+        .await
+        .unwrap();
+    (store, carried, run_limits, last)
+}
+
+fn repeated_native_suffix_limits() -> BufferedReadLimits {
+    BufferedReadLimits {
+        max_root_bytes: 256 * 1024,
+        max_source_bytes: 64 * 1024 * 1024,
+        max_blocks: 512,
+        max_vertex_patches: 8,
+        max_work: 100_000_000,
+        ..limits()
+    }
+}
+
+#[test]
+fn native_suffix_restatements_fit_unique_version_memory_and_keep_history() {
+    run(|contexts, path| async move {
+        const REPETITIONS: usize = 256;
+        const HEADROOM: usize = 2 * 1024 * 1024;
+        let (store, root, run_limits, _) =
+            repeated_native_suffix_fixture(&contexts, &path, REPETITIONS).await;
+        let cx = contexts.query();
+        let pool = MemoryPool::new(16 * 1024 * 1024, 0).unwrap();
+        let mut view = store
+            .open_buffered_root(&cx, root, pool.clone(), repeated_native_suffix_limits())
+            .await
+            .unwrap();
+        view.set_native_run_limits(&cx, Some(run_limits)).unwrap();
+        drop(view.reserve_scan_bytes(&cx, pool.limit()));
+        let baseline = pool.used();
+        let held = pool.reserve(&cx, pool.available() - HEADROOM).unwrap();
+        // The old receipt retained every decoded statement plus a directory
+        // sized for that same raw history. Even topology alone cannot fit.
+        assert!(REPETITIONS * 128 * size_of::<AdjacencyEntry>() > HEADROOM);
+
+        for cut in 0..=6 {
+            let mut scan = view.edge_scan_relation(&cx, CommitSeq(cut), R).unwrap();
+            let mut identities = Vec::new();
+            let mut admitted = Vec::new();
+            let mut seen = Vec::new();
+            let mut used_native = false;
+            while let Some(candidate) = scan
+                .next_admitted_properties_and_endpoint_properties(
+                    &cx,
+                    Some(R),
+                    PropertySelection::one(P),
+                    PropertySelection::EMPTY,
+                    &mut |row| {
+                        admitted.push(row.edge().entry().eid);
+                        Ok::<_, ()>(row.edge().entry().eid != EId(7))
+                    },
+                    &mut |event| {
+                        if let BufferedEdgeScanEvent::Identity(eid) = event {
+                            identities.push(eid);
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+            {
+                if let Some(row) = candidate.row {
+                    seen.push((candidate.eid, *row.edge().entry(), row.edge().value(P).cloned()));
+                }
+                used_native |= scan.has_published_relation(Some(R));
+            }
+            let expected_ids: Vec<_> = (0..128)
+                .map(EId)
+                .chain([EId(1000), EId(u128::MAX)])
+                .collect();
+            assert_eq!(identities, expected_ids, "complete candidate domain at {cut}");
+            let expected: Vec<_> = expected_ids
+                .iter()
+                .filter_map(|&eid| {
+                    let (entry, value) = match eid.0 {
+                        0 if cut >= 4 => (entry(0, 1, 2, R, 4, None), None),
+                        0 if cut >= 2 => (entry(0, 1, 2, R, 2, Some(4)), Some(10)),
+                        1 if (2..5).contains(&cut) => {
+                            (entry(1, 1, 3, R, 2, Some(5)), Some(11))
+                        }
+                        2..=127 if cut >= 2 => (
+                            entry(eid.0, 1, 2 + eid.0 % 5, R, 2, None),
+                            Some(eid.0 as i64 + 10),
+                        ),
+                        1000 if (1..3).contains(&cut) => {
+                            (entry(1000, 1, 2, R, 1, Some(3)), Some(1000))
+                        }
+                        u128::MAX if cut >= 6 => {
+                            (entry(u128::MAX, 1, 6, R, 6, None), Some(99))
+                        }
+                        _ => return None,
+                    };
+                    Some((eid, entry, value.map(|value| CanonicalScalar::Int(value).into())))
+                })
+                .collect();
+            assert_eq!(
+                admitted,
+                expected.iter().map(|(eid, _, _)| *eid).collect::<Vec<_>>(),
+                "authorization sees only visible topology at {cut}"
+            );
+            assert_eq!(
+                seen,
+                expected
+                    .into_iter()
+                    .filter(|(eid, _, _)| *eid != EId(7))
+                    .collect::<Vec<_>>(),
+                "birth, retirement and original hosted-property locator at {cut}"
+            );
+            assert!(used_native);
+            drop(scan);
+            drop(view.reserve_scan_bytes(&cx, pool.limit()));
+            assert_eq!(pool.used(), baseline + held.bytes());
+        }
+        drop(held);
+        drop(view);
+        assert_eq!(pool.used(), 0);
+    });
+}
+
+#[test]
+fn native_suffix_restatements_keep_raw_refusals_and_refund() {
+    run(|contexts, path| async move {
+        let (store, root, run_limits, last) =
+            repeated_native_suffix_fixture(&contexts, &path, 4).await;
+        let cx = contexts.query();
+        let pool = MemoryPool::new(16 * 1024 * 1024, 0).unwrap();
+        let mut view = store
+            .open_buffered_root(&cx, root, pool.clone(), repeated_native_suffix_limits())
+            .await
+            .unwrap();
+        drop(view.reserve_scan_bytes(&cx, pool.limit()));
+        let baseline = pool.used();
+        let original = std::fs::read(store.path(last.0)).unwrap();
+        std::fs::write(store.path(last.0), b"raw admission must precede this payload").unwrap();
+        let mut too_small = run_limits;
+        too_small.max_incidences -= 1;
+        view.set_native_run_limits(&cx, Some(too_small)).unwrap();
+        let mut scan = view.edge_scan_relation(&cx, CommitSeq(6), R).unwrap();
+        assert!(matches!(
+            scan.next(&cx).await,
+            Err(BufferedReadError::Limit {
+                resource: "native run source incidences",
+                requested,
+                limit,
+            }) if requested == run_limits.max_incidences && limit == too_small.max_incidences
+        ));
+        assert!(scan.is_finished());
+        assert!(scan.next(&cx).await.unwrap().is_none());
+        drop(scan);
+        assert_eq!(pool.used(), baseline);
+        std::fs::write(store.path(last.0), original).unwrap();
+        view.set_native_run_limits(&cx, Some(run_limits)).unwrap();
+
+        // Source refusal never falls back or leaks a partially built receipt.
+        let held = pool.reserve(&cx, pool.available()).unwrap();
+        let mut scan = view.edge_scan_relation(&cx, CommitSeq(6), R).unwrap();
+        assert!(matches!(
+            scan.next(&cx).await,
+            Err(BufferedReadError::Buffer(BufferError::Memory(_)))
+        ));
+        assert!(scan.is_finished());
+        drop(scan);
+        assert_eq!(pool.used(), baseline + held.bytes());
+        drop(held);
+
+        let mut scan = view.edge_scan_relation(&cx, CommitSeq(6), R).unwrap();
+        let first = scan
+            .next_candidate_with(&cx, &mut |_| Ok::<_, ()>(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.eid, EId(0));
+        let first_work = scan.work_used();
+        assert!(first_work > 128);
+        drop(first);
+        drop(scan);
+        drop(view.reserve_scan_bytes(&cx, pool.limit()));
+        assert_eq!(pool.used(), baseline);
+
+        // Refuse both early and after decoded suffix blocks have accumulated.
+        // Every observer refusal retains its exact typed cause and work prefix.
+        for stop in [1, 128, first_work / 2, first_work] {
+            let mut scan = view.edge_scan_relation(&cx, CommitSeq(6), R).unwrap();
+            let mut work = 0;
+            let result = scan
+                .next_candidate_with(&cx, &mut |event| {
+                    if event == BufferedEdgeScanEvent::Work {
+                        work += 1;
+                        if work == stop {
+                            return Err(stop);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+            assert!(matches!(result, Err(BufferedScanError::Control(at)) if at == stop));
+            assert_eq!(work, stop);
+            assert_eq!(scan.work_used(), stop - 1);
+            assert!(scan.is_finished());
+            drop(scan);
+            drop(view.reserve_scan_bytes(&cx, pool.limit()));
+            assert_eq!(pool.used(), baseline);
+        }
+        let mut scan = view.edge_scan_relation(&cx, CommitSeq(6), R).unwrap();
+        assert_eq!(scan.next(&cx).await.unwrap().unwrap().entry.eid, EId(0));
+        drop(scan);
+        drop(view);
+        assert_eq!(pool.used(), 0);
+    });
+}

@@ -70,7 +70,7 @@ async fn load_run<V: Vfs, C: Send>(
     let incidences = run
         .partition()
         .incidence_count()
-        .checked_add(suffix.as_ref().map_or(0, |suffix| suffix.incidence_count()))
+        .checked_add(suffix.as_ref().map_or(0, |suffix| suffix.retained_count()))
         .ok_or(BufferedReadError::SizeOverflow)?;
     let bytes = SealedEdgeLocator::required_bytes(incidences).map_err(sealed_error)?;
     work.step(cx, observe)?;

@@ -7,15 +7,31 @@ use crate::tiered::sealed::{
     AdjRunReadAdmission, AdjRunSegment, MAX_ADJ_RUN_BYTES, SealedAnchor, SealedError, SealedLimits,
 };
 
+// The first BTree node and its spare slots must fit even for one winner.
+// Each unique content version then admits its key, topology, original locator,
+// internal nodes and split slack. Restatements never grow this allowance.
+const INITIAL_SUFFIX_TREE_BYTES: usize = 4096;
+const SUFFIX_VERSION_BYTES: usize = 512;
+
+struct NativeRunEntry {
+    entry: AdjacencyEntry,
+    block: usize,
+    locator: u8,
+}
+
+struct SuffixWinners {
+    rows: BTreeMap<(EId, CommitSeq), NativeRunEntry>,
+    // The temporary tree drops before its reservation, including on refusal.
+    charge: MemoryCharge,
+}
+
 /// Complete post-horizon topology from one admitted pinned root. Only this
 /// loader can mint the receipt; no caller supplies a horizon or block list.
-/// Original root ordinals and every raw history row remain in order, including
-/// versions invisible at the query cut and old births restated by retirement.
-/// Property bodies stay in immutable storage until a visible winner needs one.
+/// Every distinct content birth survives, including invisible and retired
+/// versions. Equal births retain the last root publication and its original
+/// property locator; property bodies remain in immutable storage.
 pub(crate) struct NativeRunSuffix {
-    blocks: Vec<Vec<AdjacencyEntry>>,
-    property_locators: Vec<Option<Vec<u8>>>,
-    root_ordinals: Vec<usize>,
+    rows: Vec<NativeRunEntry>,
     anchor: SealedAnchor,
     root: PartitionRootVersion,
     publication: CommitSeq,
@@ -23,8 +39,7 @@ pub(crate) struct NativeRunSuffix {
     verified_through: CommitSeq,
     incidences: usize,
     // Every retained allocation is destroyed before its affine reservation.
-    _charges: Vec<MemoryCharge>,
-    _owner_charge: MemoryCharge,
+    _charge: MemoryCharge,
 }
 
 /// An exact historical row borrowed from its admitted suffix receipt. The
@@ -38,44 +53,33 @@ pub(crate) struct NativeRunRow<'a> {
 }
 
 impl NativeRunSuffix {
-    pub(crate) fn blocks(&self) -> &[Vec<AdjacencyEntry>] {
-        &self.blocks
-    }
-
-    pub(crate) fn root_ordinals(&self) -> &[usize] {
-        &self.root_ordinals
+    pub(crate) fn entry(&self, row: usize) -> Option<AdjacencyEntry> {
+        self.rows.get(row).map(|source| source.entry)
     }
 
     pub(crate) fn row(
         &self,
-        block: usize,
         row: usize,
         entry: AdjacencyEntry,
     ) -> Result<NativeRunRow<'_>, SealedError> {
-        if self.blocks.get(block).and_then(|entries| entries.get(row)) != Some(&entry) {
+        let source = self.rows.get(row).ok_or(SealedError::NonCanonical)?;
+        if source.entry != entry {
             return Err(SealedError::NonCanonical);
         }
-        let locator = match self
-            .property_locators
-            .get(block)
-            .ok_or(SealedError::NonCanonical)?
-        {
-            Some(locators) => *locators.get(row).ok_or(SealedError::NonCanonical)?,
-            None => 0,
-        };
         Ok(NativeRunRow {
             suffix: self,
-            block: *self
-                .root_ordinals
-                .get(block)
-                .ok_or(SealedError::NonCanonical)?,
-            locator,
+            block: source.block,
+            locator: source.locator,
             entry,
         })
     }
 
     pub(crate) const fn incidence_count(&self) -> usize {
         self.incidences
+    }
+
+    pub(crate) fn retained_count(&self) -> usize {
+        self.rows.len()
     }
 
     /// The base keeps its original proof horizon. Only this complete suffix
@@ -326,15 +330,11 @@ impl<V: Vfs> BufferedPartition<V> {
         let verified_through = anchor.verified_through();
         let selected = self.edge_scan_relation_blocks(relation, cx, work, observe)?;
         let mut counting = selected;
-        let mut count = 0usize;
         let mut incidences = 0usize;
         while let Some(at) = self.edge_scan_next_relation_block(&mut counting, cx, work, observe)? {
             if self.root.blocks[at].last_seq <= verified_through {
                 continue;
             }
-            count = count
-                .checked_add(1)
-                .ok_or(BufferedReadError::SizeOverflow)?;
             incidences = incidences
                 .checked_add(self.blocks[at].rows)
                 .ok_or(BufferedReadError::SizeOverflow)?;
@@ -344,109 +344,105 @@ impl<V: Vfs> BufferedPartition<V> {
             limit("native run source incidences", combined, max_incidences)?;
         }
 
-        let bytes = count
-            .checked_mul(
-                size_of::<Vec<AdjacencyEntry>>()
-                    + size_of::<Option<Vec<u8>>>()
-                    + size_of::<usize>(),
-            )
-            .and_then(|bytes| {
-                count
-                    .checked_mul(size_of::<MemoryCharge>())
-                    .and_then(|charges| bytes.checked_add(charges))
-            })
-            .and_then(|bytes| bytes.checked_add(size_of::<NativeRunSuffix>()))
-            .ok_or(BufferedReadError::SizeOverflow)?;
         work.step(cx, observe)?;
-        let charge = self.reserve_scan_bytes(cx, bytes)?;
-        let mut suffix = NativeRunSuffix {
-            blocks: Vec::new(),
-            property_locators: Vec::new(),
-            root_ordinals: Vec::new(),
-            anchor,
-            root: self.root_id,
-            publication: self.root.published_at,
-            relation,
-            verified_through,
-            incidences,
-            _charges: Vec::new(),
-            _owner_charge: charge,
+        let charge = self.reserve_scan_bytes(
+            cx,
+            size_of::<SuffixWinners>()
+                + if incidences == 0 {
+                    0
+                } else {
+                    INITIAL_SUFFIX_TREE_BYTES
+                },
+        )?;
+        let mut winners = SuffixWinners {
+            rows: BTreeMap::new(),
+            charge,
         };
-        let allocation_error =
-            |_| BufferedReadError::Memory(MemoryError::AllocationFailed { requested: bytes });
-        work.step(cx, observe)?;
-        suffix
-            .blocks
-            .try_reserve_exact(count)
-            .map_err(allocation_error)?;
-        work.step(cx, observe)?;
-        suffix
-            .property_locators
-            .try_reserve_exact(count)
-            .map_err(allocation_error)?;
-        work.step(cx, observe)?;
-        suffix
-            .root_ordinals
-            .try_reserve_exact(count)
-            .map_err(allocation_error)?;
-        work.step(cx, observe)?;
-        suffix
-            ._charges
-            .try_reserve_exact(count)
-            .map_err(allocation_error)?;
-        let allocated = suffix
-            .blocks
-            .capacity()
-            .checked_mul(size_of::<Vec<AdjacencyEntry>>())
-            .and_then(|bytes| {
-                suffix
-                    .property_locators
-                    .capacity()
-                    .checked_mul(size_of::<Option<Vec<u8>>>())
-                    .and_then(|locators| bytes.checked_add(locators))
-            })
-            .and_then(|bytes| {
-                suffix
-                    .root_ordinals
-                    .capacity()
-                    .checked_mul(size_of::<usize>())
-                    .and_then(|ordinals| bytes.checked_add(ordinals))
-            })
-            .and_then(|bytes| {
-                suffix
-                    ._charges
-                    .capacity()
-                    .checked_mul(size_of::<MemoryCharge>())
-                    .and_then(|charges| bytes.checked_add(charges))
-            })
-            .and_then(|bytes| bytes.checked_add(size_of::<NativeRunSuffix>()))
-            .ok_or(BufferedReadError::SizeOverflow)?;
-        limit("native run suffix owner bytes", allocated, bytes)?;
-
         let mut selected = selected;
         while let Some(at) = self.edge_scan_next_relation_block(&mut selected, cx, work, observe)? {
             if self.root.blocks[at].last_seq <= verified_through {
                 continue;
             }
             work.step(cx, observe)?;
+            // The raw source, rather than the retained population, still
+            // spends the cumulative work allowance before payload decoding.
             for _ in 0..self.blocks[at].rows {
                 work.step(cx, observe)?;
             }
             let charge = self.reserve_scan_workspace(cx)?;
             let keys = self.block_keys(cx, at, Admission::ScanBypass).await?;
             cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
-            let BufferedValue {
-                value: (entries, locators),
-                _charge,
-            } = super::retained::block_keys(
-                BufferedValue::from_reserved(keys, charge),
-                &mut || work.step(cx, observe),
-            )?;
-            suffix.blocks.push(entries);
-            suffix.property_locators.push(locators);
-            suffix.root_ordinals.push(at);
-            suffix._charges.push(_charge);
+            let keys = BufferedValue::from_reserved(keys, charge);
+            let (entries, locators) = &*keys;
+            for (row, entry) in entries.iter().enumerate() {
+                work.step(cx, observe)?;
+                let locator = match locators {
+                    Some(locators) => *locators
+                        .get(row)
+                        .ok_or_else(invalid_run_source)?,
+                    None => 0,
+                };
+                let source = NativeRunEntry {
+                    entry: *entry,
+                    block: at,
+                    locator,
+                };
+                match winners.rows.entry((entry.eid, entry.created_at)) {
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        // Root ordinals, not EId, endpoint or sidecar order,
+                        // determine which retirement and locator win.
+                        slot.insert(source);
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        winners
+                            .charge
+                            .grow(cx, SUFFIX_VERSION_BYTES)
+                            .map_err(BufferedReadError::from)?;
+                        slot.insert(source);
+                    }
+                }
+            }
+            // Only one decoded block is retained beside the unique winners.
+            drop(keys);
         }
+
+        let bytes = winners
+            .rows
+            .len()
+            .checked_mul(size_of::<NativeRunEntry>())
+            .and_then(|bytes| bytes.checked_add(size_of::<NativeRunSuffix>()))
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        work.step(cx, observe)?;
+        let charge = self.reserve_scan_bytes(cx, bytes)?;
+        let mut suffix = NativeRunSuffix {
+            rows: Vec::new(),
+            anchor,
+            root: self.root_id,
+            publication: self.root.published_at,
+            relation,
+            verified_through,
+            incidences,
+            _charge: charge,
+        };
+        work.step(cx, observe)?;
+        suffix
+            .rows
+            .try_reserve_exact(winners.rows.len())
+            .map_err(|_| {
+                BufferedReadError::Memory(MemoryError::AllocationFailed { requested: bytes })
+            })?;
+        let allocated = suffix
+            .rows
+            .capacity()
+            .checked_mul(size_of::<NativeRunEntry>())
+            .and_then(|bytes| bytes.checked_add(size_of::<NativeRunSuffix>()))
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        limit("native run suffix owner bytes", allocated, bytes)?;
+        for (_, source) in winners.rows {
+            work.step(cx, observe)?;
+            suffix.rows.push(source);
+        }
+        drop(winners.charge);
         work.step(cx, observe)?;
         Ok(suffix)
     }

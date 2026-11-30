@@ -47,9 +47,9 @@ pub(crate) struct SealedEdgeLocator {
 
 impl SealedEdgeLocator {
     /// Requested directory backing stores plus the explicit fixed owner.
-    /// `incidences` counts every base version and raw suffix statement before
-    /// restatement collapse, including invisible ones. Both source owners'
-    /// allocations and allocator metadata are separately admitted.
+    /// `incidences` counts every base version and retained suffix birth,
+    /// including invisible ones. Raw suffix admission precedes compaction;
+    /// both source owners' allocations are separately admitted.
     pub(crate) fn required_bytes(incidences: usize) -> Result<usize, SealedError> {
         incidences
             .checked_mul(size_of::<VersionRef>() + 2 * size_of::<usize>())
@@ -73,7 +73,7 @@ impl SealedEdgeLocator {
     }
 
     /// Merge only coordinates from a complete, store-admitted suffix. The
-    /// receipt owns its decoded blocks and their reservations and binds them
+    /// receipt owns its retained births and their reservation and binds them
     /// to this exact base image and pinned envelope. It does not alter the
     /// base run's floor, horizon, original provenance, or property storage.
     pub(crate) fn build_with_suffix<E>(
@@ -124,24 +124,12 @@ impl SealedEdgeLocator {
                 }
             }
             if let Some(suffix) = &suffix {
-                if suffix.blocks().len() != suffix.root_ordinals().len() {
-                    return Err(map_error(SealedError::NonCanonical));
-                }
-                let mut raw = 0usize;
-                for block in suffix.blocks() {
-                    checkpoint()?;
-                    if block.len() > crate::MAX_BLOCK_ENTRIES as usize {
-                        return Err(map_error(SealedError::NonCanonical));
-                    }
-                    raw = raw
-                        .checked_add(block.len())
-                        .ok_or_else(|| map_error(SealedError::SizeOverflow))?;
-                }
-                if raw != suffix.incidence_count() {
+                checkpoint()?;
+                if suffix.retained_count() > suffix.incidence_count() {
                     return Err(map_error(SealedError::NonCanonical));
                 }
                 count = count
-                    .checked_add(raw)
+                    .checked_add(suffix.retained_count())
                     .ok_or_else(|| map_error(SealedError::SizeOverflow))?;
             }
             check_limit(
@@ -208,24 +196,23 @@ impl SealedEdgeLocator {
                 }
             }
             if let Some(suffix) = suffix {
-                // Receipt slots preserve ascending root publication ordinal.
-                // The bounded row slot keeps every original property locator
-                // intact while placing all suffix coordinates after the base.
-                for (block_at, block) in suffix.blocks().iter().enumerate() {
+                // Each receipt slot is already the last publication of one
+                // exact content birth. Original root/property coordinates
+                // stay inside the receipt; all suffix positions follow base.
+                for row in 0..suffix.retained_count() {
                     checkpoint()?;
-                    for (row_at, entry) in block.iter().enumerate() {
-                        checkpoint()?;
-                        if entry.relation != relation {
-                            return Err(map_error(SealedError::NonCanonical));
-                        }
-                        let position = suffix_position(image.incidences, block_at, row_at)
-                            .map_err(map_error)?;
-                        directory.versions.push(VersionRef {
-                            eid: entry.eid,
-                            created_at: entry.created_at,
-                            position,
-                        });
+                    let entry = suffix
+                        .entry(row)
+                        .ok_or_else(|| map_error(SealedError::NonCanonical))?;
+                    if entry.relation != relation {
+                        return Err(map_error(SealedError::NonCanonical));
                     }
+                    let position = suffix_position(image.incidences, row).map_err(map_error)?;
+                    directory.versions.push(VersionRef {
+                        eid: entry.eid,
+                        created_at: entry.created_at,
+                        position,
+                    });
                 }
             }
             crate::tiered::edge_scan::sort(&mut directory.versions, &mut checkpoint)?;
@@ -400,7 +387,7 @@ impl SealedEdgeLocator {
         if !entry.visible_at(as_of) {
             return Ok(None);
         }
-        if let Some((block, row)) =
+        if let Some(row) =
             suffix_location(self.source.image.incidences, version.position).map_err(map_error)?
         {
             let source = self
@@ -408,7 +395,7 @@ impl SealedEdgeLocator {
                 .as_ref()
                 .ok_or_else(|| map_error(SealedError::NonCanonical))?;
             return source
-                .row(block, row, entry)
+                .row(row, entry)
                 .map(|row| Some(LocatedEdge::Suffix(row)))
                 .map_err(map_error);
         }
@@ -442,37 +429,24 @@ fn checked<E>(
         .map_err(map_error)
 }
 
-// The receipt's block slots are publication ordered; each block has at most
-// MAX_BLOCK_ENTRIES rows. Gaps between short blocks are intentional. They
-// avoid another resident offset table and cannot be mistaken for stable IDs.
-fn suffix_position(base: usize, block: usize, row: usize) -> Result<u64, SealedError> {
-    if row >= crate::MAX_BLOCK_ENTRIES as usize {
-        return Err(SealedError::NonCanonical);
-    }
+// Flat receipt positions are derived coordinates, never stable identities.
+// Their original root block and hosted-property locator remain receipt-owned.
+fn suffix_position(base: usize, row: usize) -> Result<u64, SealedError> {
     let base = u64::try_from(base).map_err(|_| SealedError::SizeOverflow)?;
-    let block = u64::try_from(block).map_err(|_| SealedError::SizeOverflow)?;
     let row = u64::try_from(row).map_err(|_| SealedError::SizeOverflow)?;
-    block
-        .checked_mul(u64::from(crate::MAX_BLOCK_ENTRIES))
-        .and_then(|offset| offset.checked_add(row))
-        .and_then(|offset| base.checked_add(offset))
-        .ok_or(SealedError::SizeOverflow)
+    base.checked_add(row).ok_or(SealedError::SizeOverflow)
 }
 
-fn suffix_location(base: usize, position: u64) -> Result<Option<(usize, usize)>, SealedError> {
+fn suffix_location(base: usize, position: u64) -> Result<Option<usize>, SealedError> {
     let base = u64::try_from(base).map_err(|_| SealedError::SizeOverflow)?;
-    let Some(offset) = position.checked_sub(base) else {
-        return Ok(None);
-    };
-    let width = u64::from(crate::MAX_BLOCK_ENTRIES);
-    Ok(Some((
-        usize::try_from(offset / width).map_err(|_| SealedError::SizeOverflow)?,
-        usize::try_from(offset % width).map_err(|_| SealedError::SizeOverflow)?,
-    )))
+    position
+        .checked_sub(base)
+        .map(|offset| usize::try_from(offset).map_err(|_| SealedError::SizeOverflow))
+        .transpose()
 }
 
-// Sorted (eid, birth, position) puts base before suffix and earlier published
-// blocks before later ones. Collapse only exact content-version restatements;
+// Sorted (eid, birth, position) puts base before its admitted suffix winner.
+// Collapse only exact content-version restatements;
 // every other birth, including an invisible or retired identity, must remain.
 fn collapse_restatements<E>(
     versions: &mut Vec<VersionRef>,
@@ -509,14 +483,9 @@ fn incidence(
     suffix: Option<&NativeRunSuffix>,
     version: VersionRef,
 ) -> Result<(AdjacencyEntry, u32), SealedError> {
-    let value = if let Some((block, row)) = suffix_location(image.incidences, version.position)? {
+    let value = if let Some(row) = suffix_location(image.incidences, version.position)? {
         let suffix = suffix.ok_or(SealedError::NonCanonical)?;
-        let entry = suffix
-            .blocks()
-            .get(block)
-            .and_then(|entries| entries.get(row))
-            .copied()
-            .ok_or(SealedError::NonCanonical)?;
+        let entry = suffix.entry(row).ok_or(SealedError::NonCanonical)?;
         // The receipt retains suffix property locators separately. Endpoint
         // ordering needs only topology; visible resolution mints the row token.
         (entry, 0)
@@ -635,27 +604,20 @@ mod tests {
     const P: PropertyKeyId = PropertyKeyId(11);
 
     #[test]
-    fn suffix_coordinates_keep_source_boundaries_and_original_row_slots() {
-        let width = crate::MAX_BLOCK_ENTRIES as usize;
+    fn suffix_coordinates_keep_compact_rows_after_the_base() {
         for base in [0, 1, 17, 4096] {
             if base != 0 {
                 assert_eq!(suffix_location(base, base as u64 - 1).unwrap(), None);
             }
-            for block in [0, 1, 7] {
-                for row in [0, 1, width - 1] {
-                    let position = suffix_position(base, block, row).unwrap();
-                    assert_eq!(position, (base + block * width + row) as u64);
-                    assert_eq!(suffix_location(base, position).unwrap(), Some((block, row)));
-                }
+            for row in [0, 1, 255, 4096] {
+                let position = suffix_position(base, row).unwrap();
+                assert_eq!(position, (base + row) as u64);
+                assert_eq!(suffix_location(base, position).unwrap(), Some(row));
             }
         }
-        assert!(matches!(
-            suffix_position(17, 1, width),
-            Err(SealedError::NonCanonical)
-        ));
         if usize::BITS == u64::BITS {
             assert!(matches!(
-                suffix_position(usize::MAX, 1, 0),
+                suffix_position(usize::MAX, 1),
                 Err(SealedError::SizeOverflow)
             ));
         }
@@ -669,11 +631,11 @@ mod tests {
             position,
         };
         let base = 8;
-        let earlier = suffix_position(base, 0, 7).unwrap();
-        let later = suffix_position(base, 2, 0).unwrap();
-        let future = suffix_position(base, 3, 1).unwrap();
-        // Neighbor order need not follow EId order. The sparse later block
-        // wins an exact birth even though its original row number is smaller.
+        let earlier = suffix_position(base, 7).unwrap();
+        let later = suffix_position(base, 8).unwrap();
+        let future = suffix_position(base, 9).unwrap();
+        // Neighbor order need not follow EId order. Any admitted suffix
+        // winner supersedes the base coordinate for the same content birth.
         let mut versions = vec![
             version(90, 1, 6),
             version(4, 3, later),
