@@ -1008,14 +1008,17 @@ impl<V: Vfs + Clone> Database<V> {
         if name.is_empty() {
             return Err(DerivedCheckpointError::EmptyName);
         }
-        cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
         let (watermark_seq, payload) =
             self.export_standing_components_checkpoint(query_cx, handle, max_bytes)?;
-        let chain_hash = chain_commitment_at(self.coordinator.chain(), watermark_seq)
-            .ok_or_else(|| DerivedCheckpointError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing Chronicle chain commitment at current component frontier",
-            )))?;
+        let chain_hash =
+            chain_commitment_at(self.coordinator.chain(), watermark_seq).ok_or_else(|| {
+                DerivedCheckpointError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing Chronicle chain commitment at current component frontier",
+                ))
+            })?;
         let container = encode_checkpoint_container(
             &self.keys,
             CheckpointKind::RippleComponents,
@@ -1051,7 +1054,8 @@ impl<V: Vfs + Clone> Database<V> {
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
         self.load_or_rebuild_standing_components_checkpoint_internal(
             cx, query_cx, name, relation, false, policy,
-        ).await
+        )
+        .await
     }
 
     /// Strongly connected counterpart of
@@ -1068,7 +1072,8 @@ impl<V: Vfs + Clone> Database<V> {
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
         self.load_or_rebuild_standing_components_checkpoint_internal(
             cx, query_cx, name, relation, true, policy,
-        ).await
+        )
+        .await
     }
 
     async fn load_or_rebuild_standing_components_checkpoint_internal(
@@ -1083,41 +1088,67 @@ impl<V: Vfs + Clone> Database<V> {
         if name.is_empty() {
             return Err(DerivedCheckpointError::EmptyName);
         }
-        cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
-        query_cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        query_cx
+            .checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
         let head_seq = self.frontier().map_err(DerivedCheckpointError::Read)?;
         let db_dir = self.coordinator.database_dir().to_path_buf();
-        let paths = checkpoint_paths(
-            &db_dir, &self.keys, CheckpointKind::RippleComponents, name,
-        );
+        let paths = checkpoint_paths(&db_dir, &self.keys, CheckpointKind::RippleComponents, name);
         let discard_reason = match read_checkpoint_optional(
-            cx, &self.vfs, &paths.final_path, checkpoint_encoded_limit(&self.keys),
-        ).await? {
+            cx,
+            &self.vfs,
+            &paths.final_path,
+            checkpoint_encoded_limit(&self.keys),
+        )
+        .await?
+        {
             ReadOutcome::Missing => DerivedRebuildReason::Missing,
             ReadOutcome::Unreadable => DerivedRebuildReason::CorruptOrIncompatible,
             ReadOutcome::Present(raw) => match verify_and_decode_container(
-                &self.keys, CheckpointKind::RippleComponents, head_seq,
-                self.coordinator.chain(), &raw,
+                &self.keys,
+                CheckpointKind::RippleComponents,
+                head_seq,
+                self.coordinator.chain(),
+                &raw,
             ) {
                 LoadedContainer::Discard(reason) => reason,
-                LoadedContainer::Valid { watermark_seq, plaintext, healed_by_raptorq } => {
-                    match self.catch_up_or_none_standing_components(
-                        cx, query_cx, &plaintext, watermark_seq, (relation, strong), policy,
-                    ).await {
-                        Err(error) if replay_was_retired(&error) =>
-                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq },
+                LoadedContainer::Valid {
+                    watermark_seq,
+                    plaintext,
+                    healed_by_raptorq,
+                } => {
+                    match self
+                        .catch_up_or_none_standing_components(
+                            cx,
+                            query_cx,
+                            &plaintext,
+                            watermark_seq,
+                            (relation, strong),
+                            policy,
+                        )
+                        .await
+                    {
+                        Err(error) if replay_was_retired(&error) => {
+                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq }
+                        }
                         Err(error) => return Err(error),
                         Ok(None) => DerivedRebuildReason::CorruptOrIncompatible,
                         Ok(Some((state, commits_replayed))) => {
-                            let handle = self.install_restored_standing_components(query_cx, state)
+                            let handle = self
+                                .install_restored_standing_components(query_cx, state)
                                 .map_err(DerivedCheckpointError::Standing)?;
-                            return Ok((handle, DerivedCheckpointOutcome::CatchUp {
-                                watermark_seq,
-                                head_seq,
-                                commits_replayed,
-                                touched_vertices: 0,
-                                healed_by_raptorq,
-                            }));
+                            return Ok((
+                                handle,
+                                DerivedCheckpointOutcome::CatchUp {
+                                    watermark_seq,
+                                    head_seq,
+                                    commits_replayed,
+                                    touched_vertices: 0,
+                                    healed_by_raptorq,
+                                },
+                            ));
                         }
                     }
                 }
@@ -1127,8 +1158,14 @@ impl<V: Vfs + Clone> Database<V> {
             self.register_standing_strong_components(query_cx, relation, policy)
         } else {
             self.register_standing_components(query_cx, relation, policy)
-        }.map_err(DerivedCheckpointError::Standing)?;
-        Ok((rebuilt, DerivedCheckpointOutcome::RebuiltFromChronicle { reason: discard_reason }))
+        }
+        .map_err(DerivedCheckpointError::Standing)?;
+        Ok((
+            rebuilt,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: discard_reason,
+            },
+        ))
     }
 
     /// Relative path of a named direct weak/strong-component checkpoint,
@@ -1136,8 +1173,12 @@ impl<V: Vfs + Clone> Database<V> {
     #[must_use]
     pub fn standing_components_checkpoint_relative_path(&self, name: &str) -> PathBuf {
         checkpoint_paths(
-            Path::new(""), &self.keys, CheckpointKind::RippleComponents, name,
-        ).final_path
+            Path::new(""),
+            &self.keys,
+            CheckpointKind::RippleComponents,
+            name,
+        )
+        .final_path
     }
 
     /// Deterministic relative path of a named Beacon checkpoint inside the

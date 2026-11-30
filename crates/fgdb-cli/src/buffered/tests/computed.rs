@@ -333,7 +333,11 @@ fn buffered_cli_computed_walks_preserve_history_pages_and_late_errors() {
                 .expect_err("the unselected path suffix must be evaluated");
             assert_eq!(error.class, "query");
             assert_eq!(rows(&output).len(), take as usize);
-            assert!(!std::str::from_utf8(&output).unwrap().contains(r#""event":"result""#));
+            assert!(
+                !std::str::from_utf8(&output)
+                    .unwrap()
+                    .contains(r#""event":"result""#)
+            );
             drop(view);
             assert_eq!(pool.used(), 0);
         }

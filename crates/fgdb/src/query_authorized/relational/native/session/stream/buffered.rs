@@ -14,8 +14,8 @@ use fgdb_gql::edge_stream::{
     AsyncEdgeJoinCursor, AsyncEdgeJoinPlan, AsyncEdgeJoinProjectionCursor,
     AsyncEdgeJoinProjectionPlan, AsyncEdgeProjectionCursor, AsyncEdgeProjectionPlan,
     AsyncEdgeScanCursor, AsyncEdgeScanPlan, AsyncGraphWalkCursor, AsyncGraphWalkPlan,
-    AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan,
-    EdgeScanPropertySelection, EdgeScanState,
+    AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan, EdgeScanPropertySelection,
+    EdgeScanState,
 };
 use fgdb_gql::stream::{
     AsyncVertexProbeCursor, AsyncVertexProbePlan, AsyncVertexProjectionCursor,

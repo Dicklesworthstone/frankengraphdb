@@ -2782,7 +2782,6 @@ fn subscriptions_push_a_baseline_then_exact_deltas_until_cancelled() {
     });
 }
 
-
 #[test]
 fn directed_acyclic_subscriptions_follow_visible_cycle_support_and_reuse_the_connection() {
     use fgdb_protocol::client::Change;
@@ -2804,7 +2803,10 @@ fn directed_acyclic_subscriptions_follow_visible_cycle_support_and_reuse_the_con
             .await
             .unwrap();
         let call = "CALL fnx.is_directed_acyclic_graph({relations:['KNOWS'],parallel:'collapse',self_loops:'keep'}) YIELD acyclic RETURN acyclic";
-        let unscoped = writer.execute(cx, ExecuteMode::Read, call, vec![]).await.unwrap();
+        let unscoped = writer
+            .execute(cx, ExecuteMode::Read, call, vec![])
+            .await
+            .unwrap();
         assert_eq!(unscoped.rows, [vec![WireValue::Bool(false)]]);
 
         let changes: Arc<Mutex<Vec<Change>>> = Arc::default();
@@ -2899,7 +2901,10 @@ fn directed_acyclic_subscriptions_follow_visible_cycle_support_and_reuse_the_con
             assert_eq!(change.entries, expected, "{statement}");
         }
         assert_eq!(subscriber.join(cx).await.unwrap(), 7);
-        let still_hidden = writer.execute(cx, ExecuteMode::Read, call, vec![]).await.unwrap();
+        let still_hidden = writer
+            .execute(cx, ExecuteMode::Read, call, vec![])
+            .await
+            .unwrap();
         assert_eq!(still_hidden.rows, [vec![WireValue::Bool(false)]]);
         writer.close(cx).await.unwrap();
         shutdown.trigger();

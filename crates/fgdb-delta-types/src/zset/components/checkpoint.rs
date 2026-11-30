@@ -57,7 +57,10 @@ impl<E: core::fmt::Display> core::fmt::Display for ComponentCheckpointError<E> {
                 "component checkpoint requires {required} bytes, limit {limit}"
             ),
             Self::AllocationFailed { requested } => {
-                write!(f, "allocator refused {requested} component checkpoint bytes")
+                write!(
+                    f,
+                    "allocator refused {requested} component checkpoint bytes"
+                )
             }
         }
     }
@@ -108,7 +111,9 @@ pub fn encode<E>(
     }
     let mut out = Vec::new();
     out.try_reserve_exact(required)
-        .map_err(|_| ComponentCheckpointError::AllocationFailed { requested: required })?;
+        .map_err(|_| ComponentCheckpointError::AllocationFailed {
+            requested: required,
+        })?;
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.push(kind.tag());
@@ -212,7 +217,9 @@ pub fn decode<E>(
         || BranchId(cursor.u128()?) != branch
         || RelationId(cursor.u64()?) != relation
     {
-        return Err(ComponentCheckpointError::Malformed("header or definition mismatch"));
+        return Err(ComponentCheckpointError::Malformed(
+            "header or definition mismatch",
+        ));
     }
     let anchor = match cursor.take(1)? {
         [0] => None,
@@ -259,7 +266,9 @@ pub fn decode<E>(
         let src = VId(cursor.u128()?);
         let dst = VId(cursor.u128()?);
         if previous.is_some_and(|known| known >= eid) || !epochs.contains_key(&edge_relation) {
-            return Err(ComponentCheckpointError::Malformed("edge identity or epoch"));
+            return Err(ComponentCheckpointError::Malformed(
+                "edge identity or epoch",
+            ));
         }
         previous = Some(eid);
         event(control, ZSetEvent::ScratchEntry)?;
@@ -292,7 +301,9 @@ pub fn decode<E>(
     for ((_, representative), _) in membership.iter() {
         event(control, ZSetEvent::Work)?;
         if vertices.weight(representative).is_none() {
-            return Err(ComponentCheckpointError::Malformed("missing representative"));
+            return Err(ComponentCheckpointError::Malformed(
+                "missing representative",
+            ));
         }
     }
     for (_, src, dst) in input_edges.values() {
@@ -326,7 +337,10 @@ mod tests {
             graph: GraphId(1),
             branch: BranchId(2),
             anchor: Some(Anchor {
-                marker: MarkerRef { commit_seq: CommitSeq(3), marker_oid: ObjectId([4; 32]) },
+                marker: MarkerRef {
+                    commit_seq: CommitSeq(3),
+                    marker_oid: ObjectId([4; 32]),
+                },
                 template: [5; 32],
             }),
             edges: BTreeMap::from([
@@ -334,92 +348,259 @@ mod tests {
                 (EId(2), (RelationId(7), VId(1), VId(wide))),
                 (EId(wide), (RelationId(8), VId(wide), VId(9))),
             ]),
-            epochs: BTreeMap::from([(RelationId(7), SchemaEpoch(6)), (RelationId(8), SchemaEpoch(6))]),
+            epochs: BTreeMap::from([
+                (RelationId(7), SchemaEpoch(6)),
+                (RelationId(8), SchemaEpoch(6)),
+            ]),
         };
         let membership = ZSet::from_updates(
-            [(VId(1), VId(1)), (VId(9), VId(9)), (VId(10), VId(10)), (VId(wide), VId(1))]
-                .into_iter().map(|pair| (pair, ZWeight::ONE)),
-            LimbLimit::new(4), &mut |_| Ok::<_, ()>(()),
-        ).unwrap();
+            [
+                (VId(1), VId(1)),
+                (VId(9), VId(9)),
+                (VId(10), VId(10)),
+                (VId(wide), VId(1)),
+            ]
+            .into_iter()
+            .map(|pair| (pair, ZWeight::ONE)),
+            LimbLimit::new(4),
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         (input, membership)
     }
 
     #[test]
     fn exact_bytes_full_identities_and_every_shorter_buffer() {
         let (input, membership) = fixture();
-        let bytes = encode(&input, RelationId(7), ComponentCheckpointKind::Weak, &membership,
-            usize::MAX, &mut |_| Ok::<_, ()>(())).unwrap();
+        let bytes = encode(
+            &input,
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            &membership,
+            usize::MAX,
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         assert_eq!(bytes.len(), BASE_BYTES + 72 + 2 * 16 + 3 * 56 + 4 * 32);
         for limit in 0..bytes.len() {
-            assert!(matches!(encode(&input, RelationId(7), ComponentCheckpointKind::Weak,
-                &membership, limit, &mut |_| Ok::<_, ()>(())),
-                Err(ComponentCheckpointError::ByteLimit { .. })));
-            assert!(decode(&bytes[..limit], GraphId(1), BranchId(2), RelationId(7),
-                ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())).is_err());
+            assert!(matches!(
+                encode(
+                    &input,
+                    RelationId(7),
+                    ComponentCheckpointKind::Weak,
+                    &membership,
+                    limit,
+                    &mut |_| Ok::<_, ()>(())
+                ),
+                Err(ComponentCheckpointError::ByteLimit { .. })
+            ));
+            assert!(
+                decode(
+                    &bytes[..limit],
+                    GraphId(1),
+                    BranchId(2),
+                    RelationId(7),
+                    ComponentCheckpointKind::Weak,
+                    LimbLimit::new(4),
+                    &mut |_| Ok::<_, ()>(())
+                )
+                .is_err()
+            );
         }
-        let exact = encode(&input, RelationId(7), ComponentCheckpointKind::Weak, &membership,
-            bytes.len(), &mut |_| Ok::<_, ()>(())).unwrap();
+        let exact = encode(
+            &input,
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            &membership,
+            bytes.len(),
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         assert_eq!(exact, bytes);
         assert!(exact.capacity() <= bytes.len());
-        let decoded = decode(&bytes, GraphId(1), BranchId(2), RelationId(7),
-            ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())).unwrap();
+        let decoded = decode(
+            &bytes,
+            GraphId(1),
+            BranchId(2),
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            LimbLimit::new(4),
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         assert_eq!(decoded.input, input);
         assert_eq!(decoded.membership, membership);
         assert_eq!(decoded.vertices.len(), 4);
-        assert_eq!(decoded.edges.weight(&(VId(1), VId(1_u128 << 100))), Some(&ZWeight::from_i128(2)));
-        assert!(decode(&bytes, GraphId(1), BranchId(2), RelationId(7),
-            ComponentCheckpointKind::Strong, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())).is_err());
-        assert!(decode(&bytes, GraphId(1), BranchId(2), RelationId(8),
-            ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())).is_err());
+        assert_eq!(
+            decoded.edges.weight(&(VId(1), VId(1_u128 << 100))),
+            Some(&ZWeight::from_i128(2))
+        );
+        assert!(
+            decode(
+                &bytes,
+                GraphId(1),
+                BranchId(2),
+                RelationId(7),
+                ComponentCheckpointKind::Strong,
+                LimbLimit::new(4),
+                &mut |_| Ok::<_, ()>(())
+            )
+            .is_err()
+        );
+        assert!(
+            decode(
+                &bytes,
+                GraphId(1),
+                BranchId(2),
+                RelationId(8),
+                ComponentCheckpointKind::Weak,
+                LimbLimit::new(4),
+                &mut |_| Ok::<_, ()>(())
+            )
+            .is_err()
+        );
         let mut overflow = bytes.clone();
         let epochs = 49 + 72;
         overflow[epochs..epochs + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(decode(&overflow, GraphId(1), BranchId(2), RelationId(7),
-            ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())).is_err());
+        assert!(
+            decode(
+                &overflow,
+                GraphId(1),
+                BranchId(2),
+                RelationId(7),
+                ComponentCheckpointKind::Weak,
+                LimbLimit::new(4),
+                &mut |_| Ok::<_, ()>(())
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn every_encode_and_decode_callback_refuses_without_changing_the_source() {
         let (input, membership) = fixture();
         let mut count = 0;
-        let bytes = encode(&input, RelationId(7), ComponentCheckpointKind::Weak, &membership,
-            usize::MAX, &mut |_| { count += 1; Ok::<_, usize>(()) }).unwrap();
+        let bytes = encode(
+            &input,
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            &membership,
+            usize::MAX,
+            &mut |_| {
+                count += 1;
+                Ok::<_, usize>(())
+            },
+        )
+        .unwrap();
         for stop in 1..=count {
             let mut calls = 0;
-            assert!(matches!(encode(&input, RelationId(7), ComponentCheckpointKind::Weak,
-                &membership, bytes.len(), &mut |_| {
-                    calls += 1; if calls == stop { Err(stop) } else { Ok(()) }
-                }), Err(ComponentCheckpointError::Control(_))));
+            assert!(matches!(
+                encode(
+                    &input,
+                    RelationId(7),
+                    ComponentCheckpointKind::Weak,
+                    &membership,
+                    bytes.len(),
+                    &mut |_| {
+                        calls += 1;
+                        if calls == stop { Err(stop) } else { Ok(()) }
+                    }
+                ),
+                Err(ComponentCheckpointError::Control(_))
+            ));
         }
         let mut count = 0;
-        decode(&bytes, GraphId(1), BranchId(2), RelationId(7), ComponentCheckpointKind::Weak,
-            LimbLimit::new(4), &mut |_| { count += 1; Ok::<_, usize>(()) }).unwrap();
+        decode(
+            &bytes,
+            GraphId(1),
+            BranchId(2),
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            LimbLimit::new(4),
+            &mut |_| {
+                count += 1;
+                Ok::<_, usize>(())
+            },
+        )
+        .unwrap();
         for stop in 1..=count {
             let mut calls = 0;
-            assert!(matches!(decode(&bytes, GraphId(1), BranchId(2), RelationId(7),
-                ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| {
-                    calls += 1; if calls == stop { Err(stop) } else { Ok(()) }
-                }), Err(ComponentCheckpointError::Control(_))));
+            assert!(matches!(
+                decode(
+                    &bytes,
+                    GraphId(1),
+                    BranchId(2),
+                    RelationId(7),
+                    ComponentCheckpointKind::Weak,
+                    LimbLimit::new(4),
+                    &mut |_| {
+                        calls += 1;
+                        if calls == stop { Err(stop) } else { Ok(()) }
+                    }
+                ),
+                Err(ComponentCheckpointError::Control(_))
+            ));
         }
-        assert_eq!(encode(&input, RelationId(7), ComponentCheckpointKind::Weak, &membership,
-            bytes.len(), &mut |_| Ok::<_, ()>(())).unwrap(), bytes);
+        assert_eq!(
+            encode(
+                &input,
+                RelationId(7),
+                ComponentCheckpointKind::Weak,
+                &membership,
+                bytes.len(),
+                &mut |_| Ok::<_, ()>(())
+            )
+            .unwrap(),
+            bytes
+        );
     }
 
     #[test]
     fn unselected_relation_endpoints_and_origin_membership_are_validated() {
         let (mut input, membership) = fixture();
         input.edges.get_mut(&EId(1_u128 << 100)).unwrap().2 = VId(999);
-        let bytes = encode(&input, RelationId(7), ComponentCheckpointKind::Weak, &membership,
-            usize::MAX, &mut |_| Ok::<_, ()>(())).unwrap();
-        assert!(matches!(decode(&bytes, GraphId(1), BranchId(2), RelationId(7),
-            ComponentCheckpointKind::Weak, LimbLimit::new(4), &mut |_| Ok::<_, ()>(())),
-            Err(ComponentCheckpointError::Malformed("missing edge endpoint"))));
+        let bytes = encode(
+            &input,
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            &membership,
+            usize::MAX,
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+        assert!(matches!(
+            decode(
+                &bytes,
+                GraphId(1),
+                BranchId(2),
+                RelationId(7),
+                ComponentCheckpointKind::Weak,
+                LimbLimit::new(4),
+                &mut |_| Ok::<_, ()>(())
+            ),
+            Err(ComponentCheckpointError::Malformed("missing edge endpoint"))
+        ));
         let origin = CommittedEdgeInput::new(GraphId(1), BranchId(2));
-        assert!(matches!(encode(&origin, RelationId(7), ComponentCheckpointKind::Weak,
-            &membership, usize::MAX, &mut |_| Ok::<_, ()>(())),
-            Err(ComponentCheckpointError::Malformed("nonempty origin"))));
-        let empty = encode(&origin, RelationId(7), ComponentCheckpointKind::Weak,
-            &ZSet::new(), BASE_BYTES, &mut |_| Ok::<_, ()>(())).unwrap();
+        assert!(matches!(
+            encode(
+                &origin,
+                RelationId(7),
+                ComponentCheckpointKind::Weak,
+                &membership,
+                usize::MAX,
+                &mut |_| Ok::<_, ()>(())
+            ),
+            Err(ComponentCheckpointError::Malformed("nonempty origin"))
+        ));
+        let empty = encode(
+            &origin,
+            RelationId(7),
+            ComponentCheckpointKind::Weak,
+            &ZSet::new(),
+            BASE_BYTES,
+            &mut |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
         let mut expected = b"FGCC\x01\x00\x00\x00".to_vec();
         expected.extend_from_slice(&1_u128.to_le_bytes());
         expected.extend_from_slice(&2_u128.to_le_bytes());

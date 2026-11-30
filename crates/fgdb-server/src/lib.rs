@@ -81,8 +81,9 @@
 //! lose undelivered rows and abandons an uncommitted explicit workspace; it
 //! cannot undo a published commit or establish an ambiguous commit's outcome.
 //!
-//! The engine has no durable catalog yet, so each served database resolves
-//! names through operator-declared [`Symbols`], exactly like the CLI flags.
+//! Served databases resolve names from the selected durable catalog. Resident
+//! reads can use additional operator-declared [`Symbols`]. Buffered reads
+//! require every configured binding to exist in the selected catalog.
 
 #![forbid(unsafe_code)]
 // The authorized write path's future (execute::write -> AuthorizedWriteSession

@@ -134,12 +134,9 @@ impl<V: Vfs + Clone> Staging<'_, V> {
             .prepare_standing_constant(cx, unit, input_policy)?;
         let unit = self.append_private(StandingQuery::Constant(Box::new(state)));
         checkpoint()?;
-        let spec = RowJoinSpec::cross(
-            &[GraphSetColumnType::Scalar],
-            &[GraphSetColumnType::Scalar],
-        )
-        .map_err(StandingQueryError::JoinSchema)?
-        .with_kind(RowJoinKind::Anti);
+        let spec = RowJoinSpec::cross(&[GraphSetColumnType::Scalar], &[GraphSetColumnType::Scalar])
+            .map_err(StandingQueryError::JoinSchema)?
+            .with_kind(RowJoinKind::Anti);
         let state = self.database.prepare_standing_join_spec(
             cx,
             [unit, cyclic],

@@ -55,14 +55,14 @@ fn call(selection: &str, keep_self_loops: bool, reversed: bool) -> String {
     )
 }
 fn value(value: bool) -> Vec<QueryValue> {
-    vec![QueryValue::Value(GraphValue::Scalar(CanonicalScalar::Bool(value)))]
+    vec![QueryValue::Value(GraphValue::Scalar(
+        CanonicalScalar::Bool(value),
+    ))]
 }
 fn bag(answer: bool) -> ZSet<Vec<QueryValue>> {
-    ZSet::from_updates(
-        [(value(answer), ZWeight::ONE)],
-        LIMBS,
-        &mut |_| Ok::<_, ()>(()),
-    )
+    ZSet::from_updates([(value(answer), ZWeight::ONE)], LIMBS, &mut |_| {
+        Ok::<_, ()>(())
+    })
     .unwrap()
 }
 fn derivative(before: bool, after: bool) -> ZSet<Vec<QueryValue>> {
@@ -188,7 +188,7 @@ fn native_dag_subscriptions_track_parallel_cycles_real_loops_and_exact_replaceme
                     }
                     change.add_edge(EId(1), VId(0), VId(1), vec![]);
                     change.add_edge(EId(2), VId(0), VId(1), vec![]);
-                    change.add_edge(EId(3), VId(1), VId(2), vec![]);
+                    change.add_edge(EId(3), VId(1), VId(2), vec![])
                 }
                 1 => change.add_edge(EId(4), VId(2), VId(0), vec![]),
                 2 => change.add_edge(EId(5), VId(2), VId(0), vec![]),
@@ -220,7 +220,11 @@ fn native_dag_subscriptions_track_parallel_cycles_real_loops_and_exact_replaceme
                 assert_eq!(frame.from(), Some(CommitSeq(at.0 - 1)));
                 assert_eq!(frame.frontier(), at);
                 assert!(!frame.is_snapshot());
-                assert_eq!(frame.rows(), &derivative(*before, expected), "tick {tick}: {text}");
+                assert_eq!(
+                    frame.rows(),
+                    &derivative(*before, expected),
+                    "tick {tick}: {text}"
+                );
                 assert!(Arc::ptr_eq(
                     &frame,
                     &consumer.poll(&db, &cx, delivery()).unwrap().unwrap(),
@@ -273,13 +277,21 @@ fn native_dag_selectors_share_lifetimes_and_keep_real_loop_membership_separate()
         db.write_atomic(&commit, vec![first, second]).await.unwrap();
         let mut cases = Vec::new();
         for (selection, relations, labels) in [
-            ("labels:['L'],relations:['R','S'],", vec![R, S], vec![LabelId(1)]),
+            (
+                "labels:['L'],relations:['R','S'],",
+                vec![R, S],
+                vec![LabelId(1)],
+            ),
             (
                 "labels:['L','M'],relations:['R','S'],",
                 vec![R, S],
                 vec![LabelId(1), LabelId(2)],
             ),
-            ("labels:['L','M'],relations:['R'],", vec![R], vec![LabelId(1), LabelId(2)]),
+            (
+                "labels:['L','M'],relations:['R'],",
+                vec![R],
+                vec![LabelId(1), LabelId(2)],
+            ),
             ("relations:['R','S'],", vec![R, S], vec![]),
             ("labels:['L','M'],", vec![], vec![LabelId(1), LabelId(2)]),
         ] {
@@ -358,7 +370,12 @@ fn native_dag_dense_inputs_use_one_result_row_and_refusals_preserve_all_live_sta
         }
         for vertex in 0..12 {
             for target in 0..12 {
-                dense.add_edge(EId(vertex * 12 + target + 1), VId(vertex), VId(target), vec![]);
+                dense.add_edge(
+                    EId(vertex * 12 + target + 1),
+                    VId(vertex),
+                    VId(target),
+                    vec![],
+                );
             }
         }
         db.write(&commit, dense).await.unwrap();
@@ -406,7 +423,10 @@ fn native_dag_dense_inputs_use_one_result_row_and_refusals_preserve_all_live_sta
                 assert_eq!(db.standing_queries.len(), before);
                 assert_eq!(addresses(&db, first, last), identity);
                 assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
-                assert_eq!(db.standing_native_bag(&cx, &handle, delivery()).unwrap(), answer);
+                assert_eq!(
+                    db.standing_native_bag(&cx, &handle, delivery()).unwrap(),
+                    answer
+                );
             }
             let mut calls = 0;
             {
@@ -425,29 +445,40 @@ fn native_dag_dense_inputs_use_one_result_row_and_refusals_preserve_all_live_sta
                 let identity = addresses(&db, first, last);
                 {
                     let mut staged = Staging::new(&mut db);
-                    assert!(staged
-                        .compile_root(&cx, &query, policy(), &mut || {
-                            seen += 1;
-                            if seen == stop {
-                                Err(StandingQueryError::Maintenance(
-                                    StandingQueryFailure::Interrupted,
-                                ))
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .is_err());
+                    assert!(
+                        staged
+                            .compile_root(&cx, &query, policy(), &mut || {
+                                seen += 1;
+                                if seen == stop {
+                                    Err(StandingQueryError::Maintenance(
+                                        StandingQueryFailure::Interrupted,
+                                    ))
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .is_err()
+                    );
                 }
                 assert_eq!(seen, stop);
                 assert_eq!(db.standing_queries.len(), before);
                 assert_eq!(addresses(&db, first, last), identity);
                 assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
-                assert_eq!(db.standing_native_bag(&cx, &handle, delivery()).unwrap(), answer);
+                assert_eq!(
+                    db.standing_native_bag(&cx, &handle, delivery()).unwrap(),
+                    answer
+                );
             }
             let private_inputs = handle.native.as_deref().unwrap().private_inputs().unwrap();
             let mut calls = 0;
             rebuild_checked(
-                &mut db, &cx, first, last, private_inputs, policy(), &mut || {
+                &mut db,
+                &cx,
+                first,
+                last,
+                private_inputs,
+                policy(),
+                &mut || {
                     calls += 1;
                     Ok(())
                 },
@@ -456,24 +487,35 @@ fn native_dag_dense_inputs_use_one_result_row_and_refusals_preserve_all_live_sta
             for stop in 1..=calls {
                 let identity = addresses(&db, first, last);
                 let mut seen = 0;
-                assert!(rebuild_checked(
-                    &mut db, &cx, first, last, private_inputs, policy(), &mut || {
-                        seen += 1;
-                        if seen == stop {
-                            Err(StandingQueryError::Maintenance(
-                                StandingQueryFailure::Interrupted,
-                            ))
-                        } else {
-                            Ok(())
-                        }
-                    },
-                )
-                .is_err());
+                assert!(
+                    rebuild_checked(
+                        &mut db,
+                        &cx,
+                        first,
+                        last,
+                        private_inputs,
+                        policy(),
+                        &mut || {
+                            seen += 1;
+                            if seen == stop {
+                                Err(StandingQueryError::Maintenance(
+                                    StandingQueryFailure::Interrupted,
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                    .is_err()
+                );
                 assert_eq!(seen, stop);
                 assert_eq!(db.standing_queries.len(), before);
                 assert_eq!(addresses(&db, first, last), identity);
                 assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
-                assert_eq!(db.standing_native_bag(&cx, &handle, delivery()).unwrap(), answer);
+                assert_eq!(
+                    db.standing_native_bag(&cx, &handle, delivery()).unwrap(),
+                    answer
+                );
             }
         }
 
@@ -491,9 +533,10 @@ fn native_dag_dense_inputs_use_one_result_row_and_refusals_preserve_all_live_sta
                 if let Ok(prepared) = PreparedNativeRead::prepare(&text, &params, symbols) {
                     assert!(prepared.subscription_footprint(&cx, &params).is_err());
                 }
-                assert!(db
-                    .register_standing_native(&cx, &text, &params, symbols, policy())
-                    .is_err());
+                assert!(
+                    db.register_standing_native(&cx, &text, &params, symbols, policy())
+                        .is_err()
+                );
                 assert_eq!(db.standing_queries.len(), before);
             }
         }

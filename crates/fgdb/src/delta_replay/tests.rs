@@ -684,19 +684,31 @@ async fn restore_derived_checkpoint(
             .map(|(_, outcome)| outcome),
         CheckpointCase::Reachability => database
             .load_or_rebuild_standing_reachability_checkpoint(
-                commit, query, "streaming-fault", RelationId(1), policy,
+                commit,
+                query,
+                "streaming-fault",
+                RelationId(1),
+                policy,
             )
             .await
             .map(|(_, outcome)| outcome),
         CheckpointCase::WeakComponents => database
             .load_or_rebuild_standing_components_checkpoint(
-                commit, query, "streaming-weak", RelationId(1), policy,
+                commit,
+                query,
+                "streaming-weak",
+                RelationId(1),
+                policy,
             )
             .await
             .map(|(_, outcome)| outcome),
         CheckpointCase::StrongComponents => database
             .load_or_rebuild_standing_strong_components_checkpoint(
-                commit, query, "streaming-strong", RelationId(1), policy,
+                commit,
+                query,
+                "streaming-strong",
+                RelationId(1),
+                policy,
             )
             .await
             .map(|(_, outcome)| outcome),
@@ -806,8 +818,7 @@ fn derived_checkpoint_replay_drop_and_late_corruption_never_publish_partial_stat
             vfs.reset();
             vfs.allowed_reads.store(1, Ordering::SeqCst);
             vfs.mode.store(3, Ordering::SeqCst);
-            let mut pending =
-                Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, case));
+            let mut pending = Box::pin(restore_derived_checkpoint(&mut db, &commit, &query, case));
             poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
                 assert_eq!(vfs.count(), 2, "the first tick completed before suspension");

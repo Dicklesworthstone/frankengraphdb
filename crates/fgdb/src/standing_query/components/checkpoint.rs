@@ -36,16 +36,22 @@ impl State {
             .checkpoint_definition()
             .map_err(DerivedCheckpointError::Standing)?;
         let Input::Graph(input) = &self.input else {
-            return Err(DerivedCheckpointError::Standing(StandingQueryError::Unsupported));
+            return Err(DerivedCheckpointError::Standing(
+                StandingQueryError::Unsupported,
+            ));
         };
         if input.frontier() != self.frontier {
-            return Err(DerivedCheckpointError::Standing(StandingQueryError::Maintenance(
-                StandingQueryFailure::InvalidDelta,
-            )));
+            return Err(DerivedCheckpointError::Standing(
+                StandingQueryError::Maintenance(StandingQueryFailure::InvalidDelta),
+            ));
         }
-        cx.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
         cx.with_restriction(|| {
-            let mut checkpoint = || cx.checkpoint().map_err(|_| StandingQueryFailure::Interrupted);
+            let mut checkpoint = || {
+                cx.checkpoint()
+                    .map_err(|_| StandingQueryFailure::Interrupted)
+            };
             let mut meter = Meter {
                 policy: self.policy,
                 stats: StandingQueryStats::default(),
@@ -53,31 +59,33 @@ impl State {
             };
             let bytes = codec::encode(input, relation, kind, &self.rows, max_bytes, &mut |event| {
                 meter.charge(event)
-            }).map_err(|error| match error {
-                ComponentCheckpointError::Control(error) =>
-                    DerivedCheckpointError::Standing(StandingQueryError::Delivery(zset_error(error))),
-                ComponentCheckpointError::Malformed(_) =>
-                    DerivedCheckpointError::Standing(StandingQueryError::Maintenance(
-                        StandingQueryFailure::InvalidDelta,
-                    )),
-                ComponentCheckpointError::ByteLimit { required, limit } =>
+            })
+            .map_err(|error| match error {
+                ComponentCheckpointError::Control(error) => DerivedCheckpointError::Standing(
+                    StandingQueryError::Delivery(zset_error(error)),
+                ),
+                ComponentCheckpointError::Malformed(_) => DerivedCheckpointError::Standing(
+                    StandingQueryError::Maintenance(StandingQueryFailure::InvalidDelta),
+                ),
+                ComponentCheckpointError::ByteLimit { required, limit } => {
                     DerivedCheckpointError::Extent(
                         fgdb_strata::store::ecs_extent::ExtentError::PlaintextTooLarge {
                             limit: limit as u64,
                             observed: required as u64,
                         },
-                    ),
-                ComponentCheckpointError::SizeOverflow =>
-                    DerivedCheckpointError::Extent(
-                        fgdb_strata::store::ecs_extent::ExtentError::PlaintextTooLarge {
-                            limit: max_bytes as u64,
-                            observed: u64::MAX,
-                        },
-                    ),
-                ComponentCheckpointError::AllocationFailed { requested } =>
+                    )
+                }
+                ComponentCheckpointError::SizeOverflow => DerivedCheckpointError::Extent(
+                    fgdb_strata::store::ecs_extent::ExtentError::PlaintextTooLarge {
+                        limit: max_bytes as u64,
+                        observed: u64::MAX,
+                    },
+                ),
+                ComponentCheckpointError::AllocationFailed { requested } => {
                     DerivedCheckpointError::Io(std::io::Error::other(format!(
                         "allocator refused {requested} component checkpoint bytes"
-                    ))),
+                    )))
+                }
             })?;
             Ok((self.frontier, bytes))
         })
@@ -98,22 +106,36 @@ impl State {
         };
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
         cx.with_restriction(|| {
-            let mut checkpoint = || cx.checkpoint().map_err(|_| StandingQueryFailure::Interrupted);
+            let mut checkpoint = || {
+                cx.checkpoint()
+                    .map_err(|_| StandingQueryFailure::Interrupted)
+            };
             let mut meter = Meter {
                 policy,
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
             let decoded = match codec::decode(
-                bytes, crate::GRAPH, crate::BRANCH, relation, kind, LIMBS,
+                bytes,
+                crate::GRAPH,
+                crate::BRANCH,
+                relation,
+                kind,
+                LIMBS,
                 &mut |event| meter.charge(event),
             ) {
                 Ok(decoded) => decoded,
-                Err(ComponentCheckpointError::Control(error)) =>
-                    return Err(StandingQueryError::Maintenance(zset_error(error))),
+                Err(ComponentCheckpointError::Control(error)) => {
+                    return Err(StandingQueryError::Maintenance(zset_error(error)));
+                }
                 Err(_) => return Ok(None),
             };
-            let codec::DecodedComponents { mut input, vertices, edges, membership } = decoded;
+            let codec::DecodedComponents {
+                mut input,
+                vertices,
+                edges,
+                membership,
+            } = decoded;
             if input.frontier() != watermark || boundary.frontier() != watermark {
                 return Ok(None);
             }
@@ -138,7 +160,9 @@ impl State {
                 return Ok(None);
             }
             for (actual, recorded) in rows.iter().zip(membership.iter()) {
-                meter.charge(ZSetEvent::Work).map_err(StandingQueryError::Maintenance)?;
+                meter
+                    .charge(ZSetEvent::Work)
+                    .map_err(StandingQueryError::Maintenance)?;
                 if actual != recorded {
                     return Ok(None);
                 }
@@ -161,13 +185,18 @@ impl State {
     }
 
     fn charge_checkpoint_pull(&mut self, cx: &QueryCx) -> Result<(), StandingQueryError> {
-        let mut checkpoint = || cx.checkpoint().map_err(|_| StandingQueryFailure::Interrupted);
+        let mut checkpoint = || {
+            cx.checkpoint()
+                .map_err(|_| StandingQueryFailure::Interrupted)
+        };
         let mut meter = Meter {
             policy: self.policy,
             stats: self.stats,
             checkpoint: &mut checkpoint,
         };
-        meter.charge(ZSetEvent::Work).map_err(StandingQueryError::Maintenance)?;
+        meter
+            .charge(ZSetEvent::Work)
+            .map_err(StandingQueryError::Maintenance)?;
         self.stats = meter.stats;
         Ok(())
     }
@@ -178,9 +207,15 @@ impl State {
         query: &QueryCx,
         batch: &LogicalDeltaBatch,
     ) -> Result<bool, StandingQueryError> {
-        query.checkpoint().map_err(StandingQueryError::Interrupted)?;
+        query
+            .checkpoint()
+            .map_err(StandingQueryError::Interrupted)?;
         query.with_restriction(|| {
-            let mut checkpoint = || query.checkpoint().map_err(|_| StandingQueryFailure::Interrupted);
+            let mut checkpoint = || {
+                query
+                    .checkpoint()
+                    .map_err(|_| StandingQueryFailure::Interrupted)
+            };
             let mut meter = Meter {
                 policy: self.policy,
                 stats: self.stats,
@@ -211,13 +246,17 @@ impl State {
             return Ok(false);
         }
         cx.with_restriction(|| {
-            let mut checkpoint = || cx.checkpoint().map_err(|_| StandingQueryFailure::Interrupted);
+            let mut checkpoint = || {
+                cx.checkpoint()
+                    .map_err(|_| StandingQueryFailure::Interrupted)
+            };
             let mut meter = Meter {
                 policy: self.policy,
                 stats: self.stats,
                 checkpoint: &mut checkpoint,
             };
-            let result = match input.prepare_next(boundary, LIMBS, &mut |event| meter.charge(event)) {
+            let result = match input.prepare_next(boundary, LIMBS, &mut |event| meter.charge(event))
+            {
                 Ok(None) => Ok(true),
                 Ok(Some(_)) => Ok(false),
                 Err(error) => match input_error(error) {
@@ -238,10 +277,13 @@ impl<V: Vfs + Clone> Database<V> {
         handle: &StandingQueryHandle,
         max_bytes: usize,
     ) -> Result<(CommitSeq, Vec<u8>), DerivedCheckpointError> {
-        let StandingQuery::Components(state) = self.admitted_standing_query(cx, handle)
+        let StandingQuery::Components(state) = self
+            .admitted_standing_query(cx, handle)
             .map_err(DerivedCheckpointError::Standing)?
         else {
-            return Err(DerivedCheckpointError::Standing(StandingQueryError::Unsupported));
+            return Err(DerivedCheckpointError::Standing(
+                StandingQueryError::Unsupported,
+            ));
         };
         state.encode_checkpoint(cx, max_bytes)
     }
@@ -256,7 +298,9 @@ impl<V: Vfs + Clone> Database<V> {
         policy: GqlQueryPolicy,
     ) -> Result<Option<(State, u64)>, DerivedCheckpointError> {
         let (relation, strong) = selection;
-        query.checkpoint().map_err(DerivedCheckpointError::Interrupted)?;
+        query
+            .checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
         let target = self.frontier().map_err(DerivedCheckpointError::Read)?;
         let mut cursor = self.delta_replay(watermark, target)?;
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, watermark)
@@ -266,19 +310,23 @@ impl<V: Vfs + Clone> Database<V> {
         } else {
             ComponentRelation::Weak(relation)
         };
-        let Some(mut state) = State::decode_checkpoint(
-            query, bytes, watermark, definition, policy, &boundary,
-        ).map_err(DerivedCheckpointError::Standing)?
+        let Some(mut state) =
+            State::decode_checkpoint(query, bytes, watermark, definition, policy, &boundary)
+                .map_err(DerivedCheckpointError::Standing)?
         else {
             return Ok(None);
         };
         while !cursor.is_exhausted() {
-            state.charge_checkpoint_pull(query).map_err(DerivedCheckpointError::Standing)?;
-            let batch = self.next_delta_replay(commit, &mut cursor).await?
-                .ok_or(DeltaReplayError::Gap {
+            state
+                .charge_checkpoint_pull(query)
+                .map_err(DerivedCheckpointError::Standing)?;
+            let batch = self.next_delta_replay(commit, &mut cursor).await?.ok_or(
+                DeltaReplayError::Gap {
                     expected: CommitSeq(state.frontier.0 + 1),
-                })?;
-            if !state.apply_checkpoint_successor(commit, query, &batch)
+                },
+            )?;
+            if !state
+                .apply_checkpoint_successor(commit, query, &batch)
                 .map_err(DerivedCheckpointError::Standing)?
             {
                 return Ok(None);
@@ -286,7 +334,8 @@ impl<V: Vfs + Clone> Database<V> {
         }
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, target)
             .map_err(DeltaReplayError::from)?;
-        if !state.verify_checkpoint_boundary(query, &boundary)
+        if !state
+            .verify_checkpoint_boundary(query, &boundary)
             .map_err(DerivedCheckpointError::Standing)?
         {
             return Ok(None);

@@ -220,8 +220,11 @@ fn computed_walk_rows_keep_independent_vm_charges_after_cursor_and_view_drop() {
         let first = cursor.next().await.unwrap().unwrap();
         let second = cursor.next().await.unwrap().unwrap();
         let expected = GraphValue::List(
-            vec![GraphValue::Scalar(payload.clone()), GraphValue::Scalar(payload)]
-                .into_boxed_slice(),
+            vec![
+                GraphValue::Scalar(payload.clone()),
+                GraphValue::Scalar(payload),
+            ]
+            .into_boxed_slice(),
         );
         assert_eq!(first.values()[1], expected);
         assert_eq!(second.values()[1], expected);
