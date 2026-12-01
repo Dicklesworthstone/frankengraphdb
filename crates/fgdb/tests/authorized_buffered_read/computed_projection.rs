@@ -70,11 +70,12 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
         let authority = issuer();
         let token = authority.issue_at(&grant(2), 100).unwrap();
         let mut reader = session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
-        let payload_bytes = 56 * 1024;
-        let payload = CanonicalScalar::bytes(vec![0x64; payload_bytes]).unwrap();
+        let payload_bytes = 1280 * 1024;
+        let bytes = GraphValue::Scalar(CanonicalScalar::bytes(vec![0x64; payload_bytes]).unwrap());
         let args = GqlParameters::new()
-            .with_scalar("payload", payload.clone())
+            .with_list("payload", vec![bytes.clone()])
             .unwrap();
+        let payload = GraphValue::List(vec![bytes].into_boxed_slice());
         let prepared = reader
             .prepare(
                 &cx,
@@ -83,9 +84,9 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
             )
             .unwrap();
         let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
-        // Leave room for the small native row and cold frame. The two output
-        // copies alone exceed the remaining allowance.
-        let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
+        // Leave room for the format-bounded cold frame workspace. The two
+        // 1.25 MiB copies exceed the remaining allowance during projection.
+        let occupied = pool.reserve(&cx, pool.available() - 2304 * 1024).unwrap();
         let refusal = cursor
             .next()
             .await
@@ -114,8 +115,8 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
             &[
                 GraphValue::Vertex(VId(1)),
                 GraphValue::map(vec![
-                    ("first".into(), GraphValue::Scalar(payload.clone())),
-                    ("second".into(), GraphValue::Scalar(payload)),
+                    ("first".into(), payload.clone()),
+                    ("second".into(), payload),
                 ])
                 .unwrap(),
             ]

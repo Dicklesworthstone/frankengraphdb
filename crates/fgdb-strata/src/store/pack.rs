@@ -2097,7 +2097,9 @@ mod cancellation_tests {
         ));
         assert_eq!(small.used(), 0);
 
-        let pool = MemoryPool::new(256 * 1024, 0).unwrap();
+        // This allowance fits the healthy table and its frame scratch. The
+        // damaged version needs the separate RaptorQ repair reservation.
+        let pool = MemoryPool::new(192 * 1024, 0).unwrap();
         let healthy = runtime
             .block_on(PackIndex::load_buffered_with_ecs(
                 &cx,
@@ -2124,19 +2126,40 @@ mod cancellation_tests {
             ))
             .unwrap();
         assert_eq!(control.table.read().unwrap().objects.len(), 64);
-        assert!(matches!(
-            runtime.block_on(PackIndex::load_buffered_with_ecs(
+        let refusal = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
+                &cx,
+                &vfs,
+                dir.clone(),
+                Some((config.clone(), namespace)),
+                pool.clone(),
+            ))
+            .map(drop)
+            .expect_err("the damaged frame requires additional repair workspace");
+        assert!(
+            matches!(
+                refusal,
+                StoreError::Extent(super::super::ExtentError::Memory(
+                    MemoryError::ResourceExhausted { .. }
+                ))
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(pool.used(), 0);
+
+        let repair_pool = MemoryPool::new(512 * 1024, 0).unwrap();
+        let repaired = runtime
+            .block_on(PackIndex::load_buffered_with_ecs(
                 &cx,
                 &vfs,
                 dir,
                 Some((config, namespace)),
-                pool.clone(),
-            )),
-            Err(StoreError::Extent(super::super::ExtentError::Memory(
-                MemoryError::ResourceExhausted { .. }
-            )))
-        ));
-        assert_eq!(pool.used(), 0);
+                repair_pool.clone(),
+            ))
+            .unwrap();
+        assert_eq!(buffered_entry_count(&repaired), 64);
+        drop(repaired);
+        assert_eq!(repair_pool.used(), 0);
     }
 
     #[test]

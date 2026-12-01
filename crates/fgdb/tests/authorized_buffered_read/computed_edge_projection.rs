@@ -73,11 +73,12 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
         let authority = issuer();
         let token = authority.issue_at(&grant(2), 100).unwrap();
         let mut reader = session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
-        let payload_bytes = 56 * 1024;
-        let payload = CanonicalScalar::bytes(vec![0x66; payload_bytes]).unwrap();
+        let payload_bytes = 1280 * 1024;
+        let bytes = GraphValue::Scalar(CanonicalScalar::bytes(vec![0x66; payload_bytes]).unwrap());
         let args = GqlParameters::new()
-            .with_scalar("payload", payload.clone())
+            .with_list("payload", vec![bytes.clone()])
             .unwrap();
+        let payload = GraphValue::List(vec![bytes].into_boxed_slice());
         let prepared = reader
             .prepare(
                 &cx,
@@ -86,7 +87,7 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
             )
             .unwrap();
         let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
-        let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
+        let occupied = pool.reserve(&cx, pool.available() - 2304 * 1024).unwrap();
         let refusal = cursor
             .next()
             .await
@@ -111,8 +112,8 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
             &[
                 GraphValue::Edge(EId(101)),
                 GraphValue::map(vec![
-                    ("first".into(), GraphValue::Scalar(payload.clone())),
-                    ("second".into(), GraphValue::Scalar(payload)),
+                    ("first".into(), payload.clone()),
+                    ("second".into(), payload),
                 ])
                 .unwrap(),
             ]
