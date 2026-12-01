@@ -36,6 +36,50 @@ fn unchanged(actual: &State, before: &State) {
 }
 
 #[test]
+fn direct_checkpoint_export_requires_a_typed_sink_for_both_projections() {
+    let ((), report) = run_async_under_lab(0x6b63_0111, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let keys = DatabaseKeys::new(
+            [0xf1; 32],
+            DatabaseSecurityNamespaceId([0xf2; 32]),
+            [0xf3; 32],
+        );
+        let mut db = Database::open_memory(&contexts.commit(), keys)
+            .await
+            .unwrap();
+        for projection in [CoreProjection::Undirected, CoreProjection::Directed] {
+            for native_rows in [false, true] {
+                // Exercise the core owner itself. A public native CALL adds
+                // a projection node which would refuse as a different operator.
+                let state = db
+                    .prepare_standing_core_numbers(
+                        &cx,
+                        Some(RelationId(1)),
+                        policy(),
+                        projection,
+                        native_rows,
+                    )
+                    .unwrap();
+                let handle = db.store_standing_query(StandingQuery::CoreNumbers(Box::new(state)));
+                let result = db.export_standing_core_numbers_checkpoint(&cx, &handle, usize::MAX);
+                if native_rows {
+                    assert!(matches!(
+                        result,
+                        Err(crate::DerivedCheckpointError::Standing(
+                            StandingQueryError::Unsupported
+                        ))
+                    ));
+                } else {
+                    assert_eq!(result.unwrap().0, CommitSeq::ORIGIN);
+                }
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn all_composed_refusals_and_exact_quota_boundaries_leave_accepted_state_intact() {
     for native_rows in [false, true] {
         composed_refusals(native_rows);

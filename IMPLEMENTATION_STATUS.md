@@ -80,11 +80,22 @@ durable results or durable subscription resumption. Keep
 
 ### Durable direct core-number checkpoints — qualification pending
 
-Direct single-relation undirected core-number registrations now have named
-authenticated checkpoints through `save_standing_core_numbers_checkpoint` and
-`load_or_rebuild_standing_core_numbers_checkpoint`. The additive FGDC kind 4
-wraps FGKC v1 in the existing authenticated, RaptorQ-protected FGEC container.
-It retains complete edge identities and relation epochs, all live vertices
+Direct single-relation core-number registrations have named authenticated
+checkpoints in FGDC kind 4, which wraps FGKC v1 in the RaptorQ-protected FGEC
+container. `register_standing_projected_core_numbers` accepts either degree
+definition. The directed projection counts each distinct incoming and outgoing
+arc, including both orientations of a reciprocal pair. The undirected projection
+counts each distinct neighbor once. Both exclude self-loops and collapse
+parallel copies of an arc.
+
+Both projections use `save_standing_core_numbers_checkpoint`. FGKC byte 6
+records the degree definition (0 for undirected, 1 for directed). Byte 7 is
+reserved. Existing undirected checkpoint bytes retain their encoding.
+`load_or_rebuild_standing_core_numbers_checkpoint` requests undirected state.
+`load_or_rebuild_standing_projected_core_numbers_checkpoint` takes the
+requested projection explicitly and rebuilds if the checkpoint names a
+different definition.
+The payload retains complete edge identities and relation epochs, all live vertices
 including isolates, numeric core values and the exact marker/template anchor.
 An empty origin can retain relation metadata before its first graph commit.
 
@@ -101,10 +112,10 @@ this is not an O(delta) total-work or total-resident-memory guarantee.
 Missing, incompatible, future, forked or irreparably corrupt optional bytes
 rebuild from authoritative state under the caller's policy. Cancellation,
 resource refusal and damaged authoritative replay remain errors. Export
-rejects selected-row, all-relation, directed, native-presentation and
+rejects selected-row, all-relation, native-presentation and
 capability-contained registrations. The API does not persist subscriber
 identities, output acknowledgments or the registration definition itself;
-callers supply the same name and relation after reopening. Unsupported
+callers supply the name, relation and degree definition after reopening. Unsupported
 schema-changing suffixes retain conservative rebaseline behavior.
 
 Checkpoint saves sync staging bytes before atomic replacement, then sync the
@@ -118,6 +129,11 @@ empty-origin restore, exact-cut and suffix replay with zero snapshot allowance,
 cumulative quota refusal and retry, unchanged saved bytes on admission refusal,
 staging/directory-sync failures with authenticated zero-scan reopen and retry,
 future/forked history, and reauthenticated false core values or inner anchors.
+The directed database regression covers replay of a parallel-edge deletion
+with zero snapshot allowance, a projection mismatch and a later live deletion.
+A pinned source-isolated run passed 20 codec and maintainer tests, including
+the directed projection tag and degree bound. That run excludes the database
+wrappers and cold-reopen integration test.
 Scoped pinned formatting, whitespace checks and independent source reviews
 completed. Native compilation/runtime qualification remains pending: the
 focused test build was terminated by SIGKILL while compiling `syn`, and a
