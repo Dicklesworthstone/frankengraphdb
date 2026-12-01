@@ -574,6 +574,10 @@ impl MarkerPrefix {
         next_commit_seq(self.frontier)
     }
 
+    pub(crate) fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+        validate_marker_structure(marker, self.frontier, &self.heads, self.identity_counters)
+    }
+
     pub(crate) fn recover(
         &mut self,
         marker: CommitMarker,
@@ -822,6 +826,15 @@ impl MarkerChain {
         MarkerPrefix::verified_entries(entries).map(drop)
     }
 
+    pub(crate) fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+        validate_marker_structure(
+            marker,
+            self.entries.last().map(MarkerFrontier::from),
+            &self.heads,
+            self.identity_counters,
+        )
+    }
+
     pub(crate) fn recover(
         &mut self,
         marker: CommitMarker,
@@ -979,6 +992,12 @@ pub(crate) enum MarkerDecodeError {
     Corrupt,
 }
 
+const MIN_TRAILING_BYTES: usize = 1 + 32 + 8 + 8 + 8 + 16 + 8 + 32 + 32 + 32 + 1 + 4;
+// Two sequences, a local effect, absent predecessor, zero heads, and the
+// fixed suffix with neither optional object nor identity-counter extension.
+pub(crate) const MIN_CANONICAL_MARKER_BYTES: usize =
+    8 + 8 + 1 + 32 + 32 + 1 + 4 + MIN_TRAILING_BYTES;
+
 /// Decode one canonical marker prefix and report its exact byte extent.
 ///
 /// The commit-log framing layer uses this when the declared frame length runs
@@ -1017,7 +1036,6 @@ pub(crate) fn decode_canonical_prefix(
     // count followed by EOF looks like a torn append and permits truncating
     // an acknowledged frame whose leading length was also damaged.
     const MIN_HEAD_UPDATE_BYTES: usize = 16 + 16 + 1;
-    const MIN_TRAILING_BYTES: usize = 1 + 32 + 8 + 8 + 8 + 16 + 8 + 32 + 32 + 32 + 1 + 4;
     let minimum_body_len = head_count
         .checked_mul(MIN_HEAD_UPDATE_BYTES)
         .and_then(|heads| cursor.position().checked_add(heads))

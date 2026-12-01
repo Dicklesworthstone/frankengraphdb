@@ -142,6 +142,7 @@ impl CommitScanSummary {
 trait ScanCollector: Send {
     fn chain_value(&self) -> Digest;
     fn next_commit_seq(&self) -> Result<CommitSeq, ChainError>;
+    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError>;
     fn append_marker(
         &mut self,
         marker: CommitMarker,
@@ -156,6 +157,10 @@ impl ScanCollector for MarkerChain {
 
     fn next_commit_seq(&self) -> Result<CommitSeq, ChainError> {
         self.next_commit_seq()
+    }
+
+    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+        self.check_successor(marker)
     }
 
     fn append_marker(
@@ -205,6 +210,10 @@ impl ScanCollector for PrefixScan {
         self.prefix.next_commit_seq()
     }
 
+    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+        self.prefix.check_successor(marker)
+    }
+
     fn append_marker(
         &mut self,
         marker: CommitMarker,
@@ -231,6 +240,53 @@ impl ScanCollector for PrefixScan {
         }
         Ok(())
     }
+}
+
+/// Check the framing shape before accepting a body or a torn header.
+/// A length prefix outside both bounds cannot be completed to a legal V3
+/// marker by appending bytes.
+fn entry_body_len(bytes: &[u8]) -> Result<usize, EntryDefect> {
+    let magic_len = bytes.len().min(ENTRY_MAGIC.len());
+    if bytes[..magic_len] != ENTRY_MAGIC[..magic_len] {
+        return Err(EntryDefect::Corrupt);
+    }
+    let observed = bytes
+        .get(ENTRY_MAGIC.len()..bytes.len().min(ENTRY_HEADER_BYTES))
+        .ok_or(EntryDefect::Truncated)?;
+    let min = (crate::marker::MIN_CANONICAL_MARKER_BYTES as u32).to_be_bytes();
+    let max = (MAX_ENTRY_BODY as u32).to_be_bytes();
+    if observed < &min[..observed.len()] || observed > &max[..observed.len()] {
+        return Err(EntryDefect::Corrupt);
+    }
+    let encoded = observed.try_into().map_err(|_| EntryDefect::Truncated)?;
+    Ok(u32::from_be_bytes(encoded) as usize)
+}
+
+/// A writer admits a successor before writing its first frame byte. Even
+/// without a complete trailer, bytes that contradict the recovered chain
+/// cannot be dismissed as an interrupted append.
+fn check_torn_successor<C: ScanCollector>(frame: &[u8], chain: &C) -> Result<(), CommitError> {
+    let expected = chain.next_commit_seq()?;
+    let corrupt = || CommitError::CorruptLogEntry {
+        commit_seq: expected.0,
+    };
+    let Some(body) = frame.get(ENTRY_HEADER_BYTES..) else {
+        return Ok(());
+    };
+    // V3 starts with the logical command sequence followed by the commit
+    // sequence, both big-endian u64s. Check even a partially written number.
+    if let Some(bytes) = body.get(8..) {
+        let seen = bytes.len().min(8);
+        if bytes[..seen] != expected.0.to_be_bytes()[..seen] {
+            return Err(corrupt());
+        }
+    }
+    let body_len = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    if let Some(complete) = body.get(..body_len) {
+        let marker = crate::marker::decode_canonical(complete).ok_or_else(corrupt)?;
+        chain.check_successor(&marker).map_err(|_| corrupt())?;
+    }
+    Ok(())
 }
 
 fn recovered_marker_error(failure: ChainVerifyFailure) -> CommitError {
@@ -1469,7 +1525,10 @@ impl<V: Vfs> CommitCoordinator<V> {
                     Ok(decoded) => decoded,
                     // Reachable only when the remaining bytes run out, which by
                     // construction means end of file.
-                    Err(EntryDefect::Truncated) => break,
+                    Err(EntryDefect::Truncated) => {
+                        check_torn_successor(&entry, chain)?;
+                        break;
+                    }
                     Err(EntryDefect::Corrupt) => {
                         return Err(CommitError::CorruptLogEntry {
                             commit_seq: chain.next_commit_seq()?.0,
@@ -1572,13 +1631,10 @@ impl<V: Vfs> CommitCoordinator<V> {
         // Refuse impossible framing from the fixed header before asking the
         // reader for any claimed body bytes. This is what makes an invalid
         // prefix in front of an enormous file cheap and fail-closed.
-        if entry[..ENTRY_MAGIC.len()] != ENTRY_MAGIC {
-            return Ok(Some(Err(EntryDefect::Corrupt)));
-        }
-        let body_len = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
-        if body_len > MAX_ENTRY_BODY {
-            return Ok(Some(Err(EntryDefect::Corrupt)));
-        }
+        let body_len = match entry_body_len(entry) {
+            Ok(body_len) => body_len,
+            Err(defect) => return Ok(Some(Err(defect))),
+        };
         let total = ENTRY_HEADER_BYTES + body_len + CHAIN_HASH_BYTES + ENTRY_TRAILER_BYTES;
         let _complete = Self::read_until_len(reader, entry, total).await?;
         Ok(Some(Self::decode_entry(entry, prior_chain)))
@@ -1610,17 +1666,7 @@ impl<V: Vfs> CommitCoordinator<V> {
         bytes: &[u8],
         prior_chain: Digest,
     ) -> Result<(CommitMarker, Digest, usize), EntryDefect> {
-        let magic_len = bytes.len().min(ENTRY_MAGIC.len());
-        if bytes[..magic_len] != ENTRY_MAGIC[..magic_len] {
-            return Err(EntryDefect::Corrupt);
-        }
-        if bytes.len() < ENTRY_HEADER_BYTES {
-            return Err(EntryDefect::Truncated);
-        }
-        let body_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-        if body_len > MAX_ENTRY_BODY {
-            return Err(EntryDefect::Corrupt);
-        }
+        let body_len = entry_body_len(bytes)?;
         let total = ENTRY_HEADER_BYTES + body_len + CHAIN_HASH_BYTES + ENTRY_TRAILER_BYTES;
         if bytes.len() < total {
             // A damaged leading length must not hide a present illegal marker
@@ -2044,6 +2090,119 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_length_must_have_a_legal_completion() {
+        let min = crate::marker::MIN_CANONICAL_MARKER_BYTES as u32;
+        let max = super::MAX_ENTRY_BODY as u32;
+        assert_eq!(min, 268, "the smallest local V3 marker");
+        for bound in [0, min - 1, min, min + 1, max - 1, max, max + 1, u32::MAX] {
+            let mut header = super::ENTRY_MAGIC.to_vec();
+            header.extend_from_slice(&bound.to_be_bytes());
+            for seen in 0..=4 {
+                let byte_mask = u32::MAX.checked_shr(8 * seen).unwrap_or_default();
+                let overlaps = (bound & !byte_mask) <= max && (bound | byte_mask) >= min;
+                let result = super::entry_body_len(&header[..4 + seen as usize]);
+                match (overlaps, seen) {
+                    (false, _) => assert_eq!(result, Err(EntryDefect::Corrupt)),
+                    (true, 4) => assert_eq!(result, Ok(bound as usize)),
+                    (true, _) => assert_eq!(result, Err(EntryDefect::Truncated)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_impossible_tails_and_repairs_only_a_valid_successor() {
+        use crate::marker::{HeadUpdate, IdentityCounters};
+        use fgdb_types::{BranchId, GraphId, MarkerRef};
+
+        let ((), report) = run_async_under_lab(0x5441_494c, |root| async move {
+            let cx = PurposeContexts::narrow_runtime_root(&root).commit();
+            let dir = std::env::temp_dir().join(format!(
+                "fgdb-impossible-tail-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(COMMIT_LOG_NAME);
+            let frames = scan_fixture_frames();
+            let (first, _, _) =
+                CommitCoordinator::<UnixVfs>::decode_entry(&frames[0], CHAIN_ORIGIN).unwrap();
+            let first = first.with_identity_counters(IdentityCounters { vertex: 9, edge: 7 });
+            let prior = first.chain_hash(CHAIN_ORIGIN).unwrap();
+            let committed = CommitCoordinator::<UnixVfs>::encode_entry(&first, prior).unwrap();
+            let (next, _, _) =
+                CommitCoordinator::<UnixVfs>::decode_entry(&frames[1], prior).unwrap();
+            let wrong = MarkerRef {
+                marker_oid: ObjectId([0xee; 32]),
+                commit_seq: CommitSeq::FIRST,
+            };
+            let mut invalid = vec![next.clone(); 6];
+            invalid[0].commit_seq = 1;
+            invalid[1].logical_command_seq = 1;
+            invalid[2].commit_hlc = 1;
+            invalid[3].prev_global = Some(wrong);
+            invalid[4].head_updates.push(HeadUpdate {
+                graph: GraphId(1),
+                branch: BranchId(1),
+                expected_previous: Some(wrong),
+            });
+            invalid[5] = next
+                .clone()
+                .with_identity_counters(IdentityCounters { vertex: 8, edge: 7 });
+            let mut tails = vec![b"FGC3\xff".to_vec()];
+            let mut partial_seq = frames[1][..ENTRY_HEADER_BYTES + 9].to_vec();
+            partial_seq[ENTRY_HEADER_BYTES + 8] = 0xff;
+            tails.push(partial_seq);
+            for marker in invalid {
+                let frame = CommitCoordinator::<UnixVfs>::encode_entry(
+                    &marker,
+                    marker.chain_hash(prior).unwrap(),
+                )
+                .unwrap();
+                let body_end = ENTRY_HEADER_BYTES + marker.canonical_bytes().unwrap().len();
+                for cut in [body_end, frame.len() - 1] {
+                    tails.push(frame[..cut].to_vec());
+                }
+            }
+            for tail in tails {
+                let damaged = [committed.as_slice(), &tail].concat();
+                std::fs::write(&path, &damaged).unwrap();
+                let summary = CommitCoordinator::scan_committed_prefix(
+                    &cx,
+                    &UnixVfs::new(),
+                    &dir,
+                    CommitSeq::FIRST,
+                )
+                .await;
+                assert!(matches!(
+                    summary,
+                    Err(CommitError::CorruptLogEntry { commit_seq: 2 })
+                ));
+                let recovery =
+                    CommitCoordinator::recover_chain(&cx, &UnixVfs::new(), &dir, true).await;
+                assert!(matches!(
+                    recovery,
+                    Err(CommitError::CorruptLogEntry { commit_seq: 2 })
+                ));
+                assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            }
+            let valid = CommitCoordinator::<UnixVfs>::encode_entry(
+                &next,
+                next.chain_hash(prior).unwrap(),
+            )
+            .unwrap();
+            let tail = &valid[..valid.len() - 1];
+            std::fs::write(&path, [committed.as_slice(), tail].concat()).unwrap();
+            let (chain, discarded) = CommitCoordinator::recover_chain(&cx, &UnixVfs::new(), &dir, true)
+                .await
+                .unwrap();
+            assert_eq!(chain.entries().len(), 1);
+            assert_eq!(discarded, tail.len());
+            assert_eq!(std::fs::read(&path).unwrap(), committed);
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
     fn head_counts_must_leave_room_for_the_fixed_suffix_before_reading_updates() {
         // Independent format offsets: the fixed fields through the absent
         // global predecessor occupy 82 body bytes, then the u32 head count.
@@ -2096,6 +2255,10 @@ mod tests {
 
         fn next_commit_seq(&self) -> Result<CommitSeq, ChainError> {
             self.collector.next_commit_seq()
+        }
+
+        fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+            self.collector.check_successor(marker)
         }
 
         fn append_marker(
@@ -2342,6 +2505,10 @@ mod tests {
 
             fn next_commit_seq(&self) -> Result<CommitSeq, ChainError> {
                 self.scan.next_commit_seq()
+            }
+
+            fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
+                self.scan.check_successor(marker)
             }
 
             fn append_marker(
