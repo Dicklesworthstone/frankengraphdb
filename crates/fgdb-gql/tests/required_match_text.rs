@@ -403,7 +403,7 @@ fn positive_pattern_probes_correlate_ordered_matches_without_exporting_witnesses
 #[test]
 fn matched_write_keeps_the_complete_existence_probe_in_its_selection() {
     let script = PreparedGraphWriteScript::prepare(
-        "MATCH (a) WHERE EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) \
+        "MATCH (a) MATCH (a) WHERE EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) \
          MATCH (b)-[:S]->(c) } SET a.p=1",
         R,
         symbols,
@@ -423,9 +423,11 @@ fn matched_write_keeps_the_complete_existence_probe_in_its_selection() {
         .iter()
         .position(|op| matches!(op, GlaOperator::ProbeEnd { .. }))
         .unwrap();
-    assert!(ops[optional_end + 1..probe_end]
-        .iter()
-        .any(|op| matches!(op, GlaOperator::Expand { .. })));
+    assert!(
+        ops[optional_end + 1..probe_end]
+            .iter()
+            .any(|op| matches!(op, GlaOperator::Expand { .. }))
+    );
 }
 
 #[test]

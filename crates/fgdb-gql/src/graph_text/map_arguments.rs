@@ -236,7 +236,8 @@ impl GqlMapArgumentText {
             }
         }
         for (site, name, _) in &sites {
-            if let (Site::Map(..) | Site::Field(..), Some(count)) = (site, occurrences.get_mut(name))
+            if let (Site::Map(..) | Site::Field(..), Some(count)) =
+                (site, occurrences.get_mut(name))
             {
                 *count -= 1;
             }
@@ -765,9 +766,7 @@ fn field_end(text: &str, tokens: &[Token<'_>], parameter: usize) -> Option<usize
         last = Some(at + 1);
         at += 2;
     }
-    (length <= MAX_PATTERN_NAME_BYTES)
-        .then_some(last)
-        .flatten()
+    (length <= MAX_PATTERN_NAME_BYTES).then_some(last).flatten()
 }
 
 /// A name token spelled as its name, not delimited: `` `a` `` lexes as the

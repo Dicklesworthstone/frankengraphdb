@@ -1223,14 +1223,14 @@ impl<'a> Parser<'a> {
     }
     /// Each conjunct tests the current relationship. Outer graph bindings
     /// and the destination become available only after traversal.
-    fn walk_property_guard(
+    fn relationship_property_guard(
         &mut self,
         variable: Option<Name<'a>>,
         properties: &mut Vec<WalkProperty<'a>>,
-    ) -> Result<Option<usize>, GraphPatternTextError> {
+    ) -> Result<(), GraphPatternTextError> {
         let start = self.current.at;
         if !self.take_word("WHERE")? {
-            return Ok(None);
+            return Ok(());
         }
         let variable = variable.ok_or_else(|| {
             error(
@@ -1264,7 +1264,7 @@ impl<'a> Parser<'a> {
             });
             self.predicates += 1;
             if !self.take_word("AND")? {
-                return Ok(Some(start));
+                return Ok(());
             }
         }
     }
@@ -1332,7 +1332,7 @@ impl<'a> Parser<'a> {
                 self.punct(b'-', "-")?;
                 let mut alternatives = Vec::new();
                 let mut walk_properties: Vec<WalkProperty<'a>> = Vec::new();
-                let (variable, relation, walk, guard_at) = if self.take(b'[')? {
+                let (variable, relation, walk) = if self.take(b'[')? {
                     let variable = if matches!(self.current.kind, TokenKind::Word(_)) {
                         Some(self.name()?)
                     } else {
@@ -1415,26 +1415,32 @@ impl<'a> Parser<'a> {
                     } else {
                         variable
                     };
-                    let guard_at = self.walk_property_guard(variable, &mut walk_properties)?;
+                    self.relationship_property_guard(variable, &mut walk_properties)?;
                     self.punct(b']', "]")?;
-                    (variable, relation, walk, guard_at)
+                    (variable, relation, walk)
                 } else {
-                    (None, None, None, None)
+                    (None, None, None)
                 };
                 let bound_at = self.current.at;
                 self.punct(b'-', "-")?;
                 // openCypher `<-->` matches either direction, as `--` does.
                 let outgoing = self.take(b'>')?;
                 let walk = self.relationship_walk_bounds(walk)?;
-                if let Some(at) = guard_at
-                    && walk.is_none()
-                {
-                    return Err(error(
-                        at,
-                        GraphPatternTextErrorKind::Expected(
-                            "a quantified relationship for per-hop WHERE",
-                        ),
-                    ));
+                if let (None, Some(variable)) = (walk, variable) {
+                    // A fixed edge has an identity capture. Apply each guard
+                    // to that capture inside the current positive clause,
+                    // before an OPTIONAL can null-extend an absent witness.
+                    for guard in walk_properties.drain(..) {
+                        self.syntax.filters.push(Filter::Boolean {
+                            program: vec![boolean::SyntaxItem::StoredProperty {
+                                variable,
+                                key: guard.key,
+                                comparison: guard.comparison,
+                                value: *guard.value,
+                            }],
+                            at: guard.at,
+                        });
+                    }
                 }
                 // Shape only, so before any catalog call: an omitted upper
                 // bound needs a repetition rule that ends (the compiler
@@ -2372,6 +2378,7 @@ mod capture_tests {
         let predicate = |variable: &'static str| boolean::SyntaxItem::StoredProperty {
             variable: name(variable),
             key,
+            comparison: IntegerComparison::Equal,
             value: crate::set_text::ReadValueTemplate::List(Vec::new()),
         };
         let mut variables = vec![name("local")];

@@ -129,6 +129,64 @@ fn inline_pattern_rows(prepared: &PreparedGraphPattern<GraphValueRow>) -> Vec<Ve
 }
 
 #[test]
+fn fixed_relationship_guards_bind_edge_properties_inside_their_clause() {
+    let template = PreparedGraphText::prepare(
+        "MATCH (a) OPTIONAL MATCH (a)-[r:R WHERE r.p >= $low AND r.p < $high]->(b) \
+         RETURN a, b",
+        symbols,
+    )
+    .unwrap();
+    let vertex = |id| GraphValue::Vertex(VId(id));
+    let null = || GraphValue::Scalar(CanonicalScalar::Null);
+    for (low, high, expected) in [
+        (
+            5,
+            7,
+            vec![
+                vec![vertex(1), vertex(2)],
+                vec![vertex(2), null()],
+                vec![vertex(3), vertex(1)],
+            ],
+        ),
+        (
+            7,
+            8,
+            vec![
+                vec![vertex(1), vertex(3)],
+                vec![vertex(2), null()],
+                vec![vertex(3), null()],
+            ],
+        ),
+    ] {
+        let parameters = GqlParameters::new()
+            .with_int64("low", low)
+            .unwrap()
+            .with_int64("high", high)
+            .unwrap();
+        let query = template.bind_parameters(&parameters).unwrap();
+        assert_eq!(inline_pattern_rows(&query), expected);
+    }
+    assert_eq!(
+        inline_rows("MATCH (b)<-[r:R {p:5} WHERE r.p <> 7]-(a) RETURN a,b"),
+        vec![vec![vertex(1), vertex(2)], vec![vertex(3), vertex(1)]],
+    );
+    assert_eq!(
+        inline_rows("MATCH (a) WHERE NOT EXISTS { MATCH (a)-[r:R WHERE r.p = 7]->() } RETURN a"),
+        vec![vec![vertex(2)], vec![vertex(3)]],
+    );
+}
+
+#[test]
+fn fixed_relationship_comparison_operators_have_distinct_template_identities() {
+    let mut templates = std::collections::BTreeSet::new();
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        let text = format!("MATCH (a)-[r:R WHERE r.p {op} 5]->(b) RETURN r");
+        let query = PreparedGraphText::prepare(&text, symbols).unwrap();
+        assert!(templates.insert(query.template_bytes()));
+    }
+}
+
+#[test]
 fn inline_relationship_and_anonymous_node_maps_filter_like_where() {
     // openCypher Match2 [5], Match3 [5], Match6 [4] and [7].
     let vertex = |id| GraphValue::Vertex(VId(id));

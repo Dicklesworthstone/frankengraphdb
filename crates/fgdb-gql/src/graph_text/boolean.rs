@@ -136,11 +136,12 @@ pub(super) fn bind_stored_literal(
 
 pub(super) enum SyntaxItem<'a> {
     Atom(Filter<'a>),
-    /// Inline collection equality belongs to the pattern that wrote it,
+    /// A stored-value comparison belongs to the pattern that wrote it,
     /// including a nullable or existential child pattern.
     StoredProperty {
         variable: Name<'a>,
         key: Name<'a>,
+        comparison: IntegerComparison,
         value: crate::set_text::ReadValueTemplate,
     },
     /// A column with no key is a vertex read by id()/elementId() (fgdb-j687q).
@@ -225,6 +226,7 @@ impl<'a> Parser<'a> {
             program: vec![SyntaxItem::StoredProperty {
                 variable,
                 key,
+                comparison: IntegerComparison::Equal,
                 value,
             }],
             at,
@@ -1616,6 +1618,7 @@ enum Item {
     StoredProperty {
         variable: String,
         key: PropertyKeyId,
+        comparison: IntegerComparison,
         value: crate::set_text::ReadValueTemplate,
     },
     /// A column with no key is the vertex itself (id()/elementId()).
@@ -1749,9 +1752,15 @@ impl BoundBooleanTemplate {
                 Item::StoredProperty {
                     variable,
                     key,
+                    comparison,
                     value,
                 } => {
-                    bytes.push(7);
+                    if *comparison == IntegerComparison::Equal {
+                        bytes.push(7);
+                    } else {
+                        bytes.push(8);
+                        bytes.push(comparison_tag(*comparison));
+                    }
                     append_name(bytes, variable);
                     bytes.extend_from_slice(&key.0.to_be_bytes());
                     value.append_template_transcript(bytes);
@@ -1877,10 +1886,12 @@ impl BoundBooleanTemplate {
                 SyntaxItem::StoredProperty {
                     variable,
                     key,
+                    comparison,
                     value,
                 } => Item::StoredProperty {
                     variable: variable.text.to_owned(),
                     key: property(key)?,
+                    comparison,
                     value,
                 },
                 SyntaxItem::Expression { columns, program } => Item::Expression {
@@ -2092,9 +2103,14 @@ impl BoundBooleanTemplate {
         let mut program = Vec::new();
         for (index, (item, literal)) in self.program.iter().zip(&literals).enumerate() {
             program.push(match item {
-                Item::StoredProperty { variable, key, .. } => Op::Compare {
+                Item::StoredProperty {
+                    variable,
+                    key,
+                    comparison,
+                    ..
+                } => Op::Compare {
                     left: property(variable, *key),
-                    comparison: IntegerComparison::Equal,
+                    comparison: *comparison,
                     right: Operand::StoredLiteral(
                         stored[index].as_ref().expect("bound stored literal"),
                     ),
