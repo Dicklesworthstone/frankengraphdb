@@ -14,6 +14,7 @@ pub mod incremental;
 pub mod reachability;
 mod seek;
 pub mod set;
+pub mod shortest_paths;
 pub mod triangles;
 
 use crate::{LimbLimit, ZWeight, ZWeightError};

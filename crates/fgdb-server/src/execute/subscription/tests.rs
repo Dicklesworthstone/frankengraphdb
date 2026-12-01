@@ -5,6 +5,8 @@ use fgdb_gql::GqlParameters;
 use fgdb_protocol::body::ExecuteMode;
 use fgdb_warden::Restriction;
 
+mod shortest_paths;
+
 fn request(statement: &str) -> Execute {
     Execute {
         mode: ExecuteMode::Subscribe,

@@ -2,6 +2,7 @@
 //! There is no parser tree, evaluator or alternative column-domain validator.
 
 use super::*;
+use crate::algebra::GraphValue;
 
 mod apply;
 mod window;
@@ -243,6 +244,26 @@ impl PreparedGraphSet {
             SetNode::ProcedureCall(call) if call.arguments.is_empty() => Some(call),
             _ => None,
         }
+    }
+
+    /// Borrow a source-free procedure with literal or parameter-bound fixed
+    /// arguments. This copies already bound values under control; it executes
+    /// no scalar program, collection expression or graph read. Computed and
+    /// correlated arguments remain unsupported, including beneath LIMIT zero.
+    /// The old zero-argument accessor retains its narrower contract.
+    pub fn incremental_fixed_procedure_with_control<E>(
+        &self,
+        control: &mut impl FnMut(crate::GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<(&PreparedProcedureCall, Vec<GraphValue>)>, E> {
+        if !self.unadorned_incremental_node() {
+            return Ok(None);
+        }
+        let SetNode::ProcedureCall(call) = &self.node else {
+            return Ok(None);
+        };
+        Ok(call
+            .fixed_arguments_with_control(control)?
+            .map(|arguments| (call.as_ref(), arguments)))
     }
 
     /// Borrow the exact binary operation and quantifier with its bound children.

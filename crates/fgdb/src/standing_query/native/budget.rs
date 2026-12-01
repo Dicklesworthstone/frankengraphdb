@@ -137,7 +137,9 @@ fn circuit(
             source_width: pattern_width(pattern),
         });
     }
-    if let Some((source, _)) = set::analytic_procedure(query, scoped)? {
+    if let Some((source, _)) = set::analytic_procedure(query, scoped, &mut || {
+        cx.checkpoint().map_err(StandingQueryError::Interrupted)
+    })? {
         if let set::AnalyticSource::Degree {
             vertices,
             edges,
@@ -165,7 +167,8 @@ fn circuit(
         }
         if let set::AnalyticSource::SelectedComponents { input, .. }
         | set::AnalyticSource::SelectedCoreNumbers { input, .. }
-        | set::AnalyticSource::SelectedTriangleCounts { input, .. } = source
+        | set::AnalyticSource::SelectedTriangleCounts { input, .. }
+        | set::AnalyticSource::ShortestPaths { input, .. } = source
         {
             let topology = match input {
                 set::AnalyticTopology::Pattern(input) => circuit(cx, &input, scoped)?,
