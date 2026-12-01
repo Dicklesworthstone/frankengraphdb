@@ -23,6 +23,7 @@ mod spill;
 mod stream;
 mod symbols;
 mod transaction;
+mod typed_scalar;
 mod weighted_path;
 mod write_returning;
 
@@ -154,7 +155,8 @@ Only result kind=sealed confirms publication; seq is the unchanged graph frontie
 remote runs one statement on an fgdbd server over FGP, authenticated by the hex
 capability token in --token-file (owner-only; minted by `fgdbd token`). Output and
 exit codes are query/write's; the server's own name bindings apply. Remote
-parameters: int:, uint:, float:, text:, bool:true|false, null, json:<array|object>.
+parameters accept the scalar and collection formats listed under Parameters below.
+A named-zone timestamp is resolved against the server's configured tz database.
 remote query --read-mode buffered (default) collects the completed eager answer.
 --read-mode source uses a native cursor; ordered uses operator-configured server
 scratch to complete native ordering, DISTINCT and pagination before the first row.
@@ -297,8 +299,10 @@ h2 ALPN and verified TLS 1.3. Exact HTTP 200/application/fgp admission precedes
 every FGP byte and credential. --http2 and --websocket are mutually exclusive;
 neither adapter retries or replays an interrupted write.
 Parameters: int:42, uint:42, float:1.5e-3, text:Ada, bool:true, bool:false, null,
-timestamp:<utc-nanos>,<offset-seconds>,<zone>,<tzdb-oid-hex>,
-json:<array|object> (a list or map; integers int, other numbers float).
+decimal:12.50, date:2024-02-29, localtime:12:30, time:12:30-05:00,
+localdatetime:2024-02-29T12:30, duration:P2D, timestamp:2024-02-29T12:30Z,
+timestamp:<utc-nanos>,<offset-seconds>,<zone>,<tzdb-oid-hex>, bytes:<hex>,
+vector:<x,y,...>, json:<array|object> (a list or map; integers int, other numbers float).
 --param-file name=path reads one UTF-8 JSON array or object as that parameter,
 equivalent to --param name=json:<contents>, without putting the data on argv.
 It applies wherever --param does, including each transaction query/write step.
@@ -1804,55 +1808,12 @@ fn parameter_controlled<C>(
     } else if let Some(value) = raw.strip_prefix("vector:") {
         CanonicalScalar::bytes(remote::packed_vector_controlled(value, control)?)
             .map_err(Failure::invalid_value)?
-    } else if let Some(value) = raw.strip_prefix("timestamp:") {
-        let fields = control
-            .comma_fields(value, 5)
-            .map_err(ControlledError::Interrupted)?;
-        if fields.len() != 4 {
-            return Err(Failure::usage("timestamp requires nanos,offset,zone,tzdb-oid").into());
-        }
-        control
-            .numeric_token(fields[0])
-            .map_err(ControlledError::Interrupted)?;
-        let instant = fields[0]
-            .parse()
-            .map_err(|_| Failure::usage("invalid timestamp nanos"))?;
-        control
-            .native_complete(fields[0])
-            .map_err(ControlledError::Interrupted)?;
-        control
-            .numeric_token(fields[1])
-            .map_err(ControlledError::Interrupted)?;
-        let offset = fields[1]
-            .parse()
-            .map_err(|_| Failure::usage("invalid timestamp offset"))?;
-        control
-            .native_complete(fields[1])
-            .map_err(ControlledError::Interrupted)?;
-        let oid = fields[3];
-        if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Failure::usage("tzdb OID requires 64 hexadecimal characters").into());
-        }
-        let mut bytes = [0u8; 32];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte =
-                u8::from_str_radix(&oid[index * 2..index * 2 + 2], 16).map_err(Failure::usage)?;
-        }
-        let resolver = resolver.ok_or_else(|| Failure::usage("timestamp requires --tzdb-file"))?;
-        let scalar = CanonicalScalar::Timestamp(
-            fgdb_types::CanonicalTimestamp::zoned(
-                instant,
-                offset,
-                fields[2],
-                fgdb_types::ObjectId(bytes),
-                resolver,
-            )
-            .map_err(Failure::invalid_value)?,
-        );
-        control
-            .native_complete(value)
-            .map_err(ControlledError::Interrupted)?;
-        scalar
+    } else if let Some((kind, value)) = typed_scalar::operand(raw) {
+        typed_scalar::parse(kind, value, control, |instant, offset, zone, oid| {
+            let resolver = resolver.ok_or_else(|| Failure::usage("timestamp requires --tzdb-file"))?;
+            fgdb_types::CanonicalTimestamp::zoned(instant, offset, zone, oid, resolver)
+                .map_err(Failure::invalid_value)
+        })?
     } else {
         match raw {
             "bool:true" => CanonicalScalar::Bool(true),

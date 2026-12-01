@@ -113,6 +113,20 @@ pub struct CanonicalTimestamp {
 }
 
 impl CanonicalTimestamp {
+    /// Parse an ISO date and time with a mandatory explicit offset or `Z`.
+    /// Retains nanoseconds and the supplied offset, including across midnight.
+    pub fn parse_offset_iso(text: &str) -> Option<Self> {
+        let (date, time) = text.split_once('T')?;
+        if !time.contains(['Z', '+', '-']) {
+            return None;
+        }
+        let date = CanonicalDate::parse_iso(date).ok()?;
+        let time = CanonicalTime::parse_iso(time).ok()?;
+        let instant = i128::from(date.epoch_day()) * i128::from(NANOS_PER_DAY)
+            + i128::from(time.utc_nanos_of_day());
+        Self::offset_only(instant, time.offset_seconds()).ok()
+    }
+
     /// Constructs an offset-only timestamp without timezone resolution.
     pub fn offset_only(
         instant_utc_nanos: i128,

@@ -144,6 +144,16 @@ text, integers int, other numbers float, so
 `UNWIND $rows AS row CREATE (:Person {name: row.name})`. A parameter is a
 value. It is never spliced into GQL text.
 
+Local and remote queries, writes, and transaction steps also accept exact decimal
+and temporal operands. For example, bind `--param price=decimal:12.50` and
+`--param at=timestamp:2024-02-29T23:30:00.000000001-05:00` to write a price
+and an instant with its original offset. Decimal input accepts up to 18
+fractional places plus trailing zeros. Use `date:`, `localtime:`, `time:`,
+`localdatetime:`, and `duration:` for the other ISO temporal types. Remote JSON
+argument files accept these same typed strings. For a named-zone timestamp,
+the local command uses `--tzdb-file` and the remote server verifies the supplied
+zone and artifact ID against its configured timezone database.
+
 `write --rows 'json:[{"id":1,"name":"Ada"},...]' 'MERGE (p:Person {id: $id})
 ON CREATE SET p.name = $name ON MATCH SET p.name = $name'` binds the
 statement's parameters once per object and commits every row as ONE atomic

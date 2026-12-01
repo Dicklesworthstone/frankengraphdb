@@ -1,5 +1,5 @@
-//! Bounded inverse of CanonicalDecimal's fixed-scale Display representation.
-//! Parsing never rounds, rescales, allocates or goes through binary floating point.
+//! Exact decimal input and bounded decoding of the fixed-scale wire representation.
+//! Both parsers use integer arithmetic without allocation or rounding.
 
 use crate::decimal::{
     CanonicalDecimal, STRICT_PORTABLE_DECIMAL_PRECISION, STRICT_PORTABLE_DECIMAL_SCALE,
@@ -31,6 +31,50 @@ impl fmt::Display for DecimalParseError {
 impl std::error::Error for DecimalParseError {}
 
 impl CanonicalDecimal {
+    /// Parse signed decimal digits with an optional fraction at the portable scale.
+    /// Extra fractional places are accepted only when all of them are zero.
+    /// Exponents, rounding and binary floating point are never used.
+    pub fn parse_exact(text: &str) -> Option<Self> {
+        let negative = text.starts_with('-');
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let (whole, fraction) = match unsigned.split_once('.') {
+            Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
+            Some(_) => return None,
+            None => (unsigned, ""),
+        };
+        if whole.is_empty()
+            || !whole.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        // Trailing zeros carry no extra precision. An exact spelling with more
+        // than 18 fractional places is legal only when those extra places are zero.
+        let fraction = fraction.trim_end_matches('0');
+        let scale = Self::scale();
+        let digits = u32::try_from(fraction.len()).ok()?;
+        let shift = scale.checked_sub(digits)?;
+        let integral = whole
+            .parse::<i128>()
+            .ok()?
+            .checked_mul(10_i128.pow(scale))?;
+        let fractional = if fraction.is_empty() {
+            0
+        } else {
+            fraction
+                .parse::<i128>()
+                .ok()?
+                .checked_mul(10_i128.pow(shift))?
+        };
+        let coefficient = integral.checked_add(fractional)?;
+        let coefficient = if negative {
+            coefficient.checked_neg()?
+        } else {
+            coefficient
+        };
+        Self::from_coefficient(coefficient).ok()
+    }
+
     /// Parse exactly the representation emitted by this type's Display impl.
     ///
     /// Require an optional minus sign, an unsigned integral part without

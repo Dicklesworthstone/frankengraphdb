@@ -9,7 +9,6 @@ use super::CsvParameterErrorKind;
 use fgdb_types::{
     CanonicalDate, CanonicalDecimal, CanonicalDuration, CanonicalF64, CanonicalLocalDateTime,
     CanonicalLocalTime, CanonicalScalar, CanonicalScalarKind, CanonicalTime, CanonicalTimestamp,
-    NANOS_PER_DAY,
 };
 
 pub(super) fn decode(
@@ -30,9 +29,11 @@ pub(super) fn decode(
             }
             Ok(CanonicalScalar::Float(CanonicalF64::new(value)))
         }
-        CanonicalScalarKind::Decimal => decimal(text).ok_or_else(invalid),
+        CanonicalScalarKind::Decimal => CanonicalDecimal::parse_exact(text)
+            .map(CanonicalScalar::Decimal)
+            .ok_or_else(invalid),
         CanonicalScalarKind::Bytes => bytes(text),
-        CanonicalScalarKind::Timestamp => timestamp(text)
+        CanonicalScalarKind::Timestamp => CanonicalTimestamp::parse_offset_iso(text)
             .map(CanonicalScalar::Timestamp)
             .ok_or_else(invalid),
         CanonicalScalarKind::Date => CanonicalDate::parse_iso(text)
@@ -52,63 +53,6 @@ pub(super) fn decode(
             .map_err(|_| invalid()),
         _ => Err(CsvParameterErrorKind::UnsupportedType),
     }
-}
-
-// A CSV source carries no timezone database or default zone. Require the
-// input to identify an instant, including across midnight at either offset.
-fn timestamp(text: &str) -> Option<CanonicalTimestamp> {
-    let (date, time) = text.split_once('T')?;
-    if !time.contains(['Z', '+', '-']) {
-        return None;
-    }
-    let date = CanonicalDate::parse_iso(date).ok()?;
-    let time = CanonicalTime::parse_iso(time).ok()?;
-    let instant = i128::from(date.epoch_day()) * i128::from(NANOS_PER_DAY)
-        + i128::from(time.utc_nanos_of_day());
-    CanonicalTimestamp::offset_only(instant, time.offset_seconds()).ok()
-}
-
-fn decimal(text: &str) -> Option<CanonicalScalar> {
-    let negative = text.starts_with('-');
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let (whole, fraction) = match unsigned.split_once('.') {
-        Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
-        Some(_) => return None,
-        None => (unsigned, ""),
-    };
-    if whole.is_empty()
-        || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    // Trailing zeros carry no extra precision. An exact spelling with more
-    // than 18 fractional places is legal only when those extra places are zero.
-    let fraction = fraction.trim_end_matches('0');
-    let scale = CanonicalDecimal::scale();
-    let digits = u32::try_from(fraction.len()).ok()?;
-    let shift = scale.checked_sub(digits)?;
-    let integral = whole
-        .parse::<i128>()
-        .ok()?
-        .checked_mul(10_i128.pow(scale))?;
-    let fractional = if fraction.is_empty() {
-        0
-    } else {
-        fraction
-            .parse::<i128>()
-            .ok()?
-            .checked_mul(10_i128.pow(shift))?
-    };
-    let coefficient = integral.checked_add(fractional)?;
-    let coefficient = if negative {
-        coefficient.checked_neg()?
-    } else {
-        coefficient
-    };
-    CanonicalDecimal::from_coefficient(coefficient)
-        .ok()
-        .map(CanonicalScalar::Decimal)
 }
 
 fn bytes(text: &str) -> Result<CanonicalScalar, CsvParameterErrorKind> {

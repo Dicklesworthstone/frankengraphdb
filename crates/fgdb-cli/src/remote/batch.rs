@@ -17,7 +17,6 @@ use fgdb_protocol::body::{
     PrepareMode, PreparedHandle, PreparedReadMode, WireValue,
 };
 use fgdb_protocol::client::{CLIENT_MAX_FRAME, Client, ClientError};
-use fgdb_types::CanonicalScalar;
 use std::io::Write;
 use std::path::Path;
 
@@ -810,28 +809,7 @@ fn csv_wire(value: GqlParameterValue) -> Result<WireValue, Failure> {
     match value {
         GqlParameterValue::Int64(value) => Ok(WireValue::Int(value)),
         GqlParameterValue::UInt64(value) => Ok(WireValue::Count(value)),
-        GqlParameterValue::Scalar(value) => match value.value() {
-            CanonicalScalar::Null => Ok(WireValue::Null),
-            CanonicalScalar::Bool(value) => Ok(WireValue::Bool(*value)),
-            CanonicalScalar::Int(value) => Ok(WireValue::Int(*value)),
-            CanonicalScalar::Float(value) => Ok(WireValue::Float(value.get())),
-            CanonicalScalar::Decimal(value) => Ok(WireValue::Decimal(value.to_string())),
-            CanonicalScalar::Text(value) => Ok(WireValue::Text(value.as_str().to_owned())),
-            CanonicalScalar::Bytes(value) => Ok(WireValue::Bytes(value.as_slice().to_vec())),
-            CanonicalScalar::Date(v) => Ok(WireValue::Date(v.to_string())),
-            CanonicalScalar::LocalTime(v) => Ok(WireValue::LocalTime(v.to_string())),
-            CanonicalScalar::Time(v) => Ok(WireValue::Time(v.to_string())),
-            CanonicalScalar::LocalDateTime(v) => Ok(WireValue::LocalDateTime(v.to_string())),
-            CanonicalScalar::Duration(v) => Ok(WireValue::Duration(v.to_string())),
-            CanonicalScalar::Timestamp(v) if v.zone().is_none() => {
-                Ok(WireValue::Timestamp(fgdb_protocol::body::WireTimestamp {
-                    instant_utc_nanos: v.instant_utc_nanos(),
-                    utc_offset_seconds: v.utc_offset_seconds(),
-                    zone: None,
-                }))
-            }
-            _ => Err(Failure::usage("unsupported native CSV scalar")),
-        },
+        GqlParameterValue::Scalar(value) => Ok(super::wire_scalar(value.value())),
         _ => Err(Failure::usage("unsupported native CSV parameter")),
     }
 }
@@ -1275,6 +1253,67 @@ mod csv_tests {
                     })
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn exact_arguments_agree_across_local_binding_csv_and_remote_json() {
+        let operands = [
+            ("d", "date", "2024-02-29"),
+            ("dt", "localdatetime", "2000-01-01T01:02"),
+            ("l", "localtime", "23:59:59.000000001"),
+            ("n", "decimal", "9007199254740993.000000000000000001"),
+            ("p", "duration", "PT1S"),
+            ("t", "time", "01:30+02:00"),
+            ("ts", "timestamp", "1970-01-01T00:59:59.999999999+01:00"),
+        ];
+        let mut fields = Vec::new();
+        let mut expected = Vec::new();
+        for (name, kind, value) in operands {
+            let typed = format!("{kind}:{value}");
+            fields.push(format!(r#""{name}":"{typed}""#));
+            let local = crate::parameter(&typed, None).unwrap();
+            let wire = csv_wire(local).unwrap();
+            assert_eq!(parameter(&typed).unwrap(), wire);
+            let csv = prepare(&format!("{name}\n{value}"), &format!("{name}={kind}")).unwrap();
+            assert_eq!(csv.body.argument_sets[0][0].1, wire);
+            expected.push((name.to_owned(), wire));
+        }
+        let json = format!("[{{{}}}]", fields.join(","));
+        let batch = PreparedBatch::parse("RETURN $n", &json, || Ok(())).unwrap();
+        let decoded = ExecuteBatch::decode(&batch.body.encode().unwrap()).unwrap();
+        assert_eq!(decoded.argument_sets, vec![expected]);
+        for bad in [
+            "decimal:1.0000000000000000001",
+            "date:2023-02-29",
+            "timestamp:2024-02-29T00:00",
+            "timestamp:1970-01-01T00:00+19:00",
+            "duration:bad",
+        ] {
+            assert!(crate::parameter(bad, None).is_err());
+            assert!(parameter(bad).is_err());
+            let bad_batch = format!(r#"[{{}},{{"v":"{bad}"}}]"#);
+            assert!(PreparedBatch::parse("RETURN $v", &bad_batch, || Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_zoned_arguments_retain_the_servers_resolution_inputs() {
+        let typed = format!("timestamp:-1,3600,Europe/Paris,{}", "ab".repeat(32));
+        assert!(crate::parameter(&typed, None).is_err());
+        let input = format!(r#"[{{"v":"{typed}"}}]"#);
+        let batch = PreparedBatch::parse("RETURN $v", &input, || Ok(())).unwrap();
+        let decoded = ExecuteBatch::decode(&batch.body.encode().unwrap()).unwrap();
+        assert_eq!(
+            decoded.argument_sets[0][0].1,
+            WireValue::Timestamp(fgdb_protocol::body::WireTimestamp {
+                instant_utc_nanos: -1,
+                utc_offset_seconds: 3600,
+                zone: Some(fgdb_protocol::body::WireZone {
+                    identifier: "Europe/Paris".to_owned(),
+                    tzdb_oid: [0xab; 32],
+                }),
+            })
         );
     }
 

@@ -24,9 +24,12 @@ use asupersync::tls::{Certificate, TlsConnector, TlsConnectorBuilder};
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
-use fgdb_protocol::body::{BranchHead, ErrorCode, ExecuteMode, Outcome, WireValue};
+use fgdb_protocol::body::{
+    BranchHead, ErrorCode, ExecuteMode, Outcome, WireTimestamp, WireValue, WireZone,
+};
 use fgdb_protocol::client::{Client, ClientError, Http2Target, WebSocketTarget};
 use fgdb_protocol::json::{argument, cell};
+use fgdb_types::CanonicalScalar;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -562,11 +565,51 @@ async fn connect(cx: &asupersync::Cx, options: &RemoteOptions) -> Result<Client,
     .map_err(failure)
 }
 
-/// The local CLI's parameter spellings, as wire values: `int:`, `uint:`, `float:`,
-/// `text:`, `bool:true|false`, `null`, `json:<array|object>` (nested lists
-/// and maps), `bytes:<hex>`, and `vector:<x,y,...>` (an embedding as
-/// packed little-endian f32 bytes).
+fn wire_scalar(scalar: &CanonicalScalar) -> WireValue {
+    match scalar {
+        CanonicalScalar::Null => WireValue::Null,
+        CanonicalScalar::Bool(v) => WireValue::Bool(*v),
+        CanonicalScalar::Int(v) => WireValue::Int(*v),
+        CanonicalScalar::Decimal(v) => WireValue::Decimal(v.to_string()),
+        CanonicalScalar::Float(v) => WireValue::Float(v.get()),
+        CanonicalScalar::Text(v) => WireValue::Text(v.as_str().to_owned()),
+        CanonicalScalar::Timestamp(v) => WireValue::Timestamp(WireTimestamp {
+            instant_utc_nanos: v.instant_utc_nanos(),
+            utc_offset_seconds: v.utc_offset_seconds(),
+            zone: v.zone().map(|zone| WireZone {
+                identifier: zone.identifier().to_owned(),
+                tzdb_oid: zone.tzdb_oid().0,
+            }),
+        }),
+        CanonicalScalar::Bytes(v) => WireValue::Bytes(v.as_slice().to_vec()),
+        CanonicalScalar::Date(v) => WireValue::Date(v.to_string()),
+        CanonicalScalar::LocalTime(v) => WireValue::LocalTime(v.to_string()),
+        CanonicalScalar::Time(v) => WireValue::Time(v.to_string()),
+        CanonicalScalar::LocalDateTime(v) => WireValue::LocalDateTime(v.to_string()),
+        CanonicalScalar::Duration(v) => WireValue::Duration(v.to_string()),
+    }
+}
+
+/// Parse one CLI operand into its native FGP value before connecting.
 fn parameter(raw: &str) -> Result<WireValue, Failure> {
+    use crate::binding_control::{BindingControl, ControlledError};
+    if let Some((kind, value)) = crate::typed_scalar::operand(raw) {
+        let mut poll = || Ok::<(), core::convert::Infallible>(());
+        let parsed = crate::typed_scalar::parse(
+            kind,
+            value,
+            &mut BindingControl::new(&mut poll),
+            |instant, offset, zone, oid| {
+                fgdb_types::CanonicalTimestamp::from_stored_zoned(instant, offset, zone, oid)
+                    .map_err(Failure::invalid_value)
+            },
+        );
+        return match parsed {
+            Ok(scalar) => Ok(wire_scalar(&scalar)),
+            Err(ControlledError::Invalid(error)) => Err(error),
+            Err(ControlledError::Interrupted(never)) => match never {},
+        };
+    }
     if let Some(value) = raw.strip_prefix("uint:") {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(Failure::usage("invalid uint parameter"));
