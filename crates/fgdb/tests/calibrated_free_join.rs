@@ -200,6 +200,9 @@ fn calibrated_free_join_matches_baseline_gla_oracle_across_cyclic_and_filtered_p
             "MATCH (a)-[:R]-(b)-[:R]-(c)-[:R]-(a) WHERE a.score < b.score AND b.score < c.score RETURN a, b, c ORDER BY a, b, c",
             // 7. Factorizable 3-star claw on hub `a` under REPEATABLE ELEMENTS (`FactorizedFreeJoin`)
             "MATCH REPEATABLE ELEMENTS (a:Admin)-[:S]->(x), (a)-[:S]->(y), (a)-[:S]->(z) RETURN a.score AS hub, x, y, z ORDER BY x, y, z LIMIT 15",
+            // Directed and undirected hops compete for partly overlapping IDs.
+            "MATCH (a)-[:R]-(b)<-[:R]-(a)-[:R]->(c) RETURN DISTINCT a, b, c",
+            "MATCH (a)-[:R]-(b)<-[:R]-(a)-[:R]->(c) RETURN a, b, c ORDER BY a, b, c",
             // 8. Empty match (unsatisfiable label/property filter pushed into unary SliceAdjacencyTrie)
             "MATCH (a:Admin)-[:R]->(b:Person)-[:R]->(c:Person)-[:R]->(a) WHERE a.score > 999 RETURN a, b, c",
         ];

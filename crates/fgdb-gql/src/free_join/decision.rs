@@ -270,6 +270,7 @@ pub struct CalibratedFreeJoin {
     var_predicates: Vec<Vec<(usize, Vec<VertexPredicate>)>>,
     edge_atoms: Vec<EdgeAtom>,
     must_differ_from_earlier: Vec<Vec<usize>>,
+    disjoint_edge_cliques: Option<Vec<u128>>,
     inequalities: Vec<(usize, usize)>,
     property_comparisons: Vec<usize>,
     projection_index: usize,
@@ -302,6 +303,7 @@ fn derived_oid(domain: &[u8], payload: &[u8]) -> ObjectId {
 }
 
 mod edge_cover;
+mod witness;
 
 fn compute_agm_exponent(variables: &[JoinVariable], edge_atoms: &[EdgeAtom]) -> AgmExponent {
     let position = |variable| {
@@ -598,6 +600,7 @@ impl CalibratedFreeJoin {
             scanned_vars,
             var_predicates,
             edge_atoms,
+            disjoint_edge_cliques: witness::disjoint_cliques(&must_differ_from_earlier),
             must_differ_from_earlier,
             inequalities,
             property_comparisons,
@@ -1076,7 +1079,16 @@ impl CalibratedFreeJoin {
             return Ok(count);
         }
 
-        // Exact backtracking over `eid_slices` enforcing `must_differ_from_earlier`.
+        // Overlapping ID pools need not be enumerated to prove a match exists.
+        // For bag queries the same test can reject an impossible binding early.
+        if let Some(groups) = &self.disjoint_edge_cliques {
+            let exists = witness::has_witness(&eid_slices, groups, control)?;
+            if !exists || cap == Some(1) {
+                return Ok(u128::from(exists));
+            }
+        }
+
+        // Count the remaining occurrences under the original pairwise constraints.
         let mut chosen = vec![EId(0); m];
         let mut count = 0_u128;
         backtrack_eids(
