@@ -14,6 +14,7 @@
 //! key payload/clone/comparison and standard allocation have the Z-set boundary.
 
 pub mod committed;
+pub mod counts_checkpoint;
 pub use committed::checkpoint;
 
 use super::{ZSet, ZSetError, ZSetEvent, event};
