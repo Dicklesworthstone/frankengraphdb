@@ -268,6 +268,14 @@ impl Endpoints {
             }
             GraphWalkSearch::Acyclic => !self.vertices.contains(&vertex),
             GraphWalkSearch::Simple => vertex == self.start || !self.vertices.contains(&vertex),
+            GraphWalkSearch::AllShortestTrail
+            | GraphWalkSearch::AnyShortestTrail
+            | GraphWalkSearch::AllShortestAcyclic
+            | GraphWalkSearch::AnyShortestAcyclic
+            | GraphWalkSearch::AllShortestSimple
+            | GraphWalkSearch::AnyShortestSimple => {
+                unreachable!("restricted shortest paths require the captured-path executor")
+            }
         }
     }
 

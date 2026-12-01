@@ -38,8 +38,8 @@ impl Parser<'_> {
     /// Bare SHORTEST is a native shorthand for SHORTEST 1. PATH/PATHS are
     /// optional selector noise words. The default path mode remains WALK;
     /// the enclosing match mode independently controls relationship reuse.
-    /// Counts beyond one and shortest/repetition-mode combinations need new
-    /// logical operators and refuse rather than silently weakening the query.
+    /// TRAIL, ACYCLIC and SIMPLE constrain candidate histories before
+    /// shortest selection. Counts beyond one remain outside this profile.
     pub(super) fn path_search(&mut self) -> Result<GraphWalkSearch, GraphPatternTextError> {
         let search = if self.take_word("ALL")? {
             if self.take_word("SHORTEST")? {
@@ -66,10 +66,28 @@ impl Parser<'_> {
         } else {
             return self.all_path_mode();
         };
-        // Existing ALL/ANY SHORTEST WALK keeps its exact lowering. Do not
-        // consume TRAIL, SIMPLE or ACYCLIC here: those are not shortest WALK.
-        self.take_word("WALK")?;
-        Ok(search)
+        let mode = self.all_path_mode()?;
+        Ok(match (search, mode) {
+            (GraphWalkSearch::AllShortest, GraphWalkSearch::Trail) => {
+                GraphWalkSearch::AllShortestTrail
+            }
+            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Trail) => {
+                GraphWalkSearch::AnyShortestTrail
+            }
+            (GraphWalkSearch::AllShortest, GraphWalkSearch::Acyclic) => {
+                GraphWalkSearch::AllShortestAcyclic
+            }
+            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Acyclic) => {
+                GraphWalkSearch::AnyShortestAcyclic
+            }
+            (GraphWalkSearch::AllShortest, GraphWalkSearch::Simple) => {
+                GraphWalkSearch::AllShortestSimple
+            }
+            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Simple) => {
+                GraphWalkSearch::AnyShortestSimple
+            }
+            _ => search,
+        })
     }
 
     fn path_selector_words(&mut self) -> Result<(), GraphPatternTextError> {
@@ -450,6 +468,14 @@ mod tests {
             ("SHORTEST 1 GROUPS", GraphWalkSearch::AllShortest),
             ("SHORTEST 1 PATH GROUP", GraphWalkSearch::AllShortest),
             ("aLl sHoRtEsT pAtHs", GraphWalkSearch::AllShortest),
+            ("ALL SHORTEST TRAIL", GraphWalkSearch::AllShortestTrail),
+            ("ANY SHORTEST TRAIL", GraphWalkSearch::AnyShortestTrail),
+            ("ALL SHORTEST ACYCLIC", GraphWalkSearch::AllShortestAcyclic),
+            ("ANY SHORTEST ACYCLIC", GraphWalkSearch::AnyShortestAcyclic),
+            ("ALL SHORTEST SIMPLE", GraphWalkSearch::AllShortestSimple),
+            ("ANY SHORTEST SIMPLE", GraphWalkSearch::AnyShortestSimple),
+            ("SHORTEST 1 ACYCLIC", GraphWalkSearch::AnyShortestAcyclic),
+            ("SHORTEST GROUP TRAIL", GraphWalkSearch::AllShortestTrail),
         ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,3}}(b) RETURN a,b");
             assert_eq!(parse(&text).edges[0].search, search, "{selector}");
@@ -544,9 +570,9 @@ mod tests {
             "ANY $count",
             "SHORTEST $count",
             "SHORTEST 18446744073709551616",
-            "ALL SHORTEST TRAIL",
-            "ANY SHORTEST SIMPLE",
-            "SHORTEST 1 ACYCLIC",
+            "ALL SHORTEST TRAIL WALK",
+            "ANY SHORTEST SIMPLE TRAIL",
+            "SHORTEST 2 ACYCLIC",
             "ALL PATHS PATHS",
         ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,3}}(b) RETURN b LIMIT 0");

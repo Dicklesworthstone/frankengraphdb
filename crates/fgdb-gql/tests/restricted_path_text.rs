@@ -82,6 +82,12 @@ fn native_modes_equal_typed_atoms_and_keep_distinct_transcripts() {
         ("WALK", GraphWalkSearch::All),
         ("ACYCLIC", GraphWalkSearch::Acyclic),
         ("SIMPLE", GraphWalkSearch::Simple),
+        ("ALL SHORTEST TRAIL", GraphWalkSearch::AllShortestTrail),
+        ("ANY SHORTEST TRAIL", GraphWalkSearch::AnyShortestTrail),
+        ("ALL SHORTEST ACYCLIC", GraphWalkSearch::AllShortestAcyclic),
+        ("ANY SHORTEST ACYCLIC", GraphWalkSearch::AnyShortestAcyclic),
+        ("ALL SHORTEST SIMPLE", GraphWalkSearch::AllShortestSimple),
+        ("ANY SHORTEST SIMPLE", GraphWalkSearch::AnyShortestSimple),
     ] {
         let native = prepare(&format!("MATCH {mode} (a)-[:R*0..4]->(b) RETURN ALL a,b"));
         let mut builder = GraphPatternBuilder::new();
@@ -89,23 +95,9 @@ fn native_modes_equal_typed_atoms_and_keep_distinct_transcripts() {
         builder.vertex("a").unwrap();
         builder.vertex("b").unwrap();
         let bounds = GraphWalkBounds::new(0, 4).unwrap();
-        match mode {
-            "ACYCLIC" => {
-                builder
-                    .acyclic_walk("a", R, GlaDirection::Forward, "b", bounds)
-                    .unwrap();
-            }
-            "SIMPLE" => {
-                builder
-                    .simple_walk("a", R, GlaDirection::Forward, "b", bounds)
-                    .unwrap();
-            }
-            _ => {
-                builder
-                    .walk("a", R, GlaDirection::Forward, "b", bounds)
-                    .unwrap();
-            }
-        }
+        builder
+            .walk_with_search("a", R, GlaDirection::Forward, "b", bounds, search)
+            .unwrap();
         let typed = builder
             .prepare_values(
                 &[GraphColumn::vertex("a", "a"), GraphColumn::vertex("b", "b")],
@@ -152,14 +144,24 @@ fn all_directions_bounds_and_parallel_occurrences_match_full_path_enumeration() 
         }
         for maximum in 0..=4 {
             for minimum in 0..=maximum {
-                for mode in ["ACYCLIC", "SIMPLE"] {
+                for mode in [
+                    "ACYCLIC",
+                    "SIMPLE",
+                    "ALL SHORTEST TRAIL",
+                    "ANY SHORTEST TRAIL",
+                    "ALL SHORTEST ACYCLIC",
+                    "ANY SHORTEST ACYCLIC",
+                    "ALL SHORTEST SIMPLE",
+                    "ANY SHORTEST SIMPLE",
+                ] {
+                    let restriction = mode.split_whitespace().last().unwrap();
                     let mut expected = Vec::new();
                     for &source in &vertices {
                         let mut layer = vec![(vec![source], Vec::<usize>::new())];
                         for depth in 0..=maximum {
                             if depth >= minimum {
                                 for (path, edges) in &layer {
-                                    let checked = if mode == "SIMPLE"
+                                    let checked = if restriction == "SIMPLE"
                                         && path.len() > 1
                                         && path.first() == path.last()
                                     {
@@ -167,12 +169,13 @@ fn all_directions_bounds_and_parallel_occurrences_match_full_path_enumeration() 
                                     } else {
                                         path.as_slice()
                                     };
-                                    if checked.iter().collect::<BTreeSet<_>>().len()
-                                        == checked.len()
+                                    if (restriction == "TRAIL"
+                                        || checked.iter().collect::<BTreeSet<_>>().len()
+                                            == checked.len())
                                         && edges.iter().collect::<BTreeSet<_>>().len()
                                             == edges.len()
                                     {
-                                        expected.push((source, *path.last().unwrap()));
+                                        expected.push((source, *path.last().unwrap(), depth));
                                     }
                                 }
                             }
@@ -196,6 +199,25 @@ fn all_directions_bounds_and_parallel_occurrences_match_full_path_enumeration() 
                         GlaDirection::Reverse => format!("(a)<-[:R*{minimum}..{maximum}]-(b)"),
                         GlaDirection::Undirected => format!("(a)-[:R*{minimum}..{maximum}]-(b)"),
                     };
+                    if mode.contains("SHORTEST") {
+                        let mut minima = BTreeMap::new();
+                        for &(source, target, depth) in &expected {
+                            minima
+                                .entry((source, target))
+                                .and_modify(|minimum: &mut u32| *minimum = (*minimum).min(depth))
+                                .or_insert(depth);
+                        }
+                        expected
+                            .retain(|&(source, target, depth)| minima[&(source, target)] == depth);
+                    }
+                    let mut expected = expected
+                        .into_iter()
+                        .map(|(source, target, _)| (source, target))
+                        .collect::<Vec<_>>();
+                    expected.sort();
+                    if mode.starts_with("ANY") {
+                        expected.dedup();
+                    }
                     let rows = run(
                         &format!("MATCH {mode} {atom} RETURN ALL a,b"),
                         &vertices,
@@ -211,8 +233,60 @@ fn all_directions_bounds_and_parallel_occurrences_match_full_path_enumeration() 
                         })
                         .collect::<Vec<_>>();
                     actual.sort();
-                    expected.sort();
                     assert_eq!(actual, expected, "{mode} {atom}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shortest_restrictions_precede_lower_bound_selection_and_retain_real_paths() {
+    let vertices = [VId(1), VId(2), VId(3), VId(4)];
+    let edges = [
+        (VId(1), R, VId(1)),
+        (VId(1), R, VId(2)),
+        (VId(1), R, VId(3)),
+        (VId(1), R, VId(3)),
+        (VId(3), R, VId(4)),
+        (VId(4), R, VId(2)),
+    ];
+    // A self-loop followed by the direct edge is a two-hop WALK and TRAIL.
+    // ACYCLIC and SIMPLE must still find the longer three-hop detour: choosing
+    // the shortest WALK first and then removing vertex repeats loses it.
+    for match_mode in ["DIFFERENT EDGES", "REPEATABLE ELEMENTS"] {
+        for restriction in ["TRAIL", "ACYCLIC", "SIMPLE"] {
+            for selector in ["ALL", "ANY"] {
+                for interval in ["2..4", "2.."] {
+                    let query = format!(
+                        "MATCH {match_mode} route = {selector} SHORTEST {restriction} \
+                         (a)-[:R*{interval}]->(b) WHERE a.p=1 AND b.p=2 \
+                         RETURN ALL route,PATH_LENGTH(route) AS hops"
+                    );
+                    let rows = run(&query, &vertices, &edges);
+                    let mut actual = rows
+                        .iter()
+                        .map(|row| {
+                            let path = row.get(0).unwrap().as_path().unwrap();
+                            assert_eq!(path.start(), VId(1));
+                            assert_eq!(path.steps().last().unwrap().1, VId(2));
+                            assert_eq!(
+                                row.get(1).unwrap().as_scalar(),
+                                Some(&CanonicalScalar::Int(path.len() as i64))
+                            );
+                            path.edges().collect::<Vec<_>>()
+                        })
+                        .collect::<Vec<_>>();
+                    actual.sort();
+                    let mut expected = if restriction == "TRAIL" {
+                        vec![vec![EId(0), EId(1)]]
+                    } else {
+                        vec![vec![EId(2), EId(4), EId(5)], vec![EId(3), EId(4), EId(5)]]
+                    };
+                    if selector == "ANY" {
+                        expected.truncate(1);
+                    }
+                    assert_eq!(actual, expected, "{query}");
                 }
             }
         }
@@ -322,8 +396,8 @@ fn unsupported_compound_unbounded_and_shortest_restrictions_refuse_before_catalo
         "MATCH ACYCLIC (a) RETURN a",
         "MATCH SIMPLE (a)-[:R*1]->(b)-[:R*1]->(c) RETURN c",
         "MATCH ACYCLIC (a)-[:R*1]->(b),(x) RETURN x",
-        "MATCH ANY SHORTEST ACYCLIC (a)-[:R*1..3]->(b) RETURN b",
-        "MATCH ALL SHORTEST SIMPLE (a)-[:R*1..3]->(b) RETURN b",
+        "MATCH ANY 2 SHORTEST ACYCLIC (a)-[:R*1..3]->(b) RETURN b",
+        "MATCH ALL SHORTEST SIMPLE (a)-[:R*1..3]->(b)-[:R]->(c) RETURN c",
     ] {
         let result = PreparedGraphText::prepare(
             text,
@@ -347,7 +421,16 @@ fn all_query_limits_and_every_interrupt_boundary_cover_restriction_checks() {
         (VId(2), R, VId(1)),
         (VId(2), R, VId(3)),
     ];
-    for mode in ["ACYCLIC", "SIMPLE"] {
+    for mode in [
+        "ACYCLIC",
+        "SIMPLE",
+        "ALL SHORTEST TRAIL",
+        "ANY SHORTEST TRAIL",
+        "ALL SHORTEST ACYCLIC",
+        "ANY SHORTEST ACYCLIC",
+        "ALL SHORTEST SIMPLE",
+        "ANY SHORTEST SIMPLE",
+    ] {
         let pattern = prepare(&format!("MATCH {mode} (a)-[:R*0..4]->(b) RETURN ALL a,b"));
         let mut calls = 0;
         let measured = execute(&pattern, &vertices, &edges, wide(), || {

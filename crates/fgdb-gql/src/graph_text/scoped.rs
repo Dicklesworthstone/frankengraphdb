@@ -314,48 +314,13 @@ fn resolve_pattern_with_captures<'a>(
             })?,
         };
         let result = match edge.walk {
-            Some(bounds) if edge.search == GraphWalkSearch::AllShortest => builder.shortest_walk(
+            Some(bounds) => builder.walk_with_search(
                 edge.source.text,
                 relation,
                 edge.direction,
                 edge.destination.text,
                 bounds,
-            ),
-            Some(bounds) if edge.search == GraphWalkSearch::AnyShortest => builder
-                .any_shortest_walk(
-                    edge.source.text,
-                    relation,
-                    edge.direction,
-                    edge.destination.text,
-                    bounds,
-                ),
-            Some(bounds) if edge.search == GraphWalkSearch::Acyclic => builder.acyclic_walk(
-                edge.source.text,
-                relation,
-                edge.direction,
-                edge.destination.text,
-                bounds,
-            ),
-            Some(bounds) if edge.search == GraphWalkSearch::Simple => builder.simple_walk(
-                edge.source.text,
-                relation,
-                edge.direction,
-                edge.destination.text,
-                bounds,
-            ),
-            Some(bounds) if edge.search == GraphWalkSearch::Trail => builder.trail_walk(
-                edge.source.text,
-                relation,
-                edge.direction,
-                edge.destination.text,
-                bounds,
-            ),
-            Some(bounds) => builder.walk(
-                edge.source.text,
-                relation,
-                edge.direction,
-                edge.destination.text,
-                bounds,
+                edge.search,
             ),
             None => builder.edge(
                 edge.source.text,
@@ -366,7 +331,8 @@ fn resolve_pattern_with_captures<'a>(
         };
         built(edge.relation.map_or(edge.source.at, |name| name.at), result)?;
         for predicate in &edge.walk_properties {
-            let GraphSymbol::Property(key) = symbol(GraphSymbolKind::Property, predicate.key)? else {
+            let GraphSymbol::Property(key) = symbol(GraphSymbolKind::Property, predicate.key)?
+            else {
                 unreachable!("symbol domain is checked by the shared resolver")
             };
             numeric.push(BoundFilter::WalkProperty {
@@ -557,7 +523,10 @@ pub(super) fn bind_builder(
         } = filter
         {
             let value = boolean::bind_stored_literal(value, values, *at)?;
-            built(*at, builder.compare_walk_edge(*edge, *key, *comparison, value))?;
+            built(
+                *at,
+                builder.compare_walk_edge(*edge, *key, *comparison, value),
+            )?;
             continue;
         }
         if let BoundFilter::PathLength {
@@ -1277,7 +1246,10 @@ impl<'a> Parser<'a> {
             )?;
             let binding = self.name()?;
             if binding.text != variable.text {
-                return Err(error(binding.at, GraphPatternTextErrorKind::UnknownVariable));
+                return Err(error(
+                    binding.at,
+                    GraphPatternTextErrorKind::UnknownVariable,
+                ));
             }
             self.punct(b'.', ".")?;
             let key = self.schema_name()?;
@@ -1326,10 +1298,7 @@ impl<'a> Parser<'a> {
             }
             None => self.path_search()?,
         };
-        let shortest = matches!(
-            search,
-            GraphWalkSearch::AllShortest | GraphWalkSearch::AnyShortest
-        );
+        let shortest = search.is_shortest();
         let restricted = matches!(
             search,
             GraphWalkSearch::Acyclic | GraphWalkSearch::Simple | GraphWalkSearch::Trail
@@ -1404,7 +1373,8 @@ impl<'a> Parser<'a> {
                                         PatternLimitDimension::Predicates,
                                     )?;
                                     let key = self.schema_name()?;
-                                    if walk_properties.iter().any(|test| test.key.text == key.text) {
+                                    if walk_properties.iter().any(|test| test.key.text == key.text)
+                                    {
                                         return Err(error(
                                             key.at,
                                             GraphPatternTextErrorKind::Expected(

@@ -239,8 +239,14 @@ impl<'a> WalkExpansion<'a> {
                 crate::GraphWalkCursor::new_simple(source, bounds, adjacency, control)
                     .map(Self::All)
             }
-            GraphWalkSearch::Trail => {
-                unreachable!("TRAIL requires the identified-edge execution lane")
+            GraphWalkSearch::Trail
+            | GraphWalkSearch::AllShortestTrail
+            | GraphWalkSearch::AnyShortestTrail
+            | GraphWalkSearch::AllShortestAcyclic
+            | GraphWalkSearch::AnyShortestAcyclic
+            | GraphWalkSearch::AllShortestSimple
+            | GraphWalkSearch::AnyShortestSimple => {
+                unreachable!("this path search requires the identified-edge execution lane")
             }
         }
     }

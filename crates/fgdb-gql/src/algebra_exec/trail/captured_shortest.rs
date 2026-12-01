@@ -39,14 +39,7 @@ struct Frame {
     next: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CaptureMode {
-    All,
-    AllShortest,
-    AnyShortest,
-    Acyclic,
-    Simple,
-}
+pub(super) type CaptureMode = super::GraphWalkSearch;
 
 pub(crate) struct CapturedPathCursor<'a> {
     adjacency: Option<&'a dyn crate::IdentifiedNeighbors>,
@@ -98,7 +91,7 @@ impl<'a> CapturedPathCursor<'a> {
             depth: 0,
             layers: vec![BTreeSet::from([source])],
             settled: BTreeMap::new(),
-            different_edges: None,
+            different_edges: mode.forbids_repeated_edges().then(Vec::new),
             viable: Vec::new(),
             frames: Vec::new(),
             steps: Vec::new(),
@@ -112,7 +105,7 @@ impl<'a> CapturedPathCursor<'a> {
     }
 
     fn unbounded_shortest(bounds: GraphWalkBounds, mode: CaptureMode) -> bool {
-        !bounds.is_bounded() && matches!(mode, CaptureMode::AllShortest | CaptureMode::AnyShortest)
+        !bounds.is_bounded() && mode.is_shortest()
     }
 
     /// Whether an unbounded DIFFERENT EDGES shortest search that just
@@ -176,8 +169,7 @@ impl<'a> CapturedPathCursor<'a> {
                 // searching more layers of impossible histories.
                 if self.depth >= self.bounds.minimum()
                     && !self.emitted_layer
-                    && (self.different_edges.is_some()
-                        || matches!(self.mode, CaptureMode::Acyclic | CaptureMode::Simple))
+                    && (self.different_edges.is_some() || self.mode.forbids_repeated_vertices())
                 {
                     self.finish();
                     return Ok(None);
@@ -346,7 +338,7 @@ impl<'a> CapturedPathCursor<'a> {
                 }
             }
         }
-        if !matches!(self.mode, CaptureMode::Acyclic | CaptureMode::Simple) {
+        if !self.mode.forbids_repeated_vertices() {
             return Ok(true);
         }
         control(GlaExecutionEvent::Work)?;
@@ -354,7 +346,7 @@ impl<'a> CapturedPathCursor<'a> {
             // A SIMPLE closing return may only be this layer's last step;
             // it never becomes a transit prefix, even below the lower bound.
             return Ok(
-                self.mode == CaptureMode::Simple && self.steps.len() + 1 == self.depth as usize
+                self.mode.permits_closing_return() && self.steps.len() + 1 == self.depth as usize
             );
         }
         for &(_, vertex) in &self.steps {
@@ -379,16 +371,13 @@ impl<'a> CapturedPathCursor<'a> {
                 // even if this endpoint was already selected at an earlier
                 // depth. Do not confuse suppressed output with no valid path.
                 self.emitted_layer = true;
-                if self.different_edges.is_some()
-                    && matches!(
-                        self.mode,
-                        CaptureMode::AllShortest | CaptureMode::AnyShortest
-                    )
+                if self.mode.is_shortest()
+                    && (self.different_edges.is_some() || self.mode.forbids_repeated_vertices())
                 {
                     control(GlaExecutionEvent::Work)?;
                     let endpoint = self.frames[at].vertex;
                     if let Some(&depth) = self.settled.get(&endpoint) {
-                        if depth < self.depth || self.mode == CaptureMode::AnyShortest {
+                        if depth < self.depth || self.mode.selects_one() {
                             self.pop_frame();
                             continue;
                         }
@@ -440,11 +429,17 @@ mod tests {
     /// The fixtures' ordered map; the cursors read it through the trait.
     type Adjacency = BTreeMap<VId, Vec<(EId, VId)>>;
 
-    const MODES: [CaptureMode; 4] = [
+    const MODES: [CaptureMode; 10] = [
         CaptureMode::All,
         CaptureMode::AllShortest,
         CaptureMode::Acyclic,
         CaptureMode::Simple,
+        CaptureMode::AllShortestTrail,
+        CaptureMode::AnyShortestTrail,
+        CaptureMode::AllShortestAcyclic,
+        CaptureMode::AnyShortestAcyclic,
+        CaptureMode::AllShortestSimple,
+        CaptureMode::AnyShortestSimple,
     ];
 
     fn collect<E>(
@@ -486,9 +481,37 @@ mod tests {
             if path.len() < bounds.minimum() as usize {
                 continue;
             }
-            if matches!(mode, CaptureMode::Acyclic | CaptureMode::Simple) {
+            if matches!(
+                mode,
+                CaptureMode::AllShortestTrail | CaptureMode::AnyShortestTrail
+            ) {
+                let edges = path
+                    .steps()
+                    .iter()
+                    .map(|step| step.0)
+                    .collect::<BTreeSet<_>>();
+                if edges.len() != path.len() {
+                    continue;
+                }
+            }
+            if matches!(
+                mode,
+                CaptureMode::Acyclic
+                    | CaptureMode::Simple
+                    | CaptureMode::AllShortestAcyclic
+                    | CaptureMode::AnyShortestAcyclic
+                    | CaptureMode::AllShortestSimple
+                    | CaptureMode::AnyShortestSimple
+            ) {
                 let mut vertices = path.vertices().collect::<Vec<_>>();
-                if mode == CaptureMode::Simple && !path.is_empty() && endpoint == source {
+                if matches!(
+                    mode,
+                    CaptureMode::Simple
+                        | CaptureMode::AllShortestSimple
+                        | CaptureMode::AnyShortestSimple
+                ) && !path.is_empty()
+                    && endpoint == source
+                {
                     let _ = vertices.pop();
                 }
                 let unique = vertices.iter().copied().collect::<BTreeSet<_>>();
@@ -502,13 +525,31 @@ mod tests {
                 .or_insert(path.len());
             paths.push(path);
         }
-        if mode == CaptureMode::AllShortest {
+        if matches!(
+            mode,
+            CaptureMode::AllShortest
+                | CaptureMode::AllShortestTrail
+                | CaptureMode::AnyShortestTrail
+                | CaptureMode::AllShortestAcyclic
+                | CaptureMode::AnyShortestAcyclic
+                | CaptureMode::AllShortestSimple
+                | CaptureMode::AnyShortestSimple
+        ) {
             paths.retain(|path| {
                 let endpoint = path.steps().last().map_or(source, |step| step.1);
                 first.get(&endpoint) == Some(&path.len())
             });
         }
         paths.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+        if matches!(
+            mode,
+            CaptureMode::AnyShortestTrail
+                | CaptureMode::AnyShortestAcyclic
+                | CaptureMode::AnyShortestSimple
+        ) {
+            let mut emitted = BTreeSet::new();
+            paths.retain(|path| emitted.insert(path.steps().last().map_or(source, |step| step.1)));
+        }
         paths
     }
 
@@ -584,14 +625,24 @@ mod tests {
                             GraphWalkSearch::AnyShortest,
                             GraphWalkSearch::Acyclic,
                             GraphWalkSearch::Simple,
+                            GraphWalkSearch::AllShortestTrail,
+                            GraphWalkSearch::AnyShortestTrail,
+                            GraphWalkSearch::AllShortestAcyclic,
+                            GraphWalkSearch::AnyShortestAcyclic,
+                            GraphWalkSearch::AllShortestSimple,
+                            GraphWalkSearch::AnyShortestSimple,
                         ] {
                             for forbidden in [vec![], vec![EId(11)]] {
                                 // Start with every complete bounded WALK. Vertex
                                 // restrictions, EId uniqueness and minima are
                                 // applied independently of production descent.
                                 let mode = match search {
-                                    GraphWalkSearch::Acyclic => CaptureMode::Acyclic,
-                                    GraphWalkSearch::Simple => CaptureMode::Simple,
+                                    GraphWalkSearch::Acyclic
+                                    | GraphWalkSearch::AllShortestAcyclic
+                                    | GraphWalkSearch::AnyShortestAcyclic => CaptureMode::Acyclic,
+                                    GraphWalkSearch::Simple
+                                    | GraphWalkSearch::AllShortestSimple
+                                    | GraphWalkSearch::AnyShortestSimple => CaptureMode::Simple,
                                     _ => CaptureMode::All,
                                 };
                                 let mut expected = oracle(source, bounds, mode, &adjacency);
@@ -603,15 +654,27 @@ mod tests {
                                 });
                                 if matches!(
                                     search,
-                                    GraphWalkSearch::AllShortest | GraphWalkSearch::AnyShortest
+                                    GraphWalkSearch::AllShortest
+                                        | GraphWalkSearch::AnyShortest
+                                        | GraphWalkSearch::AllShortestTrail
+                                        | GraphWalkSearch::AnyShortestTrail
+                                        | GraphWalkSearch::AllShortestAcyclic
+                                        | GraphWalkSearch::AnyShortestAcyclic
+                                        | GraphWalkSearch::AllShortestSimple
+                                        | GraphWalkSearch::AnyShortestSimple
                                 ) {
                                     let mut first = BTreeMap::new();
                                     expected.retain(|path| {
                                         let endpoint =
                                             path.steps().last().map_or(source, |step| step.1);
                                         if let Some(&depth) = first.get(&endpoint) {
-                                            search == GraphWalkSearch::AllShortest
-                                                && depth == path.len()
+                                            matches!(
+                                                search,
+                                                GraphWalkSearch::AllShortest
+                                                    | GraphWalkSearch::AllShortestTrail
+                                                    | GraphWalkSearch::AllShortestAcyclic
+                                                    | GraphWalkSearch::AllShortestSimple
+                                            ) && depth == path.len()
                                         } else {
                                             first.insert(endpoint, path.len());
                                             true
@@ -655,7 +718,16 @@ mod tests {
             (VId(2), vec![(EId(1), VId(1)), (EId(3), VId(3))]),
             (VId(3), vec![(EId(2), VId(1)), (EId(3), VId(2))]),
         ]);
-        for mode in [CaptureMode::AllShortest, CaptureMode::AnyShortest] {
+        for mode in [
+            CaptureMode::AllShortest,
+            CaptureMode::AnyShortest,
+            CaptureMode::AllShortestTrail,
+            CaptureMode::AnyShortestTrail,
+            CaptureMode::AllShortestAcyclic,
+            CaptureMode::AnyShortestAcyclic,
+            CaptureMode::AllShortestSimple,
+            CaptureMode::AnyShortestSimple,
+        ] {
             let bounds = GraphWalkBounds::new(2, 4).unwrap();
             let mut total = 0;
             let mut cursor =
@@ -814,10 +886,19 @@ mod tests {
             })
             .unwrap();
             assert_eq!(actual, oracle(VId(1), bounds, mode, &adjacency));
-            assert_eq!(actual.len(), 3);
-            assert_eq!(actual[0], actual[1]);
             assert_eq!(actual[0].edges().collect::<Vec<_>>(), vec![EId(2), EId(8)]);
-            assert_eq!(actual[2].edges().collect::<Vec<_>>(), vec![EId(9), EId(1)]);
+            if matches!(
+                mode,
+                CaptureMode::AnyShortestTrail
+                    | CaptureMode::AnyShortestAcyclic
+                    | CaptureMode::AnyShortestSimple
+            ) {
+                assert_eq!(actual.len(), 1);
+            } else {
+                assert_eq!(actual.len(), 3);
+                assert_eq!(actual[0], actual[1]);
+                assert_eq!(actual[2].edges().collect::<Vec<_>>(), vec![EId(9), EId(1)]);
+            }
         }
     }
 
@@ -1113,11 +1194,26 @@ mod tests {
                         assert_eq!(actual, expected, "{label}, WALK");
                         assert!(depth <= implicit, "{label}, WALK: depth {depth}");
                         compared += 1;
+                        for mode in [
+                            CaptureMode::AllShortestTrail,
+                            CaptureMode::AnyShortestTrail,
+                            CaptureMode::AllShortestAcyclic,
+                            CaptureMode::AnyShortestAcyclic,
+                            CaptureMode::AllShortestSimple,
+                            CaptureMode::AnyShortestSimple,
+                        ] {
+                            let expected = oracle(source, past, mode, &adjacency);
+                            let (actual, depth) = run(open, mode, None);
+                            assert_eq!(actual, expected, "{label}, {mode:?}");
+                            assert_eq!(run(past, mode, None).0, expected, "{label}, {mode:?}");
+                            assert!(depth <= implicit, "{label}, {mode:?}: depth {depth}");
+                            compared += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(compared, 128 * 2 * 4 * 3 * 5);
+        assert_eq!(compared, 128 * 2 * 4 * 3 * 11);
     }
 
     /// An unbounded DIFFERENT EDGES shortest search stops at the first

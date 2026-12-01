@@ -193,9 +193,71 @@ pub enum GraphWalkSearch {
     /// even when the output contains only endpoints. No shortest selection or
     /// edge uniqueness across separate atoms is implied.
     Trail,
+    /// Every tied shortest path after excluding repeated relationships.
+    AllShortestTrail,
+    /// One deterministic shortest path after excluding repeated relationships.
+    AnyShortestTrail,
+    /// Every tied shortest path after excluding repeated vertices.
+    AllShortestAcyclic,
+    /// One deterministic shortest path after excluding repeated vertices.
+    AnyShortestAcyclic,
+    /// Every tied shortest path with unique vertices except its closing return.
+    AllShortestSimple,
+    /// One deterministic shortest path with unique vertices except its closing return.
+    AnyShortestSimple,
 }
 
 impl GraphWalkSearch {
+    pub(crate) fn is_shortest(self) -> bool {
+        matches!(
+            self,
+            Self::AllShortest
+                | Self::AnyShortest
+                | Self::AllShortestTrail
+                | Self::AnyShortestTrail
+                | Self::AllShortestAcyclic
+                | Self::AnyShortestAcyclic
+                | Self::AllShortestSimple
+                | Self::AnyShortestSimple
+        )
+    }
+
+    pub(crate) fn selects_one(self) -> bool {
+        matches!(
+            self,
+            Self::AnyShortest
+                | Self::AnyShortestTrail
+                | Self::AnyShortestAcyclic
+                | Self::AnyShortestSimple
+        )
+    }
+
+    pub(crate) fn forbids_repeated_edges(self) -> bool {
+        matches!(
+            self,
+            Self::Trail | Self::AllShortestTrail | Self::AnyShortestTrail
+        )
+    }
+
+    pub(crate) fn forbids_repeated_vertices(self) -> bool {
+        matches!(
+            self,
+            Self::Acyclic
+                | Self::Simple
+                | Self::AllShortestAcyclic
+                | Self::AnyShortestAcyclic
+                | Self::AllShortestSimple
+                | Self::AnyShortestSimple
+        )
+    }
+
+    pub(crate) fn permits_closing_return(self) -> bool {
+        matches!(
+            self,
+            Self::Simple | Self::AllShortestSimple | Self::AnyShortestSimple
+        )
+    }
+
     /// Whether an atom with no upper hop bound still ends: TRAIL reuses no
     /// edge and ACYCLIC or SIMPLE no vertex, and an ALL atom under DIFFERENT
     /// EDGES runs as a trail. A shortest selector settles each endpoint at
@@ -207,9 +269,17 @@ impl GraphWalkSearch {
     #[must_use]
     pub fn ends_unbounded(self, mode: GraphMatchMode) -> bool {
         match self {
-            Self::Trail | Self::Acyclic | Self::Simple | Self::AllShortest | Self::AnyShortest => {
-                true
-            }
+            Self::Trail
+            | Self::Acyclic
+            | Self::Simple
+            | Self::AllShortest
+            | Self::AnyShortest
+            | Self::AllShortestTrail
+            | Self::AnyShortestTrail
+            | Self::AllShortestAcyclic
+            | Self::AnyShortestAcyclic
+            | Self::AllShortestSimple
+            | Self::AnyShortestSimple => true,
             Self::All => mode == GraphMatchMode::DifferentEdges,
         }
     }
@@ -896,7 +966,13 @@ impl<Row> GlaPlan<Row> {
                 GlaOperator::CapturePath { .. }
                     | GlaOperator::DifferentEdges { .. }
                     | GlaOperator::VarLengthExpand {
-                        search: GraphWalkSearch::Trail,
+                        search: GraphWalkSearch::Trail
+                            | GraphWalkSearch::AllShortestTrail
+                            | GraphWalkSearch::AnyShortestTrail
+                            | GraphWalkSearch::AllShortestAcyclic
+                            | GraphWalkSearch::AnyShortestAcyclic
+                            | GraphWalkSearch::AllShortestSimple
+                            | GraphWalkSearch::AnyShortestSimple,
                         ..
                     }
             ) || matches!(op, GlaOperator::VarLengthExpand { edge_predicates, .. }
@@ -1163,6 +1239,12 @@ impl<Row> GlaPlan<Row> {
                         GraphWalkSearch::Acyclic => 29,
                         GraphWalkSearch::Simple => 30,
                         GraphWalkSearch::Trail => 31,
+                        GraphWalkSearch::AllShortestTrail => 42,
+                        GraphWalkSearch::AnyShortestTrail => 43,
+                        GraphWalkSearch::AllShortestAcyclic => 44,
+                        GraphWalkSearch::AnyShortestAcyclic => 45,
+                        GraphWalkSearch::AllShortestSimple => 46,
+                        GraphWalkSearch::AnyShortestSimple => 47,
                     };
                     if relation.one().is_some() {
                         bytes.push(tag);

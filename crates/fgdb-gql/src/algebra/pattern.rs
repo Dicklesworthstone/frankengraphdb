@@ -308,8 +308,15 @@ fn walk_can_repeat_an_edge(edge: &Edge) -> bool {
     };
     let directed = edge.direction != GlaDirection::Undirected;
     match edge.search {
-        GraphWalkSearch::Trail | GraphWalkSearch::Acyclic => false,
-        GraphWalkSearch::Simple => !directed,
+        GraphWalkSearch::Trail
+        | GraphWalkSearch::Acyclic
+        | GraphWalkSearch::AllShortestTrail
+        | GraphWalkSearch::AnyShortestTrail
+        | GraphWalkSearch::AllShortestAcyclic
+        | GraphWalkSearch::AnyShortestAcyclic => false,
+        GraphWalkSearch::Simple
+        | GraphWalkSearch::AllShortestSimple
+        | GraphWalkSearch::AnyShortestSimple => !directed,
         GraphWalkSearch::AllShortest | GraphWalkSearch::AnyShortest => {
             !directed || bounds.minimum() > 1
         }
@@ -542,6 +549,12 @@ impl GraphPatternBuilder {
                 GraphWalkSearch::Acyclic => 3,
                 GraphWalkSearch::Simple => 4,
                 GraphWalkSearch::Trail => 5,
+                GraphWalkSearch::AllShortestTrail => 6,
+                GraphWalkSearch::AnyShortestTrail => 7,
+                GraphWalkSearch::AllShortestAcyclic => 8,
+                GraphWalkSearch::AnyShortestAcyclic => 9,
+                GraphWalkSearch::AllShortestSimple => 10,
+                GraphWalkSearch::AnyShortestSimple => 11,
             });
             if walk_predicates {
                 super::append_walk_predicates(&mut bytes, &edge.predicates);
@@ -998,6 +1011,26 @@ impl GraphPatternBuilder {
             value,
         });
         self.predicate_count += 1;
+        Ok(self)
+    }
+
+    /// Add a quantified atom with its complete path-selection semantics.
+    /// Repetition restrictions apply before selecting a shortest occurrence.
+    /// Selection is local to this atom, and endpoint filters remain outside it.
+    pub fn walk_with_search(
+        &mut self,
+        source: &str,
+        relation: impl Into<EdgeRelation>,
+        direction: GlaDirection,
+        destination: &str,
+        bounds: crate::GraphWalkBounds,
+        search: GraphWalkSearch,
+    ) -> Result<&mut Self, PatternBuildError> {
+        self.walk(source, relation, direction, destination, bounds)?;
+        self.edges
+            .last_mut()
+            .expect("one validated path atom was just added")
+            .search = search;
         Ok(self)
     }
 

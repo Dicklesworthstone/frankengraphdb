@@ -118,10 +118,11 @@ impl GraphPatternBuilder {
             && self.path_captures.is_empty()
             && self.path_predicates.is_empty()
             && !self.constrains_edges()
-            && !self
-                .edges
-                .iter()
-                .any(|edge| edge.search == GraphWalkSearch::Trail || !edge.predicates.is_empty())
+            && !self.edges.iter().any(|edge| {
+                edge.search.forbids_repeated_edges()
+                    || (edge.search.is_shortest() && edge.search.forbids_repeated_vertices())
+                    || !edge.predicates.is_empty()
+            })
         {
             Ok(())
         } else {

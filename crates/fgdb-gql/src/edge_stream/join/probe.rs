@@ -468,6 +468,15 @@ impl Probe {
                     edge_predicates,
                 } if (source.ordinal() as usize) < width
                     && expansions < MAX_PATTERN_EDGES
+                    && !matches!(
+                        search,
+                        GraphWalkSearch::AllShortestTrail
+                            | GraphWalkSearch::AnyShortestTrail
+                            | GraphWalkSearch::AllShortestAcyclic
+                            | GraphWalkSearch::AnyShortestAcyclic
+                            | GraphWalkSearch::AllShortestSimple
+                            | GraphWalkSearch::AnyShortestSimple
+                    )
                     && edge_predicates.is_empty() =>
                 {
                     expansions += 1;

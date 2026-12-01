@@ -229,7 +229,7 @@ fn unsupported_shortest_shapes_refuse_even_with_limit_zero_and_before_catalog() 
     for text in [
         "MATCH SHORTEST 2 WALK (a)-[:R*1..3]->(b) RETURN a",
         "MATCH ANY CHEAPEST WALK (a)-[:R*1..3]->(b) RETURN a",
-        "MATCH ALL SHORTEST TRAIL (a)-[:R*1..3]->(b) RETURN a",
+        "MATCH ALL SHORTEST TRAIL (a)-[:R*1..3]->(b),(c) RETURN a",
         "MATCH ALL SHORTEST WALK (a) RETURN a",
         "MATCH ALL SHORTEST WALK (a)-[:R]->(b) RETURN a",
         "MATCH ALL SHORTEST WALK (a)-[:R*$hops]->(b) RETURN a",

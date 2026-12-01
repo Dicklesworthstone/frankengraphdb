@@ -620,6 +620,14 @@ fn oracle(
                         GraphWalkSearch::Trail => edge_unique,
                         GraphWalkSearch::Acyclic => vertex_unique,
                         GraphWalkSearch::Simple => simple,
+                        GraphWalkSearch::AllShortestTrail
+                        | GraphWalkSearch::AnyShortestTrail
+                        | GraphWalkSearch::AllShortestAcyclic
+                        | GraphWalkSearch::AnyShortestAcyclic
+                        | GraphWalkSearch::AllShortestSimple
+                        | GraphWalkSearch::AnyShortestSimple => {
+                            unreachable!("this oracle covers admitted streaming search modes")
+                        }
                     };
                 if depth >= minimum && valid {
                     let endpoint = *vertices.last().unwrap();
@@ -1350,10 +1358,7 @@ fn scalar_edge_maps_keep_numeric_domains_nulls_and_conjunctions_native() {
                 vertices: source.data.vertices.clone(),
             };
             let expected = oracle(&selected, GlaDirection::Undirected, 0, 3, search, false);
-            assert_eq!(
-                native_with_edge_properties(&logical, &source.data),
-                expected
-            );
+            assert_eq!(native_with_edge_properties(&logical, &source.data), expected);
             assert_eq!(drain(logical, source), expected, "{map} {search:?}");
         }
     }
@@ -1743,7 +1748,10 @@ fn range_guard_matches_preselected_edge_oracle_in_eager_and_streaming_walks() {
             };
             let expected = oracle(&selected, direction, 0, 3, search, false);
             let logical = definition(&text, search, false);
-            assert_eq!(native_with_edge_properties(&logical, &source.data), expected);
+            assert_eq!(
+                native_with_edge_properties(&logical, &source.data),
+                expected
+            );
             assert_eq!(drain(logical, source), expected);
         }
     }
