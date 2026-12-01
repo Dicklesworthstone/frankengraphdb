@@ -35,6 +35,38 @@ fn is_punct(token: Option<&(Token<'_>, usize)>, byte: u8) -> bool {
     token.is_some_and(|(token, _)| matches!(token.kind, TokenKind::Punct(value) if value == byte))
 }
 
+// A parameter-only prefix followed by one node pattern can use the native
+// vertex-MERGE row owner after full compilation. MATCH/relationship patterns
+// keep their existing batch semantics. This tag never validates a definition.
+fn source_only_vertex_merge(tokens: &[(Token<'_>, usize)]) -> bool {
+    if !tokens
+        .first()
+        .is_some_and(|(token, _)| is_word(token, "MERGE"))
+        || !is_punct(tokens.get(1), b'(')
+    {
+        return false;
+    }
+    let mut depth = 0_usize;
+    for (index, (token, _)) in tokens.iter().enumerate().skip(1) {
+        match token.kind {
+            TokenKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+            TokenKind::Punct(b')' | b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return matches!(token.kind, TokenKind::Punct(b')'))
+                        && tokens.get(index + 1).is_none_or(|(token, _)| {
+                            ["ON", "SET", "REMOVE"]
+                                .iter()
+                                .any(|word| is_word(token, word))
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 // The native lexer has removed comments and kept literals indivisible. A
 // whole-map assignment targets a variable at the start of a SET item.
 fn map_assignment_operand(before: &[(Token<'_>, usize)]) -> bool {
@@ -587,6 +619,7 @@ impl GraphUnwindWriteText {
                 "MERGE or MATCH after the UNWIND sources",
             ));
         }
+        let source_only_vertex_merge = source_only_vertex_merge(tokens);
         let external_parameters: Vec<String> = statements[0]
             .parameters
             .iter()
@@ -744,6 +777,7 @@ impl GraphUnwindWriteText {
             sources: sources.into_boxed_slice(),
             external_parameters: external_parameters.into_boxed_slice(),
             fields: fields.into_boxed_slice(),
+            source_only_vertex_merge,
         }))
     }
 }

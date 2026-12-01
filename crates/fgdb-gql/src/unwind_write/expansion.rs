@@ -19,13 +19,16 @@ pub(crate) struct UnwindSource {
 pub(super) enum InputRows<'a> {
     // Preserve the original single-source path without extra frame allocation.
     Roots(&'a [GraphValue]),
-    Expanded(Vec<Box<[&'a GraphValue]>>),
+    Expanded {
+        rows: Vec<Box<[&'a GraphValue]>>,
+        prefix_rows: [usize; MAX_UNWIND_SOURCES],
+    },
 }
 impl<'a> InputRows<'a> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Roots(rows) => rows.len(),
-            Self::Expanded(rows) => rows.len(),
+            Self::Expanded { rows, .. } => rows.len(),
         }
     }
     pub(super) fn at(&self, row: usize, source: usize) -> &'a GraphValue {
@@ -34,7 +37,18 @@ impl<'a> InputRows<'a> {
                 debug_assert_eq!(source, 0);
                 &rows[row]
             }
-            Self::Expanded(rows) => rows[row][source],
+            Self::Expanded { rows, .. } => rows[row][source],
+        }
+    }
+
+    pub(super) fn prefix_rows(&self) -> [usize; MAX_UNWIND_SOURCES] {
+        match self {
+            Self::Roots(rows) => {
+                let mut counts = [0; MAX_UNWIND_SOURCES];
+                counts[0] = rows.len();
+                counts
+            }
+            Self::Expanded { prefix_rows, .. } => *prefix_rows,
         }
     }
 }
@@ -139,7 +153,20 @@ pub(super) fn expand_with_parameters<'a, C>(
     limit: usize,
     control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
 ) -> Result<InputRows<'a>, GraphUnwindBindError<C>> {
-    expand_until(definition, roots, parameters, limit, control, false)
+    expand_until(definition, roots, parameters, limit, control, false, false)
+}
+
+// Complete source admission for a native row owner. Unlike the ordinary
+// nonempty script batch, its typed definition can represent zero occurrences.
+// Still visit every reachable prefix and admit independent selected lists.
+pub(super) fn admit_with_parameters<'a, C>(
+    definition: &GraphUnwindWriteText,
+    roots: &'a [GraphValue],
+    parameters: &'a [Option<GqlParameterValue>],
+    limit: usize,
+    control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+) -> Result<InputRows<'a>, GraphUnwindBindError<C>> {
+    expand_until(definition, roots, parameters, limit, control, false, true)
 }
 
 pub(super) fn input_is_empty<C>(
@@ -149,7 +176,7 @@ pub(super) fn input_is_empty<C>(
     limit: usize,
     control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
 ) -> Result<bool, GraphUnwindBindError<C>> {
-    match expand_until(definition, roots, parameters, limit, control, true) {
+    match expand_until(definition, roots, parameters, limit, control, true, false) {
         Ok(rows) => Ok(rows.len() == 0),
         Err(GraphUnwindBindError::Binding(GraphUnwindWriteError::Empty)) => Ok(true),
         Err(error) => Err(error),
@@ -163,6 +190,7 @@ fn expand_until<'a, C>(
     limit: usize,
     control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
     first_only: bool,
+    allow_empty: bool,
 ) -> Result<InputRows<'a>, GraphUnwindBindError<C>> {
     if definition.sources.is_empty() {
         return Ok(InputRows::Roots(roots));
@@ -208,12 +236,18 @@ fn expand_until<'a, C>(
         }
     }
     work(control, 1)?;
-    if state.rows.is_empty() {
+    if state.rows.is_empty() && !allow_empty {
         // Do not invent a successfully bound empty native write program. Its
         // statement/schema/authorization contract is not the nonempty binder's.
         return Err(GraphUnwindWriteError::Empty.into());
     }
-    Ok(InputRows::Expanded(state.rows))
+    let mut prefix_rows = [0; MAX_UNWIND_SOURCES];
+    prefix_rows[0] = roots.len();
+    prefix_rows[1..=definition.sources.len()].copy_from_slice(&state.counts);
+    Ok(InputRows::Expanded {
+        rows: state.rows,
+        prefix_rows,
+    })
 }
 
 struct Expansion<'a, 'd> {

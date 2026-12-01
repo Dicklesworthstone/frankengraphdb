@@ -39,6 +39,432 @@ fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
     }
 }
 
+fn admit(
+    plan: &GraphUnwindWriteText,
+    arguments: &GqlParameters,
+    limit: usize,
+) -> Result<GraphUnwindInputAdmission, GraphUnwindWriteError> {
+    plan.admit_input_controlled(arguments, limit, |_| Ok::<_, core::convert::Infallible>(()))
+        .map_err(|error| match error {
+            GraphUnwindBindError::Binding(error) => error,
+            GraphUnwindBindError::Interrupted(never) => match never {},
+        })
+}
+
+#[test]
+fn reusable_source_metadata_and_native_merge_gate_preserve_the_source_contract() {
+    let query = "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) \
+        ON CREATE SET n.p=row.p ON MATCH SET n.p=n.p+row.p";
+    let source = GraphUnwindWriteText::parse(query).unwrap();
+    assert!(source.is_source_only_vertex_merge());
+    assert_eq!(
+        source.source_parameters().collect::<Vec<_>>(),
+        [GraphUnwindSourceParameter {
+            name: "rows",
+            parameter_type: GqlParameterType::List,
+            offset: query.find('$').unwrap(),
+        }]
+    );
+    let template = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+        query,
+        RelationId(1),
+        &[("rows", GqlParameterType::List)],
+        symbols,
+    )
+    .unwrap();
+    for arguments in [
+        rows(vec![]),
+        GqlParameters::new().with_null("rows").unwrap(),
+        rows(vec![object(vec![("id", int(1)), ("p", int(2))])]),
+    ] {
+        assert!(
+            template
+                .bind_parameters(&arguments)
+                .unwrap()
+                .is_source_only_vertex_merge()
+        );
+    }
+
+    let documents = "UNWIND $payload.groups AS row UNWIND $other[0] AS value \
+        MERGE (n:Entity {id:row.id}) SET n.p=value";
+    let source = GraphUnwindWriteText::parse(documents).unwrap();
+    let parameters: Vec<_> = source.source_parameters().collect();
+    assert_eq!(parameters.len(), 2);
+    assert_eq!(parameters[0].name, "payload");
+    assert_eq!(parameters[0].parameter_type, GqlParameterType::Map);
+    assert_eq!(parameters[0].offset, documents.find("$payload").unwrap());
+    assert_eq!(parameters[1].name, "other");
+    assert_eq!(parameters[1].parameter_type, GqlParameterType::List);
+    assert_eq!(parameters[1].offset, documents.find("$other").unwrap());
+
+    for query in [
+        "UNWIND $rows AS row MATCH (n:Entity {id:row.id}) SET n.p=row.p",
+        "UNWIND $rows AS row MATCH (m:Entity {id:row.id}) MERGE (n:Other {id:row.id})",
+        "UNWIND $rows AS row MATCH (a:Entity),(b:Entity) MERGE (a)-[:R]->(b)",
+    ] {
+        assert!(
+            !GraphUnwindWriteText::parse(query)
+                .unwrap()
+                .is_source_only_vertex_merge(),
+            "{query}"
+        );
+    }
+    for query in [
+        "UNWIND $rows AS row MATCH (n:Entity {id:row.id}) SET n.p=row.p",
+        "UNWIND $rows AS row MATCH (m:Entity {id:row.id}) MERGE (n:Other {id:row.id})",
+        "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) MERGE (m:Other {id:row.id})",
+        "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) RETURN n",
+    ] {
+        let bound = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+            query,
+            RelationId(1),
+            &[("rows", GqlParameterType::List)],
+            symbols,
+        )
+        .unwrap_or_else(|error| panic!("{query}: {error}"))
+        .bind_parameters(&rows(vec![]))
+        .unwrap();
+        assert!(!bound.is_source_only_vertex_merge(), "{query}");
+    }
+}
+
+#[test]
+fn complete_input_admission_counts_empty_prefixes_and_checks_late_sources() {
+    let simple = GraphUnwindWriteText::parse("UNWIND $rows AS x MERGE (n:Entity {id:x})").unwrap();
+    for input in [
+        rows(vec![]),
+        GqlParameters::new().with_null("rows").unwrap(),
+    ] {
+        let admitted = admit(&simple, &input, 8).unwrap();
+        assert_eq!(admitted.rows(), 0);
+        assert_eq!(admitted.prefix_rows(), [0]);
+        assert_eq!(admitted.expanded_parameter_bytes(), 0);
+    }
+    let admitted = admit(&simple, &rows(vec![null()]), 8).unwrap();
+    assert_eq!(admitted.rows(), 1);
+    assert!(admitted.expanded_parameter_bytes() > 0);
+    assert!(matches!(
+        admit(&simple, &rows(vec![]).with_int64("extra", 1).unwrap(), 8),
+        Err(GraphUnwindWriteError::ArgumentNames)
+    ));
+
+    let query = "UNWIND $rows AS parent UNWIND parent.children AS child \
+        UNWIND child.members AS member MERGE (n:Entity {id:member})";
+    let plan = GraphUnwindWriteText::parse(query).unwrap();
+    let child = object(vec![("members", list(vec![]))]);
+    let input = rows(vec![object(vec![(
+        "children",
+        list(vec![child.clone(), child.clone(), child]),
+    )])]);
+    let admitted = admit(&plan, &input, 3).unwrap();
+    assert_eq!(admitted.rows(), 0);
+    assert_eq!(admitted.prefix_rows(), [1, 3, 0]);
+    assert_eq!(admitted.expanded_parameter_bytes(), 0);
+    assert!(matches!(
+        admit(&plan, &input, 2),
+        Err(GraphUnwindWriteError::TooManyRows {
+            limit: 2,
+            observed: 3
+        })
+    ));
+    let malformed = rows(vec![
+        object(vec![(
+            "children",
+            list(vec![object(vec![("members", list(vec![int(1)]))])]),
+        )]),
+        object(vec![(
+            "children",
+            list(vec![object(vec![("members", int(9))])]),
+        )]),
+    ]);
+    assert!(!GraphUnwindWriteText::has_empty_input(query, &malformed, 8).unwrap());
+    assert!(matches!(
+        admit(&plan, &malformed, 8),
+        Err(GraphUnwindWriteError::Expansion {
+            row: 1,
+            clause: 2,
+            kind: GraphUnwindRowError::ExpectedListField,
+            ..
+        })
+    ));
+    let independent = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS row UNWIND $other AS x MERGE (n:Entity {id:x})",
+    )
+    .unwrap();
+    assert!(matches!(
+        admit(
+            &independent,
+            &rows(vec![]).with_int64("other", 1).unwrap(),
+            8
+        ),
+        Err(GraphUnwindWriteError::Expansion {
+            clause: 1,
+            kind: GraphUnwindRowError::ExpectedListField,
+            ..
+        })
+    ));
+    let product = rows(vec![null(), null()])
+        .with_list("other", vec![int(1), int(2), int(3)])
+        .unwrap();
+    assert_eq!(
+        admit(&independent, &product, 6).unwrap().prefix_rows(),
+        [2, 6]
+    );
+    assert!(matches!(
+        admit(&independent, &product, 5),
+        Err(GraphUnwindWriteError::TooManyRows {
+            limit: 5,
+            observed: 6
+        })
+    ));
+}
+
+#[test]
+fn source_admission_keeps_scalar_domains_membership_and_row_map_lowering() {
+    let query = "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) SET n.p=row.p";
+    let plan = GraphUnwindWriteText::parse(query).unwrap();
+    let mixed = rows(vec![
+        object(vec![("id", int(1)), ("p", int(2))]),
+        object(vec![
+            ("id", int(3)),
+            ("p", GraphValue::Scalar(CanonicalScalar::Bool(true))),
+        ]),
+    ]);
+    for error in [
+        admit(&plan, &mixed, 8).unwrap_err(),
+        plan.bind(&mixed, RelationId(1), symbols).unwrap_err(),
+    ] {
+        assert!(matches!(error,
+            GraphUnwindWriteError::Row {
+                row: 1,
+                offset,
+                kind: GraphUnwindRowError::IncompatibleFieldTypes,
+            } if offset == query.rfind("row.p").unwrap()
+        ));
+    }
+
+    let plan = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS row MATCH (n:Entity) WHERE n.id IN row.ids SET n.p=1",
+    )
+    .unwrap();
+    let good = rows(vec![object(vec![(
+        "ids",
+        list(vec![int(1), null(), int(1)]),
+    )])]);
+    assert_eq!(admit(&plan, &good, 8).unwrap().rows(), 1);
+    let bad = rows(vec![object(vec![(
+        "ids",
+        list(vec![int(1), object(vec![])]),
+    )])]);
+    assert!(matches!(
+        admit(&plan, &bad, 8),
+        Err(GraphUnwindWriteError::Row {
+            kind: GraphUnwindRowError::ExpectedScalarField,
+            ..
+        })
+    ));
+
+    let plan = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) SET n += row",
+    )
+    .unwrap();
+    let same_keys = rows(vec![
+        object(vec![("id", int(1)), ("p", int(10))]),
+        object(vec![("id", int(2)), ("p", int(20))]),
+    ]);
+    let admitted = admit(&plan, &same_keys, 8).unwrap();
+    assert_eq!(admitted.rows(), 2);
+    assert!(admitted.expanded_parameter_bytes() > 0);
+    let different_keys = rows(vec![
+        object(vec![("id", int(1)), ("p", int(10))]),
+        object(vec![("id", int(2)), ("name", int(20))]),
+    ]);
+    assert!(matches!(
+        admit(&plan, &different_keys, 8),
+        Err(GraphUnwindWriteError::Row {
+            row: 1,
+            kind: GraphUnwindRowError::MapKeysDiffer,
+            ..
+        })
+    ));
+    assert!(matches!(
+        admit(
+            &plan,
+            &rows(vec![object(vec![("id", int(1)), ("a`b", int(2))])]),
+            8
+        ),
+        Err(GraphUnwindWriteError::Row {
+            kind: GraphUnwindRowError::UnsupportedMapKey,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn source_admission_charges_every_expanded_global_transcript() {
+    let plan = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS x MERGE (n:Entity {id:x}) SET n.name=$payload",
+    )
+    .unwrap();
+    let input = |count| {
+        rows((0..count).map(int).collect())
+            .with_text("payload", &"x".repeat(32 * 1024))
+            .unwrap()
+    };
+    let one = admit(&plan, &input(1), 200).unwrap();
+    let two = admit(&plan, &input(2), 200).unwrap();
+    assert_eq!(
+        two.expanded_parameter_bytes(),
+        2 * one.expanded_parameter_bytes()
+    );
+    assert!(matches!(
+        admit(&plan, &input(160), 200),
+        Err(GraphUnwindWriteError::ExpandedParametersTooLarge { limit, observed })
+            if limit == MAX_UNWIND_BOUND_PARAMETER_BYTES && observed > limit as u128
+    ));
+    let eighty = admit(&plan, &input(80), 200).unwrap();
+    let mut combined = eighty;
+    assert!(matches!(
+        combined.accumulate_controlled(eighty, 200, |_| Ok::<_, ()>(())),
+        Err(GraphUnwindBindError::Binding(
+            GraphUnwindWriteError::ExpandedParametersTooLarge { limit, observed }
+        )) if limit == MAX_UNWIND_BOUND_PARAMETER_BYTES && observed > limit as u128
+    ));
+    assert_eq!(
+        combined, eighty,
+        "a refused record cannot partially accumulate"
+    );
+}
+
+#[test]
+fn cumulative_input_admission_sums_each_prefix_and_preserves_first_refusal() {
+    let plan = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS row UNWIND row.children AS child MERGE (n:Entity {id:child})",
+    )
+    .unwrap();
+    let first = admit(
+        &plan,
+        &rows(vec![
+            object(vec![("children", list(vec![int(1)]))]),
+            object(vec![("children", list(vec![]))]),
+            object(vec![("children", list(vec![]))]),
+        ]),
+        4,
+    )
+    .unwrap();
+    let second = admit(
+        &plan,
+        &rows(vec![object(vec![(
+            "children",
+            list(vec![int(2), int(3), int(4)]),
+        )])]),
+        4,
+    )
+    .unwrap();
+    assert_eq!(first.prefix_rows(), [3, 1]);
+    assert_eq!(second.prefix_rows(), [1, 3]);
+    let mut combined = GraphUnwindInputAdmission::default();
+    assert_eq!(combined.rows(), 0);
+    combined
+        .accumulate_controlled(first, 4, |_| Ok::<_, ()>(()))
+        .unwrap();
+    let mut events = 0;
+    combined
+        .accumulate_controlled(second, 4, |_| {
+            events += 1;
+            Ok::<_, usize>(())
+        })
+        .unwrap();
+    assert_eq!(combined.prefix_rows(), [4, 4]);
+    assert_eq!(combined.rows(), 4);
+    assert_eq!(
+        combined.expanded_parameter_bytes(),
+        first.expanded_parameter_bytes() + second.expanded_parameter_bytes()
+    );
+    for stop in 0..events {
+        let mut partial = first;
+        let mut at = 0;
+        let result = partial.accumulate_controlled(second, 4, |_| {
+            let current = at;
+            at += 1;
+            if current == stop { Err(stop) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(GraphUnwindBindError::Interrupted(found)) if found == stop));
+        assert_eq!(at, stop + 1);
+        assert_eq!(partial, first);
+    }
+    let before = combined;
+    assert!(matches!(
+        combined.accumulate_controlled(second, 4, |_| Ok::<_, ()>(())),
+        Err(GraphUnwindBindError::Binding(
+            GraphUnwindWriteError::TooManyRows {
+                limit: 4,
+                observed: 5
+            }
+        ))
+    ));
+    assert_eq!(combined, before);
+    assert!(matches!(
+        combined.accumulate_controlled(
+            GraphUnwindInputAdmission::default(),
+            4,
+            |_| Ok::<_, ()>(())
+        ),
+        Err(GraphUnwindBindError::Binding(
+            GraphUnwindWriteError::ArgumentNames
+        ))
+    ));
+}
+
+#[test]
+fn complete_source_admission_can_stop_at_every_boundary_without_retaining_values() {
+    let plan = GraphUnwindWriteText::parse(
+        "UNWIND $rows AS parent UNWIND parent.children AS child \
+        MERGE (n:Entity {id:child}) SET n.p=parent.p",
+    )
+    .unwrap();
+    let arguments = rows(vec![object(vec![
+        ("children", list(vec![int(2), int(3), int(2)])),
+        ("p", int(7)),
+    ])]);
+    let original = arguments.canonical_bytes();
+    let (mut events, mut total) = (0_usize, 0_u64);
+    let expected = plan
+        .admit_input_controlled(&arguments, 3, |event| {
+            let GraphUnwindBindEvent::Work(units) = event else {
+                panic!("source admission cannot confer definition authority")
+            };
+            events += 1;
+            total += units;
+            Ok::<_, usize>(())
+        })
+        .unwrap();
+    for stop in 0..events {
+        let mut at = 0;
+        let error = plan
+            .admit_input_controlled(&arguments, 3, |_| {
+                let current = at;
+                at += 1;
+                if current == stop { Err(stop) } else { Ok(()) }
+            })
+            .unwrap_err();
+        assert!(matches!(error, GraphUnwindBindError::Interrupted(found) if found == stop));
+        assert_eq!(at, stop + 1, "a refusal is final");
+    }
+    for allowance in [total, total - 1] {
+        let mut spent = 0;
+        let result = plan.admit_input_controlled(&arguments, 3, |event| {
+            if let GraphUnwindBindEvent::Work(units) = event {
+                spent += units;
+            }
+            if spent > allowance { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_ok(), allowance == total);
+    }
+    assert_eq!(admit(&plan, &arguments, 3).unwrap(), expected);
+    assert_eq!(arguments.canonical_bytes(), original);
+}
+
 #[test]
 fn multirow_vertex_updates_freeze_selection_feedback_across_fields_aliases_and_scopes() {
     let input = rows(vec![

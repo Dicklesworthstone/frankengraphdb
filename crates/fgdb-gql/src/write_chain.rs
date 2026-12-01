@@ -502,6 +502,21 @@ impl PreparedGraphWriteChain {
         &self.steps
     }
 
+    /// One vertex MERGE over its own graph-free input relation, without a
+    /// carried write row or terminal read. Hosts retaining a bounded UNWIND
+    /// source contract may use this native owner for ordered MERGE occurrences;
+    /// MATCH mutations and graph-bound MERGEs keep their distinct semantics.
+    /// This shape proof grants no operation authority or resource allowance.
+    #[must_use]
+    pub fn is_source_only_vertex_merge(&self) -> bool {
+        self.initial_rows.is_none()
+            && self.read.is_none()
+            && matches!(self.steps.as_slice(), [GraphWriteChainStep::VertexMerge(merge)]
+                if matches!(&merge.input,
+                    crate::vertex_merge::GraphVertexMergeRowsInput::Relation(input)
+                        if !input.reads_graph()))
+    }
+
     /// A chain of complete fresh creations whose inputs cannot observe earlier
     /// writes. Recursive FOREACH sources, collections and outputs participate
     /// in this proof, including lazy element reads in their expressions.

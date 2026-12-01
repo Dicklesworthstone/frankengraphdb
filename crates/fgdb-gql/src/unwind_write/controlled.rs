@@ -1,7 +1,7 @@
 //! One UNWIND binder, with admission before owned expansion and native binding.
 
 use super::*;
-use crate::{GqlParameterType, GqlParameterValue, GraphWriteScriptBatchBindError};
+use crate::{GqlParameterValue, GraphWriteScriptBatchBindError};
 use fgdb_types::CanonicalScalarKind;
 
 /// Definition work, not graph-query work or a byte-memory quota. A host may
@@ -14,6 +14,87 @@ pub enum GraphUnwindBindEvent<'a> {
     /// Inspect every compiled operation class and relation before binding the
     /// expanded program. This immutable definition grants no graph authority.
     Definition(&'a PreparedGraphWriteScript),
+}
+
+/// Value-free accounting for one completely checked parameter-only input.
+/// This is neither a compiled definition nor an executable write. The native
+/// owner must still validate types, operation authority and mutation semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphUnwindInputAdmission {
+    prefix_rows: [usize; MAX_UNWIND_SOURCES],
+    sources: usize,
+    expanded_parameter_bytes: usize,
+}
+
+impl GraphUnwindInputAdmission {
+    /// Complete input occurrences after every leading UNWIND. A NULL item is
+    /// one occurrence; a NULL or empty source has no occurrences.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.prefix_rows().last().copied().unwrap_or(0)
+    }
+
+    /// Occurrences after each UNWIND, including the root. Empty later sources
+    /// do not erase earlier work. A prepared multi-record batch must account
+    /// for these counts cumulatively instead of resetting its cap per record.
+    #[must_use]
+    pub fn prefix_rows(&self) -> &[usize] {
+        &self.prefix_rows[..self.sources]
+    }
+
+    /// Canonical bytes for all scalar-expanded argument transcripts, including
+    /// global arguments repeated per occurrence. No values are retained here.
+    #[must_use]
+    pub fn expanded_parameter_bytes(&self) -> usize {
+        self.expanded_parameter_bytes
+    }
+
+    /// Accumulate complete inputs from the same retained source under one
+    /// batch limit. Default starts with no source shape; the first admission
+    /// establishes it. Every prefix is summed separately, including prefixes
+    /// whose final source is empty. Repeated transcripts share one byte cap.
+    ///
+    /// A different or absent source shape refuses with ArgumentNames. This
+    /// checks source accounting only: the host must also bound its number of
+    /// outer records and preserve the definition's owner and parameter schema.
+    /// A resource or control refusal leaves this accumulator unchanged.
+    pub fn accumulate_controlled<C>(
+        &mut self,
+        next: Self,
+        max_rows: usize,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<(), GraphUnwindBindError<C>> {
+        work(&mut control, 1)?;
+        if next.sources == 0 || self.sources != 0 && self.sources != next.sources {
+            return Err(GraphUnwindWriteError::ArgumentNames.into());
+        }
+        let mut combined = *self;
+        combined.sources = next.sources;
+        let limit = max_rows.min(PreparedGraphWriteScript::MAX_BATCH_STATEMENTS);
+        for source in 0..next.sources {
+            work(&mut control, 1)?;
+            let observed = combined.prefix_rows[source]
+                .checked_add(next.prefix_rows[source])
+                .unwrap_or(usize::MAX);
+            if observed > limit {
+                return Err(GraphUnwindWriteError::TooManyRows { limit, observed }.into());
+            }
+            combined.prefix_rows[source] = observed;
+        }
+        work(&mut control, 1)?;
+        let bytes = self.expanded_parameter_bytes as u128 + next.expanded_parameter_bytes as u128;
+        if bytes > MAX_UNWIND_BOUND_PARAMETER_BYTES as u128 {
+            return Err(GraphUnwindWriteError::ExpandedParametersTooLarge {
+                limit: MAX_UNWIND_BOUND_PARAMETER_BYTES,
+                observed: bytes,
+            }
+            .into());
+        }
+        combined.expanded_parameter_bytes = bytes as usize;
+        work(&mut control, 1)?;
+        *self = combined;
+        Ok(())
+    }
 }
 
 /// No statement has executed. A control refusal is not a malformed input and
@@ -112,6 +193,83 @@ fn membership_list<'a, C>(
 }
 
 impl GraphUnwindWriteText {
+    /// Admit the complete source for a prepared native row owner, including a
+    /// source with zero occurrences. This uses the same expansion, map-field
+    /// lowering, exact non-NULL field domains, membership checks and expanded
+    /// argument transcripts as the ordinary scalar batch binder. Every prefix
+    /// is visited and bounded even when a later source produces no final rows.
+    ///
+    /// No catalog, graph or representative row is consulted. The result holds
+    /// only accounting metadata; temporary expanded argument sets are dropped.
+    /// Work is charged to the caller's same live control throughout. This emits
+    /// Work events only: the caller must separately compile and authorize the
+    /// complete original statement with a native owner that preserves its
+    /// mutation semantics. In particular, this does not grant the frozen MATCH
+    /// provenance of the ordinary scalar batch binder.
+    pub fn admit_input_controlled<C>(
+        &self,
+        arguments: &GqlParameters,
+        max_rows: usize,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<GraphUnwindInputAdmission, GraphUnwindBindError<C>> {
+        work(&mut control, 1)?;
+        let source = arguments
+            .get(&self.source_parameter)
+            .ok_or(GraphUnwindWriteError::SourceParameter)?;
+        if arguments.len() != self.external_parameters.len() + 1 {
+            return Err(GraphUnwindWriteError::ArgumentNames.into());
+        }
+        for name in self.external_parameters.iter() {
+            work(&mut control, 1)?;
+            if arguments.get(name).is_none() {
+                return Err(GraphUnwindWriteError::ArgumentNames.into());
+            }
+        }
+        let roots = if self.source_path.is_empty() {
+            match &source {
+                GqlParameterValue::List(value) => value.values(),
+                GqlParameterValue::Scalar(value) if value.kind() == CanonicalScalarKind::Null => {
+                    &[]
+                }
+                _ => return Err(GraphUnwindWriteError::SourceParameter.into()),
+            }
+        } else {
+            expansion::parameter_list(
+                &source,
+                &self.source_path,
+                self.source_offset,
+                0,
+                &mut control,
+            )?
+        };
+        let limit = max_rows.min(PreparedGraphWriteScript::MAX_BATCH_STATEMENTS);
+        if roots.len() > limit {
+            return Err(GraphUnwindWriteError::TooManyRows {
+                limit,
+                observed: roots.len(),
+            }
+            .into());
+        }
+        let parameters = expansion::prepare_parameter_sources(self, arguments, &mut control)?;
+        let rows = expansion::admit_with_parameters(self, roots, &parameters, limit, &mut control)?;
+        let mut admission = GraphUnwindInputAdmission {
+            prefix_rows: rows.prefix_rows(),
+            sources: self.sources.len() + 1,
+            expanded_parameter_bytes: 0,
+        };
+        if rows.len() != 0 {
+            let lowered = self.with_map_fields(&rows, &mut control)?;
+            let definition = lowered.as_ref().unwrap_or(self);
+            let (globals, kinds) =
+                definition.prepare_field_parameters(arguments, &rows, &mut control)?;
+            let (_, bytes) =
+                definition.expand_argument_sets(&globals, &kinds, &rows, &mut control)?;
+            admission.expanded_parameter_bytes = bytes;
+        }
+        work(&mut control, 1)?;
+        Ok(admission)
+    }
+
     /// Whether this parameter-only source has no input occurrences. This is
     /// dispatch metadata, not a successful write: the native row compiler must
     /// still prepare, bind and authorize the complete original statement.
@@ -284,15 +442,12 @@ impl GraphUnwindWriteText {
             .bind_expanded(arguments, relation, limit, &rows, resolve, control)
     }
 
-    fn bind_expanded<C>(
+    fn prepare_field_parameters<C>(
         &self,
         arguments: &GqlParameters,
-        relation: RelationId,
-        limit: usize,
         rows: &expansion::InputRows<'_>,
-        mut resolve: impl crate::GraphSymbolResolver,
         mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
-    ) -> Result<BoundGraphWriteScriptBatch, GraphUnwindBindError<C>> {
+    ) -> Result<(GqlParameters, Vec<GqlParameterType>), GraphUnwindBindError<C>> {
         work(&mut control, self.fields.len() as u64 + 1)?;
         let null = GqlParameterType::Scalar(CanonicalScalarKind::Null);
         let mut kinds = vec![null; self.fields.len()];
@@ -351,22 +506,23 @@ impl GraphUnwindWriteText {
                 .insert(name.clone(), value)
                 .map_err(|source| GraphUnwindWriteError::Parameter { row: 0, source })?;
         }
-        work(&mut control, (globals.len() + self.fields.len()) as u64 + 1)?;
-        let mut declarations: Vec<_> = globals.parameter_types().collect();
-        declarations.extend(
-            self.fields
-                .iter()
-                .zip(&kinds)
-                .map(|(field, kind)| (field.parameter.as_str(), *kind)),
-        );
+        Ok((globals, kinds))
+    }
 
+    fn expand_argument_sets<C>(
+        &self,
+        globals: &GqlParameters,
+        kinds: &[GqlParameterType],
+        rows: &expansion::InputRows<'_>,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<(Vec<GqlParameters>, usize), GraphUnwindBindError<C>> {
         work(&mut control, rows.len() as u64)?;
         let mut sets = Vec::with_capacity(rows.len());
         let mut expanded_bytes = 0_u128;
         for row_index in 0..rows.len() {
             work(&mut control, globals.canonical_byte_len() as u64 + 1)?;
             let mut values = globals.clone();
-            for (field, kind) in self.fields.iter().zip(&kinds) {
+            for (field, kind) in self.fields.iter().zip(kinds) {
                 let row = rows.at(row_index, field.source);
                 values = if *kind == GqlParameterType::List {
                     let members = membership_list(row, field, row_index, &mut control)?;
@@ -394,7 +550,28 @@ impl GraphUnwindWriteText {
             }
             sets.push(values);
         }
+        Ok((sets, expanded_bytes as usize))
+    }
 
+    fn bind_expanded<C>(
+        &self,
+        arguments: &GqlParameters,
+        relation: RelationId,
+        limit: usize,
+        rows: &expansion::InputRows<'_>,
+        mut resolve: impl crate::GraphSymbolResolver,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<BoundGraphWriteScriptBatch, GraphUnwindBindError<C>> {
+        let (globals, kinds) = self.prepare_field_parameters(arguments, rows, &mut control)?;
+        work(&mut control, (globals.len() + self.fields.len()) as u64 + 1)?;
+        let mut declarations: Vec<_> = globals.parameter_types().collect();
+        declarations.extend(
+            self.fields
+                .iter()
+                .zip(&kinds)
+                .map(|(field, kind)| (field.parameter.as_str(), *kind)),
+        );
+        let (sets, _) = self.expand_argument_sets(&globals, &kinds, rows, &mut control)?;
         work(&mut control, self.lowered.len() as u64)?;
         let mut interrupted = None;
         let prepared = PreparedGraphWriteScript::prepare_with_parameter_types_and_resolver(

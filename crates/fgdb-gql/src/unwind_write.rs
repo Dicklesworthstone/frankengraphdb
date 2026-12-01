@@ -27,14 +27,14 @@
 mod controlled;
 mod expansion;
 mod offsets;
-pub use controlled::{GraphUnwindBindError, GraphUnwindBindEvent};
+pub use controlled::{GraphUnwindBindError, GraphUnwindBindEvent, GraphUnwindInputAdmission};
 pub(crate) use expansion::UnwindSource;
 pub(crate) use offsets::{UnwindSourceOffset, original_offset_in, restore_script_error};
 
 use crate::algebra::GraphValue;
 use crate::{
-    BoundGraphWriteScriptBatch, GqlParameterError, GqlParameters, GraphSymbol, GraphSymbolKind,
-    GraphWriteScriptBatchError, GraphWriteScriptError, PreparedGraphWriteScript,
+    BoundGraphWriteScriptBatch, GqlParameterError, GqlParameterType, GqlParameters, GraphSymbol,
+    GraphSymbolKind, GraphWriteScriptBatchError, GraphWriteScriptError, PreparedGraphWriteScript,
 };
 use fgdb_delta_types::RelationId;
 use fgdb_types::CanonicalScalar;
@@ -239,6 +239,16 @@ pub(crate) struct UnwindField {
     pub(crate) membership_operand: bool,
 }
 
+/// A parameter-only source's static container contract. The parameter may be
+/// NULL; a non-NULL value must have this container type before its selectors
+/// can reach the list. Repeated uses of one name remain separate occurrences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphUnwindSourceParameter<'a> {
+    pub name: &'a str,
+    pub parameter_type: GqlParameterType,
+    pub offset: usize,
+}
+
 /// Lexically admitted UNWIND text. Parsing uses the native lexer. Binding also
 /// runs the native write compiler: this object alone is not a validated query,
 /// an authorization grant, or an executable program.
@@ -257,6 +267,7 @@ pub struct GraphUnwindWriteText {
     pub(crate) sources: Box<[UnwindSource]>,
     pub(crate) external_parameters: Box<[String]>,
     pub(crate) fields: Box<[UnwindField]>,
+    pub(crate) source_only_vertex_merge: bool,
 }
 impl core::fmt::Debug for GraphUnwindWriteText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -273,6 +284,41 @@ impl GraphUnwindWriteText {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.original
+    }
+
+    /// The parsed source prefix is followed immediately by a single-vertex
+    /// MERGE pattern. This is a routing fact, not definition admission: the
+    /// native compiler must still validate the complete statement, and a host
+    /// choosing a row owner must verify its resolved operation and input.
+    #[must_use]
+    pub fn is_source_only_vertex_merge(&self) -> bool {
+        self.source_only_vertex_merge
+    }
+
+    /// Static metadata for the root and independent parameter sources, in
+    /// clause order. A NULL representative can therefore declare its actual
+    /// List/Map source contract without inventing an input occurrence. A host
+    /// must preserve all uses when a name occurs in more than one source.
+    pub fn source_parameters(&self) -> impl Iterator<Item = GraphUnwindSourceParameter<'_>> {
+        let source_type = |path: &[UnwindFieldAccess]| match path.first() {
+            Some(UnwindFieldAccess::Key(_)) => GqlParameterType::Map,
+            None | Some(UnwindFieldAccess::Index(_)) => GqlParameterType::List,
+        };
+        core::iter::once(GraphUnwindSourceParameter {
+            name: &self.source_parameter,
+            parameter_type: source_type(&self.source_path),
+            offset: self.source_offset,
+        })
+        .chain(self.sources.iter().filter_map(move |source| {
+            source
+                .parameter
+                .as_deref()
+                .map(|name| GraphUnwindSourceParameter {
+                    name,
+                    parameter_type: source_type(&source.path),
+                    offset: source.offset,
+                })
+        }))
     }
 
     /// Admit at most 64 rows at each UNWIND boundary and bind the final rows
