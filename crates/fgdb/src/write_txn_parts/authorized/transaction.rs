@@ -718,6 +718,75 @@ impl<Clock: FnMut() -> u64> AuthorizedWriteTransaction<'_, Clock> {
         Ok(result)
     }
 
+    /// Execute an original graph aggregate over this transaction's masked
+    /// staged graph, preserving its native binding visitation and COLLECT
+    /// occurrence order. Multi-hop matches, captured paths and computed group
+    /// inputs retain the ordinary aggregate evaluator's semantics.
+    ///
+    /// Source admission, element reads and checked output share the existing
+    /// permit, cumulative allowances and conflict observations. As with every
+    /// statement, any refusal terminally aborts the unpublished transaction.
+    /// Relational inputs must use [`Self::read_aggregate`]; this entry refuses
+    /// them before selecting or reading the graph.
+    pub fn read_graph_aggregate<V: Vfs + Clone>(
+        &mut self,
+        database: &mut Database<V>,
+        query_cx: &QueryCx,
+        statement: &fgdb_gql::PreparedGraphAggregate,
+        admit: impl FnOnce(
+            &[fgdb_gql::GraphAggregateRow],
+            &mut dyn FnMut(u64) -> Result<(), WriteTxnError>,
+            &mut dyn crate::AuthorizedWriteOutput,
+        ) -> Result<(), WriteTxnError>,
+    ) -> Result<GqlQueryExecution<fgdb_gql::GraphAggregateRow>, chain::Fault> {
+        self.at_basis(
+            database,
+            query_cx,
+            |_, scope, execution| {
+                chain::admit_graph_aggregate_definition(statement, query_cx, scope, execution)
+            },
+            |basis, owner, ()| {
+                basis.read_authorized_graph_aggregate(owner, query_cx, statement, admit)
+            },
+        )
+    }
+
+    /// Synchronous entry used only by the admitted original-basis scope.
+    pub(crate) fn read_graph_aggregate_selected<V: Vfs + Clone>(
+        &mut self,
+        database: &mut Database<V>,
+        query_cx: &QueryCx,
+        statement: &fgdb_gql::PreparedGraphAggregate,
+        admit: impl FnOnce(
+            &[fgdb_gql::GraphAggregateRow],
+            &mut dyn FnMut(u64) -> Result<(), WriteTxnError>,
+            &mut dyn crate::AuthorizedWriteOutput,
+        ) -> Result<(), WriteTxnError>,
+    ) -> Result<GqlQueryExecution<fgdb_gql::GraphAggregateRow>, chain::Fault> {
+        let idle = self
+            .state
+            .take()
+            .ok_or_else(|| chain::source(WriteTxnError::Finished))?;
+        let state = idle.enter(&self.cx);
+        let policy = self.statement_policy();
+        let (state, result) = self.cx.with_restriction(|| {
+            let (mut state, result) = database.read_authorized_chain_graph_aggregate_state(
+                query_cx,
+                statement,
+                policy,
+                &self.scope,
+                state,
+                admit,
+            )?;
+            Self::finish_statement(&mut state, query_cx).map_err(chain::source)?;
+            Ok::<_, chain::Fault>((state, result))
+        })?;
+        self.delivered_rows = self.delivered_rows.saturating_add(result.rows.result_rows);
+        self.completed_statements += 1;
+        self.state = Some(IdleState::leave(state));
+        Ok(result)
+    }
+
     /// Publish once through the canonical native completion owner.
     /// A successful write statement takes the write terminal path even if it
     /// matched no rows or produced no effects. Only an exclusively read-only

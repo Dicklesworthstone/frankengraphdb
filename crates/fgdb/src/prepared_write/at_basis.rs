@@ -18,8 +18,9 @@ use fgdb_delta_types::DeltaRow;
 use fgdb_gql::algebra::GraphValueRow;
 use fgdb_gql::insertion::GraphInsertRequest;
 use fgdb_gql::{
-    GqlQueryError, GqlQueryExecution, GraphAggregateRow, GraphWriteChainError, PreparedGraphSet,
-    PreparedGraphSetAggregate, PreparedGraphTransactionControl, PreparedGraphWriteChain,
+    GqlQueryError, GqlQueryExecution, GraphAggregateRow, GraphWriteChainError,
+    PreparedGraphAggregate, PreparedGraphSet, PreparedGraphSetAggregate,
+    PreparedGraphTransactionControl, PreparedGraphWriteChain,
 };
 use fgdb_strata::writer::BlockWriter;
 use fgdb_types::{CommitSeq, QueryCx};
@@ -192,6 +193,20 @@ impl<V: Vfs + Clone> PreparationBasis<'_, V> {
         ) -> Result<(), WriteTxnError>,
     ) -> Result<GqlQueryExecution<GraphAggregateRow>, AuthorizedFault> {
         owner.read_aggregate_selected(self.database, cx, statement, admit)
+    }
+
+    pub(crate) fn read_authorized_graph_aggregate<Clock: FnMut() -> u64>(
+        &mut self,
+        owner: &mut AuthorizedWriteTransaction<'_, Clock>,
+        cx: &QueryCx,
+        statement: &PreparedGraphAggregate,
+        admit: impl FnOnce(
+            &[GraphAggregateRow],
+            &mut dyn FnMut(u64) -> Result<(), WriteTxnError>,
+            &mut dyn AuthorizedWriteOutput,
+        ) -> Result<(), WriteTxnError>,
+    ) -> Result<GqlQueryExecution<GraphAggregateRow>, AuthorizedFault> {
+        owner.read_graph_aggregate_selected(self.database, cx, statement, admit)
     }
 
     pub(crate) fn control_authorized<Clock: FnMut() -> u64>(

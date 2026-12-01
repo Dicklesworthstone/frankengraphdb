@@ -475,6 +475,31 @@ pub(super) fn admit_read_definition<Clock: FnMut() -> u64>(
     .map_err(source)
 }
 
+/// A direct aggregate keeps its original binding visitor. Compound row inputs
+/// belong to the existing set-aggregate owner and cannot enter this adapter's
+/// single graph source, including when their first pattern matches no rows.
+pub(super) fn admit_graph_aggregate_definition<Clock: FnMut() -> u64>(
+    read: &fgdb_gql::PreparedGraphAggregate,
+    query_cx: &QueryCx,
+    scope: &PlannerPredicates,
+    execution: &mut Execution<'_, '_, Clock>,
+) -> Result<(), Fault> {
+    if !scope.rights().can_read() {
+        return Err(source(WriteTxnError::Authorization(
+            Error::PermissionDenied,
+        )));
+    }
+    query_cx
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)
+        .map_err(source)?;
+    execution.checkpoint().map_err(source)?;
+    if read.input_relation().is_some() {
+        return Err(source(WriteTxnError::UnsupportedAtomicMutation));
+    }
+    admit_pattern(read.input_pattern(), scope).map_err(source)
+}
+
 struct ChainSource<'s, 'db, 'run, 'cx, 'permit, V: Vfs, Clock> {
     transaction: &'s WriteTxn,
     database: &'s RefCell<&'db mut Database<V>>,
@@ -1851,6 +1876,56 @@ impl<V: Vfs + Clone> Database<V> {
                         query_cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
                         controls.borrow_mut().checkpoint()
                     },
+                )
+            })
+            .map_err(|error| {
+                error.map_source(|error| {
+                    GraphWriteChainError::Read(fgdb_gql::GraphSetExecutionError::Aggregate(
+                        Box::new(error),
+                    ))
+                })
+            })?;
+        self.finish_authorized_chain_read(query_cx, policy, scope, state, result, admit)
+    }
+
+    /// Keep an original graph aggregate on its native visitor rather than
+    /// normalizing its complete matches into sorted projected rows. The table
+    /// source and carried element reads share this workspace and allowance.
+    pub(super) fn read_authorized_chain_graph_aggregate_state<
+        'cx,
+        'permit,
+        Clock: FnMut() -> u64,
+    >(
+        &mut self,
+        query_cx: &QueryCx,
+        read: &fgdb_gql::PreparedGraphAggregate,
+        policy: GraphInsertPolicy,
+        scope: &PlannerPredicates,
+        mut state: ChainState<'cx, 'permit, Clock>,
+        admit: impl FnOnce(
+            &[fgdb_gql::GraphAggregateRow],
+            &mut dyn FnMut(u64) -> Result<(), WriteTxnError>,
+            &mut dyn crate::AuthorizedWriteOutput,
+        ) -> Result<(), WriteTxnError>,
+    ) -> Result<
+        (
+            ChainState<'cx, 'permit, Clock>,
+            GqlQueryExecution<fgdb_gql::GraphAggregateRow>,
+        ),
+        Fault,
+    > {
+        let allowance = remaining(policy, &state.used, state.mutation_effects, true).query;
+        let result = query_cx
+            .with_restriction(|| {
+                let controls = RefCell::new(&mut state.execution);
+                selection::aggregate_overlay(
+                    state.workspace.transaction(),
+                    self,
+                    query_cx,
+                    read,
+                    scope,
+                    allowance,
+                    &controls,
                 )
             })
             .map_err(|error| {

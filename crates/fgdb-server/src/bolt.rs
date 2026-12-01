@@ -1038,6 +1038,17 @@ impl<'s> Connection<'s> {
                     )
                 })
                 .map(|_| ()),
+            TransactionStatement::NativeAggregate {
+                statement, slots, ..
+            } => owner
+                .read_graph_aggregate(&mut guard, &query_cx, statement, |rows, work, metadata| {
+                    collect(
+                        crate::execute::graph_output_aggregate(columns, slots, rows, work),
+                        work,
+                        metadata,
+                    )
+                })
+                .map(|_| ()),
             TransactionStatement::Control(control) => {
                 owner.control(&mut guard, &query_cx, control, |rows, work, metadata| {
                     collect(

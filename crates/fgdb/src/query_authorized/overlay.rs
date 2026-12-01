@@ -9,6 +9,10 @@ use super::{
     execute_factor_tables, execute_tables, keyed_writes,
 };
 use crate::write_txn::overlay_scan::{BoundOverlayCandidates, OverlayRows};
+use fgdb_gql::{
+    GqlQueryExecution, GraphAggregateError, GraphAggregateRow, GraphElementReader,
+    PreparedGraphAggregate,
+};
 
 impl<V: Vfs + Clone> seeded::Source for OverlayRows<'_, V> {
     fn vertex<C>(
@@ -181,6 +185,70 @@ impl<V: Vfs + Clone> Database<V> {
             )?;
             let result =
                 execute_factor_tables(tables, request, scope, policy, usage, &mut checkpoint)?;
+            if let Some(bound) = bound {
+                overlay.accept_bound_observations(&bound);
+            }
+            Ok(result)
+        })
+    }
+
+    /// Run the original graph aggregate over the ordinary masked tables. Plain
+    /// COLLECT consumes the native binding visitor's occurrence order; captured
+    /// paths and computed inputs retain the aggregate's own materialization
+    /// semantics. A sorted standalone pattern result cannot substitute for it.
+    /// The caller admits a graph-only definition and supplies element reads
+    /// backed by the same transaction, scope and live write permit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn aggregate_for_authorized_overlay<E: From<ReadError>>(
+        &self,
+        cx: &QueryCx,
+        overlay: &OverlayRows<'_, V>,
+        aggregate: &PreparedGraphAggregate,
+        scope: &PlannerPredicates,
+        policy: GqlQueryPolicy,
+        elements: impl GraphElementReader<E>,
+        mut node: impl FnMut() -> Result<(), QueryError>,
+        mut poll: impl FnMut() -> Result<(), QueryError>,
+        mut checkpoint: impl FnMut() -> Result<(), QueryError>,
+    ) -> Result<
+        GqlQueryExecution<GraphAggregateRow>,
+        GqlQueryError<GraphAggregateError<E>, QueryError>,
+    > {
+        checkpoint().map_err(GqlQueryError::Interrupted)?;
+        self.ensure_readable()
+            .map_err(|error| GqlQueryError::Source(GraphAggregateError::Source(E::from(error))))?;
+        cx.with_restriction(|| {
+            let mut usage = AdmissionUsage::default();
+            let (tables, bound) = admit_overlay_tables(
+                overlay,
+                aggregate.input_pattern(),
+                None,
+                scope,
+                policy,
+                &mut usage,
+                &mut node,
+                &mut poll,
+                &mut checkpoint,
+            )
+            .map_err(|error| {
+                error.map_source(|error| GraphAggregateError::Source(E::from(error)))
+            })?;
+            let result = aggregate.execute_governed_with_element_maps_and_reads(
+                tables.records,
+                tables.vertices.iter().map(|&(vid, _)| vid),
+                tables.edges.iter().map(|(edge, _)| *edge),
+                |vid, required| Ok(tables.matches(vid, required, scope)),
+                |vid, key| Ok(tables.property(vid, key, scope)),
+                |eid, key| Ok(tables.edge_property(eid, key, scope)),
+                |vid| Ok(tables.labels.get(&vid).map(Vec::as_slice)),
+                |eid| Ok(tables.types.get(&eid)),
+                |vid| Ok(tables.property_maps.vertices.get(&vid)),
+                |eid| Ok(tables.property_maps.edges.get(&eid)),
+                elements,
+                usage.remaining(policy),
+                &mut checkpoint,
+            );
+            let result = usage.finish(policy, result)?;
             if let Some(bound) = bound {
                 overlay.accept_bound_observations(&bound);
             }

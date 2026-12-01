@@ -260,6 +260,19 @@ impl<'s> NativeWriteTransaction<'s> {
                     ))
                 })
                 .map(|_| ()),
+            TransactionStatement::NativeAggregate {
+                statement, slots, ..
+            } => owner
+                .read_graph_aggregate(&mut guard, &query, statement, |rows, work, _| {
+                    collect(edge_upsert_output::collect_aggregate_with_frame_budget(
+                        &columns,
+                        slots,
+                        rows,
+                        work,
+                        Some(frame_budget),
+                    ))
+                })
+                .map(|_| ()),
             TransactionStatement::Control(control) => {
                 owner.control(&mut guard, &query, control, |rows, work, _| {
                     collect(edge_upsert_output::collect_with_frame_budget(
@@ -372,6 +385,11 @@ pub(crate) enum TransactionStatement {
         columns: Vec<String>,
         slots: Vec<GraphAggregateTextSlot>,
     },
+    NativeAggregate {
+        statement: Box<fgdb_gql::PreparedGraphAggregate>,
+        columns: Vec<String>,
+        slots: Vec<GraphAggregateTextSlot>,
+    },
     Write(Box<fgdb_gql::PreparedGraphWriteChain>),
     Control(PreparedGraphTransactionControl),
 }
@@ -384,7 +402,7 @@ impl TransactionStatement {
     pub(crate) fn columns(&self) -> &[String] {
         match self {
             Self::Read(statement) => statement.columns(),
-            Self::Aggregate { columns, .. } => columns,
+            Self::Aggregate { columns, .. } | Self::NativeAggregate { columns, .. } => columns,
             Self::Write(statement) => statement.columns(),
             Self::Control(_) => &[],
         }
@@ -625,18 +643,25 @@ pub(crate) fn prepare_transaction_statement(
             let statement = template
                 .bind_parameters(read_parameters)
                 .map_err(|error| transaction_statement_error(recipe, error))?;
-            let statement =
-                PreparedGraphSetAggregate::from_complete_input(statement).ok_or_else(|| {
-                    Refusal::new(
-                        ErrorCode::Statement,
-                        "aggregate input is unsupported in an explicit write transaction",
-                    )
-                })?;
-            return Ok(TransactionStatement::Aggregate {
-                statement: Box::new(statement),
-                columns: template.columns().to_vec(),
-                slots: template.output_slots().to_vec(),
-            });
+            let columns = template.columns().to_vec();
+            let slots = template.output_slots().to_vec();
+            // Preserve the established relational owner when its complete
+            // input proof succeeds. Otherwise retain the exact native visitor;
+            // sorting projected arguments would change COLLECT's result.
+            return Ok(
+                match PreparedGraphSetAggregate::try_from_complete_input(statement) {
+                    Ok(statement) => TransactionStatement::Aggregate {
+                        statement: Box::new(statement),
+                        columns,
+                        slots,
+                    },
+                    Err(statement) => TransactionStatement::NativeAggregate {
+                        statement: Box::new(statement),
+                        columns,
+                        slots,
+                    },
+                },
+            );
         }
         Err(error) if error.offset > offset => {
             read_error = transaction_statement_error(recipe, error);

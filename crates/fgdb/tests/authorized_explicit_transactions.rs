@@ -145,6 +145,81 @@ fn aggregate(text: &str) -> fgdb_gql::PreparedGraphSetAggregate {
     }
 }
 
+const GRAPH_COLLECTION: &str = "MATCH (a:Visible {p:0})-[:R]->(b)-[:R]->(c) \
+    RETURN collect(c.p) AS values,collect(DISTINCT c.p) AS unique,collect(c) AS nodes";
+
+fn graph_aggregate(text: &str) -> fgdb_gql::PreparedGraphAggregate {
+    fgdb_gql::PreparedGraphAggregateText::prepare_with_parameter_types_and_resolver(
+        text,
+        &[],
+        Catalog,
+    )
+    .unwrap()
+    .bind_parameters(&GqlParameters::new())
+    .unwrap()
+}
+
+fn graph_collection(text: &str) -> fgdb_gql::PreparedGraphAggregate {
+    let prepared = graph_aggregate(text);
+    assert!(prepared.input_relation().is_none());
+    assert!(
+        fgdb_gql::PreparedGraphSetAggregate::from_complete_input(prepared.clone()).is_none(),
+        "this law must exercise the graph aggregate which cannot be reordered as a relation",
+    );
+    prepared
+}
+
+fn graph_collection_seed(complete: bool) -> WriteBatch {
+    let mut seed = WriteBatch::new(R);
+    for (id, value) in [(1, 0), (2, 1), (3, 30), (4, 10), (5, 999)] {
+        seed.create_vertex(
+            VId(id),
+            if id == 5 {
+                vec![HIDDEN]
+            } else if id == 3 {
+                vec![L, HIDDEN]
+            } else {
+                vec![L]
+            },
+            vec![
+                (P, CanonicalScalar::Int(value)),
+                (SECRET, CanonicalScalar::Int(9999)),
+            ],
+        );
+    }
+    seed.add_edge(fgdb_types::EId(10), VId(1), VId(2), vec![]);
+    if complete {
+        for (eid, target) in [(11, 3), (12, 3), (13, 4), (14, 5)] {
+            seed.add_edge(
+                fgdb_types::EId(eid),
+                VId(2),
+                VId(target),
+                vec![(P, CanonicalScalar::Int(eid as i64))],
+            );
+        }
+    }
+    seed
+}
+
+fn collected(row: &fgdb_gql::GraphAggregateRow, column: usize) -> &[GraphValue] {
+    let Some(GraphValue::List(values)) = row.values()[column].as_value() else {
+        panic!("a native aggregate collection")
+    };
+    values.as_ref()
+}
+
+fn check_graph_collection(rows: &[fgdb_gql::GraphAggregateRow], values: &[i64], unique: &[i64]) {
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        collected(&rows[0], 0),
+        values.iter().copied().map(integer).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        collected(&rows[0], 1),
+        unique.iter().copied().map(integer).collect::<Vec<_>>(),
+    );
+}
+
 fn has_error(
     error: &(dyn core::error::Error + 'static),
     predicate: impl Fn(&WriteTxnError) -> bool,
@@ -2662,6 +2737,546 @@ fn aggregate_output_rechecks_authority_and_cancellation_before_returning_rows() 
             }
             assert!(db.vertices().unwrap().is_empty());
             assert_eq!(db.frontier().unwrap(), before);
+            assert_eq!(txn.outstanding_obligations(), 0);
+        }
+    });
+}
+
+#[test]
+fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_staged_values() {
+    run(async |commit, query, txn| {
+        let mut db = Database::open_memory(commit, keys()).await.unwrap();
+        let before = db.write(commit, graph_collection_seed(true)).await.unwrap();
+        let vertices = db.vertices().unwrap();
+        let edges = db.edges().unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(Rights::ReadWrite), NOW).unwrap();
+        let mut owner = db
+            .begin_authorized_write(txn, commit, &issuer, &token, "main", policy(), 20, || NOW)
+            .unwrap();
+        let collection = graph_collection(GRAPH_COLLECTION);
+        let selected = owner
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        // Native occurrence order follows the graph traversal. Sorting the
+        // projected property rows would incorrectly put 10 before both 30s.
+        check_graph_collection(&selected.value, &[30, 30, 10], &[30, 10]);
+        assert_eq!(
+            collected(&selected.value[0], 2),
+            [
+                GraphValue::Vertex(VId(3)),
+                GraphValue::Vertex(VId(3)),
+                GraphValue::Vertex(VId(4)),
+            ],
+        );
+        let paths = graph_collection(
+            "MATCH route=(a:Visible {p:0})-[:R]->(b)-[:R]->(c) RETURN collect(route) AS routes",
+        );
+        let path = |last, target| {
+            GraphValue::Path(fgdb_gql::algebra::GraphPath::new(
+                VId(1),
+                Box::new([
+                    (fgdb_types::EId(10), VId(2)),
+                    (fgdb_types::EId(last), VId(target)),
+                ]),
+            ))
+        };
+        let selected = owner
+            .read_graph_aggregate(&mut db, query, &paths, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(
+            collected(&selected.value[0], 0),
+            [path(11, 3), path(12, 3), path(13, 4)],
+        );
+
+        owner
+            .stage_chain(
+                &mut db,
+                query,
+                &chain("MATCH (n:Visible {p:10}) SET n.p=20"),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        let mut complete_names = names();
+        complete_names.insert_label(HIDDEN, "Hidden");
+        complete_names.insert_property(SECRET, "secret");
+        owner
+            .read_graph_aggregate(&mut db, query, &collection, |rows, _, output| {
+                check_graph_collection(rows, &[30, 30, 20], &[30, 20]);
+                for (node, value) in collected(&rows[0], 2).iter().zip([30, 30, 20]) {
+                    let GraphValue::Vertex(vertex) = node else {
+                        panic!("a collected endpoint")
+                    };
+                    assert_eq!(
+                        output.metadata(
+                            ElementId::Vertex(*vertex),
+                            GraphElementMetadata::Properties,
+                            &complete_names,
+                        )?,
+                        Some(GraphValue::map(vec![("p".into(), integer(value))]).unwrap()),
+                    );
+                    assert_eq!(
+                        output.metadata(
+                            ElementId::Vertex(*vertex),
+                            GraphElementMetadata::Labels,
+                            &complete_names,
+                        )?,
+                        Some(GraphValue::List(
+                            vec![GraphValue::Scalar(
+                                CanonicalScalar::ucs_basic_text("Visible").unwrap(),
+                            )]
+                            .into(),
+                        )),
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        owner
+            .stage_chain(
+                &mut db,
+                query,
+                &chain("MATCH (b)-[r:R]->(c) WHERE r.p=12 DELETE r"),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        let selected = owner
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        check_graph_collection(&selected.value, &[30, 20], &[30, 20]);
+        let selected = owner
+            .read_graph_aggregate(&mut db, query, &paths, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(collected(&selected.value[0], 0), [path(11, 3), path(13, 4)]);
+        assert_eq!(db.frontier().unwrap(), before);
+        assert_eq!(db.vertices().unwrap(), vertices);
+        assert_eq!(db.edges().unwrap(), edges);
+        assert!(matches!(
+            owner.commit(&mut db).await.unwrap(),
+            EmbeddedTxnCompletion::WriteCommitted { commit_seq } if commit_seq.0 == before.0 + 1,
+        ));
+        assert_eq!(db.edges().unwrap().len(), edges.len() - 1);
+        assert_eq!(txn.outstanding_obligations(), 0);
+    });
+}
+
+#[test]
+fn direct_graph_aggregate_empty_and_zero_page_reads_retain_phantoms_before_any_write() {
+    run(async |commit, query, txn| {
+        for advance_before_read in [false, true] {
+            for zero_page in [false, true] {
+                for write_after_read in [false, true] {
+                    let mut db = Database::open_memory(commit, keys()).await.unwrap();
+                    db.write(commit, graph_collection_seed(false))
+                        .await
+                        .unwrap();
+                    let issuer = authority();
+                    let token = issuer.issue_at(&grant(Rights::ReadWrite), NOW).unwrap();
+                    let mut owner = db
+                        .begin_authorized_write(
+                            txn,
+                            commit,
+                            &issuer,
+                            &token,
+                            "main",
+                            policy(),
+                            10,
+                            || NOW,
+                        )
+                        .unwrap();
+                    let mut phantom = WriteBatch::new(R);
+                    phantom.add_edge(fgdb_types::EId(90), VId(2), VId(3), vec![]);
+                    if advance_before_read {
+                        db.write(commit, phantom.clone()).await.unwrap();
+                    }
+                    let text = if zero_page {
+                        format!("{GRAPH_COLLECTION} LIMIT 0")
+                    } else {
+                        GRAPH_COLLECTION.into()
+                    };
+                    let result = owner
+                        .read_graph_aggregate(
+                            &mut db,
+                            query,
+                            &graph_collection(&text),
+                            |_, _, _| Ok(()),
+                        )
+                        .unwrap();
+                    if zero_page {
+                        assert!(result.value.is_empty());
+                    } else {
+                        check_graph_collection(&result.value, &[], &[]);
+                    }
+                    assert!(result.rows.snapshot_records > 0);
+                    if write_after_read {
+                        owner
+                            .stage_chain(
+                                &mut db,
+                                query,
+                                &chain("CREATE (:Visible {p:700})"),
+                                |_, _, _| Ok(()),
+                            )
+                            .unwrap();
+                    }
+                    if !advance_before_read {
+                        db.write(commit, phantom).await.unwrap();
+                    }
+                    let frontier = db.frontier().unwrap();
+                    let vertices = db.vertices().unwrap();
+                    let edges = db.edges().unwrap();
+                    assert!(matches!(
+                        owner.commit(&mut db).await.unwrap_err(),
+                        WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins {
+                            law: "FG-LAW-FCW-READ-01",
+                            ..
+                        }),
+                    ));
+                    assert_eq!(db.frontier().unwrap(), frontier);
+                    assert_eq!(db.vertices().unwrap(), vertices);
+                    assert_eq!(db.edges().unwrap(), edges);
+                    assert_eq!(vertices.len(), 5, "the private CREATE cannot escape");
+                    assert_eq!(txn.outstanding_obligations(), 0);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn direct_graph_aggregates_keep_the_original_basis_after_a_conflicting_advance() {
+    run(async |commit, query, txn| {
+        let mut db = Database::open_memory(commit, keys()).await.unwrap();
+        let basis = db.write(commit, graph_collection_seed(true)).await.unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(Rights::ReadWrite), NOW).unwrap();
+        let mut owner = db
+            .begin_authorized_write(txn, commit, &issuer, &token, "main", policy(), 10, || NOW)
+            .unwrap();
+        let mut concurrent = WriteBatch::new(R);
+        concurrent.set_vertex_property(VId(3), P, Some(CanonicalScalar::Int(31)));
+        let frontier = db.write(commit, concurrent).await.unwrap();
+        let published = db.vertices().unwrap();
+        let collection = graph_collection(GRAPH_COLLECTION);
+        let result = owner
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        check_graph_collection(&result.value, &[30, 30, 10], &[30, 10]);
+        owner
+            .stage_chain(
+                &mut db,
+                query,
+                &chain("MATCH (n:Visible {p:10}) SET n.p=20"),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        let result = owner
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        check_graph_collection(&result.value, &[30, 30, 20], &[30, 20]);
+        assert_eq!(owner.basis(), basis);
+        assert_eq!(db.vertices().unwrap(), published);
+        assert!(matches!(
+            owner.commit(&mut db).await.unwrap_err(),
+            WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins {
+                law: "FG-LAW-FCW-READ-01",
+                ..
+            }),
+        ));
+        assert_eq!(db.frontier().unwrap(), frontier);
+        assert_eq!(db.vertices().unwrap(), published);
+        assert_eq!(txn.outstanding_obligations(), 0);
+    });
+}
+
+#[test]
+fn direct_graph_aggregate_source_work_scratch_and_rows_share_the_transaction_allowance() {
+    run(async |commit, query, txn| {
+        let mut db = Database::open_memory(commit, keys()).await.unwrap();
+        let frontier = db.write(commit, graph_collection_seed(true)).await.unwrap();
+        let published = db.vertices().unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(Rights::ReadWrite), NOW).unwrap();
+        let collection = graph_collection(GRAPH_COLLECTION);
+        let update = chain("MATCH (n:Visible {p:10}) SET n.p=20");
+        let mut baseline = db
+            .begin_authorized_write(txn, commit, &issuer, &token, "main", policy(), 10, || NOW)
+            .unwrap();
+        baseline
+            .stage_chain(&mut db, query, &update, |_, _, _| Ok(()))
+            .unwrap();
+        let first = baseline
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        let second = baseline
+            .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(second.rows.snapshot_records > first.rows.snapshot_records);
+        assert!(second.evaluator.work_units > first.evaluator.work_units);
+        assert!(second.evaluator.scratch_entries > first.evaluator.scratch_entries);
+        baseline.rollback();
+
+        // Reuse measured deterministic native costs, including the preceding
+        // staged write. A full allowance succeeds exactly; the first accepted
+        // prefix's ceiling cannot be issued afresh for the following read.
+        for dimension in 0..5 {
+            for full in [false, true] {
+                let mut allowance = policy();
+                let mut signed = grant(Rights::ReadWrite);
+                let boundary = if full { &second } else { &first };
+                let mut source = 100_000;
+                let mut rows = 100;
+                let mut work = 1_000_000;
+                let mut scratch = 100_000;
+                match dimension {
+                    0 => source = boundary.rows.snapshot_records,
+                    1 => work = boundary.evaluator.work_units,
+                    2 => scratch = boundary.evaluator.scratch_entries,
+                    3 => rows = if full { 2 } else { 1 },
+                    4 => signed.limits.max_rows = if full { 2 } else { 1 },
+                    _ => unreachable!(),
+                }
+                allowance.query = GqlQueryPolicy::new(source, rows, work, scratch);
+                let token = issuer.issue_at(&signed, NOW).unwrap();
+                let mut owner = db
+                    .begin_authorized_write(
+                        txn,
+                        commit,
+                        &issuer,
+                        &token,
+                        "main",
+                        allowance,
+                        10,
+                        || NOW,
+                    )
+                    .unwrap();
+                owner
+                    .stage_chain(&mut db, query, &update, |_, _, _| Ok(()))
+                    .unwrap();
+                let accepted = owner
+                    .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
+                    .unwrap();
+                check_graph_collection(&accepted.value, &[30, 30, 20], &[30, 20]);
+                let mut output_reached = false;
+                let result = owner.read_graph_aggregate(&mut db, query, &collection, |_, _, _| {
+                    output_reached = true;
+                    Ok(())
+                });
+                if full {
+                    let result = result.unwrap();
+                    check_graph_collection(&result.value, &[30, 30, 20], &[30, 20]);
+                    assert!(output_reached);
+                    assert_eq!(owner.statistics().unwrap().selection.result_rows, 2);
+                    owner.rollback();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(!output_reached);
+                    match (&error, dimension) {
+                        (fgdb_gql::GqlQueryError::Rows(exceeded), 0) => assert_eq!(
+                            exceeded.dimension,
+                            fgdb_gql::GqlBudgetDimension::SnapshotRecords,
+                        ),
+                        (fgdb_gql::GqlQueryError::Evaluator(exceeded), 1) => {
+                            assert_eq!(exceeded.dimension, fgdb_gql::GlaLimitDimension::WorkUnits,)
+                        }
+                        (fgdb_gql::GqlQueryError::Evaluator(exceeded), 2) => assert_eq!(
+                            exceeded.dimension,
+                            fgdb_gql::GlaLimitDimension::ScratchEntries,
+                        ),
+                        (fgdb_gql::GqlQueryError::Rows(exceeded), 3) => {
+                            assert_eq!(exceeded.dimension, fgdb_gql::GqlBudgetDimension::ResultRows,)
+                        }
+                        (_, 4) => assert!(has_error(&error, |error| matches!(
+                            error,
+                            WriteTxnError::Authorization(Error::LimitExceeded(
+                                fgdb_warden::LimitDimension::Rows,
+                            )),
+                        ))),
+                        _ => {
+                            panic!("wrong cumulative refusal for dimension {dimension}: {error:?}")
+                        }
+                    }
+                    assert!(!owner.is_active());
+                    assert!(matches!(
+                        owner.commit(&mut db).await,
+                        Err(WriteTxnError::Finished),
+                    ));
+                }
+                assert_eq!(db.frontier().unwrap(), frontier);
+                assert_eq!(db.vertices().unwrap(), published);
+                assert_eq!(txn.outstanding_obligations(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn direct_graph_aggregate_live_and_output_failures_abort_the_complete_staged_prefix() {
+    use fgdb_types::context::SimulationCheckpointProbe;
+    run(async |commit, query, txn| {
+        let mut output_checkpoint = None;
+        for fault in 0..8 {
+            let mut db = Database::open_memory(commit, keys()).await.unwrap();
+            let frontier = db.write(commit, graph_collection_seed(true)).await.unwrap();
+            let published = db.vertices().unwrap();
+            let issuer = authority();
+            let token = issuer.issue_at(&grant(Rights::ReadWrite), NOW).unwrap();
+            let now = Arc::new(AtomicU64::new(NOW));
+            let clock = Arc::clone(&now);
+            let mut owner = db
+                .begin_authorized_write(
+                    txn,
+                    commit,
+                    &issuer,
+                    &token,
+                    "main",
+                    policy(),
+                    10,
+                    move || clock.load(Ordering::Relaxed),
+                )
+                .unwrap();
+            owner
+                .stage_chain(
+                    &mut db,
+                    query,
+                    &chain("MATCH (n:Visible {p:10}) SET n.p=20"),
+                    |_, _, _| Ok(()),
+                )
+                .unwrap();
+            let stop = match fault {
+                5 => Some(1),
+                6 => Some(output_checkpoint.expect("the baseline observes output") / 2),
+                7 => Some(output_checkpoint.expect("the baseline observes output") + 1),
+                _ => None,
+            };
+            let probe = Arc::new(SimulationCheckpointProbe::new(stop));
+            let governed = query.with_checkpoint_probe(Arc::clone(&probe));
+            let mut observed = None;
+            let result = owner.read_graph_aggregate(
+                &mut db,
+                &governed,
+                &graph_collection(GRAPH_COLLECTION),
+                |rows, work, _| {
+                    check_graph_collection(rows, &[30, 30, 20], &[30, 20]);
+                    observed = Some(probe.calls());
+                    match fault {
+                        1 => return Err(WriteTxnError::AuthorizedMutationRefused),
+                        2 => assert!(work(u64::MAX).is_err()),
+                        3 => now.store(1000, Ordering::Relaxed),
+                        4 => assert!(issuer.retire()),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            );
+            if fault == 0 {
+                result.unwrap();
+                assert!(observed.unwrap() > 2);
+                output_checkpoint = observed;
+                assert!(probe.calls() > observed.unwrap());
+                owner.rollback();
+            } else {
+                let error = result.unwrap_err();
+                if fault == 2 {
+                    // The output meter latches a swallowed refusal; a host
+                    // callback cannot reactivate the native workspace.
+                    assert!(has_error(&error, |error| matches!(
+                        error,
+                        WriteTxnError::AuthorizedMutationRefused,
+                    )));
+                } else {
+                    assert!(has_error(&error, |error| match error {
+                        WriteTxnError::AuthorizedMutationRefused => fault == 1,
+                        WriteTxnError::Authorization(Error::Expired) => fault == 3,
+                        WriteTxnError::Authorization(Error::AuthorityRetired) => fault == 4,
+                        WriteTxnError::Interrupted(_) => fault >= 5,
+                        _ => false,
+                    }));
+                }
+                if matches!(fault, 5 | 6) {
+                    assert!(observed.is_none());
+                } else {
+                    assert_eq!(observed, output_checkpoint);
+                }
+                assert!(!owner.is_active());
+                assert!(matches!(
+                    owner.commit(&mut db).await,
+                    Err(WriteTxnError::Finished),
+                ));
+            }
+            assert_eq!(db.frontier().unwrap(), frontier);
+            assert_eq!(db.vertices().unwrap(), published);
+            assert_eq!(txn.outstanding_obligations(), 0);
+        }
+    });
+}
+
+#[test]
+fn direct_graph_aggregate_authorization_and_source_ownership_precede_empty_data() {
+    run(async |commit, query, txn| {
+        for refused in 0..3 {
+            let mut db = Database::open_memory(commit, keys()).await.unwrap();
+            let frontier = db
+                .write(commit, graph_collection_seed(false))
+                .await
+                .unwrap();
+            let published = db.vertices().unwrap();
+            let issuer = authority();
+            let rights = if refused == 0 {
+                Rights::Write
+            } else {
+                Rights::ReadWrite
+            };
+            let token = issuer.issue_at(&grant(rights), NOW).unwrap();
+            let mut allowance = policy();
+            allowance.query = GqlQueryPolicy::new(0, 100, 1_000_000, 100_000);
+            let mut owner = db
+                .begin_authorized_write(txn, commit, &issuer, &token, "main", allowance, 10, || NOW)
+                .unwrap();
+            let statement = match refused {
+                0 => graph_collection(GRAPH_COLLECTION),
+                1 => graph_collection(
+                    "MATCH (a:Visible {p:0})-[:R]->(b)-[:R]->(c) RETURN collect(c.secret) AS hidden",
+                ),
+                2 => fgdb_gql::PreparedGraphAggregate::prepare_relation(
+                    read("MATCH (n:Visible) RETURN n.p AS p"),
+                    &[],
+                    &[fgdb_gql::GraphAggregate::count_rows("count")],
+                    0,
+                    None,
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            };
+            let error = owner
+                .read_graph_aggregate(&mut db, query, &statement, |_, _, _| {
+                    panic!("an unadmitted definition cannot issue output")
+                })
+                .unwrap_err();
+            assert!(
+                !matches!(error, fgdb_gql::GqlQueryError::Rows(_)),
+                "definition refusal must precede the zero source allowance: {error:?}",
+            );
+            if refused < 2 {
+                assert!(has_error(&error, |error| matches!(
+                    error,
+                    WriteTxnError::Authorization(Error::PermissionDenied) if refused == 0,
+                ) || matches!(
+                    error,
+                    WriteTxnError::Authorization(Error::ScopeDenied) if refused == 1,
+                )));
+            } else {
+                assert!(has_error(&error, |error| matches!(
+                    error,
+                    WriteTxnError::UnsupportedAtomicMutation,
+                )));
+            }
+            assert!(!owner.is_active());
+            assert!(matches!(
+                owner.commit(&mut db).await,
+                Err(WriteTxnError::Finished),
+            ));
+            assert_eq!(db.frontier().unwrap(), frontier);
+            assert_eq!(db.vertices().unwrap(), published);
             assert_eq!(txn.outstanding_obligations(), 0);
         }
     });

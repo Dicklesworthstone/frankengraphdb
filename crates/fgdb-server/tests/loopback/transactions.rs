@@ -38,6 +38,423 @@ async fn ages(cx: &Cx, client: &mut Client) -> Vec<Vec<WireValue>> {
         .rows
 }
 
+const NATIVE_PATH_COLLECT: &str = "MATCH REPEATABLE ELEMENTS \
+    (a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) \
+    RETURN collect(c.age) AS ages,collect(DISTINCT c.age) AS firsts,count(*) AS n,sum(c.age) AS total";
+
+fn scalar_list(values: &[i64]) -> WireValue {
+    WireValue::List(values.iter().copied().map(WireValue::Int).collect())
+}
+
+fn aggregate_endpoints(
+    created: &[WireValue],
+    high_age: i64,
+    extra: Option<(u128, i64)>,
+) -> Vec<(u128, i64)> {
+    let vertex = |at| match &created[at] {
+        WireValue::Vertex(id) => *id,
+        other => panic!("expected created vertex, got {other:?}"),
+    };
+    // Public identities are permuted, so creation order says nothing about
+    // native adjacency order. The two parallel edges retain two occurrences.
+    let mut endpoints = vec![
+        (vertex(2), high_age),
+        (vertex(2), high_age),
+        (vertex(3), 10),
+    ];
+    endpoints.extend(extra);
+    endpoints.sort_unstable_by_key(|&(id, _)| id);
+    endpoints
+}
+
+fn collected_ages(endpoints: &[(u128, i64)], distinct: bool) -> WireValue {
+    let mut values = Vec::new();
+    for &(_, age) in endpoints {
+        if !distinct || !values.contains(&age) {
+            values.push(age);
+        }
+    }
+    scalar_list(&values)
+}
+
+async fn seed_native_aggregate_graph(cx: &Cx, client: &mut Client) -> Vec<WireValue> {
+    let created = client
+        .execute(
+            cx,
+            ExecuteMode::Write,
+            "CREATE (a:Person {name:'root',age:100}),(b:Person {name:'mid',age:200}),\
+             (high:Person {name:'high',age:90}),(low:Person {name:'low',age:10}),\
+             (a)-[r0:KNOWS]->(b),(b)-[r1:KNOWS]->(high),\
+             (b)-[r2:KNOWS]->(low),(b)-[r3:KNOWS]->(high) \
+             RETURN a,b,high,low,r0,r1,r2,r3",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created.outcome,
+        Outcome::WriteCommitted {
+            seq: 1,
+            statements: 1
+        }
+    );
+    assert_eq!(created.rows.len(), 1);
+    created.rows.into_iter().next().unwrap()
+}
+
+#[test]
+fn native_graph_aggregates_in_write_transactions_preserve_order_paths_and_staged_reads() {
+    run(async |cx| {
+        let name = "explicit-native-aggregate-order";
+        let (addr, shutdown, mut server) = start(cx, name).await;
+        let mut writer = connect(cx, addr, &grant(Rights::ReadWrite)).await;
+        let mut observer = connect(cx, addr, &grant(Rights::Read)).await;
+        let identities = seed_native_aggregate_graph(cx, &mut writer).await;
+        let vertex = |at| match &identities[at] {
+            WireValue::Vertex(id) => *id,
+            other => panic!("expected created vertex, got {other:?}"),
+        };
+        let edge = |at| match &identities[at] {
+            WireValue::Edge(id) => *id,
+            other => panic!("expected created relationship, got {other:?}"),
+        };
+        let initial = observer
+            .execute(cx, ExecuteMode::Read, NATIVE_PATH_COLLECT, vec![])
+            .await
+            .unwrap();
+        let initial_endpoints = aggregate_endpoints(&identities, 90, None);
+        assert_eq!(
+            initial.rows,
+            [vec![
+                collected_ages(&initial_endpoints, false),
+                collected_ages(&initial_endpoints, true),
+                WireValue::Count(3),
+                WireValue::WideInt(190),
+            ]],
+            "native visitation follows endpoint identities and keeps parallel occurrences"
+        );
+        let begun = writer.begin_transaction(cx).await.unwrap();
+        assert_eq!(begun.basis, 1);
+        writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(ExecuteMode::Write, "MATCH (n:Person {age:90}) SET n.age=70"),
+            )
+            .await
+            .unwrap();
+        let created = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(
+                    ExecuteMode::Write,
+                    "MATCH (b:Person {age:200}) CREATE (b)-[r:KNOWS]->(n:Person {name:'new',age:30}) RETURN n,r",
+                ),
+            )
+            .await
+            .unwrap();
+        let new_vertex = match &created.rows[0][0] {
+            WireValue::Vertex(id) => *id,
+            other => panic!("expected staged vertex, got {other:?}"),
+        };
+        let new_edge = match &created.rows[0][1] {
+            WireValue::Edge(id) => *id,
+            other => panic!("expected staged relationship, got {other:?}"),
+        };
+        let aggregate = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(ExecuteMode::Read, NATIVE_PATH_COLLECT),
+            )
+            .await
+            .unwrap();
+        let staged_endpoints = aggregate_endpoints(&identities, 70, Some((new_vertex, 30)));
+        let expected = vec![vec![
+            collected_ages(&staged_endpoints, false),
+            collected_ages(&staged_endpoints, true),
+            WireValue::Count(4),
+            WireValue::WideInt(180),
+        ]];
+        assert_eq!(aggregate.rows, expected);
+        assert_eq!(aggregate.end.statement, 3);
+        let elements = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(
+                    ExecuteMode::Read,
+                    "MATCH REPEATABLE ELEMENTS (a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) \
+                     RETURN collect(c) AS nodes,[n IN collect(c) | n.age] AS ages",
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            elements.rows,
+            [vec![
+                WireValue::List(
+                    staged_endpoints
+                        .iter()
+                        .map(|&(id, _)| WireValue::Vertex(id))
+                        .collect()
+                ),
+                collected_ages(&staged_endpoints, false),
+            ]],
+            "post-group element lookup reads the same private overlay"
+        );
+        let paths = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(
+                    ExecuteMode::Read,
+                    "MATCH p=(a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN collect(p) AS paths",
+                ),
+            )
+            .await
+            .unwrap();
+        let mut path_ends = [
+            (edge(5), vertex(2)),
+            (edge(6), vertex(3)),
+            (edge(7), vertex(2)),
+            (new_edge, new_vertex),
+        ];
+        // Every path shares its root and first step. Complete path ordering
+        // therefore compares the actual final relationship/vertex identities.
+        path_ends.sort_unstable();
+        let expected_paths = path_ends
+            .into_iter()
+            .map(|last| WireValue::Path {
+                start: vertex(0),
+                steps: vec![(edge(4), vertex(1)), last],
+            })
+            .collect();
+        assert_eq!(paths.rows, [vec![WireValue::List(expected_paths)]]);
+        let ordered = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(
+                    ExecuteMode::Read,
+                    "MATCH (a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) \
+                     WITH c.age AS age ORDER BY age DESC RETURN collect(age) AS ages",
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ordered.rows, [vec![scalar_list(&[70, 70, 30, 10])]]);
+        let summary = writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(
+                    ExecuteMode::Read,
+                    "MATCH (n:Person) RETURN count(*) AS n,sum(n.age) AS total",
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.rows,
+            [vec![WireValue::Count(5), WireValue::WideInt(410)]]
+        );
+        assert_eq!(summary.end.statement, 7);
+        assert_eq!(
+            observer
+                .execute(cx, ExecuteMode::Read, NATIVE_PATH_COLLECT, vec![])
+                .await
+                .unwrap()
+                .rows,
+            initial.rows,
+            "provisional aggregate results never publish the staged graph"
+        );
+        assert_eq!(
+            writer.commit_transaction(cx, begun.handle).await.unwrap(),
+            Outcome::WriteCommitted {
+                seq: 2,
+                statements: 7
+            }
+        );
+        assert_eq!(
+            observer
+                .execute(cx, ExecuteMode::Read, NATIVE_PATH_COLLECT, vec![])
+                .await
+                .unwrap()
+                .rows,
+            expected
+        );
+        writer.close(cx).await.unwrap();
+        observer.close(cx).await.unwrap();
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let reopened = Database::open(&contexts.commit(), &scratch(name), keys())
+            .await
+            .unwrap();
+        assert_eq!(reopened.frontier().unwrap(), fgdb_types::CommitSeq(2));
+        assert_eq!(
+            (
+                reopened.vertices().unwrap().len(),
+                reopened.edges().unwrap().len()
+            ),
+            (5, 5)
+        );
+    });
+}
+
+#[test]
+fn native_transaction_aggregates_mask_collected_maps_and_abort_on_shared_row_limits() {
+    run(async |cx| {
+        let (addr, shutdown, mut server) = start(cx, "explicit-native-aggregate-scope").await;
+        let mut writer = connect(cx, addr, &grant(Rights::ReadWrite)).await;
+        let mut observer = connect(cx, addr, &grant(Rights::Read)).await;
+        let identities = seed_native_aggregate_graph(cx, &mut writer).await;
+        writer
+            .execute(
+                cx,
+                ExecuteMode::Write,
+                "MATCH (b:Person {age:200}) CREATE (b)-[:KNOWS]->(:Company {name:'hidden',age:999})",
+                vec![],
+            )
+            .await
+            .unwrap();
+        let mut scope = grant(Rights::ReadWrite);
+        scope.labels = Scope::only([LabelId(1)]);
+        scope.relations = Scope::only([RelationId(1)]);
+        scope.properties = Scope::only([PropertyKeyId(2)]);
+        scope.limits.max_rows = 1;
+        let mut restricted = connect(cx, addr, &scope).await;
+        let begun = restricted.begin_transaction(cx).await.unwrap();
+        restricted
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(ExecuteMode::Write, "MATCH (n:Person {age:90}) SET n.age=70"),
+            )
+            .await
+            .unwrap();
+        let read = statement(
+            ExecuteMode::Read,
+            "MATCH REPEATABLE ELEMENTS (a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) \
+             RETURN [n IN collect(c) | properties(n)] AS nodes",
+        );
+        let first = restricted
+            .execute_transaction(cx, begun.handle, &read)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.rows,
+            [vec![WireValue::List(
+                aggregate_endpoints(&identities, 70, None)
+                    .into_iter()
+                    .map(|(_, age)| WireValue::Map(vec![("age".into(), WireValue::Int(age))]))
+                    .collect()
+            )]],
+            "hidden endpoint paths and hidden property names never enter the aggregate"
+        );
+        assert_eq!(
+            server_code(
+                restricted
+                    .execute_transaction(cx, begun.handle, &read)
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Budget,
+            "a later native aggregate shares the original delivered-row allowance"
+        );
+        assert_eq!(
+            ages(cx, &mut observer).await,
+            [10, 90, 100, 200].map(|age| vec![WireValue::Int(age)])
+        );
+        let next = restricted.begin_transaction(cx).await.unwrap();
+        assert_eq!(next.basis, 2);
+        restricted
+            .execute_transaction(
+                cx,
+                next.handle,
+                &statement(ExecuteMode::Write, "CREATE (:Person {age:77})"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            server_code(restricted.execute_transaction(
+                cx,
+                next.handle,
+                &statement(ExecuteMode::Read, "MATCH (a:Person {age:100})-[:KNOWS]->(b)-[:KNOWS]->(c) RETURN collect(c.name)"),
+            ).await.unwrap_err()),
+            ErrorCode::PermissionDenied,
+            "a forbidden aggregate field remains a terminal static refusal"
+        );
+        assert_eq!(
+            ages(cx, &mut observer).await,
+            [10, 90, 100, 200].map(|age| vec![WireValue::Int(age)])
+        );
+        let fresh = restricted.begin_transaction(cx).await.unwrap();
+        restricted
+            .rollback_transaction(cx, fresh.handle)
+            .await
+            .unwrap();
+        restricted.close(cx).await.unwrap();
+        writer.close(cx).await.unwrap();
+        observer.close(cx).await.unwrap();
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+    });
+}
+
+#[test]
+fn native_transaction_aggregate_callback_cancellation_discards_its_private_prefix() {
+    run(async |cx| {
+        let (addr, shutdown, mut server) = start(cx, "explicit-native-aggregate-cancel").await;
+        let mut writer = connect(cx, addr, &grant(Rights::ReadWrite)).await;
+        let mut observer = connect(cx, addr, &grant(Rights::Read)).await;
+        seed_native_aggregate_graph(cx, &mut writer).await;
+        let begun = writer.begin_transaction(cx).await.unwrap();
+        writer
+            .execute_transaction(
+                cx,
+                begun.handle,
+                &statement(ExecuteMode::Write, "CREATE (:Person {age:77})"),
+            )
+            .await
+            .unwrap();
+        let mut calls = 0;
+        let error = writer
+            .execute_transaction_streaming(
+                cx,
+                begun.handle,
+                &statement(ExecuteMode::Read, NATIVE_PATH_COLLECT),
+                |_| Ok(()),
+                |_| {
+                    calls += 1;
+                    Err(ClientError::Protocol(
+                        "application rejected native aggregate",
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ClientError::Protocol("application rejected native aggregate")
+        ));
+        assert_eq!(calls, 1);
+        let next = writer.begin_transaction(cx).await.unwrap();
+        assert_eq!(next.basis, 1);
+        writer.rollback_transaction(cx, next.handle).await.unwrap();
+        assert_eq!(
+            ages(cx, &mut observer).await,
+            [10, 90, 100, 200].map(|age| vec![WireValue::Int(age)])
+        );
+        writer.close(cx).await.unwrap();
+        observer.close(cx).await.unwrap();
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+    });
+}
+
 async fn start_http(
     cx: &Cx,
     name: &str,

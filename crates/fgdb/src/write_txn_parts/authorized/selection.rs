@@ -651,8 +651,17 @@ fn query_control(error: WriteTxnError) -> QueryError {
 fn selection_error(
     error: GqlQueryError<crate::ReadError, QueryError>,
 ) -> GqlQueryError<WriteTxnError, WriteTxnError> {
+    selection_control_error(error.map_source(WriteTxnError::from), |error| error)
+}
+
+// Preserve aggregate data errors while converting the exact same signed and
+// host interruption carriers as ordinary masked pattern selection.
+fn selection_control_error<E>(
+    error: GqlQueryError<E, QueryError>,
+    refused: impl FnOnce(WriteTxnError) -> E,
+) -> GqlQueryError<E, WriteTxnError> {
     match error {
-        GqlQueryError::Source(error) => GqlQueryError::Source(WriteTxnError::from(error)),
+        GqlQueryError::Source(error) => GqlQueryError::Source(error),
         GqlQueryError::Rows(error) => GqlQueryError::Rows(error),
         GqlQueryError::Evaluator(error) => GqlQueryError::Evaluator(error),
         GqlQueryError::IdentifiedEdgesRequired => GqlQueryError::IdentifiedEdgesRequired,
@@ -664,7 +673,7 @@ fn selection_error(
             GqlQueryError::Interrupted(WriteTxnError::Interrupted(error))
         }
         GqlQueryError::Interrupted(_) => {
-            GqlQueryError::Source(WriteTxnError::AuthorizedMutationRefused)
+            GqlQueryError::Source(refused(WriteTxnError::AuthorizedMutationRefused))
         }
     }
 }
@@ -753,6 +762,52 @@ pub(super) fn select_overlay<V: Vfs + Clone, Row: GlaOutput, Clock: FnMut() -> u
             }),
         },
     )
+}
+
+/// Admit the canonical staged graph once and retain the aggregate's native
+/// binding visitation. Even an empty workspace uses the overlay owner so a
+/// later COMMIT validates positive, negative and insertion-gap observations.
+/// Group expressions and output hydration never acquire another read permit.
+pub(super) fn aggregate_overlay<V: Vfs + Clone, Clock: FnMut() -> u64>(
+    transaction: &WriteTxn,
+    database: &Database<V>,
+    cx: &QueryCx,
+    aggregate: &fgdb_gql::PreparedGraphAggregate,
+    scope: &PlannerPredicates,
+    policy: GqlQueryPolicy,
+    execution: &RefCell<&mut Execution<'_, '_, Clock>>,
+) -> Result<
+    GqlQueryExecution<fgdb_gql::GraphAggregateRow>,
+    GqlQueryError<fgdb_gql::GraphAggregateError<WriteTxnError>, WriteTxnError>,
+> {
+    // The outer result owns source construction failures; the inner one
+    // retains typed aggregate failures without flattening their data causes.
+    with_overlay(
+        transaction,
+        database,
+        cx,
+        aggregate.input_pattern().plan().reads_edges(),
+        true,
+        execution,
+        |overlay| {
+            let overlay = overlay.expect("aggregate admission retains even an empty overlay");
+            Ok(with_controls(cx, execution, |node, poll, checkpoint| {
+                database.aggregate_for_authorized_overlay(
+                    cx,
+                    overlay,
+                    aggregate,
+                    scope,
+                    policy,
+                    returning_element_reader(transaction, database, cx, scope, execution),
+                    node,
+                    poll,
+                    checkpoint,
+                )
+            })
+            .map_err(|error| selection_control_error(error, fgdb_gql::GraphAggregateError::Source)))
+        },
+    )
+    .map_err(|error| error.map_source(fgdb_gql::GraphAggregateError::Source))?
 }
 
 /// A joined MATCH admits its visible relational closure through the canonical
@@ -1626,6 +1681,16 @@ fn controlled<T, Clock: FnMut() -> u64>(
         Control<'_>,
     ) -> Result<T, GqlQueryError<crate::ReadError, QueryError>>,
 ) -> Result<T, GqlQueryError<WriteTxnError, WriteTxnError>> {
+    with_controls(cx, execution, evaluate).map_err(selection_error)
+}
+
+// Pattern and aggregate hosts borrow identical controls from the existing
+// transaction execution. No borrow of that execution spans a table callback.
+fn with_controls<T, Clock: FnMut() -> u64>(
+    cx: &QueryCx,
+    execution: &RefCell<&mut Execution<'_, '_, Clock>>,
+    evaluate: impl FnOnce(Control<'_>, Control<'_>, Control<'_>) -> T,
+) -> T {
     evaluate(
         &mut || {
             cx.checkpoint()
@@ -1650,7 +1715,6 @@ fn controlled<T, Clock: FnMut() -> u64>(
             execution.borrow_mut().checkpoint().map_err(query_control)
         },
     )
-    .map_err(selection_error)
 }
 
 #[cfg(test)]

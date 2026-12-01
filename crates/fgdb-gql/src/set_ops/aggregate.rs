@@ -85,10 +85,30 @@ impl PreparedGraphSetAggregate {
     /// source access; this never substitutes a synthetic schema-only graph.
     #[must_use]
     pub fn from_complete_input(summary: PreparedGraphAggregate) -> Option<Self> {
+        Self::try_from_complete_input(summary).ok()
+    }
+
+    /// Normalize the complete input when its occurrence-order proof permits
+    /// it, returning the original native definition unchanged otherwise.
+    /// A caller with a native graph aggregate executor can therefore retain
+    /// its visitation order without cloning the definition or sorting its
+    /// projected arguments through a different source owner.
+    ///
+    /// An unsuccessful normalization grants no execution or source admission;
+    /// the caller must independently authorize the returned native definition.
+    // Keep the authoritative definition by value on either outcome instead of
+    // introducing a heap allocation only to return an unsupported input.
+    #[allow(clippy::result_large_err)]
+    pub fn try_from_complete_input(
+        summary: PreparedGraphAggregate,
+    ) -> Result<Self, PreparedGraphAggregate> {
         if summary.input_relation().is_some() {
-            Some(Self { summary })
+            Ok(Self { summary })
         } else {
-            summary.complete_group_relation()
+            match summary.complete_group_relation() {
+                Some(relation) => Ok(relation),
+                None => Err(summary),
+            }
         }
     }
 
