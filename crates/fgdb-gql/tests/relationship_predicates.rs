@@ -318,3 +318,103 @@ fn relationships_and_paths_compare_by_identity_in_projections() {
         vec![truth(true)]
     );
 }
+
+#[test]
+fn adjacent_matches_bind_the_same_edge_inside_each_undirected_path() {
+    // openCypher Match4 [7]. Each physical edge occurs twice in the
+    // undirected input, once for each orientation.
+    const PREFIX: &str =
+        "MATCH ()-[r:EDGE]-() MATCH p = (n)-[*0..1]-()-[r]-()-[*0..1]-(m)";
+    let resolve = |kind, name: &str| {
+        (kind == GraphSymbolKind::Relation && name == "EDGE").then_some(GraphSymbol::Relation(R))
+    };
+    let count = PreparedGraphPipelineAggregateText::prepare(
+        &format!("{PREFIX} RETURN count(p) AS c"),
+        resolve,
+    )
+    .unwrap()
+    .bind_relation_parameters(&GqlParameters::new())
+    .unwrap();
+    let witnesses = PreparedGraphSetText::prepare(&format!("{PREFIX} RETURN r,p"), resolve)
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+    for reverse in [false, true] {
+        let edges = [1, 2, 3].map(|id| {
+            let (a, b) = if reverse { (id + 1, id) } else { (id, id + 1) };
+            (EId(id), VId(a), R, VId(b))
+        });
+        let read = |pattern: &fgdb_gql::algebra::PreparedGraphPattern<GraphValueRow>, remaining| {
+            pattern.plan().execute_governed_with_identified_properties(
+                7,
+                (1..=4).map(VId),
+                edges,
+                |_, tests| Ok::<_, &'static str>(tests.is_empty()),
+                |_, _| Ok(None),
+                remaining,
+                || Ok::<_, usize>(()),
+            )
+        };
+        let counts = count
+            .execute_governed(wide(), read, || Ok::<_, usize>(()))
+            .unwrap()
+            .value;
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].values()[0].as_count(), Some(32));
+
+        let rows = witnesses
+            .execute_governed(wide(), read, || Ok::<_, usize>(()))
+            .unwrap()
+            .value;
+        let mut occurrences = [0; 3];
+        for row in rows {
+            let [GraphValue::Edge(bound), GraphValue::Path(path)] = row.values() else {
+                panic!("expected a relationship and a path");
+            };
+            assert_eq!(path.steps().iter().filter(|(id, _)| id == bound).count(), 1);
+            occurrences[bound.0 as usize - 1] += 1;
+        }
+        assert_eq!(occurrences, [8, 16, 8]);
+    }
+}
+
+#[test]
+fn parallel_edges_and_optional_failures_keep_the_imported_identity() {
+    let rows = |clauses: &str| {
+        execute(&format!("{clauses} RETURN r,p ORDER BY r"))
+            .iter()
+            .map(|row| {
+                let [GraphValue::Edge(r), p] = row.values() else {
+                    panic!("expected a bound relationship and its nullable path");
+                };
+                pair(r.0, p.as_path().map(|path| {
+                    let [(edge, _)] = path.steps() else {
+                        panic!("expected exactly one step");
+                    };
+                    edge.0
+                }))
+            })
+            .collect::<Vec<_>>()
+    };
+    // Parallel edges with equal endpoints correlate separately. Only the
+    // self-loop satisfies the optional clause's endpoint constraint.
+    assert_eq!(
+        rows("MATCH ()-[r:R]->() MATCH p = ()-[r]->()"),
+        (11..=14).map(|id| pair(id, Some(id))).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        rows("MATCH ()-[r:R]->() OPTIONAL MATCH p = (n)-[r]->(n)"),
+        vec![
+            pair(11, None),
+            pair(12, None),
+            pair(13, None),
+            pair(14, Some(14)),
+        ],
+    );
+    // Two vertices have no loop; their NULL relationship cannot turn into
+    // a new relationship when the following required MATCH reads it.
+    assert_eq!(
+        rows("MATCH (n) OPTIONAL MATCH (n)-[r:R]->(n) MATCH p = ()-[r]->()"),
+        vec![pair(14, Some(14))],
+    );
+}

@@ -1864,6 +1864,8 @@ impl<'a> Parser<'a> {
         // Only positive fields change scope. The lexer, global parameters,
         // original offsets, caps and previously completed clauses never reset.
         let clause = form == ScopeForm::Clause;
+        // A comma part belongs to the same MATCH and shares its trail rules.
+        let next_match = clause && kind.exports_bindings() && self.is_word("MATCH");
         // A pattern comprehension's body (fgdb-7nwox): a pattern that may
         // name its path and introduce locals, and a WHERE, all private.
         let comprehension = form == ScopeForm::Comprehension;
@@ -2039,6 +2041,27 @@ impl<'a> Parser<'a> {
             }
         };
         self.restore_pattern(outer);
+        // A second MATCH can read a prior relationship. Its identity must
+        // constrain the new clause before OPTIONAL null extension. Report the
+        // use at its original offset so multipart preparation can bind it
+        // through the same identity join as an explicit WITH *.
+        if next_match
+            && let Some(name) = body.edges.iter().find_map(|edge| {
+                edge.variable.filter(|name| {
+                    edge.walk.is_none()
+                        && !name.text.starts_with(Self::ANONYMOUS_PREFIX)
+                        && self
+                            .syntax
+                            .visible_edge(name.text)
+                            .is_some_and(|(prior, _)| prior.walk.is_none())
+                })
+            })
+        {
+            return Err(error(
+                name.at,
+                GraphPatternTextErrorKind::Build(PatternBuildError::DuplicateVariable),
+            ));
+        }
         if let Some(path) = path {
             if self
                 .syntax
