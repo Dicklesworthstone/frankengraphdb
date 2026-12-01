@@ -371,8 +371,14 @@ impl<V: Vfs> BufferedPartition<V> {
             }
             let charge = self.reserve_scan_workspace(cx)?;
             let keys = self.block_keys(cx, at, Admission::ScanBypass).await?;
-            cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
-            let keys = BufferedValue::from_reserved(keys, charge);
+            // Refund decode workspace before growing the winner index.
+            let keys = super::retained::block_keys(
+                BufferedValue::from_reserved(keys, charge),
+                &mut || {
+                    cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
+                    Ok(())
+                },
+            )?;
             let (entries, locators) = &*keys;
             for (row, entry) in entries.iter().enumerate() {
                 work.step(cx, observe)?;

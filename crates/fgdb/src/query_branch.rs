@@ -175,7 +175,7 @@ impl<V: Vfs + Clone> Database<V> {
         crate::BranchRevision::from_view(view, marker).map(Some)
     }
 
-    pub(super) fn contains_branch_revision(&self, marker: fgdb_types::MarkerRef) -> bool {
+    pub(crate) fn contains_branch_revision(&self, marker: fgdb_types::MarkerRef) -> bool {
         marker.commit_seq <= self.snapshot.frontier
             && self
                 .coordinator

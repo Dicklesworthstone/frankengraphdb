@@ -12,7 +12,6 @@ use asupersync::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use asupersync::net::TcpStream;
 use asupersync::net::websocket::{ClientHandshake, HttpResponse};
 use std::collections::BTreeSet;
-use std::io;
 use std::net::SocketAddr;
 
 const PATH: &str = "/v1/fgp";
