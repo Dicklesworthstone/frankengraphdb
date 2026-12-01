@@ -364,6 +364,71 @@ fn multi_clause_existence_is_a_native_read_body_with_one_witness_per_outer_row()
 }
 
 #[test]
+fn positive_pattern_probes_correlate_ordered_matches_without_exporting_witnesses() {
+    let vertices = [VId(1), VId(2), VId(3), VId(4)];
+    let edges = [
+        (VId(1), R, VId(2)),
+        (VId(1), R, VId(2)),
+        (VId(2), S, VId(3)),
+        (VId(4), R, VId(3)),
+    ];
+    for (predicate, expected) in [
+        (
+            "EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) }",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) MATCH (b)-[:S]->(c) }",
+            vec![1],
+        ),
+        (
+            "NOT EXISTS { MATCH (a)-[:R]->(b) MATCH (b)-[:S]->(c) }",
+            vec![2, 3, 4],
+        ),
+        (
+            "EXISTS { MATCH (local) MATCH (local)-[:S]->(c) WHERE c.p = a.p }",
+            vec![3],
+        ),
+    ] {
+        let text = format!("MATCH (a) WHERE {predicate} RETURN a");
+        let mut actual: Vec<_> = evaluate(&text, &vertices, &edges)
+            .iter()
+            .map(|row| row.values()[0].as_vertex().unwrap().0)
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{text}");
+    }
+}
+
+#[test]
+fn matched_write_keeps_the_complete_existence_probe_in_its_selection() {
+    let script = PreparedGraphWriteScript::prepare(
+        "MATCH (a) WHERE EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) \
+         MATCH (b)-[:S]->(c) } SET a.p=1",
+        R,
+        symbols,
+    )
+    .unwrap()
+    .bind_parameters(&GqlParameters::new())
+    .unwrap();
+    let [GraphWriteStatement::Mutation(update)] = script.statements() else {
+        panic!("expected one MATCH mutation")
+    };
+    let ops = update.selection().unwrap().plan().operators();
+    let optional_end = ops
+        .iter()
+        .position(|op| matches!(op, GlaOperator::OptionalEnd { .. }))
+        .unwrap();
+    let probe_end = ops
+        .iter()
+        .position(|op| matches!(op, GlaOperator::ProbeEnd { .. }))
+        .unwrap();
+    assert!(ops[optional_end + 1..probe_end]
+        .iter()
+        .any(|op| matches!(op, GlaOperator::Expand { .. })));
+}
+
+#[test]
 fn original_utf8_parameter_offsets_and_existential_privacy_survive_later_matches() {
     let text = "\u{2003}MATCH (a) MATCH (a)-[:R]->(b) WHERE b.p=$cut RETURN b LIMIT $take";
     let template = PreparedGraphText::prepare(text, symbols).unwrap();

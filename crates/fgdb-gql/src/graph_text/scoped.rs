@@ -724,8 +724,8 @@ impl<'a> Parser<'a> {
     /// Shared read/write MATCH prefix. Required and OPTIONAL clauses may be
     /// interleaved after the mandatory root; each retains its own predicates,
     /// search selector and position. Child predicates may capture visible outer
-    /// values without matching those vertices. Nested existential bodies remain
-    /// unsupported. A mutation attaches its own typed terminal clause.
+    /// values without matching those vertices. A mutation attaches its own
+    /// typed terminal clause.
     pub(super) fn parse_match_prefix(&mut self) -> Result<(), GraphPatternTextError> {
         self.word("MATCH")?;
         self.syntax.match_mode = self.match_mode()?;
@@ -1814,6 +1814,8 @@ impl<'a> Parser<'a> {
         )?;
         self.scope_count += 1;
         let scopes_at = self.syntax.scopes.len();
+        let paths_at = self.syntax.scope_paths.len();
+        let edge_paths_at = self.syntax.scope_edge_paths.len();
         let outer = self.take_pattern();
         let anonymous_at = self.outer_anonymous.len();
         self.outer_anonymous.extend(
@@ -1925,7 +1927,9 @@ impl<'a> Parser<'a> {
                 }
             }
             let matched_variables = self.syntax.variables.len();
-            if (clause || comprehension) && self.take_word("WHERE")? {
+            let predicate = (clause || comprehension) && self.take_word("WHERE")?;
+            let existence = clause && !kind.exports_bindings();
+            if predicate || (existence && (self.is_word("MATCH") || self.is_word("OPTIONAL"))) {
                 // The positive pattern is complete. Temporarily expose the
                 // containing symbol table to the SAME predicate parser, without
                 // inserting nodes or altering its name/parameter/token grammar.
@@ -1941,9 +1945,27 @@ impl<'a> Parser<'a> {
                         self.syntax.variables.push(name);
                     }
                 }
-                self.scoped_predicates(false)?;
+                if predicate {
+                    self.scoped_predicates(false)?;
+                }
             }
-            if clause && !kind.exports_bindings() {
+            if existence {
+                // Each later MATCH sees the preceding witness. Keep the joins
+                // inside this probe so absence, null extension and parallel
+                // witnesses affect only the truth value of EXISTS.
+                loop {
+                    if self.take_word("OPTIONAL")? {
+                        self.match_scope(ScopeKind::Optional)?;
+                    } else if self.is_word("MATCH")
+                        || self
+                            .comma_clause
+                            .is_some_and(|(at, _)| at == self.current.at)
+                    {
+                        self.match_scope(ScopeKind::Required)?;
+                    } else {
+                        break;
+                    }
+                }
                 // openCypher `EXISTS { MATCH ... RETURN true }`: a RETURN of
                 // literals or `*` keeps every row, so the subquery still asks
                 // only whether a witness exists (ExistentialSubquery2 [1]).
@@ -2005,6 +2027,10 @@ impl<'a> Parser<'a> {
             Ok::<_, GraphPatternTextError>((body, path, edges, nested))
         })();
         self.outer_anonymous.truncate(anonymous_at);
+        if !kind.exports_bindings() {
+            self.syntax.scope_paths.truncate(paths_at);
+            self.syntax.scope_edge_paths.truncate(edge_paths_at);
+        }
         self.read_row_bindings = row_bindings;
         let (body, path, edges, nested) = match parsed {
             Ok(parsed) => parsed,
