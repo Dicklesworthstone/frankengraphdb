@@ -1,12 +1,15 @@
 //! Host-configured mutable sessions over the existing authorized write path.
 //! No raw database, issuer, transaction, allocator or host callback escapes.
 
+mod unwind;
+
 use super::super::Bound;
 use super::{
     Authority, CapabilityToken, CommitCx, Database, Error, Execution, Fault, GqlParameters,
     GraphWriteProgramPolicy, GraphWriteProgramReceipt, Input, PreparedGraphWriteScript, QueryCx,
     RelationId, TxnCx, Vfs, WriteTxnError, admission, checkpoint, statement_limit,
 };
+use fgdb_gql::unwind_write::{GraphUnwindInputAdmission, GraphUnwindWriteText};
 use fgdb_gql::{
     BoundGraphWriteScriptBatch, GqlMapArgumentText, GqlParameterSpec, GraphSymbolResolver,
     GraphWriteProgramStats, GraphWriteScriptBatchLocation, GraphWriteStepReceipt,
@@ -95,10 +98,24 @@ struct PreparedChain {
     // derives fresh operands from its own caller-supplied map values.
     lowered: Option<GqlMapArgumentText>,
     source_len: usize,
+    // Only the approved source-only vertex MERGE family retains this contract.
+    // Native chains and frozen MATCH batches keep their existing semantics.
+    unwind: Option<GraphUnwindWriteText>,
+}
+
+struct ChainInput {
+    chain: PreparedGraphWriteChain,
+    unwind: Option<GraphUnwindInputAdmission>,
+}
+
+#[derive(Debug)]
+struct ChainBatch {
+    chains: Box<[PreparedGraphWriteChain]>,
+    unwind: Option<GraphUnwindInputAdmission>,
 }
 
 impl PreparedChain {
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     fn prepare<Clock: FnMut() -> u64>(
         cx: &QueryCx,
         execution: &mut Execution<'_, '_, Clock>,
@@ -106,15 +123,33 @@ impl PreparedChain {
         params: &GqlParameters,
         relation: RelationId,
         resolver: impl GraphSymbolResolver,
+        scope: &fgdb_warden::PlannerPredicates,
+        unwind: Option<GraphUnwindWriteText>,
     ) -> Result<Self, Fault> {
+        if unwind.is_some() {
+            // MERGE observes matches even when its representative is empty.
+            // Admit read authority before source values or catalog callbacks.
+            unwind::require_read(scope)?;
+        }
         let lowered = GqlMapArgumentText::lower_fields(text, params);
         let (statement, arguments) = lowered
             .as_ref()
             .map_or((text, params), |(recipe, derived)| (recipe.text(), derived));
         let recipe = lowered.as_ref().map(|(recipe, _)| recipe);
-        let template =
+        let template = if let Some(source) = &unwind {
+            let declarations = unwind::declarations(cx, execution, source, arguments)?;
+            super::prepare_chain_with_parameter_types_admitted(
+                cx,
+                execution,
+                statement,
+                &declarations,
+                relation,
+                resolver,
+            )
+        } else {
             super::prepare_chain_admitted(cx, execution, statement, arguments, relation, resolver)
-                .map_err(|fault| super::restored(recipe, fault))?;
+        }
+        .map_err(|fault| super::restored(recipe, fault))?;
         if template.returns_rows() {
             return Err(admission(WriteTxnError::AuthorizedMutationRefused));
         }
@@ -122,6 +157,7 @@ impl PreparedChain {
             template,
             lowered: lowered.map(|(recipe, _)| recipe),
             source_len: text.len(),
+            unwind,
         })
     }
 
@@ -130,9 +166,16 @@ impl PreparedChain {
         &self,
         cx: &QueryCx,
         execution: &mut Execution<'_, '_, Clock>,
+        scope: &fgdb_warden::PlannerPredicates,
         params: &GqlParameters,
-    ) -> Result<PreparedGraphWriteChain, Fault> {
+        limit: usize,
+    ) -> Result<ChainInput, Fault> {
         cx.with_restriction(|| {
+            let unwind = self
+                .unwind
+                .as_ref()
+                .map(|source| unwind::admit(source, cx, execution, scope, params, limit))
+                .transpose()?;
             let derived = match &self.lowered {
                 Some(lowered) => {
                     let arguments = lowered.arguments(params);
@@ -141,13 +184,17 @@ impl PreparedChain {
                 }
                 None => None,
             };
-            super::bind_chain_template(
+            let chain = super::bind_chain_template(
                 cx,
                 execution,
                 &self.template,
                 derived.as_ref().unwrap_or(params),
             )
-            .map_err(|fault| super::restored(self.lowered.as_ref(), fault))
+            .map_err(|fault| super::restored(self.lowered.as_ref(), fault))?;
+            if unwind.is_some() && !chain.is_source_only_vertex_merge() {
+                return Err(admission(WriteTxnError::AuthorizedMutationRefused));
+            }
+            Ok(ChainInput { chain, unwind })
         })
     }
 
@@ -159,7 +206,7 @@ impl PreparedChain {
         scope: &fgdb_warden::PlannerPredicates,
         arguments: &[GqlParameters],
         limit: usize,
-    ) -> Result<Box<[PreparedGraphWriteChain]>, Fault> {
+    ) -> Result<ChainBatch, Fault> {
         chain_batch_limit(arguments.len(), limit)?;
         // Reserve the complete batch-slot bill before allocating its capacity.
         // Each later native binding retains its distinct existing work charge.
@@ -168,6 +215,7 @@ impl PreparedChain {
             .map_err(admission)?;
         execution.work(arguments.len() as u64).map_err(admission)?;
         let mut chains = Vec::new();
+        let mut unwind = None;
         chains
             .try_reserve(arguments.len())
             .map_err(|_| admission(WriteTxnError::Authorization(Error::TooLarge)))?;
@@ -177,40 +225,56 @@ impl PreparedChain {
                 statement: 0,
                 span: 0..self.source_len,
             };
-            let chain = self
-                .bind(cx, execution, params)
-                .map_err(|fault| match fault {
-                    Fault::ChainBinding(source) => Fault::BatchChainBinding {
-                        location: location.clone(),
-                        source,
-                    },
-                    Fault::BatchBinding(fgdb_gql::GraphWriteScriptBatchError::Arguments {
-                        mut source,
-                        ..
-                    }) => {
-                        source.statement = Some(0);
-                        Fault::BatchBinding(fgdb_gql::GraphWriteScriptBatchError::Arguments {
-                            argument_set,
+            let input =
+                self.bind(cx, execution, scope, params, limit)
+                    .map_err(|fault| match fault {
+                        Fault::ChainBinding(source) => Fault::BatchChainBinding {
+                            location: location.clone(),
                             source,
-                        })
-                    }
-                    Fault::Program(source) => Fault::BatchProgram {
-                        location: Some(location.clone()),
-                        source,
-                    },
-                    other => other,
-                })?;
+                        },
+                        Fault::BatchBinding(fgdb_gql::GraphWriteScriptBatchError::Arguments {
+                            mut source,
+                            ..
+                        }) => {
+                            source.statement = Some(0);
+                            Fault::BatchBinding(fgdb_gql::GraphWriteScriptBatchError::Arguments {
+                                argument_set,
+                                source,
+                            })
+                        }
+                        Fault::Program(source) => Fault::BatchProgram {
+                            location: Some(location.clone()),
+                            source,
+                        },
+                        other => other,
+                    })?;
+            if let Some(next) = input.unwind {
+                unwind::accumulate(
+                    unwind.get_or_insert_with(GraphUnwindInputAdmission::default),
+                    next,
+                    cx,
+                    execution,
+                    limit,
+                )?;
+            }
             crate::write_txn::authorized::chain::admit_definition(
-                &chain, None, cx, scope, execution,
+                &input.chain,
+                None,
+                cx,
+                scope,
+                execution,
             )
             .map_err(|source| Fault::BatchChain {
                 location: Some(location),
                 source,
             })?;
-            chains.push(chain);
+            chains.push(input.chain);
         }
         checkpoint(cx, execution).map_err(admission)?;
-        Ok(chains.into_boxed_slice())
+        Ok(ChainBatch {
+            chains: chains.into_boxed_slice(),
+            unwind,
+        })
     }
 }
 
@@ -271,6 +335,7 @@ enum BoundBatch {
     Chains {
         chains: Box<[PreparedGraphWriteChain]>,
         source_len: usize,
+        unwind: Option<GraphUnwindInputAdmission>,
     },
 }
 
@@ -296,13 +361,13 @@ impl AuthorizedBoundWriteBatch {
     pub fn location(&self, statement: usize) -> Option<GraphWriteScriptBatchLocation> {
         match &self.batch {
             BoundBatch::Script(batch) => batch.location(statement),
-            BoundBatch::Chains { chains, source_len } => {
-                (statement < chains.len()).then_some(GraphWriteScriptBatchLocation {
-                    argument_set: statement,
-                    statement: 0,
-                    span: 0..*source_len,
-                })
-            }
+            BoundBatch::Chains {
+                chains, source_len, ..
+            } => (statement < chains.len()).then_some(GraphWriteScriptBatchLocation {
+                argument_set: statement,
+                statement: 0,
+                span: 0..*source_len,
+            }),
         }
     }
 
@@ -498,6 +563,11 @@ where
     /// All sample arguments and operation rights are checked, but there is no
     /// database read or graph ID reservation. Later execute calls never resolve
     /// these names again and cannot substitute another session's template.
+    /// Parameter-only UNWIND followed by one vertex MERGE retains its source
+    /// contract, including ON CREATE/ON MATCH and trailing SET actions. An empty
+    /// or NULL sample still compiles and authorizes the complete definition;
+    /// each later binding admits all nested prefixes and expanded arguments.
+    /// MATCH-based batches retain their separate frozen-selection semantics.
     #[allow(clippy::result_large_err)]
     pub fn prepare(
         &mut self,
@@ -523,7 +593,13 @@ where
                 let sample =
                     super::preparation_parameters(params, fgdb_gql::statement_time_required(text))?;
                 let params = sample.as_ref();
-                if super::is_chain_admitted(cx, &mut execution, text)? {
+                let native_chain = super::is_chain_admitted(cx, &mut execution, text)?;
+                let unwind = if native_chain {
+                    None
+                } else {
+                    unwind::candidate(cx, &mut execution, text)?
+                };
+                if native_chain || unwind.is_some() {
                     super::chain_statement_limit(state.max_statements)?;
                     let prepared = PreparedChain::prepare(
                         cx,
@@ -532,10 +608,18 @@ where
                         params,
                         state.relation,
                         super::BorrowedCatalog(&mut state.resolver),
+                        state.capability.predicates(),
+                        unwind,
                     )?;
-                    let bound = prepared.bind(cx, &mut execution, params)?;
+                    let bound = prepared.bind(
+                        cx,
+                        &mut execution,
+                        state.capability.predicates(),
+                        params,
+                        state.max_statements,
+                    )?;
                     crate::write_txn::authorized::chain::admit_definition(
-                        &bound,
+                        &bound.chain,
                         None,
                         cx,
                         state.capability.predicates(),
@@ -739,6 +823,8 @@ where
     /// execute_batch instead composes binding and execution under ONE permit.
     /// A late binding/expiry failure discards the entire batch and closes the
     /// session. The returned immutable handle is valid only for this owner.
+    /// Prepared UNWIND MERGEs share one expanded-row and parameter-transcript
+    /// ceiling across all argument sets, including empty final products.
     #[allow(clippy::result_large_err)]
     pub fn bind_batch(
         &mut self,
@@ -789,16 +875,20 @@ where
                             };
                             BoundBatch::Script(batch)
                         }
-                        PreparedDefinition::Chain(prepared) => BoundBatch::Chains {
-                            chains: prepared.bind_batch(
+                        PreparedDefinition::Chain(prepared) => {
+                            let bound = prepared.bind_batch(
                                 cx,
                                 &mut execution,
                                 state.capability.predicates(),
                                 arguments,
                                 state.max_statements,
-                            )?,
-                            source_len: prepared.source_len,
-                        },
+                            )?;
+                            BoundBatch::Chains {
+                                chains: bound.chains,
+                                source_len: prepared.source_len,
+                                unwind: bound.unwind,
+                            }
+                        }
                     };
                 checkpoint(cx, &mut execution).map_err(admission)?;
                 Ok(AuthorizedBoundWriteBatch {
@@ -1049,9 +1139,15 @@ where
                     }
                     Request::TextBatch(text, arguments) => {
                         chain_batch_limit(arguments.len(), *max_statements)?;
-                        let is_chain = cx.with_restriction(|| {
+                        let (is_chain, unwind) = cx.with_restriction(|| {
                             super::reserve_input(cx, &mut execution, text, arguments)?;
-                            super::is_chain_admitted(cx, &mut execution, text)
+                            let native = super::is_chain_admitted(cx, &mut execution, text)?;
+                            let unwind = if native {
+                                None
+                            } else {
+                                unwind::candidate(cx, &mut execution, text)?
+                            };
+                            Ok::<_, Fault>((native || unwind.is_some(), unwind))
                         })?;
                         let captured = statement_parameter_sets(
                             database.statement_clock.as_ref(),
@@ -1074,6 +1170,8 @@ where
                                     first,
                                     *relation,
                                     super::BorrowedCatalog(resolver),
+                                    capability.predicates(),
+                                    unwind,
                                 )
                             })?;
                             let chains = prepared.bind_batch(
@@ -1084,7 +1182,7 @@ where
                                 *max_statements,
                             )?;
                             SessionBound::Chains {
-                                chains: Cow::Owned(chains.into_vec()),
+                                chains: Cow::Owned(chains.chains.into_vec()),
                                 batch_source_len: Some(prepared.source_len),
                             }
                         } else {
@@ -1164,7 +1262,15 @@ where
                             }
                             PreparedDefinition::Chain(prepared) => {
                                 super::chain_statement_limit(*max_statements)?;
-                                let chain = prepared.bind(cx, &mut execution, params)?;
+                                let chain = prepared
+                                    .bind(
+                                        cx,
+                                        &mut execution,
+                                        capability.predicates(),
+                                        params,
+                                        *max_statements,
+                                    )?
+                                    .chain;
                                 if chain.returns_rows() {
                                     return Err(admission(
                                         WriteTxnError::AuthorizedMutationRefused,
@@ -1218,7 +1324,7 @@ where
                                     *max_statements,
                                 )?;
                                 SessionBound::Chains {
-                                    chains: Cow::Owned(chains.into_vec()),
+                                    chains: Cow::Owned(chains.chains.into_vec()),
                                     batch_source_len: Some(prepared.source_len),
                                 }
                             }
@@ -1236,8 +1342,22 @@ where
                                     &mut execution,
                                 )?)
                             }
-                            BoundBatch::Chains { chains, source_len } => {
+                            BoundBatch::Chains {
+                                chains,
+                                source_len,
+                                unwind,
+                            } => {
                                 chain_batch_limit(chains.len(), *max_statements)?;
+                                if let Some(unwind) = unwind {
+                                    unwind::require_read(capability.predicates())?;
+                                    unwind::accumulate(
+                                        &mut GraphUnwindInputAdmission::default(),
+                                        *unwind,
+                                        cx,
+                                        &mut execution,
+                                        *max_statements,
+                                    )?;
+                                }
                                 SessionBound::Chains {
                                     chains: Cow::Borrowed(chains),
                                     batch_source_len: Some(*source_len),

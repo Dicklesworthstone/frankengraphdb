@@ -934,6 +934,7 @@ fn chain_batch_slot_admission_precedes_binding_and_keeps_late_native_causes() {
             template: PreparedGraphWriteChainText::prepare(text, R, symbols).unwrap(),
             lowered: None,
             source_len: text.len(),
+            unwind: None,
         };
         let valid = GqlParameters::new().with_int64("key", 7).unwrap();
         let missing = GqlParameters::new();

@@ -378,7 +378,7 @@ fn prepare_chain_admitted<Clock: FnMut() -> u64>(
     text: &str,
     params: &GqlParameters,
     relation: RelationId,
-    mut resolver: impl GraphSymbolResolver,
+    resolver: impl GraphSymbolResolver,
 ) -> Result<fgdb_gql::PreparedGraphWriteChainText, Fault> {
     cx.with_restriction(|| {
         let mut declarations = Vec::new();
@@ -391,13 +391,37 @@ fn prepare_chain_admitted<Clock: FnMut() -> u64>(
                 declarations.push((name, kind));
             }
         }
+        prepare_chain_with_parameter_types_admitted(
+            cx,
+            execution,
+            text,
+            &declarations,
+            relation,
+            resolver,
+        )
+    })
+}
+
+// Source-only prepared UNWINDs can declare a NULL representative's structural
+// List/Map role without changing its value or inventing an input occurrence.
+// Both entry points retain the same controlled catalog and live refusal cause.
+#[allow(clippy::result_large_err)]
+fn prepare_chain_with_parameter_types_admitted<Clock: FnMut() -> u64>(
+    cx: &QueryCx,
+    execution: &mut Execution<'_, '_, Clock>,
+    text: &str,
+    declarations: &[(&str, GqlParameterType)],
+    relation: RelationId,
+    mut resolver: impl GraphSymbolResolver,
+) -> Result<fgdb_gql::PreparedGraphWriteChainText, Fault> {
+    cx.with_restriction(|| {
         let mut failure = None;
         let prepared = {
             let mut control = || checkpoint(cx, execution);
             fgdb_gql::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
                 text,
                 relation,
-                &declarations,
+                declarations,
                 ControlledCatalog {
                     resolver: &mut resolver,
                     control: &mut control,
