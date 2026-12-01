@@ -574,8 +574,18 @@ impl MarkerPrefix {
         next_commit_seq(self.frontier)
     }
 
-    pub(crate) fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-        validate_marker_structure(marker, self.frontier, &self.heads, self.identity_counters)
+    pub(crate) fn check_torn_successor(
+        &self,
+        body: &[u8],
+        complete: Option<&CommitMarker>,
+    ) -> Result<(), ChainError> {
+        check_torn_marker(
+            body,
+            complete,
+            self.frontier,
+            &self.heads,
+            self.identity_counters,
+        )
     }
 
     pub(crate) fn recover(
@@ -632,6 +642,51 @@ fn validate_marker(
     marker.chain_hash(frontier.map_or(CHAIN_ORIGIN, |last| last.chain_hash))
 }
 
+fn check_command_successor(previous: u64, found: u64) -> Result<(), ChainError> {
+    if previous == u64::MAX {
+        return Err(ChainError::LogicalCommandSeqExhausted { frontier: previous });
+    }
+    if found <= previous {
+        return Err(ChainError::NonMonotonicCommandSeq { previous, found });
+    }
+    Ok(())
+}
+
+fn check_clock_successor(previous: u64, found: u64) -> Result<(), ChainError> {
+    if previous == u64::MAX {
+        return Err(ChainError::CommitHlcExhausted { frontier: previous });
+    }
+    if found <= previous {
+        return Err(ChainError::NonMonotonicCommitHlc { previous, found });
+    }
+    Ok(())
+}
+
+/// A partially written V3 body begins with a big-endian logical command.
+/// Filling its missing low bytes with ones gives the greatest command that
+/// could still be completed. No trailer or later field can raise it.
+fn check_torn_marker(
+    body: &[u8],
+    complete: Option<&CommitMarker>,
+    frontier: Option<MarkerFrontier>,
+    heads: &BranchHeads,
+    identity_counters: IdentityCounters,
+) -> Result<(), ChainError> {
+    if let Some(marker) = complete {
+        return validate_marker_structure(marker, frontier, heads, identity_counters);
+    }
+    if let Some(last) = frontier {
+        let observed = &body[..body.len().min(8)];
+        let mut largest = [u8::MAX; 8];
+        largest[..observed.len()].copy_from_slice(observed);
+        check_command_successor(last.logical_command_seq, u64::from_be_bytes(largest))?;
+        // Once the committed clock is exhausted even a header-only append
+        // has no legal completion. The command check above handles MAX too.
+        check_clock_successor(last.commit_hlc, u64::MAX)?;
+    }
+    Ok(())
+}
+
 fn validate_marker_structure(
     marker: &CommitMarker,
     frontier: Option<MarkerFrontier>,
@@ -646,17 +701,7 @@ fn validate_marker_structure(
         });
     }
     if let Some(last) = frontier {
-        if last.logical_command_seq == u64::MAX {
-            return Err(ChainError::LogicalCommandSeqExhausted {
-                frontier: last.logical_command_seq,
-            });
-        }
-        if marker.logical_command_seq <= last.logical_command_seq {
-            return Err(ChainError::NonMonotonicCommandSeq {
-                previous: last.logical_command_seq,
-                found: marker.logical_command_seq,
-            });
-        }
+        check_command_successor(last.logical_command_seq, marker.logical_command_seq)?;
     }
     if let Some(found) = marker.prev_global {
         let expected = frontier.map(|last| MarkerRef {
@@ -670,17 +715,7 @@ fn validate_marker_structure(
         }
     }
     let previous_hlc = frontier.map_or(0, |last| last.commit_hlc);
-    if previous_hlc == u64::MAX {
-        return Err(ChainError::CommitHlcExhausted {
-            frontier: previous_hlc,
-        });
-    }
-    if marker.commit_hlc <= previous_hlc {
-        return Err(ChainError::NonMonotonicCommitHlc {
-            previous: previous_hlc,
-            found: marker.commit_hlc,
-        });
-    }
+    check_clock_successor(previous_hlc, marker.commit_hlc)?;
     if let Some(next) = marker.identity_counters {
         identity_counters.validate_successor(next)?;
     }
@@ -826,9 +861,14 @@ impl MarkerChain {
         MarkerPrefix::verified_entries(entries).map(drop)
     }
 
-    pub(crate) fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-        validate_marker_structure(
-            marker,
+    pub(crate) fn check_torn_successor(
+        &self,
+        body: &[u8],
+        complete: Option<&CommitMarker>,
+    ) -> Result<(), ChainError> {
+        check_torn_marker(
+            body,
+            complete,
             self.entries.last().map(MarkerFrontier::from),
             &self.heads,
             self.identity_counters,

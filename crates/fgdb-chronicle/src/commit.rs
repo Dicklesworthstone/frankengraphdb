@@ -142,7 +142,11 @@ impl CommitScanSummary {
 trait ScanCollector: Send {
     fn chain_value(&self) -> Digest;
     fn next_commit_seq(&self) -> Result<CommitSeq, ChainError>;
-    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError>;
+    fn check_torn_successor(
+        &self,
+        body: &[u8],
+        complete: Option<&CommitMarker>,
+    ) -> Result<(), ChainError>;
     fn append_marker(
         &mut self,
         marker: CommitMarker,
@@ -159,8 +163,12 @@ impl ScanCollector for MarkerChain {
         self.next_commit_seq()
     }
 
-    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-        self.check_successor(marker)
+    fn check_torn_successor(
+        &self,
+        body: &[u8],
+        complete: Option<&CommitMarker>,
+    ) -> Result<(), ChainError> {
+        self.check_torn_successor(body, complete)
     }
 
     fn append_marker(
@@ -210,8 +218,12 @@ impl ScanCollector for PrefixScan {
         self.prefix.next_commit_seq()
     }
 
-    fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-        self.prefix.check_successor(marker)
+    fn check_torn_successor(
+        &self,
+        body: &[u8],
+        complete: Option<&CommitMarker>,
+    ) -> Result<(), ChainError> {
+        self.prefix.check_torn_successor(body, complete)
     }
 
     fn append_marker(
@@ -271,7 +283,7 @@ fn check_torn_successor<C: ScanCollector>(frame: &[u8], chain: &C) -> Result<(),
         commit_seq: expected.0,
     };
     let Some(body) = frame.get(ENTRY_HEADER_BYTES..) else {
-        return Ok(());
+        return chain.check_torn_successor(&[], None).map_err(|_| corrupt());
     };
     // V3 starts with the logical command sequence followed by the commit
     // sequence, both big-endian u64s. Check even a partially written number.
@@ -282,11 +294,13 @@ fn check_torn_successor<C: ScanCollector>(frame: &[u8], chain: &C) -> Result<(),
         }
     }
     let body_len = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    if let Some(complete) = body.get(..body_len) {
-        let marker = crate::marker::decode_canonical(complete).ok_or_else(corrupt)?;
-        chain.check_successor(&marker).map_err(|_| corrupt())?;
-    }
-    Ok(())
+    let marker = body
+        .get(..body_len)
+        .map(|complete| crate::marker::decode_canonical(complete).ok_or_else(corrupt))
+        .transpose()?;
+    chain
+        .check_torn_successor(body, marker.as_ref())
+        .map_err(|_| corrupt())
 }
 
 fn recovered_marker_error(failure: ChainVerifyFailure) -> CommitError {
@@ -2111,6 +2125,54 @@ mod tests {
     }
 
     #[test]
+    fn torn_command_prefixes_must_intersect_the_remaining_command_domain() {
+        let frames = scan_fixture_frames();
+        let (first, _, _) =
+            CommitCoordinator::<UnixVfs>::decode_entry(&frames[0], CHAIN_ORIGIN).unwrap();
+        for previous in [
+            0, 1, 0xfe, 0xff, 0x100, 0x01ff_ffff_ffff_ffff, u64::MAX - 1, u64::MAX,
+        ] {
+            for clock in [1, u64::MAX] {
+                let mut first = first.clone();
+                first.logical_command_seq = previous;
+                first.commit_hlc = clock;
+                let mut chain = MarkerChain::new();
+                let hash = chain.append(first.clone()).unwrap().chain_hash;
+                let mut summary = PrefixScan::new(CommitSeq::FIRST);
+                summary.append_marker(first, hash).unwrap();
+                for seen in 0..=8 {
+                    // Independent oracle: a prefix selects one half-open bin
+                    // of 2^(missing bits) values in the u64 domain. It must
+                    // contain at least one integer strictly above `previous`.
+                    let width = 1_u128 << (8 * (8 - seen));
+                    for command in [
+                        0,
+                        previous.saturating_sub(1),
+                        previous,
+                        previous.saturating_add(1),
+                        u64::MAX,
+                    ] {
+                        let end = (u128::from(command) / width + 1) * width;
+                        let possible = clock != u64::MAX && u128::from(previous) + 1 < end;
+                        let mut frame = frames[1][..ENTRY_HEADER_BYTES].to_vec();
+                        frame.extend_from_slice(&command.to_be_bytes()[..seen]);
+                        assert_eq!(super::check_torn_successor(&frame, &chain).is_ok(), possible);
+                        assert_eq!(
+                            super::check_torn_successor(&frame, &summary).is_ok(),
+                            possible,
+                        );
+                    }
+                }
+                let header_only = &frames[1][..3];
+                assert_eq!(
+                    super::check_torn_successor(header_only, &chain).is_ok(),
+                    previous != u64::MAX && clock != u64::MAX,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recovery_preserves_impossible_tails_and_repairs_only_a_valid_successor() {
         use crate::marker::{HeadUpdate, IdentityCounters};
         use fgdb_types::{BranchId, GraphId, MarkerRef};
@@ -2149,6 +2211,9 @@ mod tests {
                 .clone()
                 .with_identity_counters(IdentityCounters { vertex: 8, edge: 7 });
             let mut tails = vec![b"FGC3\xff".to_vec()];
+            let mut stale_command = frames[1][..ENTRY_HEADER_BYTES].to_vec();
+            stale_command.extend_from_slice(&1_u64.to_be_bytes());
+            tails.push(stale_command);
             let mut partial_seq = frames[1][..ENTRY_HEADER_BYTES + 9].to_vec();
             partial_seq[ENTRY_HEADER_BYTES + 8] = 0xff;
             tails.push(partial_seq);
@@ -2257,8 +2322,12 @@ mod tests {
             self.collector.next_commit_seq()
         }
 
-        fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-            self.collector.check_successor(marker)
+        fn check_torn_successor(
+            &self,
+            body: &[u8],
+            complete: Option<&CommitMarker>,
+        ) -> Result<(), ChainError> {
+            self.collector.check_torn_successor(body, complete)
         }
 
         fn append_marker(
@@ -2507,8 +2576,12 @@ mod tests {
                 self.scan.next_commit_seq()
             }
 
-            fn check_successor(&self, marker: &CommitMarker) -> Result<(), ChainError> {
-                self.scan.check_successor(marker)
+            fn check_torn_successor(
+                &self,
+                body: &[u8],
+                complete: Option<&CommitMarker>,
+            ) -> Result<(), ChainError> {
+                self.scan.check_torn_successor(body, complete)
             }
 
             fn append_marker(
