@@ -311,6 +311,48 @@ mod calibrated_factorized_pages {
         GqlQueryPolicy::new(10_000, 10_000, 250_000, 250_000)
     }
 
+    #[test]
+    fn different_edges_rejects_exhausted_parallel_pool_within_query_budget() {
+        // Eight physical edges from a to b. Reusing that endpoint pair in
+        // nine atoms cannot yield even one row. An enumerating search visits
+        // at least 8! complete eight-edge prefixes before proving absence.
+        let input = edges([8, 0]);
+        for (atoms, page, expected) in [(9, "LIMIT 1", 0), (3, "SKIP 334 LIMIT 4", 2), (3, "", 336)]
+        {
+            let pattern = (0..atoms)
+                .map(|n| format!("(a)-[:R]->(b{n})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let text = format!("MATCH DIFFERENT EDGES {pattern} RETURN ALL a ORDER BY a {page}");
+            let query = PreparedGraphText::prepare_with_resolver(&text, symbols)
+                .unwrap()
+                .bind_parameters(&GqlParameters::new())
+                .unwrap();
+            let plan = query.plan();
+            let physical = CalibratedFreeJoin::try_compile(plan.operators()).unwrap();
+            let (execution, card) = physical
+                .execute_governed(
+                    plan,
+                    input.len() as u64,
+                    [VId(1), VId(2)],
+                    input.iter().copied(),
+                    |_, _| Ok::<_, Infallible>(true),
+                    |_, _| Ok(None),
+                    policy(),
+                    || Ok::<_, Infallible>(()),
+                )
+                .unwrap();
+            assert!(card.has_different_edges);
+            assert_eq!(execution.value.len(), expected);
+            for row in execution.value {
+                assert_eq!(
+                    row,
+                    GraphValueRow::from_owned_values(vec![GraphValue::Vertex(VId(1))])
+                );
+            }
+        }
+    }
+
     fn measured_calibration() -> ConformalJoinCalibration {
         // Learn only from observed cards for six declared star populations.
         // The unary predicate rejects output rows after the raw-relation

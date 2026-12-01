@@ -1070,29 +1070,10 @@ impl CalibratedFreeJoin {
             eid_slices.push(slice);
         }
 
-        // Fast O(m^2) disjointness check: if no constrained pair shares an EId,
-        // every tuple in the Cartesian product of parallel EId lists is valid.
-        let mut any_overlap = false;
-        'outer: for hi in 1..m {
-            for &lo in &self.must_differ_from_earlier[hi] {
-                control(GlaExecutionEvent::Work)?;
-                if slices_share_eid(eid_slices[lo], eid_slices[hi]) {
-                    any_overlap = true;
-                    break 'outer;
-                }
-            }
-        }
-        if !any_overlap {
-            let mut prod = 1_u128;
-            for slice in &eid_slices {
-                prod = prod.saturating_mul(slice.len() as u128);
-                if let Some(limit) = cap
-                    && prod >= limit
-                {
-                    return Ok(limit);
-                }
-            }
-            return Ok(prod);
+        if let Some(count) =
+            independent_eid_choices(&eid_slices, &self.must_differ_from_earlier, cap, control)?
+        {
+            return Ok(count);
         }
 
         // Exact backtracking over `eid_slices` enforcing `must_differ_from_earlier`.
@@ -1669,16 +1650,114 @@ fn lookup_eid_slice(run: &[(VId, VId, EId)], u: VId, v: VId) -> &[(VId, VId, EId
     &run[start..end]
 }
 
-fn slices_share_eid(left: &[(VId, VId, EId)], right: &[(VId, VId, EId)]) -> bool {
+/// Count without enumerating witnesses when each earlier conflicting atom
+/// draws from a disjoint pool or from the same pool of parallel edges. In
+/// the latter case its chosen IDs must already be pairwise distinct. Then
+/// every legal prefix has exactly `pool_len - forbidden_ids` extensions.
+/// Partial overlap and non-clique constraints retain the enumerator.
+fn independent_eid_choices<E>(
+    slices: &[&[(VId, VId, EId)]],
+    constraints: &[Vec<usize>],
+    cap: Option<u128>,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<u128>, E> {
+    // The checked join compiler bounds the number of edge atoms.
+    const { assert!(MAX_JOIN_RELATIONS <= u128::BITS as usize) };
+    let mut earlier = [0_u128; MAX_JOIN_RELATIONS];
+    let mut checked_unique = 0_u128;
+    let mut count = 1_u128;
+    for (hi, &pool) in slices.iter().enumerate() {
+        let mut forbidden = 0_u128;
+        let mut unique = false;
+        // The compiler sorted and deduplicated each earlier-atom list.
+        for &lo in &constraints[hi] {
+            control(GlaExecutionEvent::Work)?;
+            let bit = 1_u128 << lo;
+            earlier[hi] |= bit;
+            let other = slices[lo];
+            if !same_eids(pool, other, control)? {
+                if slices_share_eid(pool, other, control)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if earlier[lo] & forbidden != forbidden {
+                return Ok(None);
+            }
+            forbidden |= bit;
+            unique |= checked_unique & bit != 0;
+        }
+        if forbidden != 0 {
+            if !unique {
+                // Raw identified sources may repeat a row. Preserve occurrence
+                // weights via the ordinary enumerator in that case.
+                for pair in pool.windows(2) {
+                    control(GlaExecutionEvent::Work)?;
+                    if pair[0].2 == pair[1].2 {
+                        return Ok(None);
+                    }
+                }
+            }
+            checked_unique |= forbidden | (1_u128 << hi);
+        }
+        let choices = pool.len().saturating_sub(forbidden.count_ones() as usize);
+        if choices == 0 {
+            return Ok(Some(0));
+        }
+        // Later atoms may still have no legal choices, even after saturation.
+        count = count
+            .saturating_mul(choices as u128)
+            .min(cap.unwrap_or(u128::MAX));
+    }
+    Ok(Some(count))
+}
+
+fn same_eids<E>(
+    left: &[(VId, VId, EId)],
+    right: &[(VId, VId, EId)],
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<bool, E> {
+    if core::ptr::eq(left, right) {
+        return Ok(true);
+    }
+    if left.len() != right.len() || left.first().map(|r| r.2) != right.first().map(|r| r.2) {
+        return Ok(false);
+    }
+    // Reversing an undirected atom can expose the same IDs in another run.
+    for (a, b) in left.iter().zip(right) {
+        control(GlaExecutionEvent::Work)?;
+        if a.2 != b.2 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn slices_share_eid<E>(
+    left: &[(VId, VId, EId)],
+    right: &[(VId, VId, EId)],
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<bool, E> {
+    if let (Some(a), Some(b)) = (left.last(), right.first())
+        && a.2 < b.2
+    {
+        return Ok(false);
+    }
+    if let (Some(a), Some(b)) = (right.last(), left.first())
+        && a.2 < b.2
+    {
+        return Ok(false);
+    }
     let (mut i, mut j) = (0, 0);
     while i < left.len() && j < right.len() {
+        control(GlaExecutionEvent::Work)?;
         match left[i].2.cmp(&right[j].2) {
             core::cmp::Ordering::Less => i += 1,
             core::cmp::Ordering::Greater => j += 1,
-            core::cmp::Ordering::Equal => return true,
+            core::cmp::Ordering::Equal => return Ok(true),
         }
     }
-    false
+    Ok(false)
 }
 
 fn backtrack_eids<M, Err>(
@@ -1900,6 +1979,85 @@ where
 mod tests {
     use super::*;
     use core::convert::Infallible;
+
+    #[test]
+    fn parallel_edge_counts_match_enumerated_witnesses() {
+        let pool = |ids: &[u128], u, v| {
+            ids.iter()
+                .map(|&id| (VId(u), VId(v), EId(id)))
+                .collect::<Vec<_>>()
+        };
+        let pools = [
+            pool(&[1, 2, 3], 1, 2),
+            pool(&[1, 2, 3], 2, 1),
+            pool(&[4], 1, 2),
+            pool(&[2, 3], 1, 2),
+            pool(&[2, 2, 4], 2, 1),
+        ];
+        let mut allow = |_| Ok::<_, Infallible>(());
+        let clique: Vec<_> = (0..4).map(|hi| (0..hi).collect()).collect();
+        let same = [pools[0].as_slice(); 4];
+        // A page of one still needs a fourth distinct ID. Interrupt while
+        // checking the pool, then retry from immutable inputs.
+        let mut work = 0;
+        let interrupted = independent_eid_choices(&same, &clique, Some(1), &mut |_| {
+            work += 1;
+            if work == 3 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(interrupted, Err(()));
+        assert_eq!(
+            independent_eid_choices(&same, &clique, Some(1), &mut allow),
+            Ok(Some(0))
+        );
+        for a in &pools {
+            for b in &pools {
+                for c in &pools {
+                    let pools = [a.as_slice(), b.as_slice(), c.as_slice()];
+                    for constraints in 0..8 {
+                        let mut earlier = vec![vec![], vec![], vec![]];
+                        for (bit, (hi, lo)) in [(1, 0), (2, 0), (2, 1)].into_iter().enumerate() {
+                            if constraints & (1 << bit) != 0 {
+                                earlier[hi].push(lo);
+                            }
+                        }
+                        let mut expected = 0u128;
+                        for x in a {
+                            for y in b {
+                                for z in c {
+                                    if (constraints & 1 == 0 || x.2 != y.2)
+                                        && (constraints & 2 == 0 || x.2 != z.2)
+                                        && (constraints & 4 == 0 || y.2 != z.2)
+                                    {
+                                        expected += 1;
+                                    }
+                                }
+                            }
+                        }
+                        for cap in [None, Some(1), Some(4)] {
+                            let fast =
+                                independent_eid_choices(&pools, &earlier, cap, &mut allow).unwrap();
+                            if let Some(count) = fast {
+                                assert_eq!(count, expected.min(cap.unwrap_or(u128::MAX)));
+                            } else {
+                                let mut count = 0;
+                                backtrack_eids(
+                                    0,
+                                    &pools,
+                                    &earlier,
+                                    &mut [EId(0); 3],
+                                    &mut count,
+                                    cap,
+                                    &mut allow,
+                                )
+                                .unwrap();
+                                assert_eq!(count, expected.min(cap.unwrap_or(u128::MAX)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sketch_summary_retains_exact_hub_counts_and_admits_every_endpoint() {
