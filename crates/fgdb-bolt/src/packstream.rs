@@ -155,24 +155,9 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
             sized(out, bytes.len(), None, [0xCC, 0xCD, 0xCE]);
             out.extend_from_slice(bytes);
         }
-        Value::String(text) => {
-            sized(out, text.len(), Some(0x80), [0xD0, 0xD1, 0xD2]);
-            out.extend_from_slice(text.as_bytes());
-        }
-        Value::List(items) => {
-            sized(out, items.len(), Some(0x90), [0xD4, 0xD5, 0xD6]);
-            for item in items {
-                encode(item, out);
-            }
-        }
-        Value::Map(entries) => {
-            sized(out, entries.len(), Some(0xA0), [0xD8, 0xD9, 0xDA]);
-            for (key, value) in entries {
-                sized(out, key.len(), Some(0x80), [0xD0, 0xD1, 0xD2]);
-                out.extend_from_slice(key.as_bytes());
-                encode(value, out);
-            }
-        }
+        Value::String(text) => encode_string(text, out),
+        Value::List(items) => encode_list(items, out),
+        Value::Map(entries) => encode_map(entries, out),
         Value::Struct { tag, fields } => {
             // Bolt structures have at most 15 fields: a tiny header only.
             debug_assert!(fields.len() < 16);
@@ -182,6 +167,26 @@ pub fn encode(value: &Value, out: &mut Vec<u8>) {
                 encode(field, out);
             }
         }
+    }
+}
+
+pub(super) fn encode_string(text: &str, out: &mut Vec<u8>) {
+    sized(out, text.len(), Some(0x80), [0xD0, 0xD1, 0xD2]);
+    out.extend_from_slice(text.as_bytes());
+}
+
+pub(super) fn encode_list(items: &[Value], out: &mut Vec<u8>) {
+    sized(out, items.len(), Some(0x90), [0xD4, 0xD5, 0xD6]);
+    for item in items {
+        encode(item, out);
+    }
+}
+
+pub(super) fn encode_map(entries: &[(String, Value)], out: &mut Vec<u8>) {
+    sized(out, entries.len(), Some(0xA0), [0xD8, 0xD9, 0xDA]);
+    for (key, value) in entries {
+        encode_string(key, out);
+        encode(value, out);
     }
 }
 

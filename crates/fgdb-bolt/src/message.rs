@@ -356,30 +356,43 @@ pub enum Response {
 impl Response {
     /// The response as one framed message.
     pub fn frame(&self, out: &mut Vec<u8>) {
-        let value = match self {
-            Self::Success(metadata) => Value::Struct {
-                tag: 0x70,
-                fields: vec![Value::Map(metadata.clone())],
-            },
-            Self::Record(values) => Value::Struct {
-                tag: 0x71,
-                fields: vec![Value::List(values.clone())],
-            },
-            Self::Ignored => Value::Struct {
-                tag: 0x7E,
-                fields: Vec::new(),
-            },
-            Self::Failure { code, message } => Value::Struct {
-                tag: 0x7F,
-                fields: vec![Value::Map(vec![
-                    ("code".to_owned(), Value::string(code.clone())),
-                    ("message".to_owned(), Value::string(message.clone())),
-                ])],
-            },
-        };
-        let mut message = Vec::new();
-        packstream::encode(&value, &mut message);
-        frame(&message, out);
+        // Leave room for the first chunk header. Most rows fit in one chunk
+        // and can be encoded directly into their final wire position.
+        let header = out.len();
+        out.extend_from_slice(&[0, 0]);
+        let payload = out.len();
+        match self {
+            Self::Success(metadata) => {
+                out.extend_from_slice(&[0xB1, 0x70]);
+                packstream::encode_map(metadata, out);
+            }
+            Self::Record(values) => {
+                out.extend_from_slice(&[0xB1, 0x71]);
+                packstream::encode_list(values, out);
+            }
+            Self::Ignored => out.extend_from_slice(&[0xB0, 0x7E]),
+            Self::Failure { code, message } => {
+                out.extend_from_slice(&[0xB1, 0x7F, 0xA2]);
+                for (key, value) in [("code", code), ("message", message)] {
+                    packstream::encode_string(key, out);
+                    packstream::encode_string(value, out);
+                }
+            }
+        }
+        let len = out.len() - payload;
+        let chunks = len.div_ceil(MAX_CHUNK);
+        // Open the remaining header slots back-to-front so overlapping moves
+        // preserve all unread bytes and earlier pipelined messages.
+        out.resize(out.len() + 2 * (chunks - 1), 0);
+        for index in (1..chunks).rev() {
+            let start = index * MAX_CHUNK;
+            let size = (len - start).min(MAX_CHUNK);
+            let dest = payload + start + 2 * index;
+            out.copy_within(payload + start..payload + start + size, dest);
+            out[dest - 2..dest].copy_from_slice(&(size as u16).to_be_bytes());
+        }
+        out[header..payload].copy_from_slice(&(len.min(MAX_CHUNK) as u16).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
     }
 }
 
@@ -952,6 +965,50 @@ mod tests {
         frame(b"too long", &mut big);
         small.push(&big);
         assert_eq!(small.next_message(), Err(MessageTooLarge { limit: 4 }));
+    }
+
+    #[test]
+    fn framed_responses_match_packstream_across_chunk_boundaries() {
+        let mut expected = b"previous message".to_vec();
+        let mut actual = expected.clone();
+        let mut compare = |response: Response, tag, fields| {
+            let mut payload = Vec::new();
+            packstream::encode(&Value::Struct { tag, fields }, &mut payload);
+            frame(&payload, &mut expected);
+            response.frame(&mut actual);
+            assert_eq!(actual, expected);
+        };
+        compare(Response::Ignored, 0x7E, vec![]);
+        let metadata = vec![("nested".into(), Value::List(vec![Value::Int(9)]))];
+        compare(
+            Response::Success(metadata.clone()),
+            0x70,
+            vec![Value::Map(metadata)],
+        );
+        let message = "é".repeat(MAX_CHUNK);
+        compare(
+            Response::Failure {
+                code: "code".into(),
+                message: message.clone(),
+            },
+            0x7F,
+            vec![Value::Map(vec![
+                ("code".into(), Value::string("code")),
+                ("message".into(), Value::String(message)),
+            ])],
+        );
+        // A one-field RECORD and a byte string with a 16-bit length have
+        // six header bytes. Exercise both sides of a full chunk and >2 chunks.
+        for len in [
+            0,
+            MAX_CHUNK - 7,
+            MAX_CHUNK - 6,
+            MAX_CHUNK - 5,
+            3 * MAX_CHUNK,
+        ] {
+            let row = vec![Value::Bytes((0..len).map(|i| i as u8).collect())];
+            compare(Response::Record(row.clone()), 0x71, vec![Value::List(row)]);
+        }
     }
 
     #[test]
