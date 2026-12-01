@@ -36,6 +36,7 @@ use fgdb_crypto::zeroize::SharedSecret;
 use fgdb_crypto::{Digest, derive_key, keyed_hash, logical_object_id};
 use fgdb_delta_types::RelationId;
 use fgdb_delta_types::zset::components::kcore::CoreProjection;
+use fgdb_delta_types::zset::triangles::TriangleQuantifier;
 use fgdb_gql::GqlQueryPolicy;
 use fgdb_strata::store::ecs_extent::{
     ExtentError, ExtentObjectKind, StrataEcsConfig, decode_extent, encode_extent,
@@ -67,13 +68,17 @@ enum CheckpointKind {
     RippleReachability = 2,
     RippleComponents = 3,
     RippleCoreNumbers = 4,
+    RippleTriangles = 5,
 }
 
 impl CheckpointKind {
     const fn subdir(self) -> &'static str {
         match self {
             Self::Beacon => "beacon",
-            Self::RippleReachability | Self::RippleComponents | Self::RippleCoreNumbers => "ripple",
+            Self::RippleReachability
+            | Self::RippleComponents
+            | Self::RippleCoreNumbers
+            | Self::RippleTriangles => "ripple",
         }
     }
 }
@@ -1378,6 +1383,179 @@ impl<V: Vfs + Clone> Database<V> {
         ))
     }
 
+    /// Save the exact arrangement of a direct triangle registration. Both
+    /// ALL and DISTINCT, and single-relation and whole-graph definitions, keep
+    /// their exact edge identities and multiplicities. Capability-contained
+    /// registrations refuse: their visible clock and source are separate.
+    ///
+    /// Admission failures preserve the previous checkpoint. A directory-sync
+    /// error after atomic replacement may leave the complete new bytes visible
+    /// without confirming durability. No subscriber or delivery state is saved.
+    pub async fn save_standing_triangles_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        self.save_standing_triangles_checkpoint_bounded(
+            cx,
+            query_cx,
+            handle,
+            name,
+            MAX_DERIVED_CHECKPOINT_PLAIN_BYTES as usize,
+        )
+        .await
+    }
+
+    async fn save_standing_triangles_checkpoint_bounded(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let (watermark_seq, payload) =
+            self.export_standing_triangles_checkpoint(query_cx, handle, max_bytes)?;
+        let chain_hash =
+            chain_commitment_at(self.coordinator.chain(), watermark_seq).ok_or_else(|| {
+                DerivedCheckpointError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing Chronicle chain commitment at current triangle frontier",
+                ))
+            })?;
+        let container = encode_checkpoint_container(
+            &self.keys,
+            CheckpointKind::RippleTriangles,
+            watermark_seq,
+            chain_hash,
+            &payload,
+        )?;
+        let db_dir = self.coordinator.database_dir();
+        let paths = checkpoint_paths(db_dir, &self.keys, CheckpointKind::RippleTriangles, name);
+        write_checkpoint_atomic(cx, &self.vfs, db_dir, &paths, &container).await?;
+        Ok(watermark_seq)
+    }
+
+    /// Restore a direct triangle arrangement, verify its saved weighted triples
+    /// against the reconstructed topology, and replay the authenticated suffix.
+    /// Decode, reconstruction and catch-up share one cumulative work/scratch
+    /// allowance; the registration is installed only after complete success.
+    ///
+    /// This avoids base Strata scans but still reconstructs the saved kernel.
+    /// A different relation selector or quantifier, damaged optional checkpoint,
+    /// or incompatible catalog suffix rebuilds under the caller's policy.
+    /// Cancellation, resource refusal and damaged authoritative history remain
+    /// errors. `None` selects every relation, including types introduced later.
+    pub async fn load_or_rebuild_standing_triangles_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: impl Into<Option<RelationId>>,
+        quantifier: TriangleQuantifier,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        query_cx
+            .checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let relation = relation.into();
+        let head_seq = self.frontier().map_err(DerivedCheckpointError::Read)?;
+        let db_dir = self.coordinator.database_dir().to_path_buf();
+        let paths = checkpoint_paths(&db_dir, &self.keys, CheckpointKind::RippleTriangles, name);
+        let discard_reason = match read_checkpoint_optional(
+            cx,
+            &self.vfs,
+            &paths.final_path,
+            checkpoint_encoded_limit(&self.keys),
+        )
+        .await?
+        {
+            ReadOutcome::Missing => DerivedRebuildReason::Missing,
+            ReadOutcome::Unreadable => DerivedRebuildReason::CorruptOrIncompatible,
+            ReadOutcome::Present(raw) => match verify_and_decode_container(
+                &self.keys,
+                CheckpointKind::RippleTriangles,
+                head_seq,
+                self.coordinator.chain(),
+                &raw,
+            ) {
+                LoadedContainer::Discard(reason) => reason,
+                LoadedContainer::Valid {
+                    watermark_seq,
+                    plaintext,
+                    healed_by_raptorq,
+                } => {
+                    match self
+                        .catch_up_or_none_standing_triangles(
+                            cx,
+                            query_cx,
+                            &plaintext,
+                            watermark_seq,
+                            (relation, quantifier),
+                            policy,
+                        )
+                        .await
+                    {
+                        Err(error) if replay_was_retired(&error) => {
+                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq }
+                        }
+                        Err(error) => return Err(error),
+                        Ok(None) => DerivedRebuildReason::CorruptOrIncompatible,
+                        Ok(Some((state, commits_replayed))) => {
+                            let handle = self
+                                .install_restored_standing_triangles(query_cx, state)
+                                .map_err(DerivedCheckpointError::Standing)?;
+                            return Ok((
+                                handle,
+                                DerivedCheckpointOutcome::CatchUp {
+                                    watermark_seq,
+                                    head_seq,
+                                    commits_replayed,
+                                    touched_vertices: 0,
+                                    healed_by_raptorq,
+                                },
+                            ));
+                        }
+                    }
+                }
+            },
+        };
+        let rebuilt = self
+            .register_standing_triangles(query_cx, relation, quantifier, policy)
+            .map_err(DerivedCheckpointError::Standing)?;
+        Ok((
+            rebuilt,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: discard_reason,
+            },
+        ))
+    }
+
+    /// Relative path of a direct triangle checkpoint for scrubbing or fault
+    /// injection. Its keyed namespace is distinct from other checkpoint kinds.
+    #[must_use]
+    pub fn standing_triangles_checkpoint_relative_path(&self, name: &str) -> PathBuf {
+        checkpoint_paths(
+            Path::new(""),
+            &self.keys,
+            CheckpointKind::RippleTriangles,
+            name,
+        )
+        .final_path
+    }
+
     /// Relative path of a named direct core-number checkpoint, exposed for
     /// scrubbing and fault-injection tests. Its namespace is distinct from
     /// reachability and component checkpoints with the same registration name.
@@ -1916,3 +2094,6 @@ mod bounded_read_tests {
 
 #[cfg(test)]
 mod component_tests;
+
+#[cfg(test)]
+mod triangle_tests;

@@ -1,6 +1,8 @@
 //! Database-owned exact triangle views, using the same committed-input,
 //! snapshot source, failure fence and prepared sink as other maintained views.
 
+mod checkpoint;
+
 use super::*;
 use fgdb_delta_types::zset::committed::EdgeInputError;
 use fgdb_delta_types::zset::triangles::committed::{CommittedTriangles, CommittedTrianglesError};
@@ -143,6 +145,10 @@ impl<V: Vfs + Clone> Database<V> {
     /// records at initialization include physical versions and tombstones. This
     /// retains in-memory arrangements and triples, not spill or byte-memory bounds.
     /// Registration is session-local, not durable subscription/certificate state.
+    /// Direct registrations can save and restore their derived arrangement with
+    /// `save_standing_triangles_checkpoint` and
+    /// `load_or_rebuild_standing_triangles_checkpoint`. Those operations do not
+    /// persist a subscriber identity or delivery acknowledgments.
     pub fn register_standing_triangles(
         &mut self,
         cx: &QueryCx,

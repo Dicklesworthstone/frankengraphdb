@@ -1,10 +1,11 @@
 //! Real committed writes and independently recomputed unordered triangle bags.
 //! No test graph substitutes for the database/Chronicle/Strata maintenance path.
 
+use asupersync::fs::Vfs;
 use asupersync::lab::run_async_under_lab;
 use fgdb::{
-    Database, DatabaseKeys, MemVfs, StandingQueryError, StandingQueryFailure, StandingQueryHandle,
-    WriteBatch,
+    Database, DatabaseKeys, DerivedCheckpointOutcome, DerivedRebuildReason, MemVfs,
+    StandingQueryError, StandingQueryFailure, StandingQueryHandle, WriteBatch,
 };
 use fgdb_delta_types::zset::triangles::TriangleQuantifier;
 use fgdb_delta_types::{PropertyKeyId, RelationId};
@@ -102,6 +103,220 @@ fn check(
         db.standing_triangle_total(cx, handle).unwrap().to_i128(),
         Some(expected.values().sum::<i128>())
     );
+}
+
+#[test]
+fn durable_triangles_restore_without_base_scans_then_maintain_exact_bags() {
+    let ((), report) = run_async_under_lab(0x7472_6940, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let no_scan = GqlQueryPolicy::new(0, 100_000, 10_000_000, 10_000_000);
+        for relation in [Some(R), Some(S), None] {
+            for quantifier in [TriangleQuantifier::Distinct, TriangleQuantifier::All] {
+                let vfs = MemVfs::new().unwrap();
+                let mut db =
+                    Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let wide = 1_u128 << 100;
+                let mut seed = WriteBatch::new(R);
+                for id in [0, 1, 2, wide] {
+                    seed.create_vertex(VId(id), vec![], vec![]);
+                }
+                for (id, a, b) in [
+                    (1, 0, 1),
+                    (2, 1, 0),
+                    (3, 1, wide),
+                    (wide, wide, 0),
+                    (5, wide, wide),
+                ] {
+                    seed.add_edge(EId(id), VId(a), VId(b), vec![]);
+                }
+                let saved = db.write(&commit, seed).await.unwrap();
+                let original = db
+                    .register_standing_triangles(&query, relation, quantifier, policy())
+                    .unwrap();
+                db.save_standing_triangles_checkpoint(&commit, &query, &original, "triangles")
+                    .await
+                    .unwrap();
+                let path = vfs
+                    .database_dir()
+                    .join(db.standing_triangles_checkpoint_relative_path("triangles"));
+                let saved_bytes = vfs.read(&path).await.unwrap();
+                drop(db);
+
+                // An unchanged head still verifies the exact embedded anchor.
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let (restored, outcome) = db
+                    .load_or_rebuild_standing_triangles_checkpoint(
+                        &commit,
+                        &query,
+                        "triangles",
+                        relation,
+                        quantifier,
+                        no_scan,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq,
+                        head_seq,
+                        commits_replayed: 0,
+                        ..
+                    } if watermark_seq == saved && head_seq == saved
+                ));
+                check(&db, &query, &restored, relation, quantifier);
+
+                // New relation types, opposite orientations and last-support
+                // retractions all survive the detached checkpoint replay path.
+                let mut second = WriteBatch::new(S);
+                second.add_edge(EId(6), VId(0), VId(2), vec![]);
+                second.add_edge(EId(7), VId(2), VId(wide), vec![]);
+                second.add_edge(EId(8), VId(0), VId(wide), vec![]);
+                db.write(&commit, second).await.unwrap();
+                let mut third = WriteBatch::new(R);
+                third.delete_edge(EId(1));
+                third.delete_edge(EId(5));
+                let current = db.write(&commit, third).await.unwrap();
+                check(&db, &query, &restored, relation, quantifier);
+                drop(db);
+
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let retained_window = db.delta_index().unwrap().clone();
+                let (restored, outcome) = db
+                    .load_or_rebuild_standing_triangles_checkpoint(
+                        &commit,
+                        &query,
+                        "triangles",
+                        relation,
+                        quantifier,
+                        no_scan,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq,
+                        head_seq,
+                        commits_replayed: 2,
+                        ..
+                    } if watermark_seq == saved && head_seq == current
+                ));
+                assert_eq!(db.delta_index().unwrap(), &retained_window);
+                assert_eq!(vfs.read(&path).await.unwrap(), saved_bytes);
+                check(&db, &query, &restored, relation, quantifier);
+                let mut fourth = WriteBatch::new(R);
+                fourth.delete_vertex(VId(wide));
+                db.write(&commit, fourth).await.unwrap();
+                check(&db, &query, &restored, relation, quantifier);
+                assert_eq!(
+                    db.standing_triangle_total(&query, &restored)
+                        .unwrap()
+                        .to_i128(),
+                    Some(0)
+                );
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn triangle_checkpoint_definition_and_corruption_rebuild_from_authoritative_state() {
+    let ((), report) = run_async_under_lab(0x7472_6941, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let mut seed = WriteBatch::new(R);
+        for id in 1..=3 {
+            seed.create_vertex(VId(id), vec![], vec![]);
+        }
+        for (id, a, b) in [(1, 1, 2), (2, 2, 1), (3, 2, 3), (4, 3, 1)] {
+            seed.add_edge(EId(id), VId(a), VId(b), vec![]);
+        }
+        db.write(&commit, seed).await.unwrap();
+        let original = db
+            .register_standing_triangles(&query, R, TriangleQuantifier::All, policy())
+            .unwrap();
+        db.save_standing_triangles_checkpoint(&commit, &query, &original, "triangles")
+            .await
+            .unwrap();
+        for (relation, quantifier) in [
+            (Some(R), TriangleQuantifier::Distinct),
+            (Some(S), TriangleQuantifier::All),
+            (None, TriangleQuantifier::All),
+        ] {
+            let (rebuilt, outcome) = db
+                .load_or_rebuild_standing_triangles_checkpoint(
+                    &commit,
+                    &query,
+                    "triangles",
+                    relation,
+                    quantifier,
+                    policy(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                DerivedCheckpointOutcome::RebuiltFromChronicle {
+                    reason: DerivedRebuildReason::CorruptOrIncompatible,
+                }
+            );
+            check(&db, &query, &rebuilt, relation, quantifier);
+        }
+        let manifest = vfs
+            .read(&vfs.database_dir().join("manifest.root"))
+            .await
+            .unwrap();
+        let path = vfs
+            .database_dir()
+            .join(db.standing_triangles_checkpoint_relative_path("triangles"));
+        vfs.write(&path, &[0xff; 200]).await.unwrap();
+        drop(db);
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let (rebuilt, outcome) = db
+            .load_or_rebuild_standing_triangles_checkpoint(
+                &commit,
+                &query,
+                "triangles",
+                R,
+                TriangleQuantifier::All,
+                policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: DerivedRebuildReason::CorruptOrIncompatible,
+            }
+        );
+        check(&db, &query, &rebuilt, R, TriangleQuantifier::All);
+        assert_eq!(
+            vfs.read(&vfs.database_dir().join("manifest.root"))
+                .await
+                .unwrap(),
+            manifest
+        );
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
 }
 
 #[test]
