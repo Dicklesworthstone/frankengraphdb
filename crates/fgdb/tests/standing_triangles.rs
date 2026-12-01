@@ -33,13 +33,13 @@ fn bounded(rows: u64) -> GqlQueryPolicy {
 
 fn oracle(
     db: &Database<MemVfs>,
-    relation: RelationId,
+    relation: Option<RelationId>,
     quantifier: TriangleQuantifier,
 ) -> BTreeMap<Triple, i128> {
     let mut edges = BTreeMap::new();
     for row in db.edges().unwrap() {
         let e = row.entry;
-        if e.relation != relation {
+        if relation.is_some_and(|selected| e.relation != selected) {
             continue;
         }
         let pair = if e.src < e.dst {
@@ -82,10 +82,10 @@ fn check(
     db: &Database<MemVfs>,
     cx: &QueryCx,
     handle: &StandingQueryHandle,
-    relation: RelationId,
+    relation: impl Into<Option<RelationId>>,
     quantifier: TriangleQuantifier,
 ) {
-    let expected = oracle(db, relation, quantifier);
+    let expected = oracle(db, relation.into(), quantifier);
     let view = db.standing_triangles(cx, handle).unwrap();
     assert_eq!(view.frontier(), db.frontier().unwrap());
     assert!(view.ordered_rows().is_none());
@@ -105,14 +105,14 @@ fn check(
 }
 
 #[test]
-fn ordinary_commits_maintain_relation_scoped_parallel_triangles_and_cascades() {
+fn ordinary_commits_maintain_mixed_and_single_relation_triangle_bags_and_cascades() {
     let ((), report) = run_async_under_lab(0x7472_6901, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
         let cx = contexts.query();
         let commit = contexts.commit();
         let mut db = Database::open_memory(&commit, keys()).await.unwrap();
         let mut handles = Vec::new();
-        for relation in [R, S] {
+        for relation in [Some(R), Some(S), None] {
             for q in [TriangleQuantifier::Distinct, TriangleQuantifier::All] {
                 handles.push((
                     db.register_standing_triangles(&cx, relation, q, policy())
@@ -144,7 +144,7 @@ fn ordinary_commits_maintain_relation_scoped_parallel_triangles_and_cascades() {
             a.add_edge(EId(id), VId(from), VId(to), vec![]);
         }
         let mut b = WriteBatch::new(S);
-        for (id, from, to) in [(10, 0, 2), (11, 2, 3), (12, 3, 0)] {
+        for (id, from, to) in [(10, 0, 2), (11, 2, 3), (12, 3, 0), (13, 1, 2), (14, wide, 1)] {
             b.add_edge(EId(id), VId(from), VId(to), vec![]);
         }
         db.write_atomic(&commit, vec![b, a]).await.unwrap();
@@ -155,6 +155,25 @@ fn ordinary_commits_maintain_relation_scoped_parallel_triangles_and_cascades() {
                 .to_i128(),
             Some(2)
         );
+        // One mixed-type triangle, one R triangle with cross-type parallel
+        // choices, and one pure S triangle. The two views count 2 + 4 + 1
+        // edge choices versus three distinct triples.
+        assert_eq!(
+            db.standing_triangle_total(&cx, &handles[4].0)
+                .unwrap()
+                .to_i128(),
+            Some(3)
+        );
+        assert_eq!(
+            db.standing_triangle_total(&cx, &handles[5].0)
+                .unwrap()
+                .to_i128(),
+            Some(7)
+        );
+        let late = db
+            .register_standing_triangles(&cx, None, TriangleQuantifier::All, policy())
+            .unwrap();
+        check(&db, &cx, &late, None, TriangleQuantifier::All);
         let mut mixed = WriteBatch::new(R);
         mixed.delete_edge(EId(1));
         mixed.add_edge(EId(6), VId(wide), VId(1), vec![]);
@@ -167,6 +186,19 @@ fn ordinary_commits_maintain_relation_scoped_parallel_triangles_and_cascades() {
                 .to_i128(),
             Some(4)
         );
+        // A relation type first seen after both registrations supplies an
+        // additional edge choice on an existing unordered side.
+        let mut fresh = WriteBatch::new(RelationId(99));
+        fresh.add_edge(EId(90), VId(1), VId(0), vec![]);
+        db.write(&commit, fresh).await.unwrap();
+        verify(&db);
+        check(&db, &cx, &late, None, TriangleQuantifier::All);
+        assert_eq!(
+            db.standing_triangle_total(&cx, &late).unwrap().to_i128(),
+            Some(15)
+        );
+        db.rebuild_standing_query(&cx, &late, policy()).unwrap();
+        check(&db, &cx, &late, None, TriangleQuantifier::All);
         let mut property = WriteBatch::new(R);
         property.set_vertex_property(VId(0), PropertyKeyId(1), Some(CanonicalScalar::Int(42)));
         db.write(&commit, property).await.unwrap();
@@ -220,7 +252,7 @@ fn all_occurrences_are_bounded_and_failed_views_rebuild_from_current_not_histori
         let accepted = db.write(&commit, more).await.unwrap();
         assert!(accepted > basis);
         assert_eq!(
-            oracle(&db, R, TriangleQuantifier::All)
+            oracle(&db, Some(R), TriangleQuantifier::All)
                 .values()
                 .sum::<i128>(),
             4

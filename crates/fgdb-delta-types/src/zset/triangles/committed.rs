@@ -48,7 +48,9 @@ impl<E: core::fmt::Display> core::fmt::Display for CommittedTrianglesError<E> {
 }
 impl<E: core::error::Error + 'static> core::error::Error for CommittedTrianglesError<E> {}
 
-/// Triangles in the undirected projection of one graph/branch/relation.
+/// Triangles in the undirected projection of one graph and branch. A
+/// `RelationId` selects one relation. An `Option<RelationId>` can also select
+/// all relation types (`None`), including types first seen on later ticks.
 /// Reverse orientations and parallel identities contribute independent edge
 /// choices for ALL; DISTINCT counts each supported unordered vertex triple once.
 /// Self-loops retain their identity lifetime but never form a triangle.
@@ -57,16 +59,16 @@ impl<E: core::error::Error + 'static> core::error::Error for CommittedTrianglesE
 /// requires origin or an authoritative EdgeSnapshot; there is no frontier setter.
 /// Ordinary ticks visit changed neighborhoods, never a full result snapshot.
 #[derive(PartialEq, Eq)]
-pub struct CommittedTriangles {
+pub struct CommittedTriangles<R = RelationId> {
     input: CommittedEdgeInput,
-    relation: RelationId,
+    relation: R,
     triangles: IncrementalTriangles<VId>,
 }
-impl CommittedTriangles {
+impl<R: Copy + Into<Option<RelationId>>> CommittedTriangles<R> {
     pub fn new(
         graph: GraphId,
         branch: BranchId,
-        relation: RelationId,
+        relation: R,
         quantifier: TriangleQuantifier,
     ) -> Self {
         Self {
@@ -81,13 +83,13 @@ impl CommittedTriangles {
     /// build; a live owner must also admit its sink before swapping generations.
     pub fn from_snapshot<E>(
         snapshot: EdgeSnapshot,
-        relation: RelationId,
+        relation: R,
         quantifier: TriangleQuantifier,
         limbs: LimbLimit,
         control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
     ) -> Result<Self, CommittedTrianglesError<E>> {
         let EdgeSnapshot { input, delta } = snapshot;
-        let edges = project(&delta, relation, limbs, control)?;
+        let edges = project(&delta, relation.into(), limbs, control)?;
         let mut triangles = IncrementalTriangles::new(quantifier);
         let pending = triangles.prepare(&edges, limbs, control)?;
         event(control, ZSetEvent::Work)?;
@@ -102,7 +104,7 @@ impl CommittedTriangles {
     pub fn frontier(&self) -> CommitSeq {
         self.input.frontier()
     }
-    pub fn relation(&self) -> RelationId {
+    pub fn relation(&self) -> R {
         self.relation
     }
     pub fn quantifier(&self) -> TriangleQuantifier {
@@ -171,11 +173,11 @@ impl CommittedTriangles {
     fn prepare_input<'a, E>(
         input: EdgeInputUpdate<'a>,
         triangles: &'a mut IncrementalTriangles<VId>,
-        relation: RelationId,
+        relation: R,
         limbs: LimbLimit,
         control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
     ) -> Result<CommittedTrianglesUpdate<'a>, CommittedTrianglesError<E>> {
-        let edges = project(input.delta(), relation, limbs, control)?;
+        let edges = project(input.delta(), relation.into(), limbs, control)?;
         let triangles = triangles.prepare(&edges, limbs, control)?;
         event(control, ZSetEvent::Work)?;
         Ok(CommittedTrianglesUpdate { input, triangles })
@@ -184,14 +186,14 @@ impl CommittedTriangles {
 
 fn project<E>(
     input: &ZSet<crate::zset::committed::EdgeTuple>,
-    relation: RelationId,
+    relation: Option<RelationId>,
     limbs: LimbLimit,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<ZSet<(VId, VId)>, CommittedTrianglesError<E>> {
     let mut edges = ZSet::new();
     for ((r, a, b), weight) in input.iter() {
         event(control, ZSetEvent::Work)?;
-        if *r == relation {
+        if relation.is_none_or(|selected| selected == *r) {
             let weight = weight.checked_clone(limbs).map_err(ZSetError::Arithmetic)?;
             edges.accumulate((*a, *b), weight, limbs, control)?;
         }
@@ -199,10 +201,10 @@ fn project<E>(
     Ok(edges)
 }
 
-impl core::fmt::Debug for CommittedTriangles {
+impl<R> core::fmt::Debug for CommittedTriangles<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CommittedTriangles")
-            .field("frontier", &self.frontier())
+            .field("frontier", &self.input.frontier())
             .field("data", &"[REDACTED]")
             .finish()
     }

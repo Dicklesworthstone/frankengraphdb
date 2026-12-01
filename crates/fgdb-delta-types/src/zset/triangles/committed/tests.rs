@@ -102,6 +102,52 @@ fn one(delta: &ZSet<(VId, VId, VId)>, weight: i128) {
 }
 
 #[test]
+fn whole_graph_triples_integrate_mixed_relation_support_before_multiplying_sides() {
+    let mut index = LocalDeltaBatchIndex::new();
+    index
+        .insert(batch(
+            1,
+            vec![
+                coordinate(0, vec![create(10, 0, 1, 2), create(11, 0, 3, 1)]),
+                coordinate(2, vec![create(20, 2, 2, 3), create(21, 2, 2, 1)]),
+            ],
+        ))
+        .unwrap();
+    index
+        .insert(batch(
+            2,
+            vec![
+                coordinate(0, vec![delete(10)]),
+                coordinate(3, vec![create(30, 3, 2, 1), create(31, 3, 3, 2)]),
+            ],
+        ))
+        .unwrap();
+    index
+        .insert(batch(3, vec![coordinate(0, vec![delete(11)])]))
+        .unwrap();
+    for (quantifier, expected) in [
+        (TriangleQuantifier::All, [2, 2, -4]),
+        (TriangleQuantifier::Distinct, [1, 0, -1]),
+    ] {
+        let mut state = CommittedTriangles::new(GraphId(1), BranchId(1), None, quantifier);
+        let mut sink = ZSet::new();
+        for (tick, difference) in expected.into_iter().enumerate() {
+            let pending = state
+                .prepare_next(&index, LIMBS, &mut allow)
+                .unwrap()
+                .unwrap();
+            one(pending.delta(), difference);
+            let update = pending.commit();
+            sink.integrate(&update, LIMBS, &mut allow).unwrap();
+            assert_eq!(state.frontier(), CommitSeq(tick as u64 + 1));
+            assert_eq!(state.snapshot(LIMBS, &mut allow).unwrap(), sink);
+        }
+        assert_eq!(state.relation(), None);
+        assert!(state.total().is_zero());
+    }
+}
+
+#[test]
 fn simultaneous_changes_parallel_orientations_and_cross_relation_cascades_are_exact() {
     for q in [TriangleQuantifier::All, TriangleQuantifier::Distinct] {
         let (mut state, mut index) = seed(q);

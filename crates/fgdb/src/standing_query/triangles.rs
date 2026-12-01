@@ -11,7 +11,7 @@ const LIMBS: LimbLimit = LimbLimit::new(4);
 type Triple = (VId, VId, VId);
 
 pub(crate) struct State {
-    input: CommittedTriangles,
+    input: CommittedTriangles<Option<RelationId>>,
     rows: ZSet<Triple>,
     pub(super) policy: GqlQueryPolicy,
     pub(super) frontier: CommitSeq,
@@ -39,7 +39,7 @@ fn result_bound(total: &ZWeight, policy: GqlQueryPolicy) -> Result<(), StandingQ
     Ok(())
 }
 impl State {
-    pub(super) fn relation(&self) -> RelationId {
+    pub(super) fn relation(&self) -> Option<RelationId> {
         self.input.relation()
     }
     pub(super) fn quantifier(&self) -> TriangleQuantifier {
@@ -93,11 +93,11 @@ impl State {
 
     fn from_snapshot(
         snapshot: &crate::Snapshot,
-        relation: RelationId,
+        relation: Option<RelationId>,
         quantifier: TriangleQuantifier,
         meter: &mut Meter<'_>,
     ) -> Result<Self, StandingQueryFailure> {
-        let baseline = recursive::topology_snapshot(snapshot, Some(relation), meter)?;
+        let baseline = recursive::topology_snapshot(snapshot, relation, meter)?;
         let input = CommittedTriangles::from_snapshot(
             baseline,
             relation,
@@ -123,7 +123,9 @@ impl State {
 }
 
 impl<V: Vfs + Clone> Database<V> {
-    /// Register exact triangles in the undirected projection of one relation.
+    /// Register exact triangles in the undirected projection of one relation
+    /// or of the entire graph. Pass `None` to include all relation types:
+    /// each side may have a different type, including types introduced later.
     /// Keys are native triples (a,b,c) with a < b < c. DISTINCT assigns each
     /// supported triple weight one; ALL multiplies the three unordered-side
     /// multiplicities, including parallel and opposite-oriented edges.
@@ -144,18 +146,18 @@ impl<V: Vfs + Clone> Database<V> {
     pub fn register_standing_triangles(
         &mut self,
         cx: &QueryCx,
-        relation: RelationId,
+        relation: impl Into<Option<RelationId>>,
         quantifier: TriangleQuantifier,
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
-        let query = self.prepare_standing_triangles(cx, relation, quantifier, policy)?;
+        let query = self.prepare_standing_triangles(cx, relation.into(), quantifier, policy)?;
         Ok(self.store_standing_query(StandingQuery::Triangles(Box::new(query))))
     }
 
     pub(super) fn prepare_standing_triangles(
         &self,
         cx: &QueryCx,
-        relation: RelationId,
+        relation: Option<RelationId>,
         quantifier: TriangleQuantifier,
         policy: GqlQueryPolicy,
     ) -> Result<State, StandingQueryError> {
@@ -228,7 +230,13 @@ mod tests {
             stats: StandingQueryStats::default(),
             checkpoint: &mut checkpoint,
         };
-        State::from_snapshot(snapshot, RelationId(1), TriangleQuantifier::All, &mut meter).unwrap()
+        State::from_snapshot(
+            snapshot,
+            Some(RelationId(1)),
+            TriangleQuantifier::All,
+            &mut meter,
+        )
+        .unwrap()
     }
     fn unchanged(actual: &State, before: &State) {
         assert_eq!(actual.input, before.input);
