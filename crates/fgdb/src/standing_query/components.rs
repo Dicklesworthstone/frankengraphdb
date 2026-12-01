@@ -31,6 +31,15 @@ pub(super) enum ComponentRelation {
     StrongRows(relation::Definition),
 }
 impl ComponentRelation {
+    pub(super) fn direct(relation: Option<RelationId>, strong: bool) -> Self {
+        match (strong, relation) {
+            (false, Some(id)) => Self::Weak(id),
+            (true, Some(id)) => Self::Strong(id),
+            (false, None) => Self::WeakAll,
+            (true, None) => Self::StrongAll,
+        }
+    }
+
     fn edge_type(self) -> Result<Option<RelationId>, StandingQueryFailure> {
         match self {
             Self::Weak(relation) | Self::Strong(relation) => Ok(Some(relation)),
@@ -396,7 +405,8 @@ pub(super) fn topology_input(
 }
 
 impl<V: Vfs + Clone> Database<V> {
-    /// Register exact weak components using one relation's undirected support.
+    /// Register exact weak components using one relation's undirected support,
+    /// or the combined support of all relations when passed `None`.
     /// Every live graph vertex participates, including vertices without any
     /// selected edge. Parallel/opposite edges preserve connectivity until the
     /// last supporting edge is retired; self-loops do not merge components.
@@ -421,15 +431,19 @@ impl<V: Vfs + Clone> Database<V> {
     pub fn register_standing_components(
         &mut self,
         cx: &QueryCx,
-        relation: RelationId,
+        relation: impl Into<Option<RelationId>>,
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
-        let state =
-            self.prepare_standing_components(cx, ComponentRelation::Weak(relation), policy)?;
+        let state = self.prepare_standing_components(
+            cx,
+            ComponentRelation::direct(relation.into(), false),
+            policy,
+        )?;
         self.store_standing_components(cx, state)
     }
 
-    /// Register exact directed strongly connected components for one edge type.
+    /// Register exact directed strongly connected components for one edge
+    /// type, or across all edge types when passed `None`.
     /// Every live vertex has a weight-one (vertex, minimum SCC member) row,
     /// including isolated vertices and vertices appearing only in other types.
     /// A one-way path does not merge SCCs; directed cycles do. Parallel edges
@@ -457,11 +471,14 @@ impl<V: Vfs + Clone> Database<V> {
     pub fn register_standing_strong_components(
         &mut self,
         cx: &QueryCx,
-        relation: RelationId,
+        relation: impl Into<Option<RelationId>>,
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
-        let state =
-            self.prepare_standing_components(cx, ComponentRelation::Strong(relation), policy)?;
+        let state = self.prepare_standing_components(
+            cx,
+            ComponentRelation::direct(relation.into(), true),
+            policy,
+        )?;
         self.store_standing_components(cx, state)
     }
 

@@ -80,14 +80,17 @@ pub struct DecodedComponents {
 
 /// Encode a complete direct component snapshot into one bounded allocation.
 /// All identities retain their full widths; stable keys are strictly ordered.
+/// A single relation keeps the original FGCC v1 header. The all-relations
+/// form sets byte 7 to one and encodes zero in the unused relation field.
 pub fn encode<E>(
     input: &CommittedEdgeInput,
-    relation: RelationId,
+    relation: impl Into<Option<RelationId>>,
     kind: ComponentCheckpointKind,
     membership: &ZSet<(VId, VId)>,
     max_bytes: usize,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<Vec<u8>, ComponentCheckpointError<E>> {
+    let relation = relation.into();
     event(control, ZSetEvent::Work)?;
     let mut required = BASE_BYTES + usize::from(input.anchor.is_some()) * 72;
     for (count, width) in [
@@ -117,10 +120,10 @@ pub fn encode<E>(
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.push(kind.tag());
-    out.push(0);
+    out.push(u8::from(relation.is_none()));
     out.extend_from_slice(&input.graph.0.to_le_bytes());
     out.extend_from_slice(&input.branch.0.to_le_bytes());
-    out.extend_from_slice(&relation.0.to_le_bytes());
+    out.extend_from_slice(&relation.unwrap_or(RelationId(0)).0.to_le_bytes());
     match input.anchor {
         None => out.push(0),
         Some(anchor) => {
@@ -202,20 +205,21 @@ pub fn decode<E>(
     bytes: &[u8],
     graph: GraphId,
     branch: BranchId,
-    relation: RelationId,
+    relation: impl Into<Option<RelationId>>,
     kind: ComponentCheckpointKind,
     limbs: LimbLimit,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<DecodedComponents, ComponentCheckpointError<E>> {
+    let relation = relation.into();
     event(control, ZSetEvent::Work)?;
     let mut cursor = Cursor { bytes };
     if cursor.take(4)? != MAGIC
         || u16::from_le_bytes(cursor.array()?) != VERSION
         || cursor.take(1)? != [kind.tag()]
-        || cursor.take(1)? != [0]
+        || cursor.take(1)? != [u8::from(relation.is_none())]
         || GraphId(cursor.u128()?) != graph
         || BranchId(cursor.u128()?) != branch
-        || RelationId(cursor.u64()?) != relation
+        || RelationId(cursor.u64()?) != relation.unwrap_or(RelationId(0))
     {
         return Err(ComponentCheckpointError::Malformed(
             "header or definition mismatch",
@@ -273,7 +277,7 @@ pub fn decode<E>(
         previous = Some(eid);
         event(control, ZSetEvent::ScratchEntry)?;
         input_edges.insert(eid, (edge_relation, src, dst));
-        if edge_relation == relation {
+        if relation.is_none_or(|selected| edge_relation == selected) {
             edges.accumulate((src, dst), ZWeight::ONE, limbs, control)?;
         }
     }
@@ -367,6 +371,61 @@ mod tests {
         )
         .unwrap();
         (input, membership)
+    }
+
+    #[test]
+    fn all_relations_have_a_distinct_canonical_header_and_combine_parallel_support() {
+        let (mut input, membership) = fixture();
+        let wide = VId(1_u128 << 100);
+        input.edges.insert(EId(2), (RelationId(0), VId(1), wide));
+        input
+            .edges
+            .insert(EId(wide.0), (RelationId(8), wide, VId(1)));
+        input.epochs.insert(RelationId(0), SchemaEpoch(6));
+        let kind = ComponentCheckpointKind::Weak;
+        let mut control = |_| Ok::<_, ()>(());
+        let encode_scope = |scope: Option<RelationId>| {
+            encode(&input, scope, kind, &membership, usize::MAX, &mut |_| {
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+        };
+        let decode_scope = |bytes: &[u8], scope: Option<RelationId>| {
+            decode(
+                bytes,
+                GraphId(1),
+                BranchId(2),
+                scope,
+                kind,
+                LimbLimit::new(4),
+                &mut |_| Ok::<_, ()>(()),
+            )
+        };
+        let mut all = encode_scope(None);
+        let zero = encode_scope(Some(RelationId(0)));
+        assert_eq!(&all[..8], b"FGCC\x01\x00\x00\x01");
+        assert_eq!(&zero[..8], b"FGCC\x01\x00\x00\x00");
+        assert_eq!(&all[8..], &zero[8..]);
+        assert!(decode_scope(&all, Some(RelationId(0))).is_err());
+        assert!(decode_scope(&zero, None).is_err());
+        let decoded = decode_scope(&all, None).unwrap();
+        let expected = ZSet::from_updates(
+            [
+                ((VId(1), wide), ZWeight::ONE),
+                ((VId(1), wide), ZWeight::ONE),
+                ((wide, VId(1)), ZWeight::ONE),
+            ],
+            LimbLimit::new(4),
+            &mut control,
+        )
+        .unwrap();
+        assert_eq!(decoded.input, input);
+        assert_eq!(decoded.edges, expected);
+        all[40] = 1;
+        assert!(
+            decode_scope(&all, None).is_err(),
+            "unused relation field must be zero"
+        );
     }
 
     #[test]

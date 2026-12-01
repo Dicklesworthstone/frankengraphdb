@@ -67,12 +67,7 @@ fn component_source(
 ) -> Result<AnalyticSource, StandingQueryError> {
     if !scoped && labels.is_all() && (relations.is_all() || relations.single().is_some()) {
         return Ok(AnalyticSource::Components(
-            match (strong, relations.single()) {
-                (false, Some(relation)) => components::ComponentRelation::Weak(relation),
-                (true, Some(relation)) => components::ComponentRelation::Strong(relation),
-                (false, None) => components::ComponentRelation::WeakAll,
-                (true, None) => components::ComponentRelation::StrongAll,
-            },
+            components::ComponentRelation::direct(relations.single(), strong),
         ));
     }
     Ok(AnalyticSource::SelectedComponents {

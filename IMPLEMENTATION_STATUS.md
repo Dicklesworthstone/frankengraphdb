@@ -401,13 +401,18 @@ unrun; no passing Rust test result is claimed. Keep `fgdb-w5-executor-olp` and
 
 ### Durable direct component checkpoints — qualification pending
 
-Direct weak- and strong-component registrations now have named authenticated
+Direct weak- and strong-component registrations for one relation or the union
+of all relationship types have named authenticated
 checkpoints through `save_standing_components_checkpoint`,
 `load_or_rebuild_standing_components_checkpoint` and
 `load_or_rebuild_standing_strong_components_checkpoint`. The additive FGDC kind
 3 wraps a versioned FGCC v1 payload in the existing FGEC container. It retains
 full-width vertex and edge identities, all relation epochs and edge support,
 isolates, exact marker/template identity and canonical component membership.
+Passing `None` to typed registration or restore selects the whole graph.
+FGCC header byte 7 binds that choice (0 for a single relation, 1 for all).
+The all-relations form requires zero in the unused relation-ID field.
+Single-relation bytes keep their original encoding, including relation ID zero.
 
 Restore reconstructs the existing component kernel privately from the saved
 topology, verifies its membership, then authenticates and applies the committed
@@ -420,7 +425,7 @@ proportional to the saved topology: no O(delta) total-work claim is made.
 
 Missing or incompatible optional checkpoints follow the ordinary rebuild path.
 Quota, cancellation and authoritative replay failures remain terminal. The
-direct API excludes all-relation definitions, capability-selected inputs and
+direct API excludes capability-selected inputs and
 arbitrary circuits; it does not persist subscriber identities or acknowledgments.
 Schema-changing suffixes retain the strict existing rebaseline behavior.
 

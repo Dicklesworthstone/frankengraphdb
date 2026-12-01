@@ -980,7 +980,7 @@ impl<V: Vfs + Clone> Database<V> {
     /// Save a healthy direct weak/strong-component registration as an
     /// authenticated Chronicle-watermarked optional checkpoint. Every retained
     /// EId, relation epoch and live vertex is preserved, including parallel
-    /// edges, unselected relations and isolates. Row-derived, all-relation and
+    /// edges, unselected relations and isolates. Row-derived and
     /// capability-dependent component circuits are outside this direct API.
     ///
     /// Saves require exclusive writer ownership and admit plaintext before
@@ -1048,6 +1048,8 @@ impl<V: Vfs + Clone> Database<V> {
     /// one cumulative work/scratch allowance. No handle is installed until all
     /// phases succeed. The new handle exposes native vertex/component columns
     /// and a baseline with no stale replay delta.
+    /// Pass a relation ID for one edge type, or `None` for all edge types.
+    /// A saved definition with a different scope takes the rebuild path.
     ///
     /// Restoration rebuilds the component kernel from saved topology without
     /// scanning base Strata records; it is not an O(delta) total-work guarantee.
@@ -1059,11 +1061,16 @@ impl<V: Vfs + Clone> Database<V> {
         cx: &CommitCx,
         query_cx: &QueryCx,
         name: &str,
-        relation: RelationId,
+        relation: impl Into<Option<RelationId>>,
         policy: GqlQueryPolicy,
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
         self.load_or_rebuild_standing_components_checkpoint_internal(
-            cx, query_cx, name, relation, false, policy,
+            cx,
+            query_cx,
+            name,
+            relation.into(),
+            false,
+            policy,
         )
         .await
     }
@@ -1077,11 +1084,16 @@ impl<V: Vfs + Clone> Database<V> {
         cx: &CommitCx,
         query_cx: &QueryCx,
         name: &str,
-        relation: RelationId,
+        relation: impl Into<Option<RelationId>>,
         policy: GqlQueryPolicy,
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
         self.load_or_rebuild_standing_components_checkpoint_internal(
-            cx, query_cx, name, relation, true, policy,
+            cx,
+            query_cx,
+            name,
+            relation.into(),
+            true,
+            policy,
         )
         .await
     }
@@ -1091,7 +1103,7 @@ impl<V: Vfs + Clone> Database<V> {
         cx: &CommitCx,
         query_cx: &QueryCx,
         name: &str,
-        relation: RelationId,
+        relation: Option<RelationId>,
         strong: bool,
         policy: GqlQueryPolicy,
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {

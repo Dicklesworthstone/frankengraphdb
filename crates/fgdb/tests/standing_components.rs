@@ -646,6 +646,120 @@ fn named_component_checkpoints_resume_parallel_support_and_scc_splits_after_rest
 }
 
 #[test]
+fn whole_graph_checkpoints_restore_cross_relation_cycles_and_retract_last_support() {
+    let ((), report) = run_async_under_lab(0x6363_6412, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let path = vfs.database_dir();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), &path, keys())
+            .await
+            .unwrap();
+        let a = VId(1);
+        let b = VId(1_u128 << 100);
+        let isolate = VId(9);
+        let mut r = WriteBatch::new(R);
+        for vertex in [a, b, isolate] {
+            r.create_vertex(vertex, vec![], vec![]);
+        }
+        r.add_edge(EId(1), a, b, vec![]);
+        r.add_edge(EId(2), b, a, vec![]);
+        let mut s = WriteBatch::new(S);
+        s.add_edge(EId(3), a, b, vec![]);
+        let saved = db.write_atomic(&commit, vec![r, s]).await.unwrap();
+        let weak = db
+            .register_standing_components(&query, None, policy())
+            .unwrap();
+        let strong = db
+            .register_standing_strong_components(&query, None, policy())
+            .unwrap();
+        for (handle, name) in [(&weak, "whole-weak"), (&strong, "whole-strong")] {
+            assert_eq!(
+                db.save_standing_components_checkpoint(&commit, &query, handle, name)
+                    .await
+                    .unwrap(),
+                saved
+            );
+        }
+        let mut retract = WriteBatch::new(R);
+        retract.delete_edge(EId(1));
+        let head = db.write(&commit, retract).await.unwrap();
+        drop(db);
+
+        let mut db = Database::open_with_vfs(&commit, vfs, &path, keys())
+            .await
+            .unwrap();
+        let no_scan = GqlQueryPolicy::new(0, 100, 10_000_000, 10_000_000);
+        let (weak, weak_outcome) = db
+            .load_or_rebuild_standing_components_checkpoint(
+                &commit,
+                &query,
+                "whole-weak",
+                None,
+                no_scan,
+            )
+            .await
+            .unwrap();
+        let (strong, strong_outcome) = db
+            .load_or_rebuild_standing_strong_components_checkpoint(
+                &commit,
+                &query,
+                "whole-strong",
+                None,
+                no_scan,
+            )
+            .await
+            .unwrap();
+        for (handle, outcome) in [(&weak, weak_outcome), (&strong, strong_outcome)] {
+            assert!(
+                matches!(outcome, fgdb::DerivedCheckpointOutcome::CatchUp { watermark_seq, head_seq, commits_replayed: 1, .. } if watermark_seq == saved && head_seq == head)
+            );
+            assert_eq!(db.standing_component(&query, handle, b).unwrap(), Some(a));
+            assert_eq!(
+                db.standing_component(&query, handle, isolate).unwrap(),
+                Some(isolate)
+            );
+            assert!(
+                db.standing_component_delta(&query, handle)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // The checkpoint and caller both name strong components, but R alone
+        // has no cycle after the replayed deletion.
+        let (only_r, mismatched) = db
+            .load_or_rebuild_standing_strong_components_checkpoint(
+                &commit,
+                &query,
+                "whole-strong",
+                R,
+                policy(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            mismatched,
+            fgdb::DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: fgdb::DerivedRebuildReason::CorruptOrIncompatible
+            }
+        ));
+        assert_eq!(db.standing_component(&query, &only_r, b).unwrap(), Some(b));
+
+        let mut reverse = WriteBatch::new(R);
+        reverse.delete_edge(EId(2));
+        db.write(&commit, reverse).await.unwrap();
+        assert_eq!(db.standing_component(&query, &strong, b).unwrap(), Some(b));
+        assert_eq!(db.standing_component(&query, &weak, b).unwrap(), Some(a));
+        let mut last = WriteBatch::new(S);
+        last.delete_edge(EId(3));
+        db.write(&commit, last).await.unwrap();
+        assert_eq!(db.standing_component(&query, &weak, b).unwrap(), Some(b));
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn component_checkpoint_modes_relations_and_missing_files_rebuild_explicitly() {
     let ((), report) = run_async_under_lab(0x6363_6411, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

@@ -11,28 +11,28 @@ use fgdb_delta_types::zset::components::checkpoint::{
     self as codec, ComponentCheckpointError, ComponentCheckpointKind,
 };
 
-impl State {
+impl ComponentRelation {
     fn checkpoint_definition(
-        &self,
-    ) -> Result<(RelationId, ComponentCheckpointKind), StandingQueryError> {
-        if !matches!(self.input, Input::Graph(_)) {
-            return Err(StandingQueryError::Unsupported);
-        }
-        match self.relation {
-            ComponentRelation::Weak(relation) => Ok((relation, ComponentCheckpointKind::Weak)),
-            ComponentRelation::Strong(relation) => Ok((relation, ComponentCheckpointKind::Strong)),
-            // All-relation and row/capability-derived circuits have different
-            // definitions and ownership. This API persists neither implicitly.
-            _ => Err(StandingQueryError::Unsupported),
+        self,
+    ) -> Result<(Option<RelationId>, ComponentCheckpointKind), StandingQueryError> {
+        match self {
+            Self::Weak(relation) => Ok((Some(relation), ComponentCheckpointKind::Weak)),
+            Self::Strong(relation) => Ok((Some(relation), ComponentCheckpointKind::Strong)),
+            Self::WeakAll => Ok((None, ComponentCheckpointKind::Weak)),
+            Self::StrongAll => Ok((None, ComponentCheckpointKind::Strong)),
+            Self::WeakRows(_) | Self::StrongRows(_) => Err(StandingQueryError::Unsupported),
         }
     }
+}
 
+impl State {
     fn encode_checkpoint(
         &self,
         cx: &QueryCx,
         max_bytes: usize,
     ) -> Result<(CommitSeq, Vec<u8>), DerivedCheckpointError> {
         let (relation, kind) = self
+            .relation
             .checkpoint_definition()
             .map_err(DerivedCheckpointError::Standing)?;
         let Input::Graph(input) = &self.input else {
@@ -99,11 +99,7 @@ impl State {
         policy: GqlQueryPolicy,
         boundary: &fgdb_delta_types::LocalDeltaBatchIndex,
     ) -> Result<Option<Self>, StandingQueryError> {
-        let (relation, kind) = match definition {
-            ComponentRelation::Weak(relation) => (relation, ComponentCheckpointKind::Weak),
-            ComponentRelation::Strong(relation) => (relation, ComponentCheckpointKind::Strong),
-            _ => return Err(StandingQueryError::Unsupported),
-        };
+        let (relation, kind) = definition.checkpoint_definition()?;
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
         cx.with_restriction(|| {
             let mut checkpoint = || {
@@ -294,7 +290,7 @@ impl<V: Vfs + Clone> Database<V> {
         query: &QueryCx,
         bytes: &[u8],
         watermark: CommitSeq,
-        selection: (RelationId, bool),
+        selection: (Option<RelationId>, bool),
         policy: GqlQueryPolicy,
     ) -> Result<Option<(State, u64)>, DerivedCheckpointError> {
         let (relation, strong) = selection;
@@ -305,11 +301,7 @@ impl<V: Vfs + Clone> Database<V> {
         let mut cursor = self.delta_replay(watermark, target)?;
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, watermark)
             .map_err(DeltaReplayError::from)?;
-        let definition = if strong {
-            ComponentRelation::Strong(relation)
-        } else {
-            ComponentRelation::Weak(relation)
-        };
+        let definition = ComponentRelation::direct(relation, strong);
         let Some(mut state) =
             State::decode_checkpoint(query, bytes, watermark, definition, policy, &boundary)
                 .map_err(DerivedCheckpointError::Standing)?
