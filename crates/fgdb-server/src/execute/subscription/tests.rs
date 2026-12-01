@@ -318,7 +318,7 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
     use fgdb::WriteBatch;
     use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
     use fgdb_gql::GraphSymbolKind;
-    use fgdb_types::{CanonicalScalar, CommitSeq, EId, VId};
+    use fgdb_types::{CanonicalF64, CanonicalScalar, CommitSeq, EId, VId};
     use fgdb_warden::Scope;
     use std::collections::BTreeMap;
 
@@ -419,6 +419,10 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
             ("core_number", "core", false),
             ("triangles", "triangles", false),
             ("clustering_coefficient", "score", false),
+            ("degree_centrality", "score", false),
+            ("degree_centrality", "score", true),
+            ("in_degree_centrality", "score", true),
+            ("out_degree_centrality", "score", true),
         ] {
             let direction = if directed { "directed" } else { "undirected" };
             let statement = request(&format!(
@@ -431,7 +435,13 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
             assert_eq!(a.columns, b.columns);
             assert_eq!(a.registration_nodes, b.registration_nodes);
             assert_eq!(a.registration_work, b.registration_work);
-            subscriptions.push((metric, a, b, BTreeMap::<(u128, i64), i128>::new()));
+            subscriptions.push((
+                metric,
+                directed,
+                a,
+                b,
+                BTreeMap::<(u128, CanonicalScalar), i128>::new(),
+            ));
         }
 
         // These expectations are the hand-derived answers for a triangle
@@ -462,8 +472,9 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                         .unwrap();
                 }
             }
-            for (metric, a, b, previous) in &mut subscriptions {
+            for (metric, directed, a, b, previous) in &mut subscriptions {
                 let component = metric.ends_with("connected_components");
+                let degree = metric.ends_with("degree_centrality");
                 let values: [i64; 4] = if component {
                     if tick == 3 && *metric != "strongly_connected_components" {
                         [1, 0, 3, 3]
@@ -473,6 +484,24 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                         [1, 1, 1, 1]
                     } else {
                         [1, 1, 1, 4]
+                    }
+                } else if degree {
+                    match (*metric, *directed, tick) {
+                        ("degree_centrality", false, 0) => [2, 2, 2, 0],
+                        ("degree_centrality", false, 1) => [1, 2, 1, 0],
+                        ("degree_centrality", false, 2) => [1, 2, 2, 1],
+                        ("degree_centrality", true, 0) => [3, 3, 2, 0],
+                        ("degree_centrality", true, 1) => [2, 3, 1, 0],
+                        ("degree_centrality", true, 2) => [2, 3, 2, 1],
+                        ("degree_centrality", _, _) => [0, 0, 1, 1],
+                        ("in_degree_centrality", _, 0) => [2, 1, 1, 0],
+                        ("in_degree_centrality", _, 1) => [1, 1, 1, 0],
+                        ("in_degree_centrality", _, 2) => [1, 1, 1, 1],
+                        ("in_degree_centrality", _, _) => [0, 0, 0, 1],
+                        ("out_degree_centrality", _, 0 | 2) => [1, 2, 1, 0],
+                        ("out_degree_centrality", _, 1) => [1, 2, 0, 0],
+                        ("out_degree_centrality", _, _) => [0, 0, 1, 0],
+                        _ => unreachable!(),
                     }
                 } else if *metric == "core_number" {
                     match tick {
@@ -490,22 +519,38 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                     .into_iter()
                     .enumerate()
                     .filter(|(index, _)| tick != 3 || *index != 1)
-                    .map(|(index, value)| (((index + 1) as u128, value), 1))
+                    .map(|(index, value)| {
+                        let value = if degree {
+                            let denominator = if tick == 3 { 2.0 } else { 3.0 };
+                            let score = if *metric == "degree_centrality" {
+                                value as f64 * (1.0 / denominator)
+                            } else {
+                                value as f64 / denominator
+                            };
+                            CanonicalScalar::Float(CanonicalF64::new(score))
+                        } else if *metric == "clustering_coefficient" {
+                            CanonicalScalar::Float(CanonicalF64::new(value as f64))
+                        } else {
+                            CanonicalScalar::Int(value)
+                        };
+                        (((index + 1) as u128, value), 1)
+                    })
                     .collect();
                 let mut expected = current.clone();
                 for (row, weight) in previous.iter() {
-                    *expected.entry(*row).or_default() -= weight;
+                    *expected.entry(row.clone()).or_default() -= weight;
                 }
                 let expected: Vec<_> = expected
                     .into_iter()
                     .filter(|(_, weight)| *weight != 0)
                     .map(|((vertex, value), weight)| {
-                        let value = if component {
-                            WireValue::Vertex(value as u128)
-                        } else if *metric == "clustering_coefficient" {
-                            WireValue::Float(value as f64)
-                        } else {
-                            WireValue::Int(value)
+                        let value = match value {
+                            CanonicalScalar::Int(value) if component => {
+                                WireValue::Vertex(value as u128)
+                            }
+                            CanonicalScalar::Int(value) => WireValue::Int(value),
+                            CanonicalScalar::Float(value) => WireValue::Float(value.get()),
+                            _ => unreachable!(),
                         };
                         (weight, vec![WireValue::Vertex(vertex), value])
                     })
@@ -543,7 +588,7 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                 .write(&commit, hidden)
                 .await
                 .unwrap();
-            for (_, a, b, _) in &mut subscriptions {
+            for (_, _, a, b, _) in &mut subscriptions {
                 assert!(success(poll(&root, clean, &clean_token, a).await).is_none());
                 assert!(success(poll(&root, noisy, &noisy_token, b).await).is_none());
             }
@@ -563,7 +608,7 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                     subscribe(&root, db, &denied, &statement).await,
                     ErrorCode::Budget,
                 );
-                assert_eq!(db.subscriptions.load(Ordering::Acquire), 6);
+                assert_eq!(db.subscriptions.load(Ordering::Acquire), subscriptions.len());
             }
             let unsupported = request(
                 "SUBSCRIBE TO CALL fnx.degree_centrality({parallel:'collapse'}) YIELD vertex,score LIMIT 0",
@@ -572,9 +617,9 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                 subscribe(&root, db, token, &unsupported).await,
                 ErrorCode::Statement,
             );
-            assert_eq!(db.subscriptions.load(Ordering::Acquire), 6);
+            assert_eq!(db.subscriptions.load(Ordering::Acquire), subscriptions.len());
         }
-        for (_, a, b, _) in &mut subscriptions {
+        for (_, _, a, b, _) in &mut subscriptions {
             let changed = noisy_token
                 .attenuate(Restriction::Relations(Scope::only([])))
                 .unwrap();

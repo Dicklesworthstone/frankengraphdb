@@ -138,6 +138,15 @@ fn circuit(
         });
     }
     if let Some((source, _)) = set::analytic_procedure(query, scoped)? {
+        if let set::AnalyticSource::Degree {
+            vertices,
+            edges,
+            profile,
+        } = source
+        {
+            return circuit(cx, &vertices, scoped)?
+                .combine(circuit(cx, &edges, scoped)?, profile.derived_nodes());
+        }
         if let set::AnalyticSource::Acyclic {
             vertices,
             edges,

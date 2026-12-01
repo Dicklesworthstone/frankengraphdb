@@ -4,6 +4,7 @@
 //! Rebuild prepares a complete replacement suffix before swapping any old node.
 
 mod acyclic;
+mod degree;
 
 use super::*;
 use fgdb_delta_types::zset::components::kcore::CoreProjection;
@@ -37,6 +38,11 @@ pub(super) enum AnalyticTopology {
 }
 
 pub(super) enum AnalyticSource {
+    Degree {
+        vertices: Box<PreparedGraphSet>,
+        edges: Box<PreparedGraphSet>,
+        profile: degree::Profile,
+    },
     Acyclic {
         vertices: Box<PreparedGraphSet>,
         edges: Box<PreparedGraphSet>,
@@ -304,6 +310,17 @@ pub(super) fn analytic_procedure(
                 keep_self_loops: options.projection.self_loops == SelfLoopPolicy::Keep,
             },
             output,
+        )));
+    }
+    if let Some(profile) = degree::Profile::for_call(&bound, options.projection)? {
+        let (vertices, edges) = topology_sources(relations, labels)?;
+        return Ok(Some((
+            AnalyticSource::Degree {
+                vertices,
+                edges,
+                profile,
+            },
+            degree::output_projection(query, &bound)?,
         )));
     }
     if !labels.is_all()
@@ -912,6 +929,17 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             analytic_procedure(query, self.database.active_registration_scope.is_some())?
         {
             let state = match source {
+                AnalyticSource::Degree {
+                    vertices,
+                    edges,
+                    profile,
+                } => StandingQuery::Projection(Box::new(self.compile_degree(
+                    cx,
+                    (&vertices, &edges),
+                    profile,
+                    policy,
+                    checkpoint,
+                )?)),
                 AnalyticSource::Acyclic {
                     vertices,
                     edges,
