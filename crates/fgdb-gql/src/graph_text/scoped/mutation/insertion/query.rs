@@ -137,6 +137,31 @@ impl<'a> ReturnLeaves<'a> for InsertLeaves<'_, 'a> {
             .map_input(parser, self.syntax, self.source, source, input)
     }
 
+    fn map_properties(
+        &mut self,
+        parser: &mut Parser<'a>,
+        source: Name<'a>,
+    ) -> Result<ReadValueTemplate, GraphPatternTextError> {
+        if self.source[..parser.visible_width(self.source)]
+            .iter()
+            .any(|(name, kind)| {
+                name.text == source.text
+                    && matches!(kind, GraphSetColumnType::Vertex | GraphSetColumnType::Edge)
+            })
+        {
+            // A previous write may have changed this imported element. Read
+            // its complete admitted map through the final staged graph.
+            let column = self.map_input(parser, source, ReturnMapInput::Identity)?;
+            return Ok(ReadValueTemplate::ElementMetadata {
+                kind: crate::GraphElementMetadata::Properties,
+                value: Box::new(ReadValueTemplate::Column(column)),
+                catalog: parser.syntax.element_catalog.request(),
+            });
+        }
+        self.map_input(parser, source, ReturnMapInput::Properties)
+            .map(ReadValueTemplate::Column)
+    }
+
     fn types(&self) -> Vec<GraphSetColumnType> {
         self.returning
             .bindings
