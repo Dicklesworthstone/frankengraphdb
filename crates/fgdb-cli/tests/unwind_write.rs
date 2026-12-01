@@ -356,6 +356,24 @@ fn a_map_parameter_binds_as_the_property_map_it_holds() {
     }
     assert_eq!(row_count(&fixture.query("MATCH (n:Entity) RETURN n")), 3);
 
+    // One driver document carries identity separately from its property map.
+    success(&write(
+        r#"{"id":4,"record":{"id":4,"name":"Dee"}}"#,
+        "CREATE (n:Entity $props.record)",
+    ));
+    let patched = write(
+        r#"{"id":4,"record":{"score":12}}"#,
+        "MATCH (n:Entity {id:$props.id}) SET n += $props.record RETURN n.name, n.score",
+    );
+    success(&patched);
+    rows(&patched, &[&[text("Dee"), int(12)]]);
+    let cleared = write(
+        r#"{"id":4,"record":{}}"#,
+        "MATCH (n:Entity {id:$props.id}) SET n = $props.record RETURN n.id, n.name, n.score",
+    );
+    success(&cleared);
+    rows(&cleared, &[&[null(), null(), null()]]);
+
     // A record's array is a stored List, through the spliced map, with or
     // without RETURN.
     let list = || {

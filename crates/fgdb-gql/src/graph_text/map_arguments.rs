@@ -7,7 +7,9 @@
 //! arguments can bind such a statement. There each such `$name` is spliced as
 //! the literal map of its argument, one fresh scalar parameter per key:
 //! `SET n += {`a`: $aa, `b`: $ab}`. A literal map is the existing syntax for
-//! simultaneous property assignments, so every compiler keeps its own meaning
+//! simultaneous property assignments. A nested map such as `$record.props`
+//! uses the same recipe, checked against that nested map at each binding.
+//! Every compiler keeps its own meaning
 //! for it, including `SET n = {}` unsetting every property.
 //!
 //! A site is lexical: a SET item that is exactly `name += $p` or `name = $p`,
@@ -70,6 +72,7 @@ pub struct GqlMapArgumentText {
 /// the key binds.
 struct SplicedMap {
     parameter: Box<str>,
+    path: Box<[Box<str>]>,
     keys: Box<[(Box<str>, Box<str>)]>,
 }
 
@@ -91,8 +94,8 @@ struct SplicedRows {
 /// Where a statement's text reads a map argument.
 #[derive(Clone, Copy)]
 enum Site {
-    /// The parameter token standing where a property map does.
-    Map(usize),
+    /// A property map: its parameter token through its last field, inclusive.
+    Map(usize, usize),
     /// `$p.k1.k2` in a pattern: the parameter token and the last key's.
     Field(usize, usize),
     /// `SET n += row`: the alias token there, and the list parameter token
@@ -104,7 +107,7 @@ impl Site {
     /// The token of the argument the site reads.
     fn parameter(self) -> usize {
         match self {
-            Self::Map(parameter) | Self::Field(parameter, _) => parameter,
+            Self::Map(parameter, _) | Self::Field(parameter, _) => parameter,
             Self::Rows { list, .. } => list,
         }
     }
@@ -197,13 +200,18 @@ impl GqlMapArgumentText {
                 };
                 let bound = arguments.get(name)?;
                 let admitted = match (site, &bound) {
-                    (Site::Map(_), GqlParameterValue::Map(map)) => {
-                        map.entries().all(|(key, _)| Self::delimitable_key(key))
+                    (Site::Map(parameter, last), GqlParameterValue::Map(map)) => {
+                        field(map.value(), &path(&tokens, parameter, last))
+                            .ok()
+                            .and_then(GraphValue::as_map)
+                            .is_some_and(|(keys, _)| {
+                                keys.iter().all(|key| Self::delimitable_key(key))
+                            })
                     }
                     (Site::Field(parameter, last), GqlParameterValue::Map(map)) => {
                         field(map.value(), &path(&tokens, parameter, last))
                             .ok()
-                            .and_then(|value| argument(&value))
+                            .and_then(argument)
                             .is_some()
                     }
                     (Site::Rows { .. }, GqlParameterValue::List(list)) => {
@@ -228,7 +236,7 @@ impl GqlMapArgumentText {
             }
         }
         for (site, name, _) in &sites {
-            if let (Site::Map(_) | Site::Field(..), Some(count)) = (site, occurrences.get_mut(name))
+            if let (Site::Map(..) | Site::Field(..), Some(count)) = (site, occurrences.get_mut(name))
             {
                 *count -= 1;
             }
@@ -254,10 +262,12 @@ impl GqlMapArgumentText {
             lowered.push_str(&text[copied..start]);
             let generated = lowered.len();
             match (*site, bound) {
-                (Site::Map(_), GqlParameterValue::Map(map)) => {
+                (Site::Map(parameter, last), GqlParameterValue::Map(map)) => {
+                    let path = path(&tokens, parameter, last);
+                    let (source_keys, _) = field(map.value(), &path).ok()?.as_map()?;
                     lowered.push('{');
                     let mut keys = Vec::new();
-                    for (index, (key, _)) in map.entries().enumerate() {
+                    for (index, key) in source_keys.iter().enumerate() {
                         let parameter = fresh_parameter(&mut reserved, &mut cursor)?;
                         if index != 0 {
                             lowered.push_str(", ");
@@ -266,11 +276,12 @@ impl GqlMapArgumentText {
                         lowered.push_str(key);
                         lowered.push_str("`: $");
                         lowered.push_str(&parameter);
-                        keys.push((key.into(), parameter.into()));
+                        keys.push((key.clone(), parameter.into()));
                     }
                     lowered.push('}');
                     maps.push(SplicedMap {
                         parameter: (*name).into(),
+                        path,
                         keys: keys.into_boxed_slice(),
                     });
                 }
@@ -384,26 +395,31 @@ impl GqlMapArgumentText {
                     .map_err(GqlMapArgumentError::Parameter)?;
             }
         }
-        for SplicedMap { parameter, keys } in &self.maps {
+        for SplicedMap {
+            parameter,
+            path,
+            keys,
+        } in &self.maps
+        {
             let Some(GqlParameterValue::Map(map)) = arguments.get(parameter) else {
                 return Err(GqlMapArgumentError::ExpectedMap {
                     parameter: parameter.clone(),
                 });
             };
-            if map.entries().count() != keys.len()
-                || map
-                    .entries()
-                    .zip(keys)
-                    .any(|((key, _), (lowered, _))| key != &**lowered)
-            {
+            let (current_keys, values) = bound_field(map.value(), parameter, path)?
+                .as_map()
+                .ok_or_else(|| GqlMapArgumentError::ExpectedMap {
+                    parameter: field_name(parameter, path),
+                })?;
+            if current_keys.iter().ne(keys.iter().map(|(key, _)| key)) {
                 return Err(GqlMapArgumentError::KeysDiffer {
-                    parameter: parameter.clone(),
+                    parameter: field_name(parameter, path),
                 });
             }
-            for ((_, value), (_, name)) in map.entries().zip(keys) {
+            for (value, (_, name)) in values.iter().zip(keys) {
                 let value =
                     argument(value).ok_or_else(|| GqlMapArgumentError::UnsupportedValue {
-                        parameter: parameter.clone(),
+                        parameter: field_name(parameter, path),
                     })?;
                 derived
                     .insert(&**name, value)
@@ -422,17 +438,8 @@ impl GqlMapArgumentText {
                 });
             };
             // `$m.a.b` past a scalar `$m.a` names `m.a` as the non-map.
-            let value = field(map.value(), path).map_err(|depth| {
-                let mut prefix = parameter.to_string();
-                for key in &path[..depth] {
-                    prefix.push('.');
-                    prefix.push_str(key);
-                }
-                GqlMapArgumentError::ExpectedMap {
-                    parameter: prefix.into(),
-                }
-            })?;
-            let value = argument(&value).ok_or_else(|| GqlMapArgumentError::UnsupportedValue {
+            let value = bound_field(map.value(), parameter, path)?;
+            let value = argument(value).ok_or_else(|| GqlMapArgumentError::UnsupportedValue {
                 parameter: parameter.clone(),
             })?;
             derived
@@ -573,7 +580,7 @@ fn property_map_sites(text: &str, tokens: &[Token<'_>]) -> Vec<Site> {
             statement_sites(text, statement)
                 .into_iter()
                 .map(|site| match site {
-                    Site::Map(at) => Site::Map(base + at),
+                    Site::Map(start, end) => Site::Map(base + start, base + end),
                     Site::Field(start, end) => Site::Field(base + start, base + end),
                     Site::Rows { alias, list } => Site::Rows {
                         alias: base + alias,
@@ -600,14 +607,17 @@ fn statement_sites(text: &str, tokens: &[Token<'_>]) -> Vec<Site> {
         match token.kind {
             TokenKind::Punct(open @ (b'(' | b'[' | b'{')) => {
                 if depth == 0 && clause == Clause::Pattern && open != b'{' {
-                    sites.extend(pattern_site(tokens, index, open).map(Site::Map));
+                    sites.extend(pattern_site(text, tokens, index, open));
                 }
                 depth += 1;
             }
             TokenKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
             // Inside a pattern, `$p.k` is a constant wherever it stands.
             TokenKind::Parameter(_) if depth > 0 && clause == Clause::Pattern => {
-                sites.extend(field_site(text, tokens, index));
+                // A whole property map was classified at the opening delimiter.
+                if !matches!(sites.last(), Some(Site::Map(start, _)) if *start == index) {
+                    sites.extend(field_end(text, tokens, index).map(|end| Site::Field(index, end)));
+                }
             }
             TokenKind::Punct(b',') if depth == 0 && clause == Clause::Set => item = Some(index + 1),
             TokenKind::Word(word) if depth == 0 && is_clause(word) => {
@@ -646,7 +656,9 @@ fn set_site(
     }
     let operand = next + 1;
     let site = match tokens.get(operand)?.kind {
-        TokenKind::Parameter(_) => Site::Map(operand),
+        TokenKind::Parameter(_) => {
+            Site::Map(operand, field_end(text, tokens, operand).unwrap_or(operand))
+        }
         TokenKind::Word(alias) if plain(text, &tokens[operand]) => {
             let &(_, list) = rows.iter().find(|(row, _)| *row == alias)?;
             Site::Rows {
@@ -656,7 +668,11 @@ fn set_site(
         }
         _ => return None,
     };
-    match tokens.get(operand + 1)?.kind {
+    let last = match site {
+        Site::Map(_, end) => end,
+        _ => operand,
+    };
+    match tokens.get(last + 1)?.kind {
         TokenKind::End | TokenKind::Punct(b',' | b';') => Some(site),
         TokenKind::Word(word) if is_clause(word) => Some(site),
         _ => None,
@@ -702,7 +718,7 @@ fn unwound_rows<'t>(text: &str, tokens: &[Token<'t>]) -> Vec<(&'t str, usize)> {
 
 /// `(n:L $p)` or `[r:T*1..2 $p]`: the parameter closes a pattern that holds
 /// only a variable, labels or a length before it.
-fn pattern_site(tokens: &[Token<'_>], open: usize, delimiter: u8) -> Option<usize> {
+fn pattern_site(text: &str, tokens: &[Token<'_>], open: usize, delimiter: u8) -> Option<Site> {
     let close = if delimiter == b'(' { b')' } else { b']' };
     let mut at = open + 1;
     while matches!(
@@ -717,13 +733,15 @@ fn pattern_site(tokens: &[Token<'_>], open: usize, delimiter: u8) -> Option<usiz
     let TokenKind::Parameter(_) = tokens.get(at)?.kind else {
         return None;
     };
-    matches!(tokens.get(at + 1)?.kind, TokenKind::Punct(c) if c == close).then_some(at)
+    let last = field_end(text, tokens, at).unwrap_or(at);
+    matches!(tokens.get(last + 1)?.kind, TokenKind::Punct(c) if c == close)
+        .then_some(Site::Map(at, last))
 }
 
 /// `$p.k1.k2` starting at the parameter token: each key a plain name, with
 /// nothing between the tokens, so that `p_k1_k2` is a parameter name the
 /// lexer reads.
-fn field_site(text: &str, tokens: &[Token<'_>], parameter: usize) -> Option<Site> {
+fn field_end(text: &str, tokens: &[Token<'_>], parameter: usize) -> Option<usize> {
     let TokenKind::Parameter(name) = tokens[parameter].kind else {
         return None;
     };
@@ -750,7 +768,6 @@ fn field_site(text: &str, tokens: &[Token<'_>], parameter: usize) -> Option<Site
     (length <= MAX_PATTERN_NAME_BYTES)
         .then_some(last)
         .flatten()
-        .map(|last| Site::Field(parameter, last))
 }
 
 /// A name token spelled as its name, not delimited: `` `a` `` lexes as the
@@ -762,8 +779,7 @@ fn plain(text: &str, token: &Token<'_>) -> bool {
 /// The bytes a site's tokens span in the statement; its names are plain.
 fn site_span(tokens: &[Token<'_>], site: Site) -> (usize, usize) {
     let (first, last) = match site {
-        Site::Map(parameter) => (parameter, parameter),
-        Site::Field(parameter, last) => (parameter, last),
+        Site::Map(parameter, last) | Site::Field(parameter, last) => (parameter, last),
         Site::Rows { alias, .. } => (alias, alias),
     };
     let end = match tokens[last].kind {
@@ -828,7 +844,7 @@ fn plain_name(name: &str) -> bool {
 
 /// The keys of the field site `$p.k1.k2` ending at `last`.
 fn path(tokens: &[Token<'_>], parameter: usize, last: usize) -> Box<[Box<str>]> {
-    (tokens[parameter + 2..=last].iter().step_by(2))
+    (tokens[parameter + 1..last + 1].iter().skip(1).step_by(2))
         .filter_map(|token| match token.kind {
             TokenKind::Word(key) | TokenKind::DelimitedKeyword(key) => Some(key.into()),
             _ => None,
@@ -839,7 +855,8 @@ fn path(tokens: &[Token<'_>], parameter: usize, last: usize) -> Box<[Box<str>]> 
 /// The value the keys `path` reach in `map`: NULL for a missing key or past
 /// a NULL, as `$m.k` reads anywhere. Past any other value that is not a map,
 /// the number of keys read before it.
-fn field(map: &GraphValue, path: &[Box<str>]) -> Result<GraphValue, usize> {
+fn field<'a>(map: &'a GraphValue, path: &[Box<str>]) -> Result<&'a GraphValue, usize> {
+    static NULL: GraphValue = GraphValue::Scalar(CanonicalScalar::Null);
     let mut value = map;
     for (depth, key) in path.iter().enumerate() {
         if matches!(value, GraphValue::Scalar(CanonicalScalar::Null)) {
@@ -848,10 +865,29 @@ fn field(map: &GraphValue, path: &[Box<str>]) -> Result<GraphValue, usize> {
         let (keys, values) = value.as_map().ok_or(depth)?;
         match keys.binary_search_by(|stored| stored.as_bytes().cmp(key.as_bytes())) {
             Ok(at) => value = &values[at],
-            Err(_) => return Ok(GraphValue::Scalar(CanonicalScalar::Null)),
+            Err(_) => return Ok(&NULL),
         }
     }
-    Ok(value.clone())
+    Ok(value)
+}
+
+fn field_name(parameter: &str, path: &[Box<str>]) -> Box<str> {
+    let mut name = parameter.to_owned();
+    for key in path {
+        name.push('.');
+        name.push_str(key);
+    }
+    name.into()
+}
+
+fn bound_field<'a>(
+    map: &'a GraphValue,
+    parameter: &str,
+    path: &[Box<str>],
+) -> Result<&'a GraphValue, GqlMapArgumentError> {
+    field(map, path).map_err(|depth| GqlMapArgumentError::ExpectedMap {
+        parameter: field_name(parameter, &path[..depth]),
+    })
 }
 
 /// One map entry as the scalar (or collection) argument its key binds.
@@ -979,6 +1015,65 @@ mod tests {
                 parameter: "m".into()
             }
         );
+    }
+
+    #[test]
+    fn nested_property_maps_rebind_their_own_keys_and_values() {
+        let document = |id, name| {
+            let props = GraphValue::map(vec![("score".into(), int(id))]).unwrap();
+            let body = GraphValue::map(vec![("props".into(), props)]).unwrap();
+            map(&[("id", int(id)), ("body", body), (name, int(0))])
+        };
+        let args = document(1, "extra");
+        for text in [
+            "MATCH (n {id: $m.id}) SET n += $m.body.props",
+            "MATCH (n) SET n = $m.body.props",
+            "CREATE (n:L $m.body.props)",
+            "MATCH (a), (b) MERGE (a)-[r:R $m.body.props]->(b)",
+            "MERGE (n:L {id: $m.id}) ON CREATE SET n += $m.body.props RETURN n.score",
+        ] {
+            let (recipe, first) = GqlMapArgumentText::lower(text, &args).expect(text);
+            assert!(recipe.text().contains("{`score`: $aa}"), "{text}");
+            assert_eq!(
+                recipe.original_offset(recipe.text().find("`score`").unwrap()),
+                text.find("$m.body.props").unwrap()
+            );
+            assert_eq!(first.get("aa"), arguments_entry(1));
+            let later = recipe.arguments(&document(9, "different")).unwrap();
+            assert_eq!(later.get("aa"), arguments_entry(9));
+            assert!(later.get("m").is_none());
+            if text.contains("$m.id") {
+                assert_eq!(later.get("m_id"), arguments_entry(9));
+            }
+            let empty = GraphValue::map(vec![]).unwrap();
+            for (body, expected) in [
+                (
+                    int(2),
+                    GqlMapArgumentError::ExpectedMap {
+                        parameter: "m.body".into(),
+                    },
+                ),
+                (
+                    empty.clone(),
+                    GqlMapArgumentError::ExpectedMap {
+                        parameter: "m.body.props".into(),
+                    },
+                ),
+                (
+                    GraphValue::map(vec![("props".into(), empty)]).unwrap(),
+                    GqlMapArgumentError::KeysDiffer {
+                        parameter: "m.body.props".into(),
+                    },
+                ),
+            ] {
+                let changed = map(&[("id", int(1)), ("body", body)]);
+                assert_eq!(recipe.arguments(&changed).unwrap_err(), expected);
+            }
+        }
+        assert!(
+            GqlMapArgumentText::lower_fields("MATCH (n:L $m.body.props) RETURN n", &args).is_none()
+        );
+        assert!(GqlMapArgumentText::lower("MATCH (n) SET n += $m.body.props + 1", &args).is_none());
     }
 
     fn arguments_entry(value: i64) -> Option<GqlParameterValue> {
