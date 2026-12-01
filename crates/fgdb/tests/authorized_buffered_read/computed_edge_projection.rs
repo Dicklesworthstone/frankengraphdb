@@ -73,7 +73,8 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
         let authority = issuer();
         let token = authority.issue_at(&grant(2), 100).unwrap();
         let mut reader = session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
-        let payload = CanonicalScalar::bytes(vec![0x66; 32 * 1024]).unwrap();
+        let payload_bytes = 56 * 1024;
+        let payload = CanonicalScalar::bytes(vec![0x66; payload_bytes]).unwrap();
         let args = GqlParameters::new()
             .with_scalar("payload", payload.clone())
             .unwrap();
@@ -86,12 +87,18 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
             .unwrap();
         let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
         let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
-        assert!(matches!(
-            cursor.next().await.unwrap(),
-            Err(AuthorizedBufferedError::Read(
-                fgdb::BufferedReadError::Memory(_)
-            ))
-        ));
+        let refusal = cursor
+            .next()
+            .await
+            .unwrap()
+            .expect_err("both bound copies must exceed the available host pool");
+        assert!(
+            matches!(
+                refusal,
+                AuthorizedBufferedError::Read(fgdb::BufferedReadError::Memory(_))
+            ),
+            "{refusal:?}"
+        );
         assert_eq!(cursor.state(), VertexScanState::Failed);
         assert!(cursor.next().await.is_none());
         drop(cursor);
@@ -113,7 +120,7 @@ fn computed_cold_edge_memory_refusal_is_typed_fused_and_reusable() {
         cursor.close();
         drop(cursor);
         drop(reader);
-        assert!(pool.used() >= 64 * 1024);
+        assert!(pool.used() >= 2 * payload_bytes);
         drop(held);
         assert_eq!(pool.used(), 0);
     });

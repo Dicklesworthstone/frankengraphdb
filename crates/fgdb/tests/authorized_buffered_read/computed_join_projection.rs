@@ -188,7 +188,8 @@ fn computed_join_host_memory_refusal_releases_the_frame_and_permits_reuse() {
         )
         .await
         .unwrap();
-        let payload = CanonicalScalar::bytes(vec![0x68; 32 * 1024]).unwrap();
+        let payload_bytes = 56 * 1024;
+        let payload = CanonicalScalar::bytes(vec![0x68; payload_bytes]).unwrap();
         let args = GqlParameters::new()
             .with_scalar("payload", payload.clone())
             .unwrap();
@@ -201,12 +202,18 @@ fn computed_join_host_memory_refusal_releases_the_frame_and_permits_reuse() {
             .unwrap();
         let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
         let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
-        assert!(matches!(
-            cursor.next().await.unwrap(),
-            Err(AuthorizedBufferedError::Read(
-                fgdb::BufferedReadError::Memory(_)
-            ))
-        ));
+        let refusal = cursor
+            .next()
+            .await
+            .unwrap()
+            .expect_err("both bound copies must exceed the available host pool");
+        assert!(
+            matches!(
+                refusal,
+                AuthorizedBufferedError::Read(fgdb::BufferedReadError::Memory(_))
+            ),
+            "{refusal:?}"
+        );
         assert_eq!(cursor.state(), VertexScanState::Failed);
         assert!(cursor.next().await.is_none());
         drop(cursor);
@@ -229,7 +236,7 @@ fn computed_join_host_memory_refusal_releases_the_frame_and_permits_reuse() {
         cursor.close();
         drop(cursor);
         drop(reader);
-        assert!(pool.used() >= 64 * 1024);
+        assert!(pool.used() >= 2 * payload_bytes);
         drop(held);
         assert_eq!(pool.used(), 0);
     });

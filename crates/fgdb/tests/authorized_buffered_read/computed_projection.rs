@@ -70,7 +70,8 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
         let authority = issuer();
         let token = authority.issue_at(&grant(2), 100).unwrap();
         let mut reader = session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
-        let payload = CanonicalScalar::bytes(vec![0x64; 32 * 1024]).unwrap();
+        let payload_bytes = 56 * 1024;
+        let payload = CanonicalScalar::bytes(vec![0x64; payload_bytes]).unwrap();
         let args = GqlParameters::new()
             .with_scalar("payload", payload.clone())
             .unwrap();
@@ -82,15 +83,21 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
             )
             .unwrap();
         let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
-        // Leave ample room for this fixture's small native row and one cold
-        // frame. The two large VM values need their own host-pool admission.
+        // Leave room for the small native row and cold frame. The two output
+        // copies alone exceed the remaining allowance.
         let occupied = pool.reserve(&cx, pool.available() - 96 * 1024).unwrap();
-        assert!(matches!(
-            cursor.next().await.unwrap(),
-            Err(AuthorizedBufferedError::Read(
-                fgdb::BufferedReadError::Memory(_)
-            ))
-        ));
+        let refusal = cursor
+            .next()
+            .await
+            .unwrap()
+            .expect_err("both bound copies must exceed the available host pool");
+        assert!(
+            matches!(
+                refusal,
+                AuthorizedBufferedError::Read(fgdb::BufferedReadError::Memory(_))
+            ),
+            "{refusal:?}"
+        );
         assert_eq!(cursor.state(), VertexScanState::Failed);
         assert!(cursor.next().await.is_none());
         drop(cursor);
@@ -116,7 +123,7 @@ fn cold_computed_bound_payload_refuses_host_memory_and_can_be_reexecuted() {
         cursor.close();
         drop(cursor);
         drop(reader);
-        assert!(pool.used() >= 64 * 1024);
+        assert!(pool.used() >= 2 * payload_bytes);
         drop(held);
         assert_eq!(pool.used(), 0);
     });
