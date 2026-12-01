@@ -31,6 +31,7 @@ const Q: PropertyKeyId = PropertyKeyId(2);
 const NAME: PropertyKeyId = PropertyKeyId(3);
 const BORN: PropertyKeyId = PropertyKeyId(4);
 const SINCE: PropertyKeyId = PropertyKeyId(5);
+const STAR: PropertyKeyId = PropertyKeyId(6);
 const SEEDS: [u64; 3] = [0x1a5e_0001, 0x1a5e_1027, 0x1a5e_a913];
 
 fn keys() -> DatabaseKeys {
@@ -57,6 +58,46 @@ fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
         (GraphSymbolKind::Property, "born") => Some(GraphSymbol::Property(BORN)),
         (GraphSymbolKind::Property, "since") => Some(GraphSymbol::Property(SINCE)),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Catalog;
+
+impl fgdb_gql::GraphSymbolResolver for Catalog {
+    fn resolve_symbol(&mut self, kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
+        if (kind, name) == (GraphSymbolKind::Property, "*") {
+            Some(GraphSymbol::Property(STAR))
+        } else {
+            symbols(kind, name)
+        }
+    }
+
+    fn reverse_catalog(&self) -> Option<fgdb_gql::ReverseSymbolCatalog> {
+        let mut catalog = fgdb_gql::ReverseSymbolCatalog::new();
+        for (id, name) in [
+            (PERSON, "Person"),
+            (SOURCE, "Source"),
+            (COPY, "Copy"),
+            (COUNT, "Count"),
+            (EXISTS, "Exists"),
+        ] {
+            catalog.insert_label(id, name);
+        }
+        catalog.insert_relation(R, "R");
+        catalog.insert_relation(T, "T");
+        catalog.insert_relation(COUNTED, "COUNT");
+        for (key, name) in [
+            (P, "p"),
+            (Q, "q"),
+            (NAME, "name"),
+            (BORN, "born"),
+            (SINCE, "since"),
+            (STAR, "*"),
+        ] {
+            catalog.insert_property(key, name);
+        }
+        Some(catalog)
     }
 }
 
@@ -1415,7 +1456,7 @@ fn vertex_merge_steps_apply_on_and_set_clauses_per_row() {
                 &commit,
                 text,
                 &GqlParameters::new(),
-                symbols,
+                Catalog,
                 R,
                 policy(),
                 |request| {
@@ -3531,7 +3572,7 @@ fn computed_relationship_merge_endpoints_return_post_write_properties_and_maps()
                 &commit,
                 text,
                 &GqlParameters::new(),
-                symbols,
+                Catalog,
                 R,
                 limits,
                 |request| {
@@ -3703,36 +3744,6 @@ fn computed_relationship_merge_endpoints_return_post_write_properties_and_maps()
 /// the element domain for ON actions, without moving their frozen read cut.
 #[test]
 fn computed_relationship_merge_actions_copy_complete_endpoint_maps_atomically() {
-    #[derive(Clone, Copy)]
-    struct Catalog;
-    const STAR: PropertyKeyId = PropertyKeyId(6);
-    impl fgdb_gql::GraphSymbolResolver for Catalog {
-        fn resolve_symbol(&mut self, kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
-            if (kind, name) == (GraphSymbolKind::Property, "*") {
-                Some(GraphSymbol::Property(STAR))
-            } else {
-                symbols(kind, name)
-            }
-        }
-        fn reverse_catalog(&self) -> Option<fgdb_gql::ReverseSymbolCatalog> {
-            let mut catalog = fgdb_gql::ReverseSymbolCatalog::new();
-            catalog.insert_label(SOURCE, "Source");
-            catalog.insert_relation(R, "R");
-            catalog.insert_relation(T, "T");
-            for (key, name) in [
-                (P, "p"),
-                (Q, "q"),
-                (NAME, "name"),
-                (BORN, "born"),
-                (SINCE, "since"),
-                (STAR, "*"),
-            ] {
-                catalog.insert_property(key, name);
-            }
-            Some(catalog)
-        }
-    }
-
     let ((), report) = run_async_under_lab(0x1a5e_c4d2, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
         let (commit, cx, txcx) = (contexts.commit(), contexts.query(), contexts.txn());
