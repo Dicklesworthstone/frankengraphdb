@@ -62,13 +62,8 @@ const PACK_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 12;
 const ENTRY_BYTES: usize = 44;
 
-// One charge per table occurrence, including older copies. This covers the
-// location maps' spare buckets and coexistence during growth, duplicate-copy
-// vectors, and the pack's two membership bitmaps. Existing entries keep their
-// allowance while a later pack grows either map. These are conservative
-// capacity bounds, not allocator/RSS measurements.
-const DISCOVERY_ENTRY_BYTES: usize = 256;
 const DISCOVERY_FILE_BYTES: usize = 4096;
+const DISCOVERY_INDEX_OVERHEAD: usize = 64;
 
 // The raw table and decoded entries coexist until index insertion completes.
 const DISCOVERY_DECODE_ENTRY_BYTES: usize = 2 * (ENTRY_BYTES + size_of::<(ObjectId, u64, u32)>());
@@ -150,6 +145,42 @@ pub(super) enum Located {
     None,
     One(Location),
     Several(Vec<Location>),
+    Buffered {
+        index: Arc<BufferedLocations>,
+        range: std::ops::Range<usize>,
+    },
+}
+
+impl Located {
+    pub(super) fn iter(&self) -> impl Iterator<Item = Location> + '_ {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let location = match self {
+                Self::None => None,
+                Self::One(location) => (at == 0).then_some(*location),
+                Self::Several(locations) => locations.get(at).copied(),
+                Self::Buffered { index, range } => {
+                    index.entries[range.clone()].get(at).map(|entry| entry.1)
+                }
+            };
+            at += 1;
+            location
+        })
+    }
+}
+
+/// Sorted storage used only by bounded discovery. A duplicate lookup can
+/// keep the original admitted array alive across copy retries, even when a
+/// later pack replaces the current index.
+pub(super) struct BufferedLocations {
+    entries: Vec<(ObjectId, Location)>,
+    _charge: MemoryCharge,
+}
+
+impl BufferedLocations {
+    fn first(&self, id: ObjectId) -> usize {
+        self.entries.partition_point(|(key, _)| key.0 < id.0)
+    }
 }
 
 /// Indexed member locations grouped under one physical file. These are hints,
@@ -448,6 +479,7 @@ struct Table {
     objects: HashMap<ObjectId, Location>,
     /// Older copies of an object some newer pack also holds.
     older: HashMap<ObjectId, Vec<Location>>,
+    buffered: Option<Arc<BufferedLocations>>,
     // All index allocations above drop before their discovery reservations.
     // Per-file allowance also covers this vector's geometric growth.
     discovery_charges: Vec<MemoryCharge>,
@@ -458,6 +490,14 @@ impl Table {
         if let Some(charge) = charge {
             self.discovery_charges.push(charge);
         }
+    }
+
+    fn preferred(&self, id: ObjectId) -> Option<Location> {
+        if let Some(index) = &self.buffered {
+            let entry = index.entries.get(index.first(id))?;
+            return (entry.0 == id).then_some(entry.1);
+        }
+        self.objects.get(&id).copied()
     }
 }
 
@@ -573,8 +613,11 @@ impl PackIndex {
     ) -> Result<(Option<MemoryCharge>, Option<MemoryCharge>), StoreError> {
         let count =
             usize::try_from(count).map_err(|_| discovery_memory(MemoryError::SizeOverflow))?;
+        // The immutable location array is admitted separately when this
+        // table is accepted. Keep only the two exact membership bitmaps here.
         let retained = count
-            .checked_mul(DISCOVERY_ENTRY_BYTES)
+            .div_ceil(64)
+            .checked_mul(2 * size_of::<std::sync::atomic::AtomicU64>())
             .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
         let temporary = count
             .checked_mul(DISCOVERY_DECODE_ENTRY_BYTES)
@@ -648,8 +691,6 @@ impl PackIndex {
                 // reader drops its decoded table and refunds only its charges.
                 continue;
             }
-            table.retain_discovery(name_charge);
-            table.seen.insert(file_name);
             if let Some(AdmittedTable {
                 len,
                 objects,
@@ -658,9 +699,11 @@ impl PackIndex {
             }) = admitted
             {
                 added |= !objects.is_empty();
+                self.register(cx, &mut table, path, len, objects)?;
                 table.retain_discovery(retained);
-                Self::insert(&mut table, path, len, objects);
             }
+            table.retain_discovery(name_charge);
+            table.seen.insert(file_name);
         }
         Ok(added)
     }
@@ -799,6 +842,80 @@ impl PackIndex {
         .await
     }
 
+    fn locations(
+        pack: u32,
+        objects: &PackEntries,
+    ) -> impl Iterator<Item = (ObjectId, Location)> + '_ {
+        objects
+            .iter()
+            .enumerate()
+            .map(move |(entry, &(id, offset, len))| {
+                let entry =
+                    u32::try_from(entry).expect("a pack table is far below u32::MAX entries");
+                (
+                    id,
+                    Location {
+                        pack,
+                        entry,
+                        offset,
+                        len,
+                    },
+                )
+            })
+    }
+
+    fn register(
+        &self,
+        cx: &impl StorageReadCx,
+        table: &mut Table,
+        path: PathBuf,
+        len: u64,
+        objects: PackEntries,
+    ) -> Result<(), StoreError> {
+        if let Some(pool) = &self.discovery_pool {
+            let pack = u32::try_from(table.packs.len()).expect("fewer than u32::MAX packs");
+            let previous = table
+                .buffered
+                .as_ref()
+                .map_or(&[][..], |index| &index.entries);
+            let count = previous
+                .len()
+                .checked_add(objects.len())
+                .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
+            let bytes = count
+                .checked_mul(size_of::<(ObjectId, Location)>())
+                .and_then(|entries| {
+                    entries.checked_add(size_of::<BufferedLocations>() + DISCOVERY_INDEX_OVERHEAD)
+                })
+                .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
+            // Keep the previous array admitted until its final user releases
+            // it. Each occurrence remains available, newest position first.
+            let charge = pool.reserve(cx, bytes).map_err(discovery_memory)?;
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(count).map_err(|_| {
+                discovery_memory(MemoryError::AllocationFailed { requested: bytes })
+            })?;
+            if entries.capacity() > count {
+                return Err(discovery_memory(MemoryError::SizeOverflow));
+            }
+            entries.extend_from_slice(previous);
+            entries.extend(Self::locations(pack, &objects));
+            entries.sort_unstable_by_key(|(id, location)| {
+                (
+                    id.0,
+                    std::cmp::Reverse(location.pack),
+                    std::cmp::Reverse(location.entry),
+                )
+            });
+            table.buffered = Some(Arc::new(BufferedLocations {
+                entries,
+                _charge: charge,
+            }));
+        }
+        Self::insert(table, path, len, objects);
+        Ok(())
+    }
+
     fn insert(table: &mut Table, path: PathBuf, len: u64, objects: PackEntries) {
         let pack = u32::try_from(table.packs.len()).expect("fewer than u32::MAX packs");
         let words = objects.len().div_ceil(64);
@@ -818,16 +935,11 @@ impl PackIndex {
         };
         pack_file.want_everything();
         table.packs.push(Arc::new(pack_file));
-        for (entry, (id, offset, len)) in objects.into_iter().enumerate() {
-            let entry = u32::try_from(entry).expect("a pack table is far below u32::MAX entries");
-            let location = Location {
-                pack,
-                entry,
-                offset,
-                len,
-            };
-            if let Some(previous) = table.objects.insert(id, location) {
-                table.older.entry(id).or_default().insert(0, previous);
+        if table.buffered.is_none() {
+            for (id, location) in Self::locations(pack, &objects) {
+                if let Some(previous) = table.objects.insert(id, location) {
+                    table.older.entry(id).or_default().insert(0, previous);
+                }
             }
         }
     }
@@ -863,10 +975,10 @@ impl PackIndex {
         .expect("a pack this store encoded");
         let mut table = self.table.write().expect("pack table");
         if !table.seen.contains(&file_name) {
+            self.register(cx, &mut table, path, len, objects)?;
             table.retain_discovery(name_charge);
             table.retain_discovery(retained);
             table.seen.insert(file_name);
-            Self::insert(&mut table, path, len, objects);
         }
         Ok(())
     }
@@ -874,6 +986,21 @@ impl PackIndex {
     /// Every packed copy of `id`, newest first.
     pub(super) fn locate(&self, id: ObjectId) -> Located {
         let table = self.table.read().expect("pack table");
+        if let Some(index) = &table.buffered {
+            let start = index.first(id);
+            let Some(entry) = index.entries.get(start).filter(|entry| entry.0 == id) else {
+                return Located::None;
+            };
+            let entries = &index.entries[start..];
+            if entries.get(1).is_none_or(|entry| entry.0 != id) {
+                return Located::One(entry.1);
+            }
+            let end = start + entries.partition_point(|entry| entry.0 == id);
+            return Located::Buffered {
+                index: Arc::clone(index),
+                range: start..end,
+            };
+        }
         let Some(&newest) = table.objects.get(&id) else {
             return Located::None;
         };
@@ -899,7 +1026,7 @@ impl PackIndex {
         let table = self.table.read().expect("pack table");
         let mut groups = BTreeMap::<u32, ReusePack>::new();
         for (at, id) in objects.into_iter().enumerate() {
-            let Some(&location) = table.objects.get(&id) else {
+            let Some(location) = table.preferred(id) else {
                 continue;
             };
             groups
@@ -1123,7 +1250,7 @@ impl PackIndex {
         }
         let table = self.table.read().expect("pack table");
         for id in named {
-            let Some(location) = table.objects.get(&id) else {
+            let Some(location) = table.preferred(id) else {
                 continue;
             };
             let pack = &table.packs[location.pack as usize];
@@ -1685,12 +1812,21 @@ mod cancellation_tests {
         (dir, vfs, bytes)
     }
 
+    fn buffered_entry_count(index: &PackIndex) -> usize {
+        let table = index.table.read().unwrap();
+        assert!(table.objects.is_empty());
+        assert!(table.older.is_empty());
+        let buffered = table.buffered.as_ref().unwrap();
+        assert_eq!(buffered.entries.len(), buffered.entries.capacity());
+        buffered.entries.len()
+    }
+
     #[test]
     fn bounded_discovery_refuses_before_table_body_reads_and_refunds() {
         let runtime = RuntimeBuilder::new().build().unwrap();
         let root = runtime.request_cx_with_budget(Budget::INFINITE);
         let cx = PurposeContexts::narrow_runtime_root(&root).query();
-        let (dir, vfs, _) = discovery_fixture(512);
+        let (dir, vfs, bytes) = discovery_fixture(512);
         let pool = MemoryPool::new(32 * 1024, 0).unwrap();
         let unrelated = pool.reserve(&cx, 1024).unwrap();
         assert!(matches!(
@@ -1710,7 +1846,13 @@ mod cancellation_tests {
         drop(unrelated);
         assert_eq!(pool.used(), 0);
 
-        let larger = MemoryPool::new(1024 * 1024, 0).unwrap();
+        let retained = discovery_path_bytes(&dir).unwrap()
+            + discovery_path_bytes(&dir.join(name(&bytes))).unwrap()
+            + 512 * size_of::<(ObjectId, Location)>()
+            + size_of::<BufferedLocations>()
+            + DISCOVERY_INDEX_OVERHEAD
+            + 16 * size_of::<std::sync::atomic::AtomicU64>();
+        let larger = MemoryPool::new(192 * 1024, 0).unwrap();
         let index = runtime
             .block_on(PackIndex::load_buffered_with_ecs(
                 &cx,
@@ -1720,8 +1862,8 @@ mod cancellation_tests {
                 larger.clone(),
             ))
             .unwrap();
-        assert_eq!(index.table.read().unwrap().objects.len(), 512);
-        assert!(larger.used() > 32 * 1024);
+        assert_eq!(buffered_entry_count(&index), 512);
+        assert_eq!(larger.used(), retained);
         drop(index);
         assert_eq!(larger.used(), 0);
     }
@@ -1749,12 +1891,14 @@ mod cancellation_tests {
                 ))
                 .unwrap(),
         );
-        let location = match index.locate(ObjectId([0; 32])) {
-            Located::Several(copies) => {
-                assert_eq!(copies.len(), 2);
-                copies[0]
-            }
-            _ => panic!("both physical copies must remain available"),
+        let copies = index.locate(ObjectId([0; 32]));
+        let location = {
+            let mut locations = copies.iter();
+            let location = locations.next().unwrap();
+            let older = locations.next().unwrap();
+            assert!(location.pack > older.pack);
+            assert!(locations.next().is_none());
+            location
         };
         assert_eq!(
             runtime
@@ -1764,8 +1908,18 @@ mod cancellation_tests {
         );
         assert_eq!(index.whole_reads(), 0);
         assert_eq!(*index.resident.lock().unwrap(), 0);
+        let original = pool.used();
+        let another = encode(&[(ObjectId([0; 32]), b"third copy")]);
+        let path = index.dir().join(name(&another));
+        std::fs::write(&path, &another).unwrap();
+        index.published(&cx, path, &another).unwrap();
+        assert_eq!(index.locate(ObjectId([0; 32])).iter().count(), 3);
+        assert_eq!(copies.iter().count(), 2);
+        let held = pool.used();
+        assert!(held > original);
+        drop(copies);
+        assert!(pool.used() < held);
         let retained = pool.used();
-        assert!(retained > 16 * 1024);
         let clone = Arc::clone(&index);
         drop(index);
         assert_eq!(pool.used(), retained);
@@ -1813,7 +1967,7 @@ mod cancellation_tests {
                 pool.clone(),
             ))
             .unwrap();
-        assert_eq!(valid.table.read().unwrap().objects.len(), 64);
+        assert_eq!(buffered_entry_count(&valid), 64);
         assert!(pool.used() > invalid_retained);
         drop(valid);
         assert_eq!(pool.used(), 0);
@@ -1858,7 +2012,7 @@ mod cancellation_tests {
                 pool.clone(),
             ))
             .unwrap();
-        assert_eq!(index.table.read().unwrap().objects.len(), 64);
+        assert_eq!(buffered_entry_count(&index), 64);
         drop(index);
         assert_eq!(pool.used(), unrelated.bytes());
         drop(unrelated);
@@ -1897,11 +2051,11 @@ mod cancellation_tests {
         ));
         assert_eq!(pool.used(), before);
         assert_eq!(index.table.read().unwrap().seen.len(), 1);
-        assert_eq!(index.table.read().unwrap().objects.len(), 1);
+        assert_eq!(buffered_entry_count(&index), 1);
         assert!(matches!(index.locate(ObjectId([1; 32])), Located::None));
         drop(held);
         index.published(&cx, path, &bytes).unwrap();
-        assert_eq!(index.table.read().unwrap().objects.len(), 65);
+        assert_eq!(buffered_entry_count(&index), 65);
         assert!(matches!(index.locate(ObjectId([1; 32])), Located::One(_)));
         drop(index);
         assert_eq!(pool.used(), 0);
@@ -1953,7 +2107,7 @@ mod cancellation_tests {
                 pool.clone(),
             ))
             .unwrap();
-        assert_eq!(healthy.table.read().unwrap().objects.len(), 64);
+        assert_eq!(buffered_entry_count(&healthy), 64);
         drop(healthy);
         assert_eq!(pool.used(), 0);
 

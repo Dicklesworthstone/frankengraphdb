@@ -2274,11 +2274,7 @@ impl<V: Vfs> BlockStore<V> {
         Proof: FnMut(Vec<u8>) -> Proven,
         Proven: Future<Output = Result<T, StoreError>>,
     {
-        let location = match self.packs.locate(id) {
-            pack::Located::None => None,
-            pack::Located::One(location) => Some(location),
-            pack::Located::Several(copies) => Some(copies[0]),
-        };
+        let location = self.packs.locate(id).iter().next();
         let first = self
             .prove_object_candidate(cx, kind, id, limit, location, pool, &mut proof)
             .await;
@@ -2307,12 +2303,8 @@ impl<V: Vfs> BlockStore<V> {
                     Err(_) => {}
                 }
             }
-            let copies = match self.packs.locate(id) {
-                pack::Located::None => Vec::new(),
-                pack::Located::One(location) => vec![location],
-                pack::Located::Several(copies) => copies,
-            };
-            for location in copies {
+            let copies = self.packs.locate(id);
+            for location in copies.iter() {
                 let candidate = self
                     .prove_object_candidate(cx, kind, id, limit, Some(location), pool, &mut proof)
                     .await;
@@ -2345,10 +2337,8 @@ impl<V: Vfs> BlockStore<V> {
         id: ObjectId,
         limit: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let location = match self.packs.locate(id) {
-            pack::Located::None => return Ok(None),
-            pack::Located::One(location) => location,
-            pack::Located::Several(copies) => copies[0],
+        let Some(location) = self.packs.locate(id).iter().next() else {
+            return Ok(None);
         };
         self.read_pack_location(cx, location, limit).await.map(Some)
     }
