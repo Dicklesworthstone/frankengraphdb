@@ -41,6 +41,8 @@ pub enum HistoryBackupError {
     UnrecordedHead {
         frontier: CommitSeq,
     },
+    /// The requested full marker identity is absent from this published branch.
+    UnknownRevision(MarkerRef),
     Archive(HistoryVerificationError),
     /// A destination catalog write, readback, or independent reopen failed.
     DatabaseArchive(DatabaseBackupError),
@@ -57,6 +59,10 @@ impl core::fmt::Display for HistoryBackupError {
                 "history backup needs a recorded nonempty branch head at sequence {}",
                 frontier.0
             ),
+            Self::UnknownRevision(marker) => write!(
+                f,
+                "history backup revision {marker:?} is absent from the published branch"
+            ),
             Self::Archive(error) => write!(f, "history backup: {error}"),
             Self::DatabaseArchive(error) => write!(f, "history backup: {error}"),
         }
@@ -69,7 +75,7 @@ impl core::error::Error for HistoryBackupError {
             Self::Source(error) => Some(error),
             Self::SourceHistory(error) | Self::Archive(error) => Some(error),
             Self::SourceDatabase(error) | Self::DatabaseArchive(error) => Some(error),
-            Self::UnrecordedHead { .. } => None,
+            Self::UnrecordedHead { .. } | Self::UnknownRevision(_) => None,
         }
     }
 }
@@ -671,12 +677,32 @@ impl<V: Vfs + Clone> Database<V> {
                 frontier: self.snapshot.frontier,
             });
         }
-        Ok(HistoryBackupSource {
+        Ok(self.history_backup_source(marker))
+    }
+
+    /// Capture an exact recorded revision while the writer may already be ahead.
+    ///
+    /// The sequence and marker identity must name a published update of this
+    /// graph and branch. Validation uses the admitted in-memory marker chain
+    /// and performs no I/O. An unknown revision leaves the source healthy.
+    pub fn capture_history_backup_at(
+        &self,
+        marker: MarkerRef,
+    ) -> Result<HistoryBackupSource<V>, HistoryBackupError> {
+        self.ensure_readable().map_err(HistoryBackupError::Source)?;
+        if !self.contains_branch_revision(marker) {
+            return Err(HistoryBackupError::UnknownRevision(marker));
+        }
+        Ok(self.history_backup_source(marker))
+    }
+
+    fn history_backup_source(&self, marker: MarkerRef) -> HistoryBackupSource<V> {
+        HistoryBackupSource {
             vfs: self.vfs.clone(),
             source: self.path().to_path_buf(),
             keys: self.keys.clone(),
             marker,
-        })
+        }
     }
 }
 

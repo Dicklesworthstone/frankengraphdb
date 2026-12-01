@@ -3,7 +3,7 @@
 use crate::{MaintenanceError, Served, Server, recovery};
 use asupersync::Cx;
 use fgdb::HistoryBackupSource;
-use fgdb_types::PurposeContexts;
+use fgdb_types::{MarkerRef, PurposeContexts};
 use std::path::Path;
 
 pub use fgdb::HistoryBackup;
@@ -99,7 +99,26 @@ impl Server {
         name: &str,
         destination: &Path,
     ) -> Result<HistoryBackup, BackupError> {
-        self.capture_database_backup(cx, name)
+        self.capture_database_backup(cx, name, None)
+            .await?
+            .publish(cx, destination)
+            .await
+    }
+
+    /// Archive a specific published branch revision of a running database.
+    ///
+    /// A trusted host can use a previously recorded marker after the writer
+    /// has advanced. Admission validates both its sequence and object identity
+    /// before creating the destination. The archive uses the same recovery,
+    /// destination checks and independent reopen as [`Self::backup_database`].
+    pub async fn backup_database_at(
+        &self,
+        cx: &Cx,
+        name: &str,
+        marker: MarkerRef,
+        destination: &Path,
+    ) -> Result<HistoryBackup, BackupError> {
+        self.capture_database_backup(cx, name, Some(marker))
             .await?
             .publish(cx, destination)
             .await
@@ -109,6 +128,7 @@ impl Server {
         &self,
         cx: &Cx,
         name: &str,
+        marker: Option<MarkerRef>,
     ) -> Result<CapturedBackup<'_>, BackupError> {
         let (served, operation) = self
             .maintenance_admission(cx, name)
@@ -119,9 +139,11 @@ impl Server {
             .await
             .map_err(|_| BackupError::Admission(MaintenanceError::unavailable(cx, served)))?;
         let generation = database.generation();
-        let source = database
-            .capture_history_backup()
-            .map_err(BackupError::History)?;
+        let source = match marker {
+            Some(marker) => database.capture_history_backup_at(marker),
+            None => database.capture_history_backup(),
+        }
+        .map_err(BackupError::History)?;
         drop(database);
         Ok(CapturedBackup {
             source,

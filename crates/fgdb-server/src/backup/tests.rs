@@ -64,7 +64,10 @@ fn captured_backup_keeps_the_exact_prefix_while_the_served_writer_advances() {
         // The live server still owns the sole writer lease. The backup must
         // reuse its captured authority, not attempt another writer open.
         assert!(Database::open(&commit, &path, keys()).await.is_err());
-        let captured = server.capture_database_backup(&root, "test").await.unwrap();
+        let captured = server
+            .capture_database_backup(&root, "test", None)
+            .await
+            .unwrap();
         assert_eq!(captured.source.marker(), expected);
         assert_eq!(
             db.db
@@ -142,6 +145,65 @@ fn captured_backup_keeps_the_exact_prefix_while_the_served_writer_advances() {
 }
 
 #[test]
+fn backup_at_a_prior_revision_reopens_only_that_prefix_and_refuses_wrong_identities() {
+    let ((), report) = run_async_under_lab(0x79a0_ba07, |root| async move {
+        let (server, _, path) = served(&root, "online-backup-prior-revision").await;
+        let db = &server.databases["test"];
+        let commit = PurposeContexts::narrow_runtime_root(&root).commit();
+        let (first, second) = {
+            let mut writer = db.db.write(&root).await.unwrap();
+            writer.write(&commit, vertex(1)).await.unwrap();
+            let first = writer.branch_head().unwrap().unwrap();
+            writer.write(&commit, vertex(2)).await.unwrap();
+            (first, writer.branch_head().unwrap().unwrap())
+        };
+        let refused = archive(&path, "refused-revision");
+        for invalid in [
+            MarkerRef {
+                marker_oid: second.marker_oid,
+                ..first
+            },
+            MarkerRef {
+                commit_seq: CommitSeq::ORIGIN,
+                ..first
+            },
+            MarkerRef {
+                commit_seq: CommitSeq(3),
+                ..first
+            },
+        ] {
+            assert!(matches!(
+                server.backup_database_at(&root, "test", invalid, &refused).await,
+                Err(BackupError::History(fgdb::HistoryBackupError::UnknownRevision(marker)))
+                    if marker == invalid
+            ));
+            assert!(!refused.exists());
+        }
+
+        let destination = archive(&path, "prior-revision");
+        let receipt = server
+            .backup_database_at(&root, "test", first, &destination)
+            .await
+            .unwrap();
+        assert_eq!(receipt.marker, first);
+        verify(&root, &destination, first).await;
+        let recovered = Database::open(&commit, &destination, keys()).await.unwrap();
+        assert_eq!(recovered.branch_head().unwrap(), Some(first));
+        assert!(recovered.vertex(VId(1)).unwrap().is_some());
+        assert!(recovered.vertex(VId(2)).unwrap().is_none());
+        let mut writer = db.db.write(&root).await.unwrap();
+        assert_eq!(writer.branch_head().unwrap(), Some(second));
+        assert_eq!(
+            writer.write(&commit, vertex(3)).await.unwrap(),
+            CommitSeq(3)
+        );
+        drop(writer);
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn captured_online_backup_reopens_its_catalog_closure_after_later_schema_and_data_commits() {
     use fgdb::WriteBatch;
     use fgdb_delta_types::catalog::{CatalogSymbol, CatalogSymbolKind, SymbolCatalog};
@@ -206,7 +268,10 @@ fn captured_online_backup_reopens_its_catalog_closure_after_later_schema_and_dat
             )
         };
         let prefix = std::fs::read(path.join("commits.log")).unwrap();
-        let captured = server.capture_database_backup(&root, "test").await.unwrap();
+        let captured = server
+            .capture_database_backup(&root, "test", None)
+            .await
+            .unwrap();
         assert_eq!(captured.source.marker(), marker);
         {
             let mut later = SymbolCatalog::default();

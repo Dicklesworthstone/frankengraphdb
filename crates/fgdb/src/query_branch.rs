@@ -168,16 +168,20 @@ impl<V: Vfs + Clone> Database<V> {
         marker: fgdb_types::MarkerRef,
     ) -> Result<Option<crate::BranchRevision>, crate::SymbolCatalogError> {
         self.ensure_readable()?;
-        if self
-            .coordinator
-            .chain()
-            .branch_history_from(crate::GRAPH, crate::BRANCH, marker)
-            .is_none()
-        {
+        if !self.contains_branch_revision(marker) {
             return Ok(None);
         }
         let view = self.read_session()?;
         crate::BranchRevision::from_view(view, marker).map(Some)
+    }
+
+    pub(super) fn contains_branch_revision(&self, marker: fgdb_types::MarkerRef) -> bool {
+        marker.commit_seq <= self.snapshot.frontier
+            && self
+                .coordinator
+                .chain()
+                .branch_history_from(crate::GRAPH, crate::BRANCH, marker)
+                .is_some()
     }
 
     /// Check a write precondition on the current embedded branch.
