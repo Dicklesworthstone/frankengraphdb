@@ -5,6 +5,8 @@ use fgdb_gql::GqlParameters;
 use fgdb_protocol::body::ExecuteMode;
 use fgdb_warden::Restriction;
 
+mod shortest_paths;
+
 fn request(statement: &str) -> Execute {
     Execute {
         mode: ExecuteMode::Subscribe,
@@ -608,7 +610,10 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                     subscribe(&root, db, &denied, &statement).await,
                     ErrorCode::Budget,
                 );
-                assert_eq!(db.subscriptions.load(Ordering::Acquire), subscriptions.len());
+                assert_eq!(
+                    db.subscriptions.load(Ordering::Acquire),
+                    subscriptions.len()
+                );
             }
             let unsupported = request(
                 "SUBSCRIBE TO CALL fnx.degree_centrality({parallel:'collapse'}) YIELD vertex,score LIMIT 0",
@@ -617,7 +622,10 @@ fn scoped_analytic_subscriptions_match_visible_graphs_across_hidden_and_visible_
                 subscribe(&root, db, token, &unsupported).await,
                 ErrorCode::Statement,
             );
-            assert_eq!(db.subscriptions.load(Ordering::Acquire), subscriptions.len());
+            assert_eq!(
+                db.subscriptions.load(Ordering::Acquire),
+                subscriptions.len()
+            );
         }
         for (_, _, a, b, _) in &mut subscriptions {
             let changed = noisy_token

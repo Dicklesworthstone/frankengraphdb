@@ -18,6 +18,9 @@ use crate::{
 use fgdb_delta_types::{ElementId, LabelId, PropertyKeyId, RelationId, SchemaSelection};
 use fgdb_types::VId;
 
+#[cfg(test)]
+mod fixed_tests;
+
 macro_rules! forward_metadata_to_source {
     () => {
         fn call_arguments(&self) -> Option<std::sync::Arc<GraphValueRow>> {
@@ -163,6 +166,97 @@ impl PreparedProcedureCall {
     #[must_use]
     pub fn argument_input_types(&self) -> &[super::GraphSetColumnType] {
         &self.input_types
+    }
+
+    /// Copy only fixed argument values for maintained-procedure admission.
+    /// A flat literal/list envelope supports named `args` and bound parameters;
+    /// expression programs, nested collections and element reads are refused
+    /// without evaluation. This is safe in a source-free footprint prepass.
+    pub(super) fn fixed_arguments_with_control<E>(
+        &self,
+        control: &mut impl FnMut(crate::GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<Vec<GraphValue>>, E> {
+        use crate::GlaExecutionEvent::{ScratchEntry, Work};
+
+        fn scalar_value(value: &GraphValue) -> bool {
+            matches!(value, GraphValue::Scalar(_) | GraphValue::Vertex(_))
+        }
+        fn leaf<E>(
+            value: &GraphSetValue,
+            control: &mut impl FnMut(crate::GlaExecutionEvent) -> Result<(), E>,
+        ) -> Result<Option<GraphValue>, E> {
+            control(Work)?;
+            Ok(Some(match value {
+                GraphSetValue::Literal(value) => {
+                    // The canonical payload was bounded during parameter /
+                    // literal admission. Charge its copy before allocating.
+                    for _ in 0..=value
+                        .canonical_bytes()
+                        .len()
+                        .div_ceil(crate::algebra::GRAPH_VALUE_PAYLOAD_UNIT_BYTES)
+                    {
+                        control(ScratchEntry)?;
+                    }
+                    GraphValue::Scalar(value.value().clone())
+                }
+                GraphSetValue::TypedNull(_) => {
+                    control(ScratchEntry)?;
+                    GraphValue::Scalar(fgdb_types::CanonicalScalar::Null)
+                }
+                GraphSetValue::Value(value) if scalar_value(value) => {
+                    value.copy_with_control(control)?
+                }
+                _ => return Ok(None),
+            }))
+        }
+
+        if !self.input_types.is_empty() {
+            return Ok(None);
+        }
+        control(ScratchEntry)?;
+        for _ in &self.arguments {
+            control(ScratchEntry)?;
+        }
+        let mut arguments = Vec::with_capacity(self.arguments.len());
+        for argument in &self.arguments {
+            control(Work)?;
+            let value = match argument {
+                GraphSetValue::List(items) => {
+                    control(ScratchEntry)?;
+                    for _ in items {
+                        control(ScratchEntry)?;
+                    }
+                    let mut values = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(value) = leaf(item, control)? else {
+                            return Ok(None);
+                        };
+                        values.push(value);
+                    }
+                    GraphValue::List(values.into_boxed_slice())
+                }
+                GraphSetValue::Value(GraphValue::List(items)) => {
+                    for value in items.iter() {
+                        control(Work)?;
+                        if !scalar_value(value) {
+                            return Ok(None);
+                        }
+                    }
+                    let GraphSetValue::Value(value) = argument else {
+                        unreachable!("matched bound list value");
+                    };
+                    value.copy_with_control(control)?
+                }
+                _ => {
+                    let Some(value) = leaf(argument, control)? else {
+                        return Ok(None);
+                    };
+                    value
+                }
+            };
+            arguments.push(value);
+        }
+        Ok(Some(arguments))
     }
 
     pub(super) fn argument_input<'r, E>(

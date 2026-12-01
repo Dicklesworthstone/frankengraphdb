@@ -25,6 +25,7 @@ mod reduction;
 mod replay;
 pub use replay::{StandingReplayBatch, StandingReplayWindow};
 mod sets;
+mod shortest_paths;
 mod triangle_counts;
 mod triangles;
 mod window;
@@ -59,6 +60,7 @@ pub struct StandingQueryHandle {
 pub struct StandingQueryStats {
     pub delta_rows: u64,
     /// Component/core-number views report vertices in the rederived region.
+    /// Distance views report invalidated, rediscovered or improved vertices.
     pub affected_vertices: u64,
     /// Distinct retained/new edge identities examined for a one-hop tick.
     /// Parallel edges count separately; a self-loop counts once.
@@ -91,6 +93,10 @@ pub enum StandingQueryFailure {
     /// An input view did not publish the same complete successor. Never
     /// interpret an unavailable input or a new baseline as an empty delta.
     DependencyUnavailable,
+    /// The required source is absent from an analytic's selected, authorized
+    /// vertex population. Matches one-shot Prism's unknown-source failure;
+    /// never substitute an empty result or disclose a hidden source identity.
+    UnknownAnalyticSource,
     /// Computed input column and value-independent scalar failure. A source
     /// binding identity or payload is never included in the diagnostic.
     InputExpression {
@@ -305,6 +311,7 @@ pub(crate) enum StandingQuery {
     TriangleCounts(Box<triangle_counts::State>),
     Components(Box<components::State>),
     CoreNumbers(Box<kcore::State>),
+    ShortestPaths(Box<shortest_paths::State>),
     /// Dependencies name only earlier registry entries, so the append order
     /// is a topological order without a second scheduler or recursive walk.
     Set(Box<sets::State>),
@@ -351,6 +358,7 @@ impl StandingQuery {
             Self::TriangleCounts(query) => (query.frontier, &query.stats),
             Self::Components(query) => (query.frontier, &query.stats),
             Self::CoreNumbers(query) => (query.frontier, &query.stats),
+            Self::ShortestPaths(query) => (query.frontier, &query.stats),
             Self::Set(query) => (query.frontier, &query.stats),
             Self::Join(query) => (query.frontier, &query.stats),
             Self::Projection(query) => (query.frontier, &query.stats),
@@ -380,6 +388,7 @@ impl StandingQuery {
             Self::TriangleCounts(query) => (query.policy, query.frontier, query.failure),
             Self::Components(query) => (query.policy, query.frontier, query.failure),
             Self::CoreNumbers(query) => (query.policy, query.frontier, query.failure),
+            Self::ShortestPaths(query) => (query.policy, query.frontier, query.failure),
             Self::Set(query) => (query.policy, query.frontier, query.failure),
             Self::Join(query) => (query.policy, query.frontier, query.failure),
             Self::Projection(query) => (query.policy, query.frontier, query.failure),
@@ -420,6 +429,9 @@ impl StandingQuery {
             }
             Self::Components(query) => (&mut query.frontier, &mut query.failure, &mut query.stats),
             Self::CoreNumbers(query) => (&mut query.frontier, &mut query.failure, &mut query.stats),
+            Self::ShortestPaths(query) => {
+                (&mut query.frontier, &mut query.failure, &mut query.stats)
+            }
             Self::Set(query) => (&mut query.frontier, &mut query.failure, &mut query.stats),
             Self::Join(query) => (&mut query.frontier, &mut query.failure, &mut query.stats),
             Self::Projection(query) => (&mut query.frontier, &mut query.failure, &mut query.stats),
@@ -1002,6 +1014,14 @@ impl<V: Vfs + Clone> Database<V> {
                 };
                 StandingQuery::CoreNumbers(Box::new(state))
             }
+            StandingQuery::ShortestPaths(query) => StandingQuery::ShortestPaths(Box::new(
+                scope_guard.database.prepare_standing_shortest_paths(
+                    cx,
+                    query.selected,
+                    query.profile,
+                    policy,
+                )?,
+            )),
             StandingQuery::Set(query) => {
                 StandingQuery::Set(Box::new(scope_guard.database.prepare_standing_set(
                     cx,
@@ -1197,6 +1217,7 @@ impl<V: Vfs + Clone> Database<V> {
             | StandingQuery::TriangleCounts(_)
             | StandingQuery::Components(_)
             | StandingQuery::CoreNumbers(_)
+            | StandingQuery::ShortestPaths(_)
             | StandingQuery::Set(_)
             | StandingQuery::Join(_)
             | StandingQuery::Projection(_)
@@ -1382,6 +1403,9 @@ pub(crate) fn publish(
             }
             StandingQuery::CoreNumbers(query) => {
                 query.maintain_with_sources(cx, effective_batch, prior, &mut meter)
+            }
+            StandingQuery::ShortestPaths(query) => {
+                query.maintain(effective_batch, prior, &mut meter)
             }
             StandingQuery::Set(query) => query.maintain(effective_batch, prior, &mut meter),
             StandingQuery::Join(query) => query.maintain(effective_batch, prior, &mut meter),

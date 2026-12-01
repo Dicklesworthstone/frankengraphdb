@@ -63,6 +63,10 @@ pub(super) enum AnalyticSource {
         input: AnalyticTopology,
         output: triangle_counts::Output,
     },
+    ShortestPaths {
+        input: AnalyticTopology,
+        profile: shortest_paths::Profile,
+    },
 }
 
 fn component_source(
@@ -278,11 +282,14 @@ fn triangle_source(
 pub(super) fn analytic_procedure(
     query: &PreparedGraphSet,
     scoped: bool,
+    checkpoint: &mut impl FnMut() -> Result<(), StandingQueryError>,
 ) -> Result<Option<(AnalyticSource, RowProjectionSpec)>, StandingQueryError> {
-    let Some(call) = query.incremental_procedure() else {
+    let Some((call, arguments)) =
+        query.incremental_fixed_procedure_with_control(&mut |_| checkpoint())?
+    else {
         return Ok(None);
     };
-    let bound = crate::query::bind_procedure(call, &[]).map_err(|error| {
+    let bound = crate::query::bind_procedure(call, &arguments).map_err(|error| {
         prepare_error(QueryError::Set(
             error.map_source(GraphSetExecutionError::Source),
         ))
@@ -332,6 +339,7 @@ pub(super) fn analytic_procedure(
                 | FnxAlgorithm::Foundation(FoundationAlgorithm::CoreNumber)
                 | FnxAlgorithm::Triangles
                 | FnxAlgorithm::ClusteringCoefficient
+                | FnxAlgorithm::SingleSourceShortestPathLength { .. }
         )
     {
         return Err(StandingQueryError::Unsupported);
@@ -340,6 +348,21 @@ pub(super) fn analytic_procedure(
     // Reversal and retaining self-loops preserve weak and strong membership;
     // neither changes reachability between distinct vertices.
     let (source, value_type, value_field) = match bound.algorithm() {
+        FnxAlgorithm::SingleSourceShortestPathLength { source, cutoff } => (
+            AnalyticSource::ShortestPaths {
+                input: analytic_topology(relations, labels)?,
+                profile: shortest_paths::Profile {
+                    source,
+                    cutoff: cutoff
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|_| StandingQueryError::Unsupported)?,
+                    direction: options.projection.directedness,
+                },
+            },
+            GraphSetColumnType::Scalar,
+            FnxOutput::Distance,
+        ),
         FnxAlgorithm::ConnectedComponents | FnxAlgorithm::WeaklyConnectedComponents => (
             component_source(relations, labels, false, scoped)?,
             GraphSetColumnType::Vertex,
@@ -925,9 +948,11 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                 )?;
                 self.append(query)
             }
-        } else if let Some((source, spec)) =
-            analytic_procedure(query, self.database.active_registration_scope.is_some())?
-        {
+        } else if let Some((source, spec)) = analytic_procedure(
+            query,
+            self.database.active_registration_scope.is_some(),
+            checkpoint,
+        )? {
             let state = match source {
                 AnalyticSource::Degree {
                     vertices,
@@ -1006,6 +1031,21 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                                 width: 2,
                             },
                             output,
+                            policy,
+                        )?,
+                    ))
+                }
+                AnalyticSource::ShortestPaths { input, profile } => {
+                    let input = self.compile_topology(cx, &input, policy, checkpoint)?;
+                    StandingQuery::ShortestPaths(Box::new(
+                        self.database.prepare_standing_shortest_paths(
+                            cx,
+                            components::relation::Definition {
+                                input,
+                                endpoints: [0, 1],
+                                width: 2,
+                            },
+                            profile,
                             policy,
                         )?,
                     ))
@@ -1798,6 +1838,24 @@ fn rebuild_checked<V: Vfs + Clone>(
                 };
                 StandingQuery::TriangleCounts(Box::new(replacement))
             }
+            StandingQuery::ShortestPaths(query) => {
+                let mut definition = query.selected;
+                if definition.input < first || definition.input >= old {
+                    return Err(StandingQueryError::Unsupported);
+                }
+                definition.input = staged
+                    .first
+                    .checked_add(definition.input - first)
+                    .ok_or(StandingQueryError::Unsupported)?;
+                StandingQuery::ShortestPaths(Box::new(
+                    staged.database.prepare_standing_shortest_paths(
+                        cx,
+                        definition,
+                        query.profile,
+                        policy,
+                    )?,
+                ))
+            }
             StandingQuery::Rows { output, .. } => {
                 staged.database.prepare_registered_rows_with_delivery(
                     cx,
@@ -1954,6 +2012,13 @@ fn rebuild_checked<V: Vfs + Clone>(
                     .and_then(|offset| first.checked_add(offset))
                     .ok_or(StandingQueryError::Unsupported)?;
             }
+        } else if let StandingQuery::ShortestPaths(query) = query {
+            query.selected.input = query
+                .selected
+                .input
+                .checked_sub(staged.first)
+                .and_then(|offset| first.checked_add(offset))
+                .ok_or(StandingQueryError::Unsupported)?;
         } else if let StandingQuery::Set(query) = query {
             for input in &mut query.inputs {
                 *input = input
@@ -2050,6 +2115,9 @@ mod acyclic_tests;
 
 #[cfg(test)]
 mod core_tests;
+
+#[cfg(test)]
+mod shortest_path_tests;
 
 #[cfg(test)]
 mod triangle_tests;
