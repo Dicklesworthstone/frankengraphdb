@@ -40,7 +40,66 @@ struct Routes {
     outgoing: Vec<usize>,
     incoming: Vec<Interval>,
     edges: Vec<Interval>,
-    relations: Vec<usize>,
+    relations: RelationOrdinals,
+}
+
+/// Relation blocks must be delivered in publication order within each key.
+/// Dense, nondecreasing relation keys already give exactly that order.
+enum RelationOrdinals {
+    Publication(usize),
+    Indexed(Vec<usize>),
+}
+
+impl RelationOrdinals {
+    fn len(&self) -> usize {
+        match self {
+            Self::Publication(len) => *len,
+            Self::Indexed(blocks) => blocks.len(),
+        }
+    }
+
+    fn block(&self, at: usize) -> usize {
+        match self {
+            Self::Publication(_) => at,
+            Self::Indexed(blocks) => blocks[at],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationOrder {
+    Publication,
+    SortedWithGaps,
+    Unsorted,
+}
+
+impl RelationOrder {
+    fn inspect<E>(
+        blocks: &[BlockDescriptor],
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let Some((first, rest)) = blocks.split_first() else {
+            return Ok(Self::Publication);
+        };
+        let mut previous = first.summary.as_ref().map(|block| block.relation);
+        let mut dense = previous.is_some();
+        for descriptor in rest {
+            control()?;
+            let Some(block) = &descriptor.summary else {
+                dense = false;
+                continue;
+            };
+            if previous.is_some_and(|relation| relation > block.relation) {
+                return Ok(Self::Unsorted);
+            }
+            previous = Some(block.relation);
+        }
+        Ok(if dense {
+            Self::Publication
+        } else {
+            Self::SortedWithGaps
+        })
+    }
 }
 
 fn summary(blocks: &[BlockDescriptor], index: usize) -> &super::BlockSummary {
@@ -71,13 +130,15 @@ impl BlockDirectory {
         pool: &MemoryPool,
         control: &mut impl FnMut() -> Result<(), BufferedReadError>,
     ) -> Result<Self, BufferedReadError> {
+        let order = RelationOrder::inspect(blocks, control)?;
+        let ordinal_routes = 1 + usize::from(order != RelationOrder::Publication);
         let bytes = blocks
             .len()
-            .checked_mul(2 * size_of::<usize>() + 2 * size_of::<Interval>())
+            .checked_mul(ordinal_routes * size_of::<usize>() + 2 * size_of::<Interval>())
             .ok_or(BufferedReadError::SizeOverflow)?;
         let charge = pool.reserve(cx, bytes)?;
         Ok(Self {
-            routes: Routes::build(blocks, control)?,
+            routes: Routes::build(blocks, order, control)?,
             _charge: charge,
         })
     }
@@ -230,12 +291,16 @@ impl Routes {
 
     fn build(
         blocks: &[BlockDescriptor],
+        order: RelationOrder,
         control: &mut impl FnMut() -> Result<(), BufferedReadError>,
     ) -> Result<Self, BufferedReadError> {
         let mut outgoing = slots(blocks.len())?;
         let mut incoming = slots(blocks.len())?;
         let mut edges = slots(blocks.len())?;
-        let mut relations = slots(blocks.len())?;
+        let mut relations = match order {
+            RelationOrder::Publication => RelationOrdinals::Publication(blocks.len()),
+            _ => RelationOrdinals::Indexed(slots(blocks.len())?),
+        };
         for (block, descriptor) in blocks.iter().enumerate() {
             control()?;
             if descriptor.summary.is_some() {
@@ -246,7 +311,9 @@ impl Routes {
                 outgoing.push(block);
                 incoming.push(range);
                 edges.push(range);
-                relations.push(block);
+                if let RelationOrdinals::Indexed(ordinals) = &mut relations {
+                    ordinals.push(block);
+                }
             }
         }
         let outgoing_key = |block| {
@@ -271,7 +338,15 @@ impl Routes {
         sort_ordinals(&mut outgoing, |block| outgoing_key(*block), control)?;
         sort_ordinals(&mut incoming, |range| incoming_key(range.block), control)?;
         sort_ordinals(&mut edges, |range| edge_key(range.block), control)?;
-        sort_ordinals(&mut relations, |block| relation_key(*block), control)?;
+        if let RelationOrdinals::Indexed(ordinals) = &mut relations
+            && order == RelationOrder::Unsorted
+        {
+            crate::tiered::edge_scan::sort_by(
+                ordinals,
+                |a, b| relation_key(*a).cmp(&relation_key(*b)),
+                control,
+            )?;
+        }
         augment(
             &mut incoming,
             &|block| summary(blocks, block).last_destination,
@@ -302,7 +377,7 @@ pub(crate) struct RelationBlocks {
 impl RelationBlocks {
     fn new<E>(
         descriptors: &[BlockDescriptor],
-        blocks: &[usize],
+        blocks: &RelationOrdinals,
         relation: RelationId,
         control: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, E> {
@@ -310,7 +385,7 @@ impl RelationBlocks {
         while first < end {
             control()?;
             let middle = first + (end - first) / 2;
-            if summary(descriptors, blocks[middle]).relation < relation {
+            if summary(descriptors, blocks.block(middle)).relation < relation {
                 first = middle + 1;
             } else {
                 end = middle;
@@ -321,7 +396,7 @@ impl RelationBlocks {
         while first < end {
             control()?;
             let middle = first + (end - first) / 2;
-            if summary(descriptors, blocks[middle]).relation <= relation {
+            if summary(descriptors, blocks.block(middle)).relation <= relation {
                 first = middle + 1;
             } else {
                 end = middle;
@@ -336,14 +411,14 @@ impl RelationBlocks {
 
     fn next<E>(
         &mut self,
-        blocks: &[usize],
+        blocks: &RelationOrdinals,
         control: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
         if self.next == self.end {
             return Ok(None);
         }
         control()?;
-        let block = blocks[self.next];
+        let block = blocks.block(self.next);
         self.next += 1;
         Ok(Some(block))
     }

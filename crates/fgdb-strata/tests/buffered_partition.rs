@@ -3182,6 +3182,26 @@ fn vertex_property_history_larger_than_the_resident_cap_opens_and_refaults() {
         drop(scan);
         drop(view);
         assert_eq!(pool.used(), 0);
+
+        // One fence inspection, object start and decoded row per patch.
+        // Asking for singleton counting on this disjoint root must still
+        // finish at exactly this budget, after every payload was checked.
+        let mut exact = bounded;
+        exact.max_work = 3 * COUNT;
+        drop(
+            store
+                .open_buffered_root_with_history_counts(&query, id, pool.clone(), exact, 32)
+                .await
+                .unwrap(),
+        );
+        exact.max_work -= 1;
+        assert!(matches!(
+            store.open_buffered_root_with_history_counts(&query, id, pool.clone(), exact, 32)
+                .await,
+            Err(BufferedReadError::Limit { resource: "buffered source work", requested, limit })
+                if requested == 3 * COUNT && limit == exact.max_work
+        ));
+        assert_eq!(pool.used(), 0);
     });
 }
 

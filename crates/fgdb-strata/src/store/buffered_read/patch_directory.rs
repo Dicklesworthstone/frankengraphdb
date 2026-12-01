@@ -95,7 +95,9 @@ impl PatchDirectory {
             _charge: charge,
         }))
     }
+}
 
+impl PatchIndex {
     /// Mark publication ordinals whose inclusive VID range intersects no other
     /// patch. A sorted range overlaps an earlier one exactly when the greatest
     /// earlier upper fence reaches its start. Its next neighbour has the
@@ -115,21 +117,13 @@ impl PatchDirectory {
         if isolated.capacity() > count {
             return Err(BufferedReadError::SizeOverflow);
         }
-        match self {
-            Self::PublicationOrder { .. } => {
-                for _ in 0..count {
-                    control()?;
-                    isolated.push(true);
-                }
-            }
-            Self::Indexed(index) => {
-                isolated.resize(count, false);
-                mark_isolated(&index.ranges, &mut isolated, control)?;
-            }
-        }
+        isolated.resize(count, false);
+        mark_isolated(&self.ranges, &mut isolated, control)?;
         Ok(super::BufferedValue::from_reserved(isolated, charge))
     }
+}
 
+impl PatchDirectory {
     pub(super) fn candidates(&self, vid: VId) -> Candidates {
         let length = match self {
             Self::PublicationOrder { count } => *count,

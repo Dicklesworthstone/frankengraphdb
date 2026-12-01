@@ -19,7 +19,8 @@ fn fixture(summaries: impl Iterator<Item = super::super::BlockSummary>) -> Fixtu
             summary: Some(summary),
         })
         .collect();
-    let routes = Routes::build(&blocks, &mut || Ok(())).unwrap();
+    let order = RelationOrder::inspect(&blocks, &mut || Ok::<_, ()>(())).unwrap();
+    let routes = Routes::build(&blocks, order, &mut || Ok(())).unwrap();
     Fixture { blocks, routes }
 }
 
@@ -713,16 +714,90 @@ fn publication_ordered_directories_take_linear_metered_work() {
     let bounds: Vec<_> = (0..n as u128).map(|v| (v, 7, v, v)).collect();
     let f = ordered(&bounds);
     let mut work = 0;
-    let routes = Routes::build(&f.blocks, &mut || {
+    let mut control = || {
         work += 1;
         Ok(())
-    })
-    .unwrap();
+    };
+    let order = RelationOrder::inspect(&f.blocks, &mut control).unwrap();
+    let routes = Routes::build(&f.blocks, order, &mut control).unwrap();
     // One descriptor and two interval maxima per block, plus four ordered
     // indexes with one comparison per adjacent pair.
     assert_eq!(work, 3 * n + 4 * (n - 1));
     assert!(routes.outgoing.iter().copied().eq(0..n));
-    assert!(routes.relations.iter().copied().eq(0..n));
+    assert!(matches!(routes.relations, RelationOrdinals::Publication(len) if len == n));
+}
+
+#[test]
+fn dense_relation_runs_fit_without_an_ordinal_array_and_gaps_keep_publication_offsets() {
+    let (_, report) = run_async_under_lab(0xb0_14, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let labels: Vec<u64> = (0..1024)
+            .map(|i| if i < 512 { 0 } else { u64::MAX })
+            .collect();
+        let mut blocks = ordered_relations(&labels).blocks;
+        let dense_bytes = blocks.len() * (size_of::<usize>() + 2 * size_of::<Interval>());
+        let dense = MemoryPool::new(dense_bytes, 0).unwrap();
+        let indexed = MemoryPool::new(dense_bytes + blocks.len() * size_of::<usize>(), 0).unwrap();
+        for stage in 0..3 {
+            if stage == 1 {
+                blocks[511].summary = None;
+                blocks[511].rows = 0;
+            } else if stage == 2 {
+                // The order inversion is separated by the empty descriptor.
+                blocks[510].summary.as_mut().unwrap().relation = RelationId(9);
+                blocks[512].summary.as_mut().unwrap().relation = RelationId(1);
+            }
+            if stage != 0 {
+                assert!(matches!(
+                    BlockDirectory::new(&blocks, &cx, &dense, &mut || Ok(())),
+                    Err(BufferedReadError::Memory(
+                        MemoryError::ResourceExhausted { .. }
+                    ))
+                ));
+                assert_eq!(dense.used(), 0);
+            }
+            let pool = if stage == 0 { &dense } else { &indexed };
+            let directory = BlockDirectory::new(&blocks, &cx, pool, &mut || Ok(())).unwrap();
+            assert_eq!(pool.used(), pool.limit());
+            for relation in [
+                RelationId(0),
+                RelationId(1),
+                RelationId(9),
+                RelationId(u64::MAX),
+            ] {
+                let expected = blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, d)| {
+                        d.summary
+                            .is_some_and(|s| s.relation == relation)
+                            .then_some(at)
+                    })
+                    .collect::<Vec<_>>();
+                let mut cursor = directory
+                    .relation_blocks(&blocks, relation, &mut || Ok::<_, ()>(()))
+                    .unwrap();
+                assert_eq!(cursor.len(), expected.len());
+                for at in expected {
+                    assert_eq!(
+                        directory.next_relation(&mut cursor, &mut || Err(())),
+                        Err(())
+                    );
+                    assert_eq!(
+                        directory.next_relation(&mut cursor, &mut || Ok::<_, ()>(())),
+                        Ok(Some(at))
+                    );
+                }
+                assert_eq!(
+                    directory.next_relation(&mut cursor, &mut || Err(())),
+                    Ok(None)
+                );
+            }
+            drop(directory);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
 }
 
 #[test]
@@ -766,8 +841,9 @@ fn routing_construction_is_charged_before_allocation_and_every_refusal_refunds()
                 MemoryError::ResourceExhausted { .. }
             ))
         ));
-        assert_eq!((calls, short.used()), (0, 0));
+        assert_eq!((calls, short.used()), (1, 0));
         let pool = MemoryPool::new(bytes, 0).unwrap();
+        calls = 0;
         let directory = BlockDirectory::new(&blocks, &cx, &pool, &mut || {
             calls += 1;
             Ok(())

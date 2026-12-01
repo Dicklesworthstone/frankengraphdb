@@ -1936,8 +1936,10 @@ impl<V: Vfs + Clone> BlockStore<V> {
                 };
                 let directory =
                     patch_directory::PatchDirectory::new(&patches, cx, &pool, &mut control)?;
-                isolated =
-                    Some(directory.isolated_patches(patches.len(), cx, &pool, &mut control)?);
+                if let patch_directory::PatchDirectory::Indexed(index) = &directory {
+                    isolated =
+                        Some(index.isolated_patches(patches.len(), cx, &pool, &mut control)?);
+                }
                 early_patches = Some(directory);
             }
             let vertex_count_bytes = match (history_counts, isolated.as_ref()) {
@@ -1991,14 +1993,24 @@ impl<V: Vfs + Clone> BlockStore<V> {
             } else {
                 None
             };
-            let mut vertex_history = Some(admission::VertexAdmission::new(
-                cx,
-                self,
-                &root,
-                pool.clone(),
-                vertex_counts.as_ref(),
-                HistoryRange::FULL,
-            )?);
+            // A disjoint publication cannot restate a vertex across patches.
+            // Each patch still has to decode and match its exact descriptor
+            // before this root can be returned, including every local lifetime.
+            let mut vertex_history = if matches!(
+                early_patches,
+                Some(patch_directory::PatchDirectory::PublicationOrder { .. })
+            ) {
+                None
+            } else {
+                Some(admission::VertexAdmission::new(
+                    cx,
+                    self,
+                    &root,
+                    pool.clone(),
+                    vertex_counts.as_ref(),
+                    HistoryRange::FULL,
+                )?)
+            };
             let mut vertex_replay = None;
             for (at, reference) in root.vertex_patches.iter().enumerate() {
                 let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
