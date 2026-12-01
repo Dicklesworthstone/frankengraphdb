@@ -4555,8 +4555,11 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
             });
             previous = Some(block);
         }
+        // The isolated block follows the versioned prefix at the same
+        // publication frontier as its final block.
+        let frontier = CommitSeq(4);
         let isolated: Vec<_> = (0..256)
-            .map(|offset| edge(1000 + offset, 3, 1000 + offset, 1, None))
+            .map(|offset| edge(1000 + offset, 3, 1000 + offset, frontier.0, None))
             .collect();
         let bytes = encode_block(0, previous, &isolated).unwrap();
         source += bytes.len();
@@ -4564,14 +4567,14 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
         let block = store.put(&commit, &bytes).await.unwrap();
         blocks.push(BlockRef {
             block_id: block.0,
-            first_seq: CommitSeq(1),
-            last_seq: CommitSeq(1),
+            first_seq: frontier,
+            last_seq: frontier,
         });
         let mut root = PartitionRoot {
             graph: GraphId(1),
             branch: BranchId(2),
             partition: 0,
-            published_at: CommitSeq(4),
+            published_at: frontier,
             blocks,
             vertex_patches: Vec::new(),
         };
