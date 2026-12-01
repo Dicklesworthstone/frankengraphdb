@@ -94,9 +94,8 @@ fn cold_fnx_repeated_calls_share_source_and_signed_node_budgets() {
                             ))
                     ));
                 } else {
-                    let NativeSpoolError::Authorized(error) = result
-                        .err()
-                        .expect("a short source-work budget must refuse")
+                    let NativeSpoolError::Authorized(error) =
+                        result.expect_err("a short source-work budget must refuse")
                     else {
                         panic!("source work must retain its native query error");
                     };
