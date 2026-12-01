@@ -4626,18 +4626,36 @@ impl<'a> Parser<'a> {
                     self.mutation_projection(&mut inputs, self.syntax.variables[right], None)?;
                 keys.push(crate::set_text::BoundCorrelation::Column { left, right });
             }
-            if self.syntax.names_path(name.text) {
-                return Err(expected(name.at, "new path bindings after WITH"));
-            }
-            // A carried relationship correlates by identity, as a carried
-            // vertex does (openCypher: `WITH r MATCH (a)-[r]->(b)` matches
-            // that one relationship again). It must be one root edge.
-            let edge = self
+            // A lone quantified relationship may be captured as the root
+            // path. In a chain, its own named walk supplies the EId sequence.
+            // Only root captures belong to this join's correlation boundary.
+            let root_walk = self
                 .syntax
-                .visible_edge(name.text)
-                .map(|(edge, scoped)| (edge.variable, edge.walk.is_some() || scoped));
-            if let Some((variable, unsupported)) = edge {
-                let Some(variable) = variable.filter(|_| !unsupported) else {
+                .path
+                .filter(|path| self.syntax.path_edges && path.text == name.text)
+                .or_else(|| {
+                    self.syntax.edges.iter().find_map(|edge| {
+                        edge.variable
+                            .filter(|variable| edge.walk.is_some() && variable.text == name.text)
+                    })
+                });
+            let variable = if let Some(variable) = root_walk {
+                if !matches!(kind, GraphSetColumnType::Edges | GraphSetColumnType::List) {
+                    return Err(expected(
+                        name.at,
+                        "a list-valued imported relationship binding",
+                    ));
+                }
+                variable
+            } else {
+                if self.syntax.names_path(name.text) {
+                    return Err(expected(name.at, "new path bindings after WITH"));
+                }
+                let Some((edge, scoped)) = self.syntax.visible_edge(name.text) else {
+                    continue;
+                };
+                let Some(variable) = edge.variable.filter(|_| edge.walk.is_none() && !scoped)
+                else {
                     return Err(expected(
                         name.at,
                         "a carried relationship as one root edge of the next MATCH",
@@ -4646,9 +4664,13 @@ impl<'a> Parser<'a> {
                 if kind != GraphSetColumnType::Edge {
                     return Err(expected(name.at, "an edge-valued imported binding"));
                 }
-                let right = self.mutation_projection(&mut inputs, variable, None)?;
-                keys.push(crate::set_text::BoundCorrelation::Column { left, right });
-            }
+                variable
+            };
+            // Language equality compares ordinary lists such as [r1, r2]
+            // and compact edge sequences in traversal order. For OPTIONAL
+            // this key is part of ON and precedes null extension.
+            let right = self.mutation_projection(&mut inputs, variable, None)?;
+            keys.push(crate::set_text::BoundCorrelation::Column { left, right });
         }
         // An existence probe hides incoming row bindings before parsing its
         // body, so every recorded key beside such probes belongs to the root.

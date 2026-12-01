@@ -169,6 +169,97 @@ fn scalar_vertex(value: i64, vid: u128) -> GraphValueRow {
 }
 
 #[test]
+fn a_list_of_fixed_relationships_correlates_a_quantified_match() {
+    // The four two-hop trails are [1,4], [2,4], [3,5], [4,5].
+    // Parallel first edges have the same endpoints and distinct identities.
+    let expected = vec![
+        vertices(&[1, 3]),
+        vertices(&[1, 3]),
+        vertices(&[1, 4]),
+        vertices(&[2, 4]),
+    ];
+    for statement in [
+        "MATCH (a)-[r1:R]->()-[r2:R]->(b) WITH [r1,r2] AS rs \
+         MATCH (x)-[rs:R*]->(y) RETURN x,y ORDER BY x,y",
+        "MATCH (a)-[r1:R]->()-[r2:R]->(b) WITH [r1,r2] AS rs, a AS x, b AS y \
+         MATCH (x)-[rs:R*]->(y) RETURN x,y ORDER BY x,y",
+        "MATCH (a)-[r1:R]->()-[r2:R]->(b) WITH [r2,r1] AS rs \
+         MATCH (y)<-[rs:R*2]-(x) RETURN x,y ORDER BY x,y",
+    ] {
+        assert_eq!(execute_identified(statement), expected, "{statement}");
+    }
+    assert!(
+        execute_identified(
+            "MATCH (a)-[r1:R]->()-[r2:R]->(b) WITH [r1,r2] AS rs, b AS x, a AS y \
+         MATCH (x)-[rs:R*]->(y) RETURN x,y"
+        )
+        .is_empty()
+    );
+    let padded = execute_identified(
+        "MATCH (a)-[r1:R]->()-[r2:R]->(b) WITH [r1,r2] AS rs \
+         OPTIONAL MATCH (x)<-[rs:R*2]-(y) RETURN x,y",
+    );
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    assert_eq!(
+        padded,
+        vec![GraphValueRow::from_owned_values(vec![null.clone(), null]); 4]
+    );
+}
+
+#[test]
+fn carried_compact_relationship_sequences_bind_the_walk_segment_and_empty_trails() {
+    for suffix in [
+        "MATCH p = (x)-[rs:R*1]->()-[:R]->(y)",
+        "MATCH (x)-[rs:R*1]->()-[:R]->(y)",
+    ] {
+        // rs names just the first segment, including when a path binds
+        // the entire chain alongside it.
+        let statement =
+            format!("MATCH ()-[walk:R*1]->() WITH walk AS rs {suffix} RETURN x,y ORDER BY x,y");
+        assert_eq!(
+            execute_identified(&statement),
+            vec![
+                vertices(&[1, 3]),
+                vertices(&[1, 3]),
+                vertices(&[1, 4]),
+                vertices(&[2, 4]),
+            ]
+        );
+    }
+    // An empty list carries no endpoint. Each of the four outer occurrences
+    // rematches a zero-hop trail at each independently visible vertex.
+    let rows = execute_identified(
+        "MATCH (a)-[r:R*0..0]->() WITH r AS rs, a \
+         MATCH (x)-[rs:R*0..0]->() RETURN a,x ORDER BY a,x",
+    );
+    let expected: Vec<_> = (1..=4)
+        .flat_map(|a| (1..=4).map(move |x| vertices(&[a, x])))
+        .collect();
+    assert_eq!(rows, expected);
+
+    // An absent optional walk is a NULL list. A one-element list
+    // containing NULL likewise cannot equal even a one-edge witness.
+    for statement in [
+        "OPTIONAL MATCH ()-[r:R*4]->() WITH r AS rs \
+         MATCH (x)-[rs:R*0..1]->() RETURN x",
+        "WITH [NULL] AS rs MATCH (x)-[rs:R*1]->() RETURN x",
+    ] {
+        assert!(execute_identified(statement).is_empty(), "{statement}");
+    }
+
+    for invalid in [
+        "WITH 1 AS rs MATCH (a)-[rs:R*]->(b) RETURN a",
+        "MATCH p = ()-[:R]->() WITH p AS rs MATCH (a)-[rs:R*]->(b) RETURN a",
+        "MATCH ()-[r:R*1]->() WITH r AS rs MATCH p = (a)-[rs:R]->(b) RETURN p",
+    ] {
+        assert!(
+            PreparedGraphSetText::prepare(invalid, symbols).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn known_map_bindings_cannot_become_nodes_after_with_aliases() {
     for statement in [
         "WITH {x:1} AS n WITH n MATCH (n) RETURN n",
