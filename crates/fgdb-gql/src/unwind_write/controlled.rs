@@ -464,11 +464,9 @@ impl GraphUnwindWriteText {
             if field.map_sites.is_none() {
                 continue;
             }
-            // An empty map has nothing to assign; it keeps the scalar refusal.
             let first = rows.at(0, field.source);
             let Some((keys, _)) = field_value(first, &field.path, field.offset, 0, control)?
                 .and_then(GraphValue::as_map)
-                .filter(|(keys, _)| !keys.is_empty())
             else {
                 continue;
             };
@@ -487,15 +485,11 @@ impl GraphUnwindWriteText {
                     return Err(refusal(row_index, GraphUnwindRowError::MapKeysDiffer).into());
                 }
             }
-            let plain = |key: &str| {
-                let mut bytes = key.bytes();
-                bytes
-                    .next()
-                    .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
-                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            };
-            if !keys.iter().all(|key| plain(key)) {
-                return Err(refusal(0, GraphUnwindRowError::UnsupportedMapKey).into());
+            for key in keys {
+                work(control, key.len() as u64 + 1)?;
+                if !crate::GqlMapArgumentText::delimitable_key(key) {
+                    return Err(refusal(0, GraphUnwindRowError::UnsupportedMapKey).into());
+                }
             }
             maps.push((index, keys.to_vec()));
         }
@@ -528,8 +522,9 @@ impl GraphUnwindWriteText {
                 if at != 0 {
                     operand.push_str(", ");
                 }
+                operand.push('`');
                 operand.push_str(key);
-                operand.push_str(": $");
+                operand.push_str("`: $");
                 operand.push_str(&parameter);
                 let mut path = field.path.to_vec();
                 path.push(UnwindFieldAccess::Key(key.to_string()));
@@ -541,6 +536,11 @@ impl GraphUnwindWriteText {
                     map_sites: None,
                     membership_operand: false,
                 });
+            }
+            if keys.is_empty() {
+                // Keep the three-byte parameter hole's width so subsequent
+                // diagnostics retain their monotone source offsets.
+                operand.push(' ');
             }
             operand.push('}');
             replacements.insert(index, operand);

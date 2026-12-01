@@ -158,6 +158,11 @@ impl core::fmt::Display for GqlMapArgumentError {
 impl core::error::Error for GqlMapArgumentError {}
 
 impl GqlMapArgumentText {
+    /// Whether the native lexer can borrow the body of a backtick-delimited name.
+    pub(crate) fn delimitable_key(key: &str) -> bool {
+        !key.is_empty() && !key.contains('`') && key.len() <= MAX_PATTERN_NAME_BYTES
+    }
+
     /// The lowered statement and the arguments that bind it, or `None` when
     /// no site reads a map argument: bind `text` with `arguments` as they are.
     #[must_use]
@@ -193,7 +198,7 @@ impl GqlMapArgumentText {
                 let bound = arguments.get(name)?;
                 let admitted = match (site, &bound) {
                     (Site::Map(_), GqlParameterValue::Map(map)) => {
-                        map.entries().all(|(key, _)| delimitable(key))
+                        map.entries().all(|(key, _)| Self::delimitable_key(key))
                     }
                     (Site::Field(parameter, last), GqlParameterValue::Map(map)) => {
                         field(map.value(), &path(&tokens, parameter, last))
@@ -847,11 +852,6 @@ fn field(map: &GraphValue, path: &[Box<str>]) -> Result<GraphValue, usize> {
         }
     }
     Ok(value.clone())
-}
-
-/// A key the lowered text can delimit: `` `key` `` lexes as that name.
-fn delimitable(key: &str) -> bool {
-    !key.is_empty() && !key.contains('`') && key.len() <= MAX_PATTERN_NAME_BYTES
 }
 
 /// One map entry as the scalar (or collection) argument its key binds.

@@ -2662,6 +2662,74 @@ fn a_constant_update_batch_stages_once_and_keeps_the_sequential_answer() {
 }
 
 #[test]
+fn nested_merge_map_patches_keep_fields_and_replacement_clears_omitted_keys() {
+    let ((), report) = run_async_under_lab(0x7363_2b21, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        for operator in ["+=", "="] {
+            for has_value in [false, true] {
+                let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+                let old_name = CanonicalScalar::ucs_basic_text("old").unwrap();
+                let mut seed = WriteBatch::new(R);
+                seed.create_vertex(
+                    VId(7),
+                    vec![ENTITY],
+                    vec![(ID, CanonicalScalar::Int(7)), (NAME, old_name.clone())],
+                );
+                db.write(&commit, seed).await.unwrap();
+
+                let fields = if has_value {
+                    vec![("display name", int(9))]
+                } else {
+                    vec![]
+                };
+                let entry = object(vec![("id", int(7)), ("props", object(fields))]);
+                let input = args(vec![object(vec![("members", list(vec![entry]))])]);
+                let statement = format!(
+                    "UNWIND $rows AS g UNWIND g.members AS m \
+                     MERGE (n:Entity {{id:m.id}}) ON MATCH SET n {operator} m.props"
+                );
+                db.query_write(
+                    &contexts.txn(),
+                    &contexts.query(),
+                    &commit,
+                    &statement,
+                    &input,
+                    |kind, name| {
+                        if kind == GraphSymbolKind::Property && name == "display name" {
+                            Some(GraphSymbol::Property(P))
+                        } else {
+                            symbols(kind, name)
+                        }
+                    },
+                    R,
+                    policy(100, 0),
+                    no_allocation,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+
+                let mut expected: Vec<(PropertyKeyId, fgdb_types::CanonicalPropertyValue)> =
+                    Vec::new();
+                if operator == "+=" {
+                    expected.push((ID, CanonicalScalar::Int(7).into()));
+                }
+                if has_value {
+                    expected.push((P, CanonicalScalar::Int(9).into()));
+                }
+                if operator == "+=" {
+                    expected.push((NAME, old_name.into()));
+                }
+                let vertex = db.vertex(VId(7)).unwrap().unwrap();
+                assert_eq!(vertex.props, expected, "{operator} with value={has_value}");
+                assert_eq!(vertex.labels, [ENTITY]);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn a_row_map_assigned_with_plus_equals_writes_its_keys_and_keeps_other_fields() {
     // fgdb-0s2pq: the driver ingest idiom `SET n += row` writes each row's
     // map key by key, exactly as its per-key spelling does, and leaves every

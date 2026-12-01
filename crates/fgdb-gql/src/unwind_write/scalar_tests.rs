@@ -1074,9 +1074,9 @@ fn row_maps_assigned_with_plus_equals_lower_to_one_field_per_key() {
         ),
         "{refused:?}"
     );
-    let spaced = rows(vec![object(vec![("id", int(1)), ("a b", int(10))])]);
+    let unrepresentable = rows(vec![object(vec![("id", int(1)), ("a`b", int(10))])]);
     assert!(matches!(
-        bind(text, &spaced),
+        bind(text, &unrepresentable),
         Err(GraphUnwindWriteError::Row {
             kind: GraphUnwindRowError::UnsupportedMapKey,
             ..
@@ -1145,6 +1145,44 @@ fn map_assignment_keeps_generated_parameter_spellings_inside_strings_and_comment
             bind(tail).program().statements(),
             bind(&explicit).program().statements(),
             "{tail}"
+        );
+    }
+}
+
+#[test]
+fn empty_row_maps_preserve_later_offsets_and_delimited_keys_stay_data() {
+    let patch = |props| rows(vec![object(vec![("id", int(7)), ("props", props)])]);
+    let empty = patch(object(vec![]));
+    let statement = "UNWIND $rows AS r MATCH (n:Entity {id:r.id}) SET n += r.props, n:Missing";
+    let Err(GraphUnwindWriteError::Definition(error)) =
+        GraphUnwindWriteText::parse(statement)
+            .unwrap()
+            .bind(&empty, RelationId(1), symbols)
+    else {
+        panic!("the unknown label must refuse after the empty map")
+    };
+    assert_eq!(error.offset, statement.rfind("Missing").unwrap());
+    for key in ["display name", "prénom", "MATCH", "x: $aa, name"] {
+        let input = patch(object(vec![(key, int(5))]));
+        let text = "UNWIND $rows AS r MERGE (n:Entity {id:r.id}) ON CREATE SET n += r.props";
+        let explicit = format!(
+            "UNWIND $rows AS r MERGE (n:Entity {{id:r.id}}) ON CREATE SET n += {{`{key}`:5}}"
+        );
+        let bind = |text: &str| {
+            GraphUnwindWriteText::parse(text)
+                .unwrap()
+                .bind(&input, RelationId(1), |kind, name| {
+                    if kind == GraphSymbolKind::Property && name == key {
+                        Some(GraphSymbol::Property(PropertyKeyId(2)))
+                    } else {
+                        symbols(kind, name)
+                    }
+                })
+                .unwrap_or_else(|error| panic!("{text}: {error:?}"))
+        };
+        assert_eq!(
+            bind(text).program().statements(),
+            bind(&explicit).program().statements()
         );
     }
 }

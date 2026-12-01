@@ -85,7 +85,7 @@ pub enum GraphUnwindRowError {
     /// One native template serves every row, and a missing key would assign
     /// NULL where `+=` leaves the field unchanged.
     MapKeysDiffer,
-    /// A row map key that is not a plain property name.
+    /// A row map key the native lexer cannot represent as a delimited name.
     UnsupportedMapKey,
 }
 
