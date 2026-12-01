@@ -13,7 +13,7 @@
 //!   labeled, `WHERE`-filtered, `DifferentEdges`-constrained, and
 //!   property-projecting conjunctive graph patterns.
 
-use super::graph::SliceAdjacencyTrie;
+use super::graph::{SliceAdjacencyTrie, SliceOrder};
 use super::{
     FactorizedBatch, FreeJoin, FreeJoinPlan, GraphTrieError, JoinBinding, JoinVariable,
     MAX_JOIN_RELATIONS, MAX_JOIN_VARIABLES,
@@ -844,39 +844,33 @@ impl CalibratedFreeJoin {
             control,
         )?;
 
-        // 5. Materialize zero-`BTreeMap` `SliceAdjacencyTrie`s matching
-        // `physical.required_order(rel)`.
-        let mut tries = Vec::with_capacity(physical.relation_count());
-        for (atom_idx, atom) in self.edge_atoms.iter().enumerate() {
-            control(GlaExecutionEvent::ScratchEntry)?;
-            let req = physical
-                .required_order(atom_idx)
+        // 5. The required variable order chooses a physical orientation.
+        // Repeated atoms on that run share immutable CSR keys and weights.
+        let orders = self.edge_atoms.iter().enumerate().map(|(index, atom)| {
+            let required = physical
+                .required_order(index)
                 .expect("one schema per edge atom");
-            let trie = if req.len() == 1 {
-                admitted_trie(SliceAdjacencyTrie::diagonal_from_sorted_rows(
-                    req[0],
-                    &oriented_runs[atom_forward_idx[atom_idx]],
-                    |&(src, dst, _)| (src, dst),
-                    0,
-                    control,
-                ))?
-            } else {
-                let run_idx = if req[0] == atom.var_u && req[1] == atom.var_v {
-                    atom_forward_idx[atom_idx]
-                } else {
-                    debug_assert_eq!((req[0], req[1]), (atom.var_v, atom.var_u));
-                    atom_reverse_idx[atom_idx]
-                };
-                admitted_trie(SliceAdjacencyTrie::from_sorted_rows(
-                    [req[0], req[1]],
-                    &oriented_runs[run_idx],
-                    |&(src, dst, _)| (src, dst),
-                    0,
-                    control,
-                ))?
-            };
-            tries.push(trie);
-        }
+            match required {
+                [variable] => (atom_forward_idx[index], SliceOrder::Unary(*variable)),
+                [u, v] => {
+                    let run = if (*u, *v) == (atom.var_u, atom.var_v) {
+                        atom_forward_idx[index]
+                    } else {
+                        debug_assert_eq!((*u, *v), (atom.var_v, atom.var_u));
+                        atom_reverse_idx[index]
+                    };
+                    (run, SliceOrder::Binary([*u, *v]))
+                }
+                _ => unreachable!("an edge atom is diagonal or binary"),
+            }
+        });
+        let mut tries = admitted_trie(SliceAdjacencyTrie::from_oriented_runs(
+            &oriented_runs,
+            orders,
+            |&(src, dst, _)| (src, dst),
+            0,
+            control,
+        ))?;
         for (var_idx, maybe_domain) in unary_domains.iter().enumerate() {
             if let Some(domain) = maybe_domain {
                 control(GlaExecutionEvent::ScratchEntry)?;

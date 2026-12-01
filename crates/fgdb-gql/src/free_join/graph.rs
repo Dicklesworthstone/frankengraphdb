@@ -8,6 +8,7 @@ use super::{JoinVariable, TrieCursor, TrieRelation};
 use crate::GlaExecutionEvent;
 use fgdb_types::VId;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphTrieError<E> {
@@ -321,6 +322,22 @@ impl TrieCursor<VId> for GraphTrieCursor<'_, '_> {
     }
 }
 
+/// Per-occurrence labels. Unary order describes a vertex domain or diagonal.
+#[derive(Clone, Copy)]
+pub(super) enum SliceOrder {
+    Unary(JoinVariable),
+    Binary([JoinVariable; 2]),
+}
+
+impl SliceOrder {
+    fn variables(&self) -> &[JoinVariable] {
+        match self {
+            Self::Unary(variable) => std::slice::from_ref(variable),
+            Self::Binary(variables) => variables,
+        }
+    }
+}
+
 /// Zero-`BTreeMap` contiguous CSR trie over sorted `(VId, VId)` or unary `VId`
 /// runs (`fgdb-rc1111-loom-conformal-freejoin-txo5d`).
 ///
@@ -330,7 +347,12 @@ impl TrieCursor<VId> for GraphTrieCursor<'_, '_> {
 /// multiplicities and charging governed [`GlaExecutionEvent`]s.
 #[derive(Clone)]
 pub struct SliceAdjacencyTrie {
-    order: Vec<JoinVariable>,
+    order: SliceOrder,
+    backing: Arc<SliceBacking>,
+}
+
+/// Contents depend only on the physical run, its generation and shape.
+struct SliceBacking {
     prefix_keys_raw: Vec<u128>,
     prefix_keys: Vec<VId>,
     /// Range `[start, end)` into `neighbor_keys` / `neighbor_weights` per prefix.
@@ -346,10 +368,10 @@ pub struct SliceAdjacencyTrie {
 impl core::fmt::Debug for SliceAdjacencyTrie {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SliceAdjacencyTrie")
-            .field("order", &self.order)
-            .field("prefixes", &self.prefix_keys.len())
-            .field("distinct_pairs", &self.pairs)
-            .field("generation", &self.generation)
+            .field("order", &self.order.variables())
+            .field("prefixes", &self.backing.prefix_keys.len())
+            .field("distinct_pairs", &self.backing.pairs)
+            .field("generation", &self.backing.generation)
             .finish()
     }
 }
@@ -431,16 +453,18 @@ impl SliceAdjacencyTrie {
 
         let distinct_pairs = neighbor_keys.len();
         Ok(Self {
-            order: order.to_vec(),
-            prefix_keys_raw,
-            prefix_keys,
-            prefix_ranges,
-            prefix_unary_weights: Vec::new(),
-            neighbor_keys_raw,
-            neighbor_keys,
-            neighbor_weights,
-            pairs: distinct_pairs,
-            generation,
+            order: SliceOrder::Binary(order),
+            backing: Arc::new(SliceBacking {
+                prefix_keys_raw,
+                prefix_keys,
+                prefix_ranges,
+                prefix_unary_weights: Vec::new(),
+                neighbor_keys_raw,
+                neighbor_keys,
+                neighbor_weights,
+                pairs: distinct_pairs,
+                generation,
+            }),
         })
     }
 
@@ -498,16 +522,18 @@ impl SliceAdjacencyTrie {
             }
         }
         Ok(Self {
-            order: vec![variable],
-            prefix_keys_raw,
-            prefix_keys,
-            prefix_ranges: Vec::new(),
-            prefix_unary_weights,
-            neighbor_keys_raw: Vec::new(),
-            neighbor_keys: Vec::new(),
-            neighbor_weights: Vec::new(),
-            pairs: 0,
-            generation,
+            order: SliceOrder::Unary(variable),
+            backing: Arc::new(SliceBacking {
+                prefix_keys_raw,
+                prefix_keys,
+                prefix_ranges: Vec::new(),
+                prefix_unary_weights,
+                neighbor_keys_raw: Vec::new(),
+                neighbor_keys: Vec::new(),
+                neighbor_weights: Vec::new(),
+                pairs: 0,
+                generation,
+            }),
         })
     }
 
@@ -539,33 +565,82 @@ impl SliceAdjacencyTrie {
             prefix_unary_weights.push(1);
         }
         Ok(Self {
-            order: vec![variable],
-            prefix_keys_raw,
-            prefix_keys,
-            prefix_ranges: Vec::new(),
-            prefix_unary_weights,
-            neighbor_keys_raw: Vec::new(),
-            neighbor_keys: Vec::new(),
-            neighbor_weights: Vec::new(),
-            pairs: 0,
-            generation,
+            order: SliceOrder::Unary(variable),
+            backing: Arc::new(SliceBacking {
+                prefix_keys_raw,
+                prefix_keys,
+                prefix_ranges: Vec::new(),
+                prefix_unary_weights,
+                neighbor_keys_raw: Vec::new(),
+                neighbor_keys: Vec::new(),
+                neighbor_weights: Vec::new(),
+                pairs: 0,
+                generation,
+            }),
         })
+    }
+
+    /// Build edge relations in physical plan order. Each index identifies an
+    /// already oriented run. A repeated atom may relabel the same immutable
+    /// keys and weights; a diagonal selects only self-loops and has its own
+    /// backing. Vertex-domain tries are built separately.
+    pub(super) fn from_oriented_runs<T, E>(
+        runs: &[Vec<T>],
+        orders: impl IntoIterator<Item = (usize, SliceOrder)>,
+        endpoints: impl Fn(&T) -> (VId, VId) + Copy,
+        generation: u64,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Vec<Self>, GraphTrieError<E>> {
+        let mut first_view = Vec::new();
+        for _ in runs {
+            control(GlaExecutionEvent::ScratchEntry).map_err(GraphTrieError::Control)?;
+            first_view.push([None::<usize>; 2]);
+        }
+        let mut tries = Vec::<Self>::new();
+        for (run, order) in orders {
+            control(GlaExecutionEvent::Work).map_err(GraphTrieError::Control)?;
+            control(GlaExecutionEvent::ScratchEntry).map_err(GraphTrieError::Control)?;
+            let slot = match order {
+                SliceOrder::Unary(_) => 0,
+                SliceOrder::Binary([u, v]) if u != v => 1,
+                SliceOrder::Binary(_) => return Err(GraphTrieError::RepeatedVariable),
+            };
+            let trie = if let Some(first) = first_view[run][slot] {
+                Self {
+                    order,
+                    backing: Arc::clone(&tries[first].backing),
+                }
+            } else {
+                let trie = match order {
+                    SliceOrder::Unary(variable) => Self::diagonal_from_sorted_rows(
+                        variable, &runs[run], endpoints, generation, control,
+                    )?,
+                    SliceOrder::Binary(variables) => Self::from_sorted_rows(
+                        variables, &runs[run], endpoints, generation, control,
+                    )?,
+                };
+                first_view[run][slot] = Some(tries.len());
+                trie
+            };
+            tries.push(trie);
+        }
+        Ok(tries)
     }
 
     /// Distinct `(src, dst)` pairs (or unary keys for unary tries).
     #[must_use]
     pub fn distinct_pair_count(&self) -> usize {
-        if self.order.len() == 2 {
-            self.pairs
+        if matches!(self.order, SliceOrder::Binary(_)) {
+            self.backing.pairs
         } else {
-            self.prefix_keys.len()
+            self.backing.prefix_keys.len()
         }
     }
 
     /// Prefix keys at level 0.
     #[must_use]
     pub fn prefix_count(&self) -> usize {
-        self.prefix_keys.len()
+        self.backing.prefix_keys.len()
     }
 }
 
@@ -573,7 +648,8 @@ impl SliceAdjacencyTrie {
 /// sorted-set gallop/SIMD seek.
 #[derive(Clone)]
 pub struct SliceAdjacencyTrieCursor<'t> {
-    trie: &'t SliceAdjacencyTrie,
+    order: &'t [JoinVariable],
+    backing: &'t SliceBacking,
     depth: usize,
     prefix: usize,
     position: usize,
@@ -587,12 +663,13 @@ impl TrieRelation<VId> for SliceAdjacencyTrie {
         Self: 't;
 
     fn attribute_order(&self) -> &[JoinVariable] {
-        &self.order
+        self.order.variables()
     }
 
     fn cursor(&self) -> Self::Cursor<'_> {
         SliceAdjacencyTrieCursor {
-            trie: self,
+            order: self.order.variables(),
+            backing: &self.backing,
             depth: 0,
             prefix: 0,
             position: 0,
@@ -603,42 +680,45 @@ impl TrieRelation<VId> for SliceAdjacencyTrie {
 
 impl SliceAdjacencyTrieCursor<'_> {
     fn len(&self) -> usize {
-        if self.depth == self.trie.order.len() {
+        if self.depth == self.order.len() {
             0
         } else if self.depth == 0 {
-            self.trie.prefix_keys.len()
+            self.backing.prefix_keys.len()
         } else {
-            let (start, end) = self.trie.prefix_ranges[self.prefix];
+            let (start, end) = self.backing.prefix_ranges[self.prefix];
             end - start
         }
     }
 
     fn at(&self, position: usize) -> &VId {
         if self.depth == 0 {
-            &self.trie.prefix_keys[position]
+            &self.backing.prefix_keys[position]
         } else {
-            let (start, _) = self.trie.prefix_ranges[self.prefix];
-            &self.trie.neighbor_keys[start + position]
+            let (start, _) = self.backing.prefix_ranges[self.prefix];
+            &self.backing.neighbor_keys[start + position]
         }
     }
 
     fn raw_slice(&self) -> &[u128] {
+        if self.depth == self.order.len() {
+            return &[];
+        }
         if self.depth == 0 {
-            &self.trie.prefix_keys_raw
+            &self.backing.prefix_keys_raw
         } else {
-            let (start, end) = self.trie.prefix_ranges[self.prefix];
-            &self.trie.neighbor_keys_raw[start..end]
+            let (start, end) = self.backing.prefix_ranges[self.prefix];
+            &self.backing.neighbor_keys_raw[start..end]
         }
     }
 }
 
 impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
     fn remaining_order(&self) -> &[JoinVariable] {
-        &self.trie.order[self.depth..]
+        &self.order[self.depth..]
     }
 
     fn generation(&self) -> u64 {
-        self.trie.generation
+        self.backing.generation
     }
 
     fn key(&self) -> Option<&VId> {
@@ -646,7 +726,7 @@ impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
     }
 
     fn multiplicity(&self) -> Option<usize> {
-        (self.depth == self.trie.order.len()).then_some(self.weight)
+        (self.depth == self.order.len()).then_some(self.weight)
     }
 
     fn distinct_prefixes(&self, attributes: usize) -> usize {
@@ -660,7 +740,7 @@ impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
             );
         }
         if attributes == 2 {
-            self.trie.pairs
+            self.backing.pairs
         } else {
             self.len()
         }
@@ -705,12 +785,12 @@ impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
         child.position = 0;
         if self.depth == 0 {
             child.prefix = self.position;
-            if self.trie.order.len() == 1 {
-                child.weight = self.trie.prefix_unary_weights[self.position];
+            if self.order.len() == 1 {
+                child.weight = self.backing.prefix_unary_weights[self.position];
             }
         } else {
-            let (start, _) = self.trie.prefix_ranges[self.prefix];
-            child.weight = self.trie.neighbor_weights[start + self.position];
+            let (start, _) = self.backing.prefix_ranges[self.prefix];
+            child.weight = self.backing.neighbor_weights[start + self.position];
         }
         Ok(Some(child))
     }
@@ -719,6 +799,157 @@ impl TrieCursor<VId> for SliceAdjacencyTrieCursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_binary_and_diagonal_runs_match_an_independent_multigraph_join() {
+        use crate::free_join::{FreeJoin, FreeJoinPlan};
+        let [a, b, c] = [JoinVariable(0), JoinVariable(1), JoinVariable(2)];
+        let from = VId(u128::MAX - 2);
+        let via = VId(u128::MAX - 1);
+        let to = VId(u128::MAX);
+        let forward = vec![
+            (from, from),
+            (from, from),
+            (from, via),
+            (from, via),
+            (from, via),
+            (via, to),
+            (via, to),
+            (to, from),
+            (to, to),
+            (to, to),
+            (to, to),
+            (to, to),
+        ];
+        let mut reverse: Vec<_> = forward.iter().map(|&(u, v)| (v, u)).collect();
+        reverse.sort_unstable();
+        let runs = [forward, reverse];
+        let orders = [
+            (0, SliceOrder::Binary([a, b])),
+            (0, SliceOrder::Binary([b, c])),
+            (1, SliceOrder::Binary([a, c])),
+            (0, SliceOrder::Unary(a)),
+            (0, SliceOrder::Unary(c)),
+        ];
+        let mut allow = |_| Ok::<_, ()>(());
+        let tries =
+            SliceAdjacencyTrie::from_oriented_runs(&runs, orders, |&pair| pair, 19, &mut allow)
+                .unwrap();
+        assert!(Arc::ptr_eq(&tries[0].backing, &tries[1].backing));
+        assert!(Arc::ptr_eq(&tries[3].backing, &tries[4].backing));
+        assert!(!Arc::ptr_eq(&tries[0].backing, &tries[2].backing));
+        assert!(!Arc::ptr_eq(&tries[0].backing, &tries[3].backing));
+        let mut advanced = tries[0].cursor();
+        advanced.advance(&mut allow).unwrap();
+        let untouched = tries[1].cursor();
+        assert_eq!(advanced.key(), Some(&via));
+        assert_eq!(untouched.key(), Some(&from));
+        assert_eq!(untouched.generation(), 19);
+        assert_eq!(untouched.remaining_order(), &[b, c]);
+        for index in [0, 1, 3, 4] {
+            let mut leaf = tries[index].cursor();
+            while !leaf.remaining_order().is_empty() {
+                leaf = leaf.open(&mut allow).unwrap().unwrap();
+            }
+            assert_eq!(leaf.multiplicity(), Some(2));
+            assert_eq!(leaf.seek(&to, &mut |_| Err("cancelled")), Err("cancelled"));
+            let mut work = 0;
+            leaf.seek(&to, &mut |event| {
+                assert_eq!(event, GlaExecutionEvent::Work);
+                work += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(work, 1);
+            assert_eq!(leaf.position, 0);
+            assert_eq!(leaf.key(), None);
+            assert_eq!(leaf.multiplicity(), Some(2));
+        }
+
+        let plan = FreeJoinPlan::generic(
+            orders
+                .iter()
+                .map(|(_, order)| order.variables().to_vec())
+                .collect(),
+            vec![a, b, c],
+        )
+        .unwrap();
+        let mut actual = BTreeMap::new();
+        FreeJoin::new(&plan, &tries)
+            .unwrap()
+            .for_each_binding(&mut allow, |row, _| {
+                let tuple = (
+                    *row.get(a).unwrap(),
+                    *row.get(b).unwrap(),
+                    *row.get(c).unwrap(),
+                );
+                assert!(actual.insert(tuple, row.multiplicity().unwrap()).is_none());
+                Ok(())
+            })
+            .unwrap();
+        let weight = |u, v| runs[0].iter().filter(|&&edge| edge == (u, v)).count() as u128;
+        let mut expected = BTreeMap::new();
+        for x in [from, via, to] {
+            for y in [from, via, to] {
+                for z in [from, via, to] {
+                    let copies =
+                        weight(x, y) * weight(y, z) * weight(z, x) * weight(x, x) * weight(z, z);
+                    if copies > 0 {
+                        expected.insert((x, y, z), copies);
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(actual[&(from, via, to)], 48);
+    }
+
+    #[test]
+    fn repeated_atoms_pay_one_view_each_after_the_first_csr() {
+        let runs = [(0..512).map(|i| (VId(i), VId(i + 1))).collect::<Vec<_>>()];
+        let build = |atoms: u32, scratch_limit: usize, work_limit: usize| {
+            let mut scratch = 0;
+            let mut work = 0;
+            let orders = (0..atoms).map(|i| {
+                (
+                    0,
+                    SliceOrder::Binary([JoinVariable(i), JoinVariable(i + 1)]),
+                )
+            });
+            let result = SliceAdjacencyTrie::from_oriented_runs(
+                &runs,
+                orders,
+                |&pair| pair,
+                0,
+                &mut |event| {
+                    match event {
+                        GlaExecutionEvent::ScratchEntry => scratch += 1,
+                        GlaExecutionEvent::Work => work += 1,
+                        GlaExecutionEvent::ResultRow => unreachable!(),
+                    }
+                    if scratch > scratch_limit || work > work_limit {
+                        Err("cutoff")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            result.map(|tries| (tries.len(), scratch, work))
+        };
+        let (_, scratch, work) = build(1, usize::MAX, usize::MAX).unwrap();
+        assert!(scratch >= 1024 && work >= 512);
+        let exact = (16, scratch + 15, work + 15);
+        assert_eq!(build(16, exact.1, exact.2), Ok(exact));
+        assert_eq!(
+            build(16, exact.1 - 1, exact.2),
+            Err(GraphTrieError::Control("cutoff"))
+        );
+        assert_eq!(
+            build(16, exact.1, exact.2 - 1),
+            Err(GraphTrieError::Control("cutoff"))
+        );
+        assert_eq!(build(16, exact.1, exact.2), Ok(exact));
+    }
 
     #[test]
     fn endpoint_projection_retains_parallel_weights_with_constant_scratch() {
