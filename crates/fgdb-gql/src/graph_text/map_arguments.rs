@@ -1201,6 +1201,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn offsets_follow_both_shrinking_and_growing_property_maps() {
+        let arguments = map(&[("a property with a long name", int(1))])
+            .with_map("empty_properties", Vec::new())
+            .unwrap();
+        let text = "MATCH (n) SET n = $empty_properties, n += $m RETURN n.zz";
+        let (lowered, _) = GqlMapArgumentText::lower(text, &arguments).unwrap();
+        let generated = lowered.text();
+        assert_eq!(
+            generated,
+            "MATCH (n) SET n = {}, n += {`a property with a long name`: $aa} RETURN n.zz"
+        );
+
+        let short = generated.find("{}").unwrap();
+        let original = text.find("$empty_properties").unwrap();
+        for at in short..short + 2 {
+            assert_eq!(lowered.original_offset(at), original);
+        }
+        for marker in [", n +=", " RETURN", "n.zz"] {
+            assert_eq!(
+                lowered.original_offset(generated.find(marker).unwrap()),
+                text.find(marker).unwrap(),
+                "{marker}"
+            );
+        }
+        assert_eq!(lowered.original_offset(generated.len()), text.len());
+    }
+
     fn rows(rows: &[&[(&str, GraphValue)]]) -> GqlParameters {
         let rows = (rows.iter())
             .map(|row| {
