@@ -8,6 +8,131 @@ fn accepted<T>(result: Result<T, Refusal>) -> T {
 }
 
 #[test]
+fn buffered_compressed_host_policy_reaches_prepared_ordered_calls_and_keeps_scope_fallback() {
+    let ((), report) = run_async_under_lab(0xb0ff_0adf, |root| async move {
+        let physical = fgdb::BufferedSealedAnalyticsLimits::new(
+            0,
+            1024 * 1024,
+            1000,
+            fgdb_strata::tiered::sealed::SealedLimits {
+                max_rows: 1000,
+                max_incidences: 1000,
+                max_image_bytes: 1024 * 1024,
+                max_property_bytes: 64 * 1024,
+            },
+        );
+        let (mut server, token, path) =
+            served_with_config(&root, "buffered-sealed-analytics", |config| {
+                let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
+                buffered.sealed_analytics = Some(physical);
+                config.buffered_reads = Some(buffered);
+            })
+            .await;
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let query = crate::query_cx(&contexts);
+        let directory = path.join("ordered-scratch");
+        asupersync::fs::create_dir(&directory).await.unwrap();
+        let mut order = crate::OrderedReadConfig::new(&directory);
+        order.sort.max_sort_work = 1_000_000;
+        Arc::get_mut(server.databases.get_mut("test").unwrap())
+            .unwrap()
+            .ordered_reads = Some(
+            crate::ordered::OrderedReads::open(&root, order)
+                .await
+                .unwrap(),
+        );
+        let db = &server.databases["test"];
+        let relation = fgdb_delta_types::RelationId(1);
+        let mut catalog = fgdb_delta_types::catalog::SymbolCatalog::default();
+        catalog
+            .bind_all([(
+                "R",
+                fgdb_delta_types::catalog::CatalogSymbol::Relation(relation),
+            )])
+            .unwrap();
+        {
+            let mut writer = db.db.write(&root).await.unwrap();
+            writer
+                .register_symbols(&contexts.commit(), &catalog)
+                .await
+                .unwrap();
+            let mut graph = vertex(1);
+            graph.create_vertex(fgdb_types::VId(2), vec![], vec![]);
+            graph.create_vertex(fgdb_types::VId(3), vec![], vec![]);
+            graph.add_edge(
+                fgdb_types::EId(1),
+                fgdb_types::VId(1),
+                fgdb_types::VId(2),
+                vec![],
+            );
+            writer.write(&contexts.commit(), graph).await.unwrap();
+        }
+        let statement = "CALL fnx.core_number({relations:['R'],direction:'undirected',parallel:'collapse',self_loops:'drop'}) YIELD vertex,core RETURN vertex,core ORDER BY vertex";
+        let args = fgdb_gql::GqlParameters::new();
+        let generation = accepted(ordered_generation(db, &token));
+        let (mut full, template) = accepted(
+            read_ordered_session_for(
+                &root,
+                db,
+                &token,
+                None,
+                generation.clone(),
+                (statement, &args),
+            )
+            .await,
+        );
+        let template = template.unwrap();
+        let refusal = accepted(full.start(&query, &template, &args))
+            .finish()
+            .await
+            .err()
+            .expect("zero compressed workspace proves the server selected the host profile");
+        assert!(
+            refusal.message.contains("kernel workspace bytes"),
+            "{}",
+            refusal.message
+        );
+        drop(full);
+
+        let mut grant = Grant::read_only(
+            TRUNK,
+            u64::MAX / 2,
+            QueryLimits {
+                max_nodes: 100,
+                max_work: 10_000_000,
+                max_rows: 100,
+            },
+        );
+        grant.relations = Scope::only([relation]);
+        let scoped = db.authority.issue_at(&grant, unix_millis()).unwrap();
+        let (mut limited, template) = accepted(
+            read_ordered_session_for(&root, db, &scoped, None, generation, (statement, &args))
+                .await,
+        );
+        let template = template.unwrap();
+        // The same graph and prepared template remain usable under restricted
+        // authority, whose decoded route never consults compressed ceilings.
+        for _ in 0..2 {
+            let mut cursor = accepted(
+                accepted(limited.start(&query, &template, &args))
+                    .finish()
+                    .await,
+            );
+            for (id, core) in [(1, 1), (2, 1), (3, 0)] {
+                assert_eq!(
+                    accepted(cursor.next().await),
+                    Some(vec![WireValue::Vertex(id), WireValue::Int(core)])
+                );
+            }
+            assert!(accepted(cursor.next().await).is_none());
+        }
+        drop(limited);
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn buffered_ordering_pins_one_publication_shares_admission_and_fences_recovery() {
     let ((), report) = run_async_under_lab(0xb0ff_0ade, |root| async move {
         let (mut server, token, path) =

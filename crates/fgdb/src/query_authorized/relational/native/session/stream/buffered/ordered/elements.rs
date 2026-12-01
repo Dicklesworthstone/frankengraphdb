@@ -29,6 +29,13 @@ impl<V: Vfs> Checkout<V> {
     pub(super) fn view(&mut self) -> &mut BufferedReadView<V> {
         &mut self.backend.as_mut().expect("checkout owns backend").view
     }
+
+    pub(super) fn sealed_analytics(&self) -> Option<crate::BufferedSealedAnalyticsLimits> {
+        self.backend
+            .as_ref()
+            .expect("checkout owns backend")
+            .sealed_analytics
+    }
 }
 
 impl<V: Vfs> Drop for Checkout<V> {

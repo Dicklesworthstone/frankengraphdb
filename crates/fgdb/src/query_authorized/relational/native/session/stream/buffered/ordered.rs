@@ -56,6 +56,9 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// owner before DISTINCT, SKIP or LIMIT can determine final output.
     /// Registered FnX leaves build a bounded DECODED_CACHE projection of the
     /// capability-induced graph and run the existing signed native kernels.
+    /// A trusted host can explicitly enable compressed analytics on the
+    /// publication. Only fully visible, compatible single-relation calls use
+    /// that source; other scopes retain the capability-induced projection.
     /// Selected IDs/weights and projection scratch retain their own finite
     /// source/projection limits; the extent pool owns cold payloads and output
     /// rows. This is not an external-memory kernel or a combined RSS bound.

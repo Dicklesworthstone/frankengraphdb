@@ -233,6 +233,10 @@ pub(super) async fn capture_prepared_publication_for(
         let publication = publication
             .with_native_run_limits(host.native_run_limits())
             .map_err(|error| refusal(AuthorizedBufferedError::Open(error)))?;
+        let publication = match host.sealed_analytics_limits() {
+            Some(limits) => publication.with_sealed_analytics(limits),
+            None => publication,
+        };
         let definition = query.with_restriction(|| {
             let symbols = buffered_symbols(db, catalog)?;
             match prepared {

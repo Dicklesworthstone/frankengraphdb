@@ -125,7 +125,7 @@ pub use buffered_read::{
     BufferedProjectionCursor, BufferedProjectionError, BufferedProjectionOutputGuard,
     BufferedProjectionRow, BufferedQueryCursor, BufferedQueryError, BufferedQueryRow,
     BufferedReadError, BufferedReadLimits, BufferedReadPublication, BufferedReadView,
-    BufferedValue, MemoryError, MemoryPool,
+    BufferedSealedAnalyticsLimits, BufferedValue, MemoryError, MemoryPool,
 };
 
 mod bulk_load;

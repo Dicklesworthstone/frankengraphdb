@@ -4,8 +4,8 @@ use crate::ServerError;
 use crate::execute::Refusal;
 use asupersync::fs::UnixVfs;
 use fgdb::{
-    BufferLimits, BufferedReadLimits, BufferedReadPublication, Database, DatabaseKeys, MemoryPool,
-    SymbolCatalogReadView,
+    BufferLimits, BufferedReadLimits, BufferedReadPublication, BufferedSealedAnalyticsLimits,
+    Database, DatabaseKeys, MemoryPool, SymbolCatalogReadView,
 };
 use fgdb_protocol::body::ErrorCode;
 use fgdb_strata::tiered::sealed::SealedLimits;
@@ -35,6 +35,10 @@ pub struct BufferedReadConfig {
     /// Optional decoder limits for authenticated sealed relation runs and
     /// their post-seal suffixes. These share the buffered memory pool.
     pub native_run_limits: Option<SealedLimits>,
+    /// Explicit compressed analytics admission for fully visible compatible
+    /// single-relation CALLs in ordered reads. Restricted scopes keep the
+    /// existing decoded projection. Clients cannot replace these ceilings.
+    pub sealed_analytics: Option<BufferedSealedAnalyticsLimits>,
     /// Reuse this live database writer's exact root admission. Accessed
     /// objects still authenticate and a missing proof takes the full walk.
     pub reuse_live_admission: bool,
@@ -48,6 +52,7 @@ impl BufferedReadConfig {
             memory_bytes,
             max_concurrent: 4,
             native_run_limits: None,
+            sealed_analytics: None,
             reuse_live_admission: false,
             limits: BufferedReadLimits {
                 max_root_bytes: root,
@@ -117,6 +122,10 @@ impl BufferedReads {
             BufferedReadLimits::validate_native_run_limits(limits)
                 .map_err(|_| ServerError::InvalidLimits)?;
         }
+        if let Some(limits) = config.sealed_analytics {
+            BufferedReadLimits::validate_native_run_limits(limits.sealing)
+                .map_err(|_| ServerError::InvalidLimits)?;
+        }
         let pool =
             MemoryPool::new(config.memory_bytes, 0).map_err(|_| ServerError::InvalidLimits)?;
         Ok(Self {
@@ -133,6 +142,10 @@ impl BufferedReads {
 
     pub(crate) fn native_run_limits(&self) -> Option<SealedLimits> {
         self.config.native_run_limits
+    }
+
+    pub(crate) fn sealed_analytics_limits(&self) -> Option<BufferedSealedAnalyticsLimits> {
+        self.config.sealed_analytics
     }
 
     pub(crate) fn reuse_live_admission(&self) -> bool {

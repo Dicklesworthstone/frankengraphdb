@@ -76,7 +76,9 @@ fn query_input_failure(error: Error) -> QueryFailure {
     query_sealed_failure(FnxSealedReadError::Input(error))
 }
 
-fn query_sealed_failure(error: FnxSealedReadError<BufferedReadError, Cancel>) -> QueryFailure {
+pub(crate) fn query_sealed_failure(
+    error: FnxSealedReadError<BufferedReadError, Cancel>,
+) -> QueryFailure {
     let refusal = match error {
         FnxSealedReadError::Input(error) => match error.split_cancel::<core::convert::Infallible>()
         {
@@ -668,7 +670,7 @@ impl<V: Vfs + Clone> BufferedReadView<V> {
     /// A carried image keeps its original source and publication. Only the
     /// store-minted envelope receipt can bind it to this newer generation;
     /// equal graph coordinates alone never authorize an unrelated image.
-    fn check_sealed_source(
+    pub(crate) fn check_sealed_source(
         &self,
         partition: &SealedPartition,
         as_of: CommitSeq,

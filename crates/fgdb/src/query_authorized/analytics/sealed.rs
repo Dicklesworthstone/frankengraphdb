@@ -171,6 +171,63 @@ fn guard(
     })
 }
 
+/// The cold owner supplies an already admitted graph, not a resident cache
+/// identity or a second execution permit. Kernel checkpoints and its estimate
+/// spend the caller's current signed and native allowances before a cursor
+/// can leave this function. Final rows remain the relational caller's duty.
+pub(super) fn execute_projected_rows<Clock: FnMut() -> u64>(
+    graph: &SealedGraphView,
+    call: &FnxCallSpec,
+    options: FnxReadOptions,
+    memory: FnxMemoryLimits,
+    execution: &RefCell<Execution<'_, '_, Clock>>,
+    observe: impl Observe,
+) -> Result<FnxRowCursor, Error> {
+    poll_live(&mut execution.borrow_mut()).map_err(control_error)?;
+    {
+        let live = execution.borrow();
+        let scope = live.permit.predicates();
+        if !scope.sees_all_incidence() || !scope.sees_all_fields() {
+            return Err(invalid_source());
+        }
+    }
+    let cx = execution.borrow().cx;
+    let mut observe = observe;
+    let failure = RefCell::new(None);
+    let result = call.execute_sealed_rows_with_checkpoint(
+        cx,
+        graph,
+        options.execution_limits,
+        memory,
+        || {
+            guard(
+                &failure,
+                (|| {
+                    poll_live(&mut execution.borrow_mut()).map_err(control_error)?;
+                    execution.borrow_mut().checkpoint().map_err(control_error)?;
+                    observe.event(SourceEvent::Work).map_err(control_error)
+                })(),
+            )
+        },
+    );
+    if let Some(error) = failure.into_inner() {
+        return Err(error);
+    }
+    let cursor = result.map_err(kernel_error)?;
+    super::super::work_runs(execution, control_error, || {
+        let mut live = execution.borrow_mut();
+        let mut meter = KernelMeter {
+            execution: &mut live,
+            observe: &mut observe,
+        };
+        meter
+            .units(cursor.certificate().estimated_work)
+            .map_err(control_error)?;
+        meter.poll().map_err(control_error)
+    })?;
+    Ok(cursor)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute<Clock: FnMut() -> u64>(
     retained: &Source,

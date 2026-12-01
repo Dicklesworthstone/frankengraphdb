@@ -1,6 +1,7 @@
 //! Host-configured mutable sessions over the existing authorized write path.
 //! No raw database, issuer, transaction, allocator or host callback escapes.
 
+#[path = "write_session/unwind.rs"]
 mod unwind;
 
 use super::super::Bound;

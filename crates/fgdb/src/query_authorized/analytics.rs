@@ -355,6 +355,20 @@ pub(super) fn execute_projected_rows<Clock: FnMut() -> u64>(
     retained.ok_or(Error::Execution(FnxExecutionError::InvalidUpstreamResult))
 }
 
+/// A cold source has already admitted this exact compressed projection under
+/// the same permit. Retain the resident compressed kernel's live checks and
+/// conservative work charge without retaining an image or projection cache.
+pub(super) fn execute_sealed_projected_rows<Clock: FnMut() -> u64>(
+    graph: &fgdb_prism::SealedGraphView,
+    call: &FnxCallSpec,
+    options: FnxReadOptions,
+    memory: fgdb_prism::FnxMemoryLimits,
+    execution: &RefCell<Execution<'_, '_, Clock>>,
+    observe: impl Observe,
+) -> Result<FnxRowCursor, Error> {
+    sealed::execute_projected_rows(graph, call, options, memory, execution, observe)
+}
+
 /// Charge the complete visible-vertex pull pass to both meters, before any
 /// consumer. Sparse distances still inspect unreachable visible vertices.
 /// Real pulls use fresh uncharged permission/cancellation checks; they must

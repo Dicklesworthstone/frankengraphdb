@@ -1,7 +1,8 @@
 //! Registered analytics over the cold session's capability-induced graph.
-//! Only admitted IDs and selected scalar weights leave the extent-backed
-//! source. The owned projection is explicitly bounded DECODED_CACHE; it is
-//! neither a resident Database/Snapshot nor an external-memory kernel.
+//! The default capability-induced projection is bounded DECODED_CACHE.
+//! An explicit host profile can select compressed cursors only after proving
+//! complete incidence and field visibility. Both paths retain the same live
+//! permit, fixed publication, source admission and final external row owner.
 
 use super::super::super::ordered::procedure as shared;
 use super::*;
@@ -23,6 +24,14 @@ use fgdb_strata::store::BufferedScanError;
 use fgdb_strata::tiered::edge_scan::BufferedEdgeTopologyEndpoints;
 
 type InputError = FnxReadError<crate::ReadError, QueryError>;
+
+#[path = "procedure/sealed.rs"]
+mod sealed;
+
+enum Projected {
+    Decoded(SnapshotGraphView),
+    Sealed(fgdb_prism::SealedGraphView, fgdb_prism::FnxMemoryLimits),
+}
 
 pub(super) fn admit(source: &SpillSetProcedurePlan) -> bool {
     !source.arguments_may_read_element_metadata() && shared::admit(source)
@@ -108,31 +117,16 @@ impl<C: FnMut() -> u64> SourceMeter<'_, '_, C> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn project<V: Vfs + Clone, C: FnMut() -> u64 + Send>(
+async fn select_vertices<V: Vfs + Clone, C: FnMut() -> u64 + Send>(
     view: &mut BufferedReadView<V>,
     cx: &QueryCx,
     at: CommitSeq,
     options: FnxReadOptions,
     scope: &PlannerPredicates,
-    execution: &Shared<'_, C>,
-    usage: &mut AdmissionUsage,
-    policy: GqlQueryPolicy,
-) -> Result<SnapshotGraphView> {
-    execution.borrow_mut().poll_fresh().map_err(authorized)?;
-    let binding = SnapshotBinding {
-        root: view.partition_root().0,
-        as_of: at,
-    };
-    let mut meter = SourceMeter {
-        execution,
-        usage,
-        policy,
-        limits: options.source_limits,
-        work: 0,
-        scratch: 0,
-    };
-    let mut staged_bytes = 0;
+    meter: &mut SourceMeter<'_, '_, C>,
+    staged_bytes: &mut usize,
+) -> Result<Vec<VId>> {
+    let execution = meter.execution;
     let mut vertices = Vec::new();
     {
         let mut scan = view
@@ -184,12 +178,42 @@ async fn project<V: Vfs + Clone, C: FnMut() -> u64 + Send>(
                 candidate.vid,
                 "vertices",
                 options.projection_limits.max_vertices,
-                &mut staged_bytes,
+                staged_bytes,
                 options.source_limits.max_staging_bytes,
             )
             .map_err(input_error)?;
         }
     }
+    Ok(vertices)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn project<V: Vfs + Clone, C: FnMut() -> u64 + Send>(
+    view: &mut BufferedReadView<V>,
+    cx: &QueryCx,
+    at: CommitSeq,
+    options: FnxReadOptions,
+    scope: &PlannerPredicates,
+    execution: &Shared<'_, C>,
+    usage: &mut AdmissionUsage,
+    policy: GqlQueryPolicy,
+) -> Result<SnapshotGraphView> {
+    execution.borrow_mut().poll_fresh().map_err(authorized)?;
+    let binding = SnapshotBinding {
+        root: view.partition_root().0,
+        as_of: at,
+    };
+    let mut meter = SourceMeter {
+        execution,
+        usage,
+        policy,
+        limits: options.source_limits,
+        work: 0,
+        scratch: 0,
+    };
+    let mut staged_bytes = 0;
+    let vertices =
+        select_vertices(view, cx, at, options, scope, &mut meter, &mut staged_bytes).await?;
     let selected = SortedVertexLookup::from_sorted(&vertices);
     let mut edges = Vec::new();
     let property = options
@@ -398,31 +422,55 @@ where
     )?;
     let graph = {
         let mut checkout = elements::Checkout::new(host.returned.clone())?;
-        cx.with_restriction_async(project(
-            checkout.view(),
-            cx,
-            snapshot,
-            options,
-            &scope,
-            &execution,
-            &mut usage,
-            policy,
-        ))
-        .await?
+        if let Some(limits) = checkout
+            .sealed_analytics()
+            .filter(|_| sealed::eligible(&scope, &spec, options))
+        {
+            let graph = cx
+                .with_restriction_async(sealed::project(
+                    checkout.view(),
+                    cx,
+                    snapshot,
+                    &spec,
+                    options,
+                    &scope,
+                    &execution,
+                    &mut usage,
+                    policy,
+                    limits,
+                ))
+                .await?;
+            Projected::Sealed(graph, limits.memory)
+        } else {
+            Projected::Decoded(
+                cx.with_restriction_async(project(
+                    checkout.view(),
+                    cx,
+                    snapshot,
+                    options,
+                    &scope,
+                    &execution,
+                    &mut usage,
+                    policy,
+                ))
+                .await?,
+            )
+        }
     };
     let (cursor, rows, evaluator) = cx.with_restriction(|| {
         execution.with_local(|local| {
-            let cursor = analytics::execute_projected_rows(
-                &graph,
-                &spec,
-                options,
-                &scope,
-                local,
-                analytics::UsageObserver {
-                    usage: &mut usage,
-                    policy,
-                },
-            )
+            let observer = analytics::UsageObserver {
+                usage: &mut usage,
+                policy,
+            };
+            let cursor = match &graph {
+                Projected::Decoded(graph) => analytics::execute_projected_rows(
+                    graph, &spec, options, &scope, local, observer,
+                ),
+                Projected::Sealed(graph, memory) => analytics::execute_sealed_projected_rows(
+                    graph, &spec, options, *memory, local, observer,
+                ),
+            }
             .map_err(input_error)?;
             let count = u64::try_from(cursor.remaining()).map_err(|_| SpillError::SizeOverflow)?;
             policy

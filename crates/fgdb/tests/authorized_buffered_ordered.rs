@@ -42,6 +42,9 @@ mod walks;
 #[path = "authorized_buffered_ordered/prism.rs"]
 mod prism;
 
+#[path = "authorized_buffered_ordered/sealed_prism.rs"]
+mod sealed_prism;
+
 #[path = "authorized_buffered_ordered/optional.rs"]
 mod optional;
 

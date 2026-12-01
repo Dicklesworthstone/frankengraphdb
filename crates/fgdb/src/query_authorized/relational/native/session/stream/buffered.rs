@@ -106,6 +106,7 @@ impl AuthorizedBufferedError {
 pub struct AuthorizedBufferedReadSource<V: Vfs> {
     view: BufferedReadView<V>,
     at: CommitSeq,
+    sealed_analytics: Option<crate::BufferedSealedAnalyticsLimits>,
 }
 
 impl<V: Vfs> core::fmt::Debug for AuthorizedBufferedReadSource<V> {
@@ -231,6 +232,7 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
             .verify_at(token, branch, now)
             .map_err(QueryError::Authorization)?;
         let mut last_now_ms = now;
+        let sealed_analytics = self.sealed_analytics_limits();
         let (view, resolver) = {
             let permit = capability
                 .begin_read_at(branch, now)
@@ -268,7 +270,11 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
         };
         Ok(AuthorizedReadSession {
             state: Some(State {
-                view: Some(AuthorizedBufferedReadSource { view, at }),
+                view: Some(AuthorizedBufferedReadSource {
+                    view,
+                    at,
+                    sealed_analytics,
+                }),
                 capability,
                 branch: branch.to_owned(),
                 resolver,

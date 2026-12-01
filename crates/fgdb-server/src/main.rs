@@ -9,7 +9,7 @@ use asupersync::Budget;
 use asupersync::Cx;
 use asupersync::io::AsyncWriteExt as _;
 use asupersync::net::TcpListener;
-use fgdb::BufferedReadLimits;
+use fgdb::{BufferedReadLimits, BufferedSealedAnalyticsLimits};
 use fgdb_beacon::read::{Projection, ReadOptions, ReadPolicy, VectorEncoding};
 use fgdb_beacon::{DistanceMetric, HnswConfig, IndexConfig};
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
@@ -47,6 +47,7 @@ USAGE:
                   [--buffered-reads-max-work-units <n>]
                   [--buffered-reuse-live-admission]
                   [--buffered-native-run-limits <rows,incidences,image-bytes,property-bytes>]
+                  [--buffered-sealed-analytics-limits <kernel-bytes,result-bytes,source-incidences,rows,incidences,image-bytes,property-bytes>]
                   [--max-snapshot-records <n>] [--max-result-rows <n>]
                   [--max-work-units <n>] [--max-scratch-entries <n>] [--bindings-file <path>]
                   [--compact-interval-seconds <n>] [--scrub-interval-seconds <n>]
@@ -177,6 +178,16 @@ four comma-separated nonnegative decimal limits for rows, incidences,
 image bytes and property bytes. This requires --buffered-reads-memory-bytes
 for the same database. Selected run failures are terminal. The run and
 suffix share the existing pool and query allowance.
+
+--buffered-sealed-analytics-limits enables compressed FnX procedures in FGP
+ordered reads for capabilities with unrestricted incidence and field access.
+Supply seven comma-separated nonnegative decimal ceilings: kernel workspace
+bytes, result bytes, raw source incidences, image rows, image incidences,
+image bytes and property bytes. Both --buffered-reads-memory-bytes and
+--query-scratch-dir are required. Restricted capabilities and incompatible
+calls keep their ordinary bounded decoded projection. A selected compressed
+call never retries through decoded execution after refusing a limit. These
+separate image/kernel ceilings do not replace token, query or source limits.
 
 --compact-interval-seconds and --scrub-interval-seconds opt that database
 into fixed periodic maintenance while fgdbd retains its writer lease. Both
@@ -393,6 +404,7 @@ struct DatabaseOptions {
     buffered_reads_work: Option<NonZeroUsize>,
     buffered_reuse_live_admission: bool,
     buffered_native_run_limits: Option<SealedLimits>,
+    buffered_sealed_analytics: Option<BufferedSealedAnalyticsLimits>,
     policy_epoch: u64,
     write_relation: u64,
     /// `--max-snapshot-records`, `--max-result-rows`, `--max-work-units` and
@@ -443,6 +455,7 @@ impl DatabaseOptions {
             buffered.limits.max_work = work.get();
         }
         buffered.native_run_limits = self.buffered_native_run_limits;
+        buffered.sealed_analytics = self.buffered_sealed_analytics;
         buffered.reuse_live_admission = self.buffered_reuse_live_admission;
         Some(buffered)
     }
@@ -692,6 +705,20 @@ fn native_run_limits(raw: &str, flag: &str) -> Result<SealedLimits, Failure> {
     Ok(limits)
 }
 
+fn sealed_analytics_limits(
+    raw: &str,
+    flag: &str,
+) -> Result<BufferedSealedAnalyticsLimits, Failure> {
+    let mut fields = raw.splitn(4, ',');
+    let kernel = number(fields.next().unwrap_or_default(), flag)?;
+    let result = number(fields.next().unwrap_or_default(), flag)?;
+    let source = number(fields.next().unwrap_or_default(), flag)?;
+    let sealing = native_run_limits(fields.next().unwrap_or_default(), flag)?;
+    Ok(BufferedSealedAnalyticsLimits::new(
+        kernel, result, source, sealing,
+    ))
+}
+
 fn binding(raw: &str, flag: &str) -> Result<(String, u64), Failure> {
     let (name, id) = raw
         .split_once('=')
@@ -775,6 +802,7 @@ impl ServeOptions {
                         buffered_reads_work: None,
                         buffered_reuse_live_admission: false,
                         buffered_native_run_limits: None,
+                        buffered_sealed_analytics: None,
                         policy_epoch: 1,
                         write_relation: 1,
                         query_limits: [None; 4],
@@ -858,6 +886,12 @@ impl ServeOptions {
                         {
                             db.buffered_native_run_limits =
                                 Some(native_run_limits(value(args, &mut at, flag)?, flag)?);
+                        }
+                        "--buffered-sealed-analytics-limits"
+                            if db.buffered_sealed_analytics.is_none() =>
+                        {
+                            db.buffered_sealed_analytics =
+                                Some(sealed_analytics_limits(value(args, &mut at, flag)?, flag)?);
                         }
                         "--policy-epoch" => {
                             db.policy_epoch = number(value(args, &mut at, flag)?, flag)?
@@ -1047,6 +1081,13 @@ impl ServeOptions {
             if db.buffered_native_run_limits.is_some() && db.buffered_reads_memory_bytes.is_none() {
                 return Err(Failure::usage(
                     "--buffered-native-run-limits requires --buffered-reads-memory-bytes for the same database",
+                ));
+            }
+            if db.buffered_sealed_analytics.is_some()
+                && (db.buffered_reads_memory_bytes.is_none() || db.query_scratch_dir.is_none())
+            {
+                return Err(Failure::usage(
+                    "--buffered-sealed-analytics-limits requires --buffered-reads-memory-bytes and --query-scratch-dir for the same database",
                 ));
             }
             for index in &db.beacon_indexes {
@@ -2579,6 +2620,78 @@ mod tests {
         let options =
             AttenuateOptions::parse(&args).unwrap_or_else(|error| panic!("{}", error.message));
         assert_eq!(options.rights, Some(Rights::Admin));
+    }
+
+    #[test]
+    fn compressed_analytics_limits_are_host_owned_opt_in_and_per_database() {
+        let base = [
+            "--listen",
+            "127.0.0.1:0",
+            "--database",
+            "first=first-db",
+            "--key-file",
+            "first.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ];
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = base
+                .iter()
+                .chain(extra)
+                .map(|value| (*value).to_owned())
+                .collect();
+            ServeOptions::parse(&args)
+        };
+        let flag = "--buffered-sealed-analytics-limits";
+        let bounds = "1048576,65536,1000,128,1000,262144,32768";
+        assert!(parse(&[flag, bounds]).is_err());
+        assert!(parse(&["--buffered-reads-memory-bytes", "67108864", flag, bounds]).is_err());
+        assert!(parse(&["--query-scratch-dir", "scratch", flag, bounds]).is_err());
+        let profile = [
+            "--buffered-reads-memory-bytes",
+            "67108864",
+            "--query-scratch-dir",
+            "scratch",
+        ];
+        let second = [
+            "--database",
+            "second=second-db",
+            "--key-file",
+            "second.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ];
+        let args: Vec<_> = profile
+            .into_iter()
+            .chain([flag, bounds])
+            .chain(second)
+            .collect();
+        let options = parse(&args).unwrap_or_else(|error| panic!("{}", error.message));
+        let selected = options.databases[0]
+            .buffered_read_config()
+            .unwrap()
+            .sealed_analytics
+            .unwrap();
+        assert_eq!(selected.memory.max_kernel_workspace_bytes, 1_048_576);
+        assert_eq!(selected.memory.max_result_bytes, 65_536);
+        assert_eq!(selected.max_source_incidences, 1000);
+        assert_eq!(selected.sealing.max_image_bytes, 262_144);
+        assert!(options.databases[1].buffered_sealed_analytics.is_none());
+        for invalid in [
+            "",
+            "1,2,3",
+            "1,2,3,4,5,6",
+            "1,2,3,4,5,6,7,8",
+            "1,-2,3,4,5,6,7",
+        ] {
+            let args: Vec<_> = profile.into_iter().chain([flag, invalid]).collect();
+            assert!(parse(&args).is_err(), "{invalid}");
+        }
+        let repeated: Vec<_> = profile
+            .into_iter()
+            .chain([flag, bounds, flag, bounds])
+            .collect();
+        assert!(parse(&repeated).is_err());
     }
 
     #[test]

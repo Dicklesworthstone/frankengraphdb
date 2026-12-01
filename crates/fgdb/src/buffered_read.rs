@@ -14,6 +14,44 @@ pub use fgdb_strata::tiered::memory::{MemoryError, MemoryPool};
 use fgdb_strata::tiered::sealed::SealedLimits;
 use fgdb_types::{CanonicalPropertyValue, QueryCx};
 
+/// Additional physical ceilings for a trusted host's compressed analytics.
+///
+/// An authorized buffered ordered session uses this opt-in profile only when
+/// its capability admits every incidence and field and the registered call
+/// supports a single-relation compressed projection. Other calls retain their
+/// ordinary capability-induced decoded source. A selected compressed path
+/// never retries through a different representation after a refusal.
+///
+/// The source extent pool, query policy and signed allowances remain in force.
+/// The image and kernel own their separately bounded allocations; these limits
+/// are not a combined RSS ceiling or a claim that compaction is spillable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferedSealedAnalyticsLimits {
+    pub memory: fgdb_prism::FnxMemoryLimits,
+    pub sealing: SealedLimits,
+    /// Selected raw incidence histories, before compaction or endpoint filters.
+    pub max_source_incidences: usize,
+}
+
+impl BufferedSealedAnalyticsLimits {
+    #[must_use]
+    pub const fn new(
+        max_kernel_workspace_bytes: usize,
+        max_result_bytes: usize,
+        max_source_incidences: usize,
+        sealing: SealedLimits,
+    ) -> Self {
+        Self {
+            memory: fgdb_prism::FnxMemoryLimits {
+                max_kernel_workspace_bytes,
+                max_result_bytes,
+            },
+            sealing,
+            max_source_incidences,
+        }
+    }
+}
+
 mod query;
 pub(crate) use query::BufferedVertexSeeds;
 pub use query::{
@@ -23,6 +61,7 @@ pub use query::{
 
 #[path = "query_prism/buffered.rs"]
 mod prism;
+pub(crate) use prism::query_sealed_failure as buffered_sealed_failure;
 #[path = "query_prism/buffered_cooperative.rs"]
 mod prism_cooperative;
 
@@ -128,6 +167,7 @@ pub struct BufferedReadPublication<V: Vfs = UnixVfs> {
     source: BufferedReadSource<V>,
     admission: Option<BufferedRootAdmission>,
     native_run_limits: Option<SealedLimits>,
+    sealed_analytics: Option<BufferedSealedAnalyticsLimits>,
 }
 
 enum BufferedReadSource<V: Vfs> {
@@ -169,6 +209,7 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
             source: BufferedReadSource::Deferred { pool, limits },
             admission: None,
             native_run_limits: self.native_run_limits,
+            sealed_analytics: self.sealed_analytics,
         }
     }
 
@@ -184,6 +225,19 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
         }
         self.native_run_limits = limits;
         Ok(self)
+    }
+
+    /// Fix compressed analytics admission before narrowing this trusted
+    /// publication into an authorized session. A request-owned session cannot
+    /// change these ceilings or obtain the underlying publication.
+    #[must_use]
+    pub fn with_sealed_analytics(mut self, limits: BufferedSealedAnalyticsLimits) -> Self {
+        self.sealed_analytics = Some(limits);
+        self
+    }
+
+    pub(crate) fn sealed_analytics_limits(&self) -> Option<BufferedSealedAnalyticsLimits> {
+        self.sealed_analytics
     }
 
     /// Read the selected generation's symbol history without opening graph payloads.
@@ -646,6 +700,7 @@ impl<V: Vfs + Clone> Database<V> {
             source: BufferedReadSource::Deferred { pool, limits },
             admission,
             native_run_limits: None,
+            sealed_analytics: None,
         })
     }
 
@@ -861,6 +916,7 @@ impl<V: Vfs + Clone> Database<V> {
                 source,
                 admission: None,
                 native_run_limits: None,
+                sealed_analytics: None,
             },
             matched,
         ))
