@@ -169,6 +169,20 @@ fn split<T>(root: Link<T>, through: u64) -> (Link<T>, Link<T>) {
     }
 }
 
+/// Remove the largest entry while preserving the balance of the remainder.
+fn pop_last<T>(mut root: Arc<Node<T>>) -> (Link<T>, u64, Arc<T>) {
+    if let Some(right) = Arc::make_mut(&mut root).right.take() {
+        let (right, key, value) = pop_last(right);
+        Arc::make_mut(&mut root).right = right;
+        (Some(balance(root)), key, value)
+    } else {
+        let Node {
+            left, key, value, ..
+        } = Arc::unwrap_or_clone(root);
+        (left, key, value)
+    }
+}
+
 fn drain<T>(root: Link<T>, values: &mut Vec<Arc<T>>) {
     if let Some(root) = root {
         let Node {
@@ -247,6 +261,20 @@ impl<T> Entries<T> {
 
     pub(super) fn after(&self, after: u64) -> Iter<'_, T> {
         Iter::new(&self.root, Some(after))
+    }
+
+    /// Attach a suffix whose keys are all greater than our last key.
+    /// Only boundary paths change, even with pinned generations on both sides.
+    pub(super) fn append_ordered_suffix(&mut self, suffix: &Self) {
+        if suffix.is_empty() {
+            return;
+        }
+        self.root = if let Some(root) = self.root.take() {
+            let (left, key, value) = pop_last(root);
+            Some(join(left, key, value, suffix.root.clone()))
+        } else {
+            suffix.root.clone()
+        };
     }
 
     /// Detach one prefix by copying only its boundary path, then transfer
@@ -520,6 +548,39 @@ mod tests {
             output.insert(Arc::as_ptr(node) as usize);
             addresses(&node.left, output);
             addresses(&node.right, output);
+        }
+    }
+
+    #[test]
+    fn attaching_unequal_windows_shares_all_but_boundary_paths() {
+        for prefix_len in [0, 1, 7, 64, 1023] {
+            for suffix_len in [0, 1, 16, 127, 8191] {
+                let end = prefix_len + suffix_len;
+                let mut prefix = Entries::new();
+                let mut suffix = Entries::new();
+                for key in 0..prefix_len {
+                    prefix.insert(key, Arc::new(key));
+                }
+                for key in (prefix_len..end).rev() {
+                    suffix.insert(key, Arc::new(key));
+                }
+                let pinned = prefix.clone();
+                let mut old = BTreeSet::new();
+                addresses(&pinned.root, &mut old);
+                addresses(&suffix.root, &mut old);
+                let height_bound =
+                    usize::from(height(&prefix.root)) + usize::from(height(&suffix.root));
+                prefix.append_ordered_suffix(&suffix);
+                validate(&prefix.root, None, None);
+                assert!(prefix.iter().map(|(&key, _)| key).eq(0..end));
+                assert_eq!(prefix.len(), end as usize);
+                for (&key, value) in pinned.iter().chain(suffix.iter()) {
+                    assert!(Arc::ptr_eq(value, prefix.get(&key).unwrap()));
+                }
+                let mut new = BTreeSet::new();
+                addresses(&prefix.root, &mut new);
+                assert!(new.difference(&old).count() <= 2 * height_bound + 1);
+            }
         }
     }
 

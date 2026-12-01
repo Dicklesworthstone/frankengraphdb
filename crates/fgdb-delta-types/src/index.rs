@@ -15,8 +15,9 @@
 //! the first crash point at which the commit exists; there is no separate Local
 //! delta-publish command or unrooted interval."
 //!
-//! So [`insert`](LocalDeltaBatchIndex::insert) is the only mutator that adds
-//! anything, and it does both jobs or neither. There is deliberately no
+//! [`insert`](LocalDeltaBatchIndex::insert) admits each new batch and does
+//! both jobs or neither. Already admitted windows can also be joined at
+//! their authenticated boundary during recovery. There is deliberately no
 //! `advance_frontier` and no `put_entry`: an API that could do one without the
 //! other would let a commit exist whose batch is unreachable, which is the
 //! interval the plan says must not exist. The invariant is maintained by
@@ -61,6 +62,9 @@ pub enum IndexError {
     /// Sequence zero is the empty stream and cannot identify a committed
     /// boundary, even when the caller holds a commit capability.
     OriginAnchor,
+    /// An admitted prefix and retained suffix do not meet at the same
+    /// authenticated marker and source template, or their key ranges overlap.
+    BoundaryMismatch { at: CommitSeq },
     /// The persisted frontier is the largest representable sequence, so no
     /// further batch can be assigned without wrapping to the reserved origin.
     CommitSeqExhausted(CommitSeqExhaustion),
@@ -129,6 +133,7 @@ impl core::fmt::Display for IndexError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::OriginAnchor => f.write_str("the delta origin is not a committed boundary"),
+            Self::BoundaryMismatch { at } => write!(f, "incompatible delta windows at {at:?}"),
             Self::CommitSeqExhausted(cause) => write!(f, "{cause}"),
             Self::Gapped { expected, found } => write!(
                 f,
@@ -452,7 +457,7 @@ impl LocalDeltaBatchIndex {
 
     /// Insert a batch AND advance the frontier — one transition, or neither.
     ///
-    /// This is the only way to add anything, deliberately. Separate
+    /// This is the only way to admit a new batch. Separate
     /// `put_entry` and `advance_frontier` operations would permit a state where
     /// a commit exists and its batch is not yet reachable, which plan:397 says
     /// must never exist ("no separate Local delta-publish command or unrooted
@@ -463,6 +468,37 @@ impl LocalDeltaBatchIndex {
         let commit_seq = batch.commit_seq();
         self.entries.insert(commit_seq.0, Arc::new(batch));
         self.frontier = commit_seq;
+        Ok(())
+    }
+
+    /// Reunite two independently admitted windows that meet at a committed
+    /// boundary. The last batch in the prefix must authenticate the exact
+    /// marker and source digest recorded by the suffix. Unanchored suffixes
+    /// cannot establish that link. The prefix keeps its own retention floor.
+    ///
+    /// This joins the persistent index trees in logarithmic work and shares
+    /// every retained payload. As with insertion, decoded windows must pass
+    /// [`Self::verify`] before being used as admitted history.
+    pub fn attach_committed_suffix(&mut self, suffix: &Self) -> Result<(), IndexError> {
+        let at = self.frontier;
+        let refused = IndexError::BoundaryMismatch { at };
+        let batch = self.get(at).ok_or(refused)?;
+        let (_, marker, digest) = suffix.retired_boundary.ok_or(refused)?;
+        if at != suffix.retained_after_commit_seq
+            || marker.commit_seq != at
+            || batch.commit_marker_identity() != marker
+            || *batch.source_template_digest() != digest
+            || self.entries.after(at.0).next().is_some()
+            || suffix
+                .entries
+                .iter()
+                .next()
+                .is_some_and(|(&key, _)| key <= at.0)
+        {
+            return Err(refused);
+        }
+        self.entries.append_ordered_suffix(&suffix.entries);
+        self.frontier = suffix.frontier;
         Ok(())
     }
 
@@ -680,6 +716,43 @@ mod shared_batch_tests {
             labels.as_ptr() as usize,
             props.as_ptr() as usize,
         ]
+    }
+
+    #[test]
+    fn joining_committed_windows_requires_an_exact_boundary_and_is_atomic() {
+        let mut complete = LocalDeltaBatchIndex::new();
+        for seq in 1..=8 {
+            complete.insert(batch(seq)).unwrap();
+        }
+        let mut prefix = LocalDeltaBatchIndex::new();
+        for seq in 1..=3 {
+            prefix.insert(batch(seq)).unwrap();
+        }
+        let mut suffix = complete.clone();
+        suffix.retire_prefix(CommitSeq(3)).unwrap();
+        let before = prefix.clone();
+        let unanchored = LocalDeltaBatchIndex::empty_at(CommitSeq(3));
+        let mut wrong_marker = suffix.clone();
+        wrong_marker.retired_boundary.as_mut().unwrap().1.marker_oid = ObjectId([77; 32]);
+        let mut wrong_digest = suffix.clone();
+        wrong_digest.retired_boundary.as_mut().unwrap().2 = [77; 32];
+        let mut wrong_floor = suffix.clone();
+        wrong_floor.retire_prefix(CommitSeq(4)).unwrap();
+        for wrong in [unanchored, wrong_marker, wrong_digest, wrong_floor] {
+            assert_eq!(
+                prefix.attach_committed_suffix(&wrong),
+                Err(IndexError::BoundaryMismatch { at: CommitSeq(3) })
+            );
+            assert_eq!(prefix, before);
+        }
+        prefix.attach_committed_suffix(&suffix).unwrap();
+        prefix.verify().unwrap();
+        assert_eq!(prefix, complete);
+        assert_eq!(suffix.retained_after_commit_seq(), CommitSeq(3));
+        assert_eq!(before.frontier(), CommitSeq(3));
+        for batch in before.iter().chain(suffix.iter()) {
+            assert!(std::ptr::eq(batch, prefix.get(batch.commit_seq()).unwrap()));
+        }
     }
 
     #[test]

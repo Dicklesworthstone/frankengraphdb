@@ -6005,15 +6005,9 @@ impl<V: Vfs + Clone> Database<V> {
                 found: candidate.frontier(),
             }));
         }
-        for batch in self
-            .snapshot
-            .delta_index
-            .since(floor)
-            .map_err(index_error)?
-        {
-            cx.checkpoint().map_err(RebuildError::Interrupted)?;
-            candidate.insert(batch.clone()).map_err(index_error)?;
-        }
+        candidate
+            .attach_committed_suffix(&self.snapshot.delta_index)
+            .map_err(index_error)?;
         // Older synchronous preparation needs the exact admitted catalog
         // generations, including floor-only epochs. Rehydrate them alongside
         // the full delta prefix before replacing either part of the snapshot.
@@ -8368,11 +8362,18 @@ mod lazy_delta_laws {
                     "an already materialized cut performs no I/O"
                 );
                 db.write(&cx, create(u128::from(count) + 1)).await.unwrap();
+                let retained = db.delta_index().unwrap().clone();
                 vfs.reset();
                 db.ensure_delta_window(&cx, CommitSeq::ORIGIN)
                     .await
                     .unwrap();
                 assert_eq!(vfs.count(), usize::try_from(count - 2).unwrap());
+                for batch in retained.iter() {
+                    assert!(std::ptr::eq(
+                        batch,
+                        db.delta_index().unwrap().get(batch.commit_seq()).unwrap()
+                    ));
+                }
                 assert_eq!(
                     db.delta_since(CommitSeq::ORIGIN)
                         .unwrap()
