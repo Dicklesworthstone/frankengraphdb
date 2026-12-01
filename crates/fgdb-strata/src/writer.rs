@@ -329,10 +329,12 @@ impl core::error::Error for WriteError {}
 /// Folds delta rows into sealed blocks for one partition.
 ///
 /// `Clone` preserves an exact independent fold, including live rows and spent
-/// identities, for historical preparation. Sealed payloads and live edge
-/// property rows are immutable and shared individually, so the clone copies
-/// maps and object metadata without copying their payloads. Continued folding
-/// changes only the clone's private staging/live state and appends new sealed objects.
+/// identities, for historical preparation. Live and spent identity tables
+/// share immutable record/probe pages; writes detach the touched pages and
+/// any changed collision overflow. Sealed payloads and property rows are
+/// also shared. Staging, family heads and sealed-object metadata still copy.
+/// Continued folding changes only the clone's private state and appends new
+/// sealed objects.
 /// `publish_in_place` serves the retained live writer without a clone. A
 /// clone-publish at sequence k remains byte-identical to a fresh writer
 /// replaying rows 1..k; `tests/incremental_publish_equals_rebuild.rs` pins that
@@ -2884,13 +2886,8 @@ mod tests {
             assert!(writer.live_incident_edges(VId(u128::MAX)).is_empty());
             assert_eq!(INCIDENT_VISITS.with(std::cell::Cell::get), 0);
         }
-        let old_edge = std::mem::size_of::<(
-            VId,
-            RelationId,
-            VId,
-            CommitSeq,
-            crate::edge_props::EdgePropertyRow,
-        )>();
+        let old_edge =
+            std::mem::size_of::<(VId, RelationId, VId, CommitSeq, super::SharedEdgeProperties)>();
         let edge_growth = std::mem::size_of::<super::LiveEdge>() - old_edge;
         let vertex_growth =
             std::mem::size_of::<super::LiveVertex>() - std::mem::size_of::<VertexRow>();
