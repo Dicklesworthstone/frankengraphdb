@@ -146,6 +146,109 @@ fn reply(nodes: &mut Cluster, request: Envelope<u64>) -> Envelope<u64> {
 }
 
 #[test]
+fn full_follower_can_commit_a_batch_prefix_with_the_third_voter_offline() {
+    let mut nodes = elected(4);
+    let a = MemberId(1);
+    let b = MemberId(2);
+    let limits = Limits {
+        max_log_entries: 2,
+        max_append_entries: 2,
+    };
+    let saved = nodes[&b].durable_state().unwrap().clone();
+    nodes.insert(b, Raft::recover(b, saved, limits).unwrap());
+    let batch = publish(
+        nodes.get_mut(&a).unwrap(),
+        Event::ProposeBatch(vec![10, 20]),
+    );
+    let batch = to(&batch.messages, b.0).pop().unwrap();
+    let (term, request, prev, last) = coordinates(&batch);
+    assert_eq!((prev, last), (1, 3));
+    let later = publish(nodes.get_mut(&a).unwrap(), Event::Propose(30));
+    let later = to(&later.messages, b.0).pop().unwrap();
+    let (_, later_request, _, _) = coordinates(&later);
+    let prefix = reply(&mut nodes, batch);
+    assert_eq!(
+        prefix.message,
+        Message::AppendedPrefix {
+            term,
+            request,
+            through: 2
+        }
+    );
+    let state = nodes[&b].durable_state().unwrap().clone();
+    assert_eq!(state.commit_index(), 1);
+    nodes.insert(b, Raft::recover(b, state, limits).unwrap());
+
+    // A partial reply can never attest to the original request end or
+    // claim a position outside it, even with the right term and identity.
+    for through in [0, prev, last, u64::MAX] {
+        let mut invalid = prefix.clone();
+        invalid.message = Message::AppendedPrefix {
+            term,
+            request,
+            through,
+        };
+        let leader = nodes.get_mut(&a).unwrap();
+        assert!(matches!(
+            leader.step(Event::Receive(invalid)),
+            Err(Error::InvalidMessage)
+        ));
+        assert_eq!(leader.durable_state().unwrap().commit_index(), 1);
+    }
+    let accepted = publish(nodes.get_mut(&a).unwrap(), Event::Receive(prefix.clone()));
+    assert_eq!(accepted.committed.len(), 1);
+    assert_eq!(accepted.committed[0].entry.command, Some(10));
+    let retry = to(&accepted.messages, b.0).pop().unwrap();
+    assert_eq!(coordinates(&retry).2, 2);
+    let pressure = publish(nodes.get_mut(&b).unwrap(), Event::Receive(retry));
+    assert_eq!(pressure.requested_compaction_through, Some(2));
+    assert!(
+        pressure.messages.is_empty(),
+        "a zero-entry retry must quiesce"
+    );
+    assert_eq!(nodes[&b].durable_state().unwrap().commit_index(), 2);
+
+    // Both the original prefix and a delayed success from a later, now
+    // invalidated speculative flight leave the unpublished suffix uncommitted.
+    let leader = nodes.get_mut(&a).unwrap();
+    assert!(publish(leader, Event::Receive(prefix)).committed.is_empty());
+    assert!(
+        receive(
+            leader,
+            b.0,
+            Message::Appended {
+                term,
+                request: later_request,
+                success: true,
+                conflict_next: 0,
+            }
+        )
+        .committed
+        .is_empty()
+    );
+    assert_eq!(leader.durable_state().unwrap().commit_index(), 2);
+
+    let snapshot =
+        SnapshotCut::from_authenticated_parts(&config(), [4; 32], [5; 32], [6; 32], 2, term)
+            .unwrap();
+    publish(nodes.get_mut(&b).unwrap(), Event::Compact(snapshot));
+    let retries = publish(nodes.get_mut(&a).unwrap(), Event::Heartbeat);
+    pump(&mut nodes, retries.messages, &[1, 2]);
+    for id in [a, b] {
+        assert_eq!(nodes[&id].durable_state().unwrap().commit_index(), 4);
+        assert_eq!(
+            nodes[&id]
+                .committed_after(2)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.entry.command)
+                .collect::<Vec<_>>(),
+            [Some(20), Some(30)]
+        );
+    }
+}
+
+#[test]
 fn bursts_fill_independent_bounded_windows_without_retransmitting_on_each_proposal() {
     for width in [1, 2, 4, 16, 64] {
         let mut nodes = elected(width);

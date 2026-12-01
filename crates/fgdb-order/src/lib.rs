@@ -444,6 +444,14 @@ pub enum Message<C> {
         /// Advisory next-index hint; never authority for match_index.
         conflict_next: u64,
     },
+    /// Durable acceptance of a nonempty proper prefix of this exact Append.
+    /// A full follower may report this while its host admits compaction.
+    /// It never acknowledges the unaccepted suffix or confirms a read round.
+    AppendedPrefix {
+        term: u64,
+        request: u64,
+        through: u64,
+    },
     /// Offer only. Receipt of this message never installs application state.
     InstallSnapshot {
         term: u64,
@@ -470,6 +478,7 @@ impl<C> Message<C> {
             | Self::Vote { term, .. }
             | Self::Append { term, .. }
             | Self::Appended { term, .. }
+            | Self::AppendedPrefix { term, .. }
             | Self::InstallSnapshot { term, .. }
             | Self::SnapshotInstalled { term, .. } => *term,
         }
@@ -1020,7 +1029,9 @@ impl<C: Clone + Eq> Raft<C> {
                 }
                 if !matches!(
                     &envelope.message,
-                    Message::Appended { .. } | Message::SnapshotInstalled { .. }
+                    Message::Appended { .. }
+                        | Message::AppendedPrefix { .. }
+                        | Message::SnapshotInstalled { .. }
                 ) && !self.state.configuration.voters.contains(&envelope.from)
                 {
                     return Err(Error::NotVoter);
@@ -1036,6 +1047,17 @@ impl<C: Clone + Eq> Raft<C> {
                 liveness::validate(&envelope.message)?;
                 leadership::validate_message(&envelope.message)?;
                 match &envelope.message {
+                    Message::AppendedPrefix {
+                        term,
+                        request,
+                        through,
+                    } if *term == self.state.term
+                        && let Some(InFlight::Append { prev, last, .. }) =
+                            self.pending_append(envelope.from, *request)
+                        && !(*prev < *through && *through < *last) =>
+                    {
+                        return Err(Error::InvalidMessage);
+                    }
                     Message::Append {
                         term,
                         prev_index,
@@ -1654,11 +1676,22 @@ impl<C: Clone + Eq> Raft<C> {
                     self.incoming_snapshot = None;
                 }
                 if matched < requested {
-                    // An Appended(success) identifies the ENTIRE request in
-                    // the leader's pipeline. Do not acknowledge a partial
-                    // prefix. Normal heartbeats retry the original flight.
+                    // The whole-request success arm would overstate the
+                    // follower's log. Report only entries actually admitted,
+                    // after the term, prefix and commit cut are published.
                     output.requested_compaction_through =
                         Some(requested - self.limits.max_log_entries as u64);
+                    if count != 0 {
+                        self.emit(
+                            from,
+                            Message::AppendedPrefix {
+                                term,
+                                request,
+                                through: matched,
+                            },
+                            output,
+                        );
+                    }
                     return Ok(());
                 }
                 self.emit(
@@ -1671,6 +1704,29 @@ impl<C: Clone + Eq> Raft<C> {
                     },
                     output,
                 );
+            }
+            Message::AppendedPrefix {
+                request, through, ..
+            } => {
+                if term == self.state.term
+                    && self.role == Role::Leader
+                    && self.pending_append(from, request).is_some()
+                {
+                    // Bounds were checked against the active request before
+                    // the transition. Later speculative flights may depend
+                    // on the missing suffix; retire them and probe from the
+                    // first missing entry. Late replies cannot release them.
+                    let progress = self.progress.get_mut(&from).expect("active append peer");
+                    progress.matched = progress.matched.max(through);
+                    progress.next = progress.matched + 1;
+                    progress.in_flight.clear();
+                    progress.probing = true;
+                    if self.advance_commit() {
+                        self.broadcast(output, false)?;
+                    } else {
+                        self.send_append(from, output, false)?;
+                    }
+                }
             }
             Message::Appended {
                 request,

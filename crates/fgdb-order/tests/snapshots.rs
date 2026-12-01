@@ -677,7 +677,17 @@ fn capacity_limited_follower_publishes_only_matching_prefix_then_retries_after_r
     let token = pending.id();
     let first = node.persisted(token).unwrap();
     assert_eq!(first.requested_compaction_through, Some(1));
-    assert!(first.messages.is_empty());
+    assert!(matches!(
+        first.messages.as_slice(),
+        [Envelope {
+            message: Message::AppendedPrefix {
+                term: 2,
+                request: 70,
+                through: 2
+            },
+            ..
+        }]
+    ));
     assert_eq!(
         first
             .committed
@@ -695,7 +705,7 @@ fn capacity_limited_follower_publishes_only_matching_prefix_then_retries_after_r
     let token = retry.id();
     let retry = node.persisted(token).unwrap();
     assert_eq!(retry.requested_compaction_through, Some(1));
-    assert!(retry.messages.is_empty());
+    assert_eq!(retry.messages, first.messages);
     assert!(retry.committed.is_empty());
 
     publish(&mut node, Event::Compact(cut(1, 1)));
