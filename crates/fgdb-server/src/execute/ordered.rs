@@ -16,6 +16,7 @@ use std::sync::Arc;
 type BufferedSource = fgdb::AuthorizedBufferedReadSource<UnixVfs>;
 type NativeOrderSession<'a, Backend = fgdb::EmbeddedReadView> =
     fgdb::AuthorizedOrderedReadSession<'a, crate::Symbols, fn() -> u64, File, File, File, Backend>;
+type OrderedOpen<'a> = Result<(OrderedSession<'a>, Option<fgdb::AuthorizedPreparedRead>), Refusal>;
 type OrderedFiles = (
     SpillFile<File>,
     SpillFile<File>,
@@ -137,19 +138,31 @@ pub(crate) async fn read_ordered_session_at<'a>(
     read_ordered_session_selected(cx, db, token, prepared, generation, cuts, None).await
 }
 
-pub(crate) async fn read_ordered_session_for<'a>(
-    cx: &Cx,
+// Opening owns a single large future while it authenticates the source and
+// admits scratch. Keep its storage out of the ordered lane's poll frame
+// before that lane drives the deeper native aggregate and spill cursors.
+#[inline(never)]
+pub(crate) fn read_ordered_session_for<'a, 'open>(
+    cx: &'open Cx,
     db: &'a Served,
-    token: &CapabilityToken,
-    prepared: Option<&PreparedRead>,
+    token: &'open CapabilityToken,
+    prepared: Option<&'open PreparedRead>,
     generation: Generation,
-    statement: (&str, &fgdb_gql::GqlParameters),
-) -> Result<(OrderedSession<'a>, Option<fgdb::AuthorizedPreparedRead>), Refusal> {
-    if db.buffered_reads.is_some() {
-        return read_buffered_ordered_session_for(cx, db, token, prepared, generation, statement)
+    statement: (&'open str, &'open fgdb_gql::GqlParameters),
+) -> Pin<Box<dyn Future<Output = OrderedOpen<'a>> + Send + 'open>>
+where
+    'a: 'open,
+{
+    Box::pin(async move {
+        if db.buffered_reads.is_some() {
+            return read_buffered_ordered_session_for(
+                cx, db, token, prepared, generation, statement,
+            )
             .await;
-    }
-    read_ordered_session_selected(cx, db, token, prepared, generation, &[], Some(statement)).await
+        }
+        read_ordered_session_selected(cx, db, token, prepared, generation, &[], Some(statement))
+            .await
+    })
 }
 
 /// The configured cold route consumes the same publication/catalog capture
@@ -162,7 +175,7 @@ async fn read_buffered_ordered_session_for<'a>(
     prepared: Option<&PreparedRead>,
     generation: Generation,
     (text, parameters): (&str, &fgdb_gql::GqlParameters),
-) -> Result<(OrderedSession<'a>, Option<fgdb::AuthorizedPreparedRead>), Refusal> {
+) -> OrderedOpen<'a> {
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let query = crate::query_cx(&contexts);
     let now = unix_millis();
