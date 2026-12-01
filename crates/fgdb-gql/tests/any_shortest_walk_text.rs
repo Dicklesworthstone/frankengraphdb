@@ -257,7 +257,13 @@ fn per_hop_bounds_select_the_shortest_admissible_route_before_settlement() {
                         row.values()[0].as_vertex() == Some(start)
                             && row.values()[1].as_vertex() == Some(end)
                     })
-                    .map(|row| row.values()[2].as_path().unwrap().edges().collect::<Vec<_>>())
+                    .map(|row| {
+                        row.values()[2]
+                            .as_path()
+                            .unwrap()
+                            .edges()
+                            .collect::<Vec<_>>()
+                    })
                     .collect::<Vec<_>>();
                 found.sort();
                 found

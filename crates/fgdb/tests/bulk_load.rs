@@ -977,10 +977,7 @@ fn match_endpoints_resume_against_the_original_basis() {
             BulkLoadErrorKind::UnresolvedEndpoint { row: 4, .. }
         ));
         assert_eq!(db.frontier().unwrap(), recovered);
-        let trips = db
-            .bulk_load(&query, &commit, source, policy)
-            .await
-            .unwrap();
+        let trips = db.bulk_load(&query, &commit, source, policy).await.unwrap();
         assert_eq!(trips.frontier, CommitSeq(basis.0 + 5));
         assert_trips(&db, &zones, &trips);
     });

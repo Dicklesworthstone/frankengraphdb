@@ -110,7 +110,9 @@ mod tests {
     fn overlapping_domains_match_an_independent_occurrence_oracle() {
         let domains: Vec<_> = (0_u8..8)
             .map(|mask| {
-                let ids = (0..3).filter(|&id| mask & (1_u8 << id) != 0).collect::<Vec<_>>();
+                let ids = (0..3)
+                    .filter(|&id| mask & (1_u8 << id) != 0)
+                    .collect::<Vec<_>>();
                 rows(&ids)
             })
             .chain([rows(&[0, 0, u128::MAX])])

@@ -144,7 +144,13 @@ fn ordinary_commits_maintain_mixed_and_single_relation_triangle_bags_and_cascade
             a.add_edge(EId(id), VId(from), VId(to), vec![]);
         }
         let mut b = WriteBatch::new(S);
-        for (id, from, to) in [(10, 0, 2), (11, 2, 3), (12, 3, 0), (13, 1, 2), (14, wide, 1)] {
+        for (id, from, to) in [
+            (10, 0, 2),
+            (11, 2, 3),
+            (12, 3, 0),
+            (13, 1, 2),
+            (14, wide, 1),
+        ] {
             b.add_edge(EId(id), VId(from), VId(to), vec![]);
         }
         db.write_atomic(&commit, vec![b, a]).await.unwrap();

@@ -1154,10 +1154,9 @@ fn empty_row_maps_preserve_later_offsets_and_delimited_keys_stay_data() {
     let patch = |props| rows(vec![object(vec![("id", int(7)), ("props", props)])]);
     let empty = patch(object(vec![]));
     let statement = "UNWIND $rows AS r MATCH (n:Entity {id:r.id}) SET n += r.props, n:Missing";
-    let Err(GraphUnwindWriteError::Definition(error)) =
-        GraphUnwindWriteText::parse(statement)
-            .unwrap()
-            .bind(&empty, RelationId(1), symbols)
+    let Err(GraphUnwindWriteError::Definition(error)) = GraphUnwindWriteText::parse(statement)
+        .unwrap()
+        .bind(&empty, RelationId(1), symbols)
     else {
         panic!("the unknown label must refuse after the empty map")
     };

@@ -1144,7 +1144,10 @@ fn queried_vertex_cells_feed_edges_between_vertices_without_lookup_properties() 
         (r#"{"type":"edge","value":"1"}"#, "MalformedRow"),
         (r#"{"type":"vertex","value":"01"}"#, "MalformedRow"),
         (r#"{"type":"vertex","value":1}"#, "MalformedRow"),
-        (r#"{"type":"vertex","value":"1","label":"Person"}"#, "MalformedRow"),
+        (
+            r#"{"type":"vertex","value":"1","label":"Person"}"#,
+            "MalformedRow",
+        ),
     ] {
         let result = load(format!("{good}\n{}\n", edge("e2", destination)));
         result.refusal(refusal, Some(2));

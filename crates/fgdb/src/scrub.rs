@@ -309,7 +309,8 @@ impl Database<asupersync::fs::UnixVfs> {
                 let chain = fgdb_chronicle::CommitCoordinator::scan_committed_chain(cx, &vfs, path)
                     .await
                     .map_err(crate::OpenError::from)?;
-                let Some(store) = crate::open_block_store_for_read(cx, &vfs, path, &keys, None).await?
+                let Some(store) =
+                    crate::open_block_store_for_read(cx, &vfs, path, &keys, None).await?
                 else {
                     return Err(error.into());
                 };

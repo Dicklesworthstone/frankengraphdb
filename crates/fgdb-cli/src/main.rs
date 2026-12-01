@@ -1810,7 +1810,8 @@ fn parameter_controlled<C>(
             .map_err(Failure::invalid_value)?
     } else if let Some((kind, value)) = typed_scalar::operand(raw) {
         typed_scalar::parse(kind, value, control, |instant, offset, zone, oid| {
-            let resolver = resolver.ok_or_else(|| Failure::usage("timestamp requires --tzdb-file"))?;
+            let resolver =
+                resolver.ok_or_else(|| Failure::usage("timestamp requires --tzdb-file"))?;
             fgdb_types::CanonicalTimestamp::zoned(instant, offset, zone, oid, resolver)
                 .map_err(Failure::invalid_value)
         })?

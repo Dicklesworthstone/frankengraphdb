@@ -306,7 +306,10 @@ fn temporal_csv_survives_reopen_and_rejects_a_late_impossible_date_atomically() 
     db.import(types, &bad, statement, &[]).refused(3);
     let after = db.run("query", &[query]);
     after.success("rows");
-    assert_eq!((after.seq(), after.rows()), (reopened.seq(), reopened.rows()));
+    assert_eq!(
+        (after.seq(), after.rows()),
+        (reopened.seq(), reopened.rows())
+    );
 }
 
 #[test]

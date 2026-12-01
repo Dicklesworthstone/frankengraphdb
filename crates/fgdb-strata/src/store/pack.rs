@@ -71,8 +71,7 @@ const DISCOVERY_ENTRY_BYTES: usize = 256;
 const DISCOVERY_FILE_BYTES: usize = 4096;
 
 // The raw table and decoded entries coexist until index insertion completes.
-const DISCOVERY_DECODE_ENTRY_BYTES: usize =
-    2 * (ENTRY_BYTES + size_of::<(ObjectId, u64, u32)>());
+const DISCOVERY_DECODE_ENTRY_BYTES: usize = 2 * (ENTRY_BYTES + size_of::<(ObjectId, u64, u32)>());
 
 fn discovery_memory(error: MemoryError) -> StoreError {
     StoreError::Extent(super::ExtentError::Memory(error))
@@ -572,8 +571,8 @@ impl PackIndex {
         cx: &impl StorageReadCx,
         count: u64,
     ) -> Result<(Option<MemoryCharge>, Option<MemoryCharge>), StoreError> {
-        let count = usize::try_from(count)
-            .map_err(|_| discovery_memory(MemoryError::SizeOverflow))?;
+        let count =
+            usize::try_from(count).map_err(|_| discovery_memory(MemoryError::SizeOverflow))?;
         let retained = count
             .checked_mul(DISCOVERY_ENTRY_BYTES)
             .ok_or_else(|| discovery_memory(MemoryError::SizeOverflow))?;
@@ -709,8 +708,10 @@ impl PackIndex {
             };
             let (logical_len, header) = match header {
                 Ok(pair) => pair,
-                Err(Ok(error @ (super::ExtentError::AuthenticationFailed
-                    | super::ExtentError::Memory(_)))) => return Err(StoreError::Extent(error)),
+                Err(Ok(
+                    error @ (super::ExtentError::AuthenticationFailed
+                    | super::ExtentError::Memory(_)),
+                )) => return Err(StoreError::Extent(error)),
                 Err(Ok(_)) => return Ok(None),
                 Err(Err(io)) => return Err(StoreError::Io(io)),
             };
@@ -751,8 +752,10 @@ impl PackIndex {
             };
             let table = match table {
                 Ok(table) => table,
-                Err(Ok(error @ (super::ExtentError::AuthenticationFailed
-                    | super::ExtentError::Memory(_)))) => return Err(StoreError::Extent(error)),
+                Err(Ok(
+                    error @ (super::ExtentError::AuthenticationFailed
+                    | super::ExtentError::Memory(_)),
+                )) => return Err(StoreError::Extent(error)),
                 Err(Ok(_)) => return Ok(None),
                 Err(Err(io)) => return Err(StoreError::Io(io)),
             };
@@ -840,7 +843,13 @@ impl PackIndex {
             .file_name()
             .expect("a pack path names a file")
             .to_os_string();
-        if self.table.read().expect("pack table").seen.contains(&file_name) {
+        if self
+            .table
+            .read()
+            .expect("pack table")
+            .seen
+            .contains(&file_name)
+        {
             return Ok(());
         }
         let name_charge = self.reserve_discovery(cx, discovery_path_bytes(&path)?)?;
@@ -1723,7 +1732,10 @@ mod cancellation_tests {
         let root = runtime.request_cx_with_budget(Budget::INFINITE);
         let cx = PurposeContexts::narrow_runtime_root(&root).query();
         let (dir, vfs, _) = discovery_fixture(64);
-        let extra = encode(&[(ObjectId([0; 32]), b"member"), (ObjectId([99; 32]), b"other")]);
+        let extra = encode(&[
+            (ObjectId([0; 32]), b"member"),
+            (ObjectId([99; 32]), b"other"),
+        ]);
         std::fs::write(dir.join(name(&extra)), &extra).unwrap();
         let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
         let index = Arc::new(
@@ -1745,7 +1757,9 @@ mod cancellation_tests {
             _ => panic!("both physical copies must remain available"),
         };
         assert_eq!(
-            runtime.block_on(index.read(&cx, &vfs, location, 64)).unwrap(),
+            runtime
+                .block_on(index.read(&cx, &vfs, location, 64))
+                .unwrap(),
             b"member"
         );
         assert_eq!(index.whole_reads(), 0);

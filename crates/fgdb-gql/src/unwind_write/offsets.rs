@@ -26,7 +26,9 @@ pub(crate) fn original_offset_in(edits: &[UnwindSourceOffset], generated: usize)
     if generated < edit.generated.end {
         edit.original.start
     } else {
-        edit.original.end.saturating_add(generated - edit.generated.end)
+        edit.original
+            .end
+            .saturating_add(generated - edit.generated.end)
     }
 }
 

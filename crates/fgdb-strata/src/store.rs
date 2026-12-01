@@ -1379,9 +1379,7 @@ impl<V: Vfs> BlockStore<V> {
                 )
                 .await?
             }
-            None => {
-                pack::PackIndex::load_with_ecs(cx, &vfs, dir.join(PACK_DIR), coding).await?
-            }
+            None => pack::PackIndex::load_with_ecs(cx, &vfs, dir.join(PACK_DIR), coding).await?,
         });
         Ok(Self {
             vfs,
@@ -6271,7 +6269,10 @@ mod durability_tests {
                 .await
                 .unwrap();
                 let retained = pool.used();
-                assert!(retained > 0, "discovery metadata must retain its reservation");
+                assert!(
+                    retained > 0,
+                    "discovery metadata must retain its reservation"
+                );
                 for (id, bytes) in &objects {
                     assert_eq!(
                         reader.get_bytes(&cx, DeltaBlockVersion(*id)).await.unwrap(),

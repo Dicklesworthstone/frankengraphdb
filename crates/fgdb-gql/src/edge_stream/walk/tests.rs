@@ -1358,7 +1358,10 @@ fn scalar_edge_maps_keep_numeric_domains_nulls_and_conjunctions_native() {
                 vertices: source.data.vertices.clone(),
             };
             let expected = oracle(&selected, GlaDirection::Undirected, 0, 3, search, false);
-            assert_eq!(native_with_edge_properties(&logical, &source.data), expected);
+            assert_eq!(
+                native_with_edge_properties(&logical, &source.data),
+                expected
+            );
             assert_eq!(drain(logical, source), expected, "{map} {search:?}");
         }
     }

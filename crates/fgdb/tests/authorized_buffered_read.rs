@@ -442,7 +442,11 @@ fn standalone_publication_charges_pack_discovery_before_selecting_graph_payloads
             packed.extend_from_slice(&1_u32.to_le_bytes());
         }
         packed.resize(table_end + COUNT as usize, 0x5a);
-        let packs = vfs.memory.database_dir().join("strata-blocks").join("packs");
+        let packs = vfs
+            .memory
+            .database_dir()
+            .join("strata-blocks")
+            .join("packs");
         commit
             .with_restriction_async(vfs.create_dir_all(&packs))
             .await
@@ -464,9 +468,7 @@ fn standalone_publication_charges_pack_discovery_before_selecting_graph_payloads
             )
             .await,
             Err(BufferedOpenError::Open(fgdb::OpenError::Store(
-                fgdb_strata::store::StoreError::Extent(
-                    fgdb_strata::store::ExtentError::Memory(_)
-                )
+                fgdb_strata::store::StoreError::Extent(fgdb_strata::store::ExtentError::Memory(_))
             )))
         ));
         assert_eq!(

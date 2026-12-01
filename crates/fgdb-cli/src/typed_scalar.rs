@@ -103,8 +103,7 @@ fn timestamp<C>(
     }
     let mut bytes = [0u8; 32];
     for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte =
-            u8::from_str_radix(&oid[index * 2..index * 2 + 2], 16).map_err(Failure::usage)?;
+        *byte = u8::from_str_radix(&oid[index * 2..index * 2 + 2], 16).map_err(Failure::usage)?;
     }
     zoned(instant, offset, fields[2], ObjectId(bytes)).map_err(ControlledError::Invalid)
 }

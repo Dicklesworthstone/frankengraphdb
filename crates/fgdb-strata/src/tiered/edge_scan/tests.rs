@@ -4143,7 +4143,6 @@ fn admitted_native_incidence_selects_children_without_advancing_root() {
     });
 }
 
-
 /// Publish one floor-zero base, then authenticated copies of the same suffix
 /// content births. Every copy has its own chain position and property locators;
 /// EId order deliberately differs from adjacency/sidecar order.
@@ -4188,15 +4187,9 @@ async fn repeated_native_suffix_fixture(
             .blocks
             .last()
             .map(|block| DeltaBlockVersion(block.block_id));
-        let bytes = encode_block_with_properties(
-            0,
-            predecessor,
-            &entries,
-            patch.0,
-            &locators,
-            &properties,
-        )
-        .unwrap();
+        let bytes =
+            encode_block_with_properties(0, predecessor, &entries, patch.0, &locators, &properties)
+                .unwrap();
         let block = store.put(cx, &bytes).await.unwrap();
         root.blocks.push(BlockRef {
             block_id: block.0,
@@ -4405,7 +4398,11 @@ fn native_suffix_restatements_fit_unique_version_memory_and_keep_history() {
                 .unwrap()
             {
                 if let Some(row) = candidate.row {
-                    seen.push((candidate.eid, *row.edge().entry(), row.edge().value(P).cloned()));
+                    seen.push((
+                        candidate.eid,
+                        *row.edge().entry(),
+                        row.edge().value(P).cloned(),
+                    ));
                 }
                 used_native |= scan.has_published_relation(Some(R));
             }
@@ -4413,16 +4410,17 @@ fn native_suffix_restatements_fit_unique_version_memory_and_keep_history() {
                 .map(EId)
                 .chain([EId(1000), EId(u128::MAX)])
                 .collect();
-            assert_eq!(identities, expected_ids, "complete candidate domain at {cut}");
+            assert_eq!(
+                identities, expected_ids,
+                "complete candidate domain at {cut}"
+            );
             let expected: Vec<_> = expected_ids
                 .iter()
                 .filter_map(|&eid| {
                     let (entry, value) = match eid.0 {
                         0 if cut >= 4 => (entry(0, 1, 2, R, 4, None), None),
                         0 if cut >= 2 => (entry(0, 1, 2, R, 2, Some(4)), Some(10)),
-                        1 if (2..5).contains(&cut) => {
-                            (entry(1, 1, 3, R, 2, Some(5)), Some(11))
-                        }
+                        1 if (2..5).contains(&cut) => (entry(1, 1, 3, R, 2, Some(5)), Some(11)),
                         2..=127 if cut >= 2 => (
                             entry(eid.0, 1, 2 + eid.0 % 5, R, 2, None),
                             Some(eid.0 as i64 + 10),
@@ -4430,12 +4428,14 @@ fn native_suffix_restatements_fit_unique_version_memory_and_keep_history() {
                         1000 if (1..3).contains(&cut) => {
                             (entry(1000, 1, 2, R, 1, Some(3)), Some(1000))
                         }
-                        u128::MAX if cut >= 6 => {
-                            (entry(u128::MAX, 1, 6, R, 6, None), Some(99))
-                        }
+                        u128::MAX if cut >= 6 => (entry(u128::MAX, 1, 6, R, 6, None), Some(99)),
                         _ => return None,
                     };
-                    Some((eid, entry, value.map(|value| CanonicalScalar::Int(value).into())))
+                    Some((
+                        eid,
+                        entry,
+                        value.map(|value| CanonicalScalar::Int(value).into()),
+                    ))
                 })
                 .collect();
             assert_eq!(
@@ -4476,7 +4476,11 @@ fn native_suffix_restatements_keep_raw_refusals_and_refund() {
         drop(view.reserve_scan_bytes(&cx, pool.limit()));
         let baseline = pool.used();
         let original = std::fs::read(store.path(last.0)).unwrap();
-        std::fs::write(store.path(last.0), b"raw admission must precede this payload").unwrap();
+        std::fs::write(
+            store.path(last.0),
+            b"raw admission must precede this payload",
+        )
+        .unwrap();
         let mut too_small = run_limits;
         too_small.max_incidences -= 1;
         view.set_native_run_limits(&cx, Some(too_small)).unwrap();

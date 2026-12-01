@@ -2130,7 +2130,14 @@ mod tests {
         let (first, _, _) =
             CommitCoordinator::<UnixVfs>::decode_entry(&frames[0], CHAIN_ORIGIN).unwrap();
         for previous in [
-            0, 1, 0xfe, 0xff, 0x100, 0x01ff_ffff_ffff_ffff, u64::MAX - 1, u64::MAX,
+            0,
+            1,
+            0xfe,
+            0xff,
+            0x100,
+            0x01ff_ffff_ffff_ffff,
+            u64::MAX - 1,
+            u64::MAX,
         ] {
             for clock in [1, u64::MAX] {
                 let mut first = first.clone();
@@ -2156,7 +2163,10 @@ mod tests {
                         let possible = clock != u64::MAX && u128::from(previous) + 1 < end;
                         let mut frame = frames[1][..ENTRY_HEADER_BYTES].to_vec();
                         frame.extend_from_slice(&command.to_be_bytes()[..seen]);
-                        assert_eq!(super::check_torn_successor(&frame, &chain).is_ok(), possible);
+                        assert_eq!(
+                            super::check_torn_successor(&frame, &chain).is_ok(),
+                            possible
+                        );
                         assert_eq!(
                             super::check_torn_successor(&frame, &summary).is_ok(),
                             possible,
@@ -2179,10 +2189,8 @@ mod tests {
 
         let ((), report) = run_async_under_lab(0x5441_494c, |root| async move {
             let cx = PurposeContexts::narrow_runtime_root(&root).commit();
-            let dir = std::env::temp_dir().join(format!(
-                "fgdb-impossible-tail-{}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("fgdb-impossible-tail-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(COMMIT_LOG_NAME);
             let frames = scan_fixture_frames();
@@ -2250,16 +2258,15 @@ mod tests {
                 ));
                 assert_eq!(std::fs::read(&path).unwrap(), damaged);
             }
-            let valid = CommitCoordinator::<UnixVfs>::encode_entry(
-                &next,
-                next.chain_hash(prior).unwrap(),
-            )
-            .unwrap();
+            let valid =
+                CommitCoordinator::<UnixVfs>::encode_entry(&next, next.chain_hash(prior).unwrap())
+                    .unwrap();
             let tail = &valid[..valid.len() - 1];
             std::fs::write(&path, [committed.as_slice(), tail].concat()).unwrap();
-            let (chain, discarded) = CommitCoordinator::recover_chain(&cx, &UnixVfs::new(), &dir, true)
-                .await
-                .unwrap();
+            let (chain, discarded) =
+                CommitCoordinator::recover_chain(&cx, &UnixVfs::new(), &dir, true)
+                    .await
+                    .unwrap();
             assert_eq!(chain.entries().len(), 1);
             assert_eq!(discarded, tail.len());
             assert_eq!(std::fs::read(&path).unwrap(), committed);

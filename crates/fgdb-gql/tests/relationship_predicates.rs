@@ -323,8 +323,7 @@ fn relationships_and_paths_compare_by_identity_in_projections() {
 fn adjacent_matches_bind_the_same_edge_inside_each_undirected_path() {
     // openCypher Match4 [7]. Each physical edge occurs twice in the
     // undirected input, once for each orientation.
-    const PREFIX: &str =
-        "MATCH ()-[r:EDGE]-() MATCH p = (n)-[*0..1]-()-[r]-()-[*0..1]-(m)";
+    const PREFIX: &str = "MATCH ()-[r:EDGE]-() MATCH p = (n)-[*0..1]-()-[r]-()-[*0..1]-(m)";
     let resolve = |kind, name: &str| {
         (kind == GraphSymbolKind::Relation && name == "EDGE").then_some(GraphSymbol::Relation(R))
     };
@@ -387,12 +386,15 @@ fn parallel_edges_and_optional_failures_keep_the_imported_identity() {
                 let [GraphValue::Edge(r), p] = row.values() else {
                     panic!("expected a bound relationship and its nullable path");
                 };
-                pair(r.0, p.as_path().map(|path| {
-                    let [(edge, _)] = path.steps() else {
-                        panic!("expected exactly one step");
-                    };
-                    edge.0
-                }))
+                pair(
+                    r.0,
+                    p.as_path().map(|path| {
+                        let [(edge, _)] = path.steps() else {
+                            panic!("expected exactly one step");
+                        };
+                        edge.0
+                    }),
+                )
             })
             .collect::<Vec<_>>()
     };

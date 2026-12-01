@@ -377,9 +377,7 @@ impl<V: Vfs> BufferedPartition<V> {
             for (row, entry) in entries.iter().enumerate() {
                 work.step(cx, observe)?;
                 let locator = match locators {
-                    Some(locators) => *locators
-                        .get(row)
-                        .ok_or_else(invalid_run_source)?,
+                    Some(locators) => *locators.get(row).ok_or_else(invalid_run_source)?,
                     None => 0,
                 };
                 let source = NativeRunEntry {
