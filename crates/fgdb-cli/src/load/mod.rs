@@ -62,6 +62,7 @@ fn spelled(endpoint: &BulkEndpoint, options: &Options) -> String {
     };
     match endpoint {
         BulkEndpoint::Key(key) => format!("key {key:?}"),
+        BulkEndpoint::CommittedVertex(vid) => format!("vertex {}", vid.0),
         BulkEndpoint::Match(found) => {
             let label = found
                 .label
@@ -1049,13 +1050,13 @@ fn reconcile(
                     es.next().ok_or_else(|| invalid("missing edge creation"))?;
                 // A match endpoint is re-resolved and checked against this
                 // creation by the engine's resume preflight.
-                let keyed = |endpoint: &fgdb::BulkEndpoint, id| {
-                    endpoint
-                        .key()
-                        .is_none_or(|key| cp.vertices.get(key) == Some(&id))
+                let agrees = |endpoint: &BulkEndpoint, id| match endpoint {
+                    BulkEndpoint::Key(key) => cp.vertices.get(key) == Some(&id),
+                    BulkEndpoint::CommittedVertex(vid) => *vid == id,
+                    BulkEndpoint::Match(_) => true,
                 };
-                if !keyed(&e.source, src)
-                    || !keyed(&e.destination, dst)
+                if !agrees(&e.source, src)
+                    || !agrees(&e.destination, dst)
                     || relation != e.relation
                     || !same_logical_props(props, &e.props)
                 {
@@ -1110,14 +1111,6 @@ impl Saved {
         } else {
             None
         };
-        let id = |value: &Json| -> Result<u128, String> {
-            let text = string(value)?;
-            let value: u128 = text.parse().map_err(|_| "invalid identity")?;
-            if text != value.to_string() {
-                return Err("noncanonical identity".into());
-            }
-            Ok(value)
-        };
         let usize_field = |name| {
             usize::try_from(number(field(&fields, name)?)?)
                 .map_err(|_| "checkpoint counter overflow".to_owned())
@@ -1138,11 +1131,11 @@ impl Saved {
         let (vertices, edges) = if version == 1 {
             let vertices = take_object("vertices")?
                 .into_iter()
-                .map(|(k, v)| Ok((k, VId(id(&v)?))))
+                .map(|(k, v)| Ok((k, VId(identity(&v)?))))
                 .collect::<Result<_, String>>()?;
             let edges = take_object("edges")?
                 .into_iter()
-                .map(|(k, v)| Ok((k, EId(id(&v)?))))
+                .map(|(k, v)| Ok((k, EId(identity(&v)?))))
                 .collect::<Result<_, String>>()?;
             (vertices, edges)
         } else {
@@ -1193,7 +1186,7 @@ fn storable<C>(
     }
 }
 
-/// An edge endpoint: a caller key of this input, or
+/// An edge endpoint: a caller key of this input, a robot vertex cell, or
 /// `{"label": <name>?, "property": <name>, "value": "<type>:<value>"}` naming
 /// the one vertex committed before this load that carries that label and
 /// property value.
@@ -1208,8 +1201,17 @@ fn endpoint<C>(
             control.text(key).map_err(ControlledError::Interrupted)?,
         ));
     }
-    let fields =
-        object(json).map_err(|_| "an endpoint is a key or {label?, property, value}".to_owned())?;
+    let fields = object(json).map_err(|_| {
+        "an endpoint is a caller key, a vertex cell, or {label?, property, value}".to_owned()
+    })?;
+    if let Some(kind) = fields.get("type") {
+        reject_extra(fields, &["type", "value"])?;
+        if string(kind)? != "vertex" {
+            return Err(ControlledError::Invalid("expected a vertex cell".into()));
+        }
+        let vid = identity(field(fields, "value")?)?;
+        return Ok(BulkEndpoint::CommittedVertex(VId(vid)));
+    }
     reject_extra(fields, &["label", "property", "value"])?;
     let label = match fields.get("label") {
         None => None,
@@ -1399,6 +1401,16 @@ fn string(json: &Json) -> Result<&str, String> {
     } else {
         Err("expected string".into())
     }
+}
+// Robot vertex cells and legacy checkpoint maps both carry full-width IDs
+// as canonical decimal strings.
+fn identity(json: &Json) -> Result<u128, String> {
+    let text = string(json)?;
+    let value: u128 = text.parse().map_err(|_| "invalid identity")?;
+    if text != value.to_string() {
+        return Err("noncanonical identity".into());
+    }
+    Ok(value)
 }
 fn number(json: &Json) -> Result<u64, String> {
     let Json::Number(v) = json else {

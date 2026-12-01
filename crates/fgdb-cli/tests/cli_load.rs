@@ -1091,6 +1091,77 @@ fn edges_in_a_later_load_name_committed_vertices_by_property() {
     assert_eq!(rows, [["0", "1"], ["1", "2"], ["4", "7"]]);
 }
 
+#[test]
+fn queried_vertex_cells_feed_edges_between_vertices_without_lookup_properties() {
+    let fixture = Fixture::new(
+        "vertex-cell-endpoints",
+        concat!(
+            r#"{"kind":"vertex","key":"a","labels":["Person"],"props":{}}"#,
+            "\n",
+            r#"{"kind":"vertex","key":"b","labels":["Other"],"props":{}}"#,
+            "\n",
+        ),
+    );
+    fixture.load(None).loaded(2, 1, fixture.basis + 1);
+    let cell = |label: &str| {
+        let result = fixture.run("query", &[&format!("MATCH (n:{label}) RETURN n")]);
+        result.success();
+        let row = result
+            .events
+            .iter()
+            .find(|event| event.get("event").string() == "row")
+            .unwrap();
+        let cell = &row.get("cells").array()[0];
+        assert_eq!(cell.get("type").string(), "vertex");
+        cell.clone()
+    };
+    let from = cell("Person");
+    let to = cell("Other");
+    let edge = |key: &str, dest: &str| {
+        format!(
+            r#"{{"kind":"edge","key":"{key}","source":{},"destination":{dest},"relation":"R","props":{{}}}}"#,
+            encode(&from),
+        )
+    };
+    let load = |rows: String| {
+        let path = fixture.root.join("cell-edges.ndjson");
+        std::fs::write(&path, rows).unwrap();
+        Outcome::new(
+            fixture
+                .command("load")
+                .args(["--rows-per-chunk", "1", "--input"])
+                .arg(path)
+                .output()
+                .unwrap(),
+        )
+    };
+    let good = edge("e1", &encode(&to));
+    for (destination, refusal) in [
+        (
+            r#"{"type":"vertex","value":"340282366920938463463374607431768211455"}"#,
+            "UnresolvedEndpoint",
+        ),
+        (r#"{"type":"edge","value":"1"}"#, "MalformedRow"),
+        (r#"{"type":"vertex","value":"01"}"#, "MalformedRow"),
+        (r#"{"type":"vertex","value":1}"#, "MalformedRow"),
+        (r#"{"type":"vertex","value":"1","label":"Person"}"#, "MalformedRow"),
+    ] {
+        let result = load(format!("{good}\n{}\n", edge("e2", destination)));
+        result.refusal(refusal, Some(2));
+        assert!(result.progress().is_empty());
+    }
+    load(format!("{good}\n")).loaded(1, 1, fixture.basis + 2);
+    let result = fixture.run("query", &["MATCH (a)-[:R]->(b) RETURN a,b"]);
+    result.success();
+    let rows: Vec<_> = result
+        .events
+        .iter()
+        .filter(|event| event.get("event").string() == "row")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("cells").array(), &[from, to]);
+}
+
 fn refusal_preserves_frontier(bad: &str, kind: &str) {
     let prefix = "{\"kind\":\"vertex\",\"key\":\"v0\",\"labels\":[\"Person\"],\"props\":{\"p\":\"int:7\"}}\n";
     let fixture = Fixture::new("refusal", &format!("{prefix}{bad}\n"));

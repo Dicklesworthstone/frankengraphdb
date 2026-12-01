@@ -932,11 +932,17 @@ fn match_endpoints_resume_against_the_original_basis() {
             .await
             .unwrap();
         let basis = db.frontier().unwrap();
+        let mut source = trip_rows();
+        source[2] = trip(
+            1,
+            BulkEndpoint::CommittedVertex(zones.vertices["z7"]),
+            "fresh7".into(),
+        );
         let error = db
             .bulk_load_with_crash(
                 &query,
                 &commit,
-                trip_rows(),
+                source.clone(),
                 BulkLoadPolicy::new(1, R),
                 Some((2, CrashPoint::BeforeCapsule)),
             )
@@ -953,8 +959,26 @@ fn match_endpoints_resume_against_the_original_basis() {
         };
         let mut policy = BulkLoadPolicy::new(1, R);
         policy.resume = Some(resume);
+        // The prefix vertex exists now, but its ID was absent at the basis.
+        // It remains addressable by its caller key in the unchanged source.
+        let mut too_new = source.clone();
+        let fresh = policy.resume.as_ref().unwrap().vertices["fresh7"];
+        too_new[4] = trip(
+            3,
+            BulkEndpoint::CommittedVertex(fresh),
+            matched(Some(PERSON), 7),
+        );
+        let refused = db
+            .bulk_load(&query, &commit, too_new, policy.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused.kind,
+            BulkLoadErrorKind::UnresolvedEndpoint { row: 4, .. }
+        ));
+        assert_eq!(db.frontier().unwrap(), recovered);
         let trips = db
-            .bulk_load(&query, &commit, trip_rows(), policy)
+            .bulk_load(&query, &commit, source, policy)
             .await
             .unwrap();
         assert_eq!(trips.frontier, CommitSeq(basis.0 + 5));

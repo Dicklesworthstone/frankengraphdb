@@ -107,9 +107,20 @@ passing it to a query does not change the database.
 
 ### Loading edges between vertices that are already in the database
 
-An NDJSON edge endpoint is either the caller key of a vertex row earlier in
-the same input (`"source":"z1"`), or an object naming one vertex that was
-committed before this load began, by an optional label and one property value:
+An NDJSON edge endpoint can use the caller key of an earlier vertex in this
+input (`"source":"z1"`), a robot vertex cell returned by a query on this
+database, or a property match against a previously committed vertex. For
+example, the source below is the cell from `MATCH (v) RETURN v` and the
+destination is a property match.
+
+```json
+{"kind":"edge","key":"t0","source":{"type":"vertex","value":"132"},"destination":{"label":"Zone","property":"id","value":"int:7"},"relation":"TRIP","props":{}}
+```
+
+Copy the full decimal ID string from the cell. The loader checks that identity
+at the frontier where the load began, including after a resume. An unknown or
+deleted identity at that frontier refuses the load before the first chunk
+commits. Both endpoints can also use property matches.
 
 ```json
 {"kind":"edge","key":"t1","source":{"label":"Zone","property":"id","value":"int:132"},

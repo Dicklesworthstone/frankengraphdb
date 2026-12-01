@@ -62,6 +62,8 @@ pub struct BulkEdge {
 pub enum BulkEndpoint {
     /// A vertex row of the same source, named by its caller key.
     Key(String),
+    /// A vertex identity visible in this database at the load's original basis.
+    CommittedVertex(VId),
     /// The one vertex committed AS OF THE LOAD'S BASIS (the frontier before
     /// its first chunk) that matches. Resolving at the basis makes preflight,
     /// every chunk and every resume agree, even when this load creates
@@ -99,7 +101,7 @@ impl BulkEndpoint {
     pub fn key(&self) -> Option<&str> {
         match self {
             Self::Key(key) => Some(key),
-            Self::Match(_) => None,
+            Self::CommittedVertex(_) | Self::Match(_) => None,
         }
     }
 }
@@ -289,7 +291,7 @@ pub enum BulkLoadErrorKind {
         edge: String,
         endpoint: String,
     },
-    /// A `BulkEndpoint::Match` named no vertex committed as of the basis.
+    /// A committed identity or property match named no vertex at the basis.
     /// `row` is the zero-based source row of the edge.
     UnresolvedEndpoint {
         row: usize,
@@ -474,7 +476,8 @@ impl EndpointMemo {
 
 impl<V: Vfs + Clone> Database<V> {
     /// Resolve an edge endpoint: a caller key against this source's vertices
-    /// (`fresh` for the current chunk, then the committed prefix), a match
+    /// (`fresh` for the current chunk, then the committed prefix), a vertex
+    /// identity against its history at the load basis, or a property match
     /// against the committed graph as of the memo's pinned basis through the
     /// property index. Successful exact resolutions may reuse that same basis.
     /// A match must name exactly one visible vertex carrying the label (when
@@ -490,6 +493,11 @@ impl<V: Vfs + Clone> Database<V> {
         fresh: &impl VertexKeys,
         committed: &impl VertexKeys,
     ) -> Result<VId, BulkLoadErrorKind> {
+        let unresolved = || BulkLoadErrorKind::UnresolvedEndpoint {
+            row,
+            edge: edge.to_owned(),
+            endpoint: endpoint.clone(),
+        };
         let matched = match endpoint {
             BulkEndpoint::Key(key) => {
                 return fresh
@@ -500,14 +508,18 @@ impl<V: Vfs + Clone> Database<V> {
                         endpoint: key.clone(),
                     });
             }
+            BulkEndpoint::CommittedVertex(vid) => {
+                let vertex = crate::gql_exec::source::find_vertex(
+                    &self.snapshot,
+                    *vid,
+                    memo.basis,
+                    &mut |_| source::checkpoint(cx),
+                )?;
+                return vertex.map(|vertex| vertex.vid).ok_or_else(unresolved);
+            }
             BulkEndpoint::Match(matched) => matched.as_ref(),
         };
         let EndpointMatch { label, key, value } = matched;
-        let unresolved = || BulkLoadErrorKind::UnresolvedEndpoint {
-            row,
-            edge: edge.to_owned(),
-            endpoint: endpoint.clone(),
-        };
         // A stored NULL is never an equality candidate (as for MATCH).
         if matches!(value, CanonicalScalar::Null) {
             return Err(unresolved());
@@ -816,7 +828,7 @@ impl<V: Vfs + Clone> Database<V> {
                                         });
                                     }
                                 }
-                                BulkEndpoint::Match(_) => {
+                                BulkEndpoint::CommittedVertex(_) | BulkEndpoint::Match(_) => {
                                     self.resolve_endpoint(
                                         cx,
                                         &mut endpoint_memo,

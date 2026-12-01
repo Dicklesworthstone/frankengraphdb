@@ -42,6 +42,7 @@ pub(super) fn admit_keys(
                 // A match endpoint's encoded value is bounded like a key.
                 let len = match endpoint {
                     BulkEndpoint::Key(key) => key.len(),
+                    BulkEndpoint::CommittedVertex(_) => core::mem::size_of::<u128>(),
                     BulkEndpoint::Match(matched) => {
                         matched.value.canonical_encoded_len().map_err(|source| {
                             BulkLoadErrorKind::SourceEncoding {
@@ -232,6 +233,12 @@ fn transcript_row(
                 match endpoint {
                     // Byte-identical to the key-only framing.
                     BulkEndpoint::Key(key) => framed(emit, key.as_bytes())?,
+                    // The two existing match arms use 0/1 after this escape.
+                    BulkEndpoint::CommittedVertex(vid) => {
+                        emit(&u64::MAX.to_be_bytes())?;
+                        emit(&[2])?;
+                        emit(&vid.0.to_be_bytes())?;
+                    }
                     // No key length is u64::MAX, so this sentinel cannot
                     // collide with a framed key.
                     BulkEndpoint::Match(matched) => {
