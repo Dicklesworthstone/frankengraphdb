@@ -12,7 +12,7 @@
 //!
 //! Supported declarations are Int64, UInt64 and canonical Null/Bool/Int/Text,
 //! finite Float, exact fixed-scale Decimal, hexadecimal Bytes, and ISO date,
-//! local time, offset time, local date-time and duration values. Floats use
+//! local time, offset time, local date-time, explicit-offset timestamp and duration values. Floats use
 //! decimal binary64 conversion; decimals never round and accept no exponent;
 //! bytes have no prefix and must have an even number of hexadecimal digits.
 //! Other kinds refuse explicitly rather than guessing a representation.
@@ -380,6 +380,7 @@ fn bind_field(
                 | CanonicalScalarKind::LocalTime
                 | CanonicalScalarKind::Time
                 | CanonicalScalarKind::LocalDateTime
+                | CanonicalScalarKind::Timestamp
                 | CanonicalScalarKind::Duration),
             ) => arguments.with_scalar(
                 spec.name.as_str(),
@@ -483,6 +484,7 @@ pub fn decode_csv_parameters_with_context(
                         | CanonicalScalarKind::LocalTime
                         | CanonicalScalarKind::Time
                         | CanonicalScalarKind::LocalDateTime
+                        | CanonicalScalarKind::Timestamp
                         | CanonicalScalarKind::Duration
                 )
         ) {
@@ -794,9 +796,9 @@ mod tests {
 
     #[test]
     fn unsupported_schema_and_positive_limit_refuse_without_coercion() {
-        let timestamp = specs(&[("n", GqlParameterType::Scalar(CanonicalScalarKind::Timestamp))]);
+        let collection = specs(&[("n", GqlParameterType::List)]);
         assert_eq!(
-            decode("n\n1", &timestamp).unwrap_err().kind,
+            decode("n\n1", &collection).unwrap_err().kind,
             CsvParameterErrorKind::UnsupportedType
         );
         let mut schema = specs(&[("n", GqlParameterType::UInt64)]);

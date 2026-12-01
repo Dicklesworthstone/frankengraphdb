@@ -9,7 +9,7 @@ use super::{Failure, Json, emit, failure, parameter};
 use asupersync::Cx;
 use asupersync::io::AsyncReadExt;
 use fgdb_gql::csv_parameters::{CsvParameterLimits, decode_csv_parameters};
-use fgdb_gql::{GqlParameterSpec, GqlParameterType, GqlParameterValue, GqlParameters};
+use fgdb_gql::{GqlParameterSpec, GqlParameterValue, GqlParameters};
 use fgdb_protocol::MAX_HEADER_LEN;
 use fgdb_protocol::body::{
     Body, Execute, ExecuteBatch, ExecuteMode, ExecutePreparedReadBatch, ExecuteReadStatements,
@@ -17,7 +17,7 @@ use fgdb_protocol::body::{
     PrepareMode, PreparedHandle, PreparedReadMode, WireValue,
 };
 use fgdb_protocol::client::{CLIENT_MAX_FRAME, Client, ClientError};
-use fgdb_types::{CanonicalScalar, CanonicalScalarKind};
+use fgdb_types::CanonicalScalar;
 use std::io::Write;
 use std::path::Path;
 
@@ -201,18 +201,8 @@ impl CsvSchema {
             let (name, kind) = declaration
                 .split_once('=')
                 .ok_or_else(|| Failure::usage("--csv-types needs name=type,name=type,..."))?;
-            let parameter_type = match kind {
-                "int64" => GqlParameterType::Int64,
-                "uint64" => GqlParameterType::UInt64,
-                "int" => GqlParameterType::Scalar(CanonicalScalarKind::Int),
-                "text" => GqlParameterType::Scalar(CanonicalScalarKind::Text),
-                "bool" => GqlParameterType::Scalar(CanonicalScalarKind::Bool),
-                "null" => GqlParameterType::Scalar(CanonicalScalarKind::Null),
-                "float" => GqlParameterType::Scalar(CanonicalScalarKind::Float),
-                "decimal" => GqlParameterType::Scalar(CanonicalScalarKind::Decimal),
-                "bytes" => GqlParameterType::Scalar(CanonicalScalarKind::Bytes),
-                _ => return Err(Failure::usage("unsupported --csv-types column type")),
-            };
+            let parameter_type = crate::import::csv_type(kind)
+                .ok_or_else(|| Failure::usage("unsupported --csv-types column type"))?;
             names
                 .insert(name, GqlParameterValue::Int64(0))
                 .map_err(|_| Failure::usage("invalid, duplicate or over-limit CSV column name"))?;
@@ -828,6 +818,18 @@ fn csv_wire(value: GqlParameterValue) -> Result<WireValue, Failure> {
             CanonicalScalar::Decimal(value) => Ok(WireValue::Decimal(value.to_string())),
             CanonicalScalar::Text(value) => Ok(WireValue::Text(value.as_str().to_owned())),
             CanonicalScalar::Bytes(value) => Ok(WireValue::Bytes(value.as_slice().to_vec())),
+            CanonicalScalar::Date(v) => Ok(WireValue::Date(v.to_string())),
+            CanonicalScalar::LocalTime(v) => Ok(WireValue::LocalTime(v.to_string())),
+            CanonicalScalar::Time(v) => Ok(WireValue::Time(v.to_string())),
+            CanonicalScalar::LocalDateTime(v) => Ok(WireValue::LocalDateTime(v.to_string())),
+            CanonicalScalar::Duration(v) => Ok(WireValue::Duration(v.to_string())),
+            CanonicalScalar::Timestamp(v) if v.zone().is_none() => {
+                Ok(WireValue::Timestamp(fgdb_protocol::body::WireTimestamp {
+                    instant_utc_nanos: v.instant_utc_nanos(),
+                    utc_offset_seconds: v.utc_offset_seconds(),
+                    zone: None,
+                }))
+            }
             _ => Err(Failure::usage("unsupported native CSV scalar")),
         },
         _ => Err(Failure::usage("unsupported native CSV parameter")),
@@ -1242,6 +1244,37 @@ mod csv_tests {
         assert_eq!(
             ExecuteBatch::decode(&prepared.body.encode().unwrap()).unwrap(),
             prepared.body
+        );
+    }
+
+    #[test]
+    fn temporal_csv_round_trips_native_types_and_the_original_offset() {
+        let batch = prepare(
+            "d,l,t,dt,p,ts\n2024-02-29,01:02:03.001,01:30+02:00,1970-01-01T00:00,PT1S,1970-01-01T00:59:59.999999999+01:00",
+            "d=date,l=localtime,t=time,dt=localdatetime,p=duration,ts=timestamp",
+        )
+        .unwrap_or_else(|err| panic!("{}", err.message));
+        let wire = ExecuteBatch::decode(&batch.body.encode().unwrap()).unwrap();
+        assert_eq!(
+            wire.argument_sets[0],
+            vec![
+                ("d".into(), WireValue::Date("2024-02-29".into())),
+                (
+                    "dt".into(),
+                    WireValue::LocalDateTime("1970-01-01T00:00".into())
+                ),
+                ("l".into(), WireValue::LocalTime("01:02:03.001".into())),
+                ("p".into(), WireValue::Duration("PT1S".into())),
+                ("t".into(), WireValue::Time("01:30+02:00".into())),
+                (
+                    "ts".into(),
+                    WireValue::Timestamp(fgdb_protocol::body::WireTimestamp {
+                        instant_utc_nanos: -1,
+                        utc_offset_seconds: 3600,
+                        zone: None,
+                    })
+                ),
+            ]
         );
     }
 

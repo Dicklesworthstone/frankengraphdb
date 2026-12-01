@@ -8,7 +8,8 @@
 use super::CsvParameterErrorKind;
 use fgdb_types::{
     CanonicalDate, CanonicalDecimal, CanonicalDuration, CanonicalF64, CanonicalLocalDateTime,
-    CanonicalLocalTime, CanonicalScalar, CanonicalScalarKind, CanonicalTime,
+    CanonicalLocalTime, CanonicalScalar, CanonicalScalarKind, CanonicalTime, CanonicalTimestamp,
+    NANOS_PER_DAY,
 };
 
 pub(super) fn decode(
@@ -31,6 +32,9 @@ pub(super) fn decode(
         }
         CanonicalScalarKind::Decimal => decimal(text).ok_or_else(invalid),
         CanonicalScalarKind::Bytes => bytes(text),
+        CanonicalScalarKind::Timestamp => timestamp(text)
+            .map(CanonicalScalar::Timestamp)
+            .ok_or_else(invalid),
         CanonicalScalarKind::Date => CanonicalDate::parse_iso(text)
             .map(CanonicalScalar::Date)
             .map_err(|_| invalid()),
@@ -48,6 +52,20 @@ pub(super) fn decode(
             .map_err(|_| invalid()),
         _ => Err(CsvParameterErrorKind::UnsupportedType),
     }
+}
+
+// A CSV source carries no timezone database or default zone. Require the
+// input to identify an instant, including across midnight at either offset.
+fn timestamp(text: &str) -> Option<CanonicalTimestamp> {
+    let (date, time) = text.split_once('T')?;
+    if !time.contains(['Z', '+', '-']) {
+        return None;
+    }
+    let date = CanonicalDate::parse_iso(date).ok()?;
+    let time = CanonicalTime::parse_iso(time).ok()?;
+    let instant = i128::from(date.epoch_day()) * i128::from(NANOS_PER_DAY)
+        + i128::from(time.utc_nanos_of_day());
+    CanonicalTimestamp::offset_only(instant, time.offset_seconds()).ok()
 }
 
 fn decimal(text: &str) -> Option<CanonicalScalar> {
@@ -262,6 +280,7 @@ mod tests {
             (CanonicalScalarKind::Decimal, "1.5"),
             (CanonicalScalarKind::Bytes, "ab12"),
             (CanonicalScalarKind::Date, "2024-02-29"),
+            (CanonicalScalarKind::Timestamp, "2024-02-29T23:30:00Z"),
             (CanonicalScalarKind::LocalTime, "12:34:56.123456789"),
             (CanonicalScalarKind::Time, "00:15:00-02:30"),
             (CanonicalScalarKind::LocalDateTime, "2024-02-29T23:59:59"),
@@ -296,6 +315,7 @@ mod tests {
             (CanonicalScalarKind::Decimal, "1.25"),
             (CanonicalScalarKind::Bytes, "abcd"),
             (CanonicalScalarKind::Date, "2024-02-29"),
+            (CanonicalScalarKind::Timestamp, "2024-02-29T23:30:00Z"),
             (CanonicalScalarKind::LocalTime, "12:34:56.123456789"),
             (CanonicalScalarKind::Time, "00:15:00-02:30"),
             (CanonicalScalarKind::LocalDateTime, "2024-02-29T23:59:59"),

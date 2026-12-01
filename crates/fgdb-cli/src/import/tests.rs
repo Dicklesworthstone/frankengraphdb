@@ -61,7 +61,7 @@ fn type_declarations_use_the_closed_vocabulary_and_native_name_rules() {
             .is_empty()
     );
     assert!(
-        parse_types("timestamp\tx").is_err(),
+        parse_types("zoned_timestamp\tx").is_err(),
         "no inferred or foreign kinds"
     );
     assert!(
@@ -102,6 +102,14 @@ fn temporal_declarations_bind_native_values_and_refuse_bad_late_rows() {
     };
     for (kind, valid, invalid, expected) in [
         (
+            "timestamp",
+            "1970-01-01T00:59:59.999999999+01:00",
+            "1970-01-01T00:59:59",
+            CanonicalScalar::Timestamp(
+                fgdb_types::CanonicalTimestamp::offset_only(-1, 3600).unwrap(),
+            ),
+        ),
+        (
             "date",
             "2024-02-29",
             "2023-02-29",
@@ -138,10 +146,11 @@ fn temporal_declarations_bind_native_values_and_refuse_bad_late_rows() {
     ] {
         let script = scalar_script(&format!("{kind}\tf\nnull\td\nnull\tb\n"));
         let input = format!("f,d,b\r\n{valid},\\N,\\N\r\n");
-        let (actual, count) = bind_source(&script, &mut input.as_bytes(), DEFAULT_INPUT_BYTES, || {
-            Ok(())
-        })
-        .unwrap();
+        let (actual, count) =
+            bind_source(&script, &mut input.as_bytes(), DEFAULT_INPUT_BYTES, || {
+                Ok(())
+            })
+            .unwrap();
         let args = GqlParameters::new()
             .with_scalar("f", expected)
             .unwrap()

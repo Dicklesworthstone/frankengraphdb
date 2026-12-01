@@ -178,7 +178,8 @@ same typed --param and TLS options as remote query, not argument files or read m
 remote query --rows-file <file> prepares once and reuses one connection for every
 argument set. Use a JSON array of objects whose values have the typed --param
 spellings, or CSV with explicit --csv-types name=type,... (int64, uint64, int,
-text, bool, null, float, decimal, bytes). The first set supplies structural types;
+text, bool, null, float, decimal, bytes, date, localtime, time, localdatetime,
+timestamp, duration). The first set supplies structural types;
 every execution binds its actual values. --param cannot combine with --rows-file.
 Files allow 1..=1024 sets and at most 1048576 bytes, with a separate wire-size cap.
 Every answer is flushed as a complete columns/row/result block in file order,
@@ -477,7 +478,8 @@ runs the whole file as ONE atomic native program: any failure commits nothing.
 All input is read and bound before this import stages effects.
 Catalog discovery may first finish publication of earlier commits.
 - reads stdin (one input only).
---types-file lines are kind<TAB>name (int64, uint64, int, text, bool, null). Types come
+--types-file lines are kind<TAB>name (int64, uint64, int, text, bool, null, float,
+decimal, bytes, date, localtime, time, localdatetime, timestamp, duration). Types come
 from the statement, never from values: an undeclared property parameter is int64, so
 declare every text or bool column. --max-input-bytes bounds the CSV (default 16 MiB);
 --max-changes bounds effects/new vertices/new edges for the whole file (default 100000).

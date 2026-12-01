@@ -559,6 +559,28 @@ fn read_bounded(cx: &QueryCx, path: &Path, limit: u64, flag: &str) -> Result<Str
     String::from_utf8(bytes).map_err(|_| Failure::query(format!("{flag} is not UTF-8")))
 }
 
+/// Shared column vocabulary for local imports and remote argument files.
+pub(super) fn csv_type(kind: &str) -> Option<GqlParameterType> {
+    Some(match kind {
+        "int64" => GqlParameterType::Int64,
+        "uint64" => GqlParameterType::UInt64,
+        "int" => GqlParameterType::Scalar(CanonicalScalarKind::Int),
+        "text" => GqlParameterType::Scalar(CanonicalScalarKind::Text),
+        "bool" => GqlParameterType::Scalar(CanonicalScalarKind::Bool),
+        "null" => GqlParameterType::Scalar(CanonicalScalarKind::Null),
+        "float" => GqlParameterType::Scalar(CanonicalScalarKind::Float),
+        "decimal" => GqlParameterType::Scalar(CanonicalScalarKind::Decimal),
+        "bytes" => GqlParameterType::Scalar(CanonicalScalarKind::Bytes),
+        "date" => GqlParameterType::Scalar(CanonicalScalarKind::Date),
+        "localtime" => GqlParameterType::Scalar(CanonicalScalarKind::LocalTime),
+        "time" => GqlParameterType::Scalar(CanonicalScalarKind::Time),
+        "localdatetime" => GqlParameterType::Scalar(CanonicalScalarKind::LocalDateTime),
+        "duration" => GqlParameterType::Scalar(CanonicalScalarKind::Duration),
+        "timestamp" => GqlParameterType::Scalar(CanonicalScalarKind::Timestamp),
+        _ => return None,
+    })
+}
+
 /// `kind<TAB>name` lines. Undeclared parameters keep the statement's own
 /// type (a stored property value is int64); values never choose a type.
 /// The native decoder owns each scalar's representation, quote-sensitive NULL
@@ -571,23 +593,7 @@ fn parse_types(text: &str) -> Result<Vec<(&str, GqlParameterType)>, Failure> {
         let (kind, name) = line
             .split_once('\t')
             .ok_or_else(|| Failure::usage("type lines are kind<TAB>name"))?;
-        let kind = match kind {
-            "int64" => GqlParameterType::Int64,
-            "uint64" => GqlParameterType::UInt64,
-            "int" => GqlParameterType::Scalar(CanonicalScalarKind::Int),
-            "text" => GqlParameterType::Scalar(CanonicalScalarKind::Text),
-            "bool" => GqlParameterType::Scalar(CanonicalScalarKind::Bool),
-            "null" => GqlParameterType::Scalar(CanonicalScalarKind::Null),
-            "float" => GqlParameterType::Scalar(CanonicalScalarKind::Float),
-            "decimal" => GqlParameterType::Scalar(CanonicalScalarKind::Decimal),
-            "bytes" => GqlParameterType::Scalar(CanonicalScalarKind::Bytes),
-            "date" => GqlParameterType::Scalar(CanonicalScalarKind::Date),
-            "localtime" => GqlParameterType::Scalar(CanonicalScalarKind::LocalTime),
-            "time" => GqlParameterType::Scalar(CanonicalScalarKind::Time),
-            "localdatetime" => GqlParameterType::Scalar(CanonicalScalarKind::LocalDateTime),
-            "duration" => GqlParameterType::Scalar(CanonicalScalarKind::Duration),
-            _ => return Err(Failure::usage("unknown CSV parameter type")),
-        };
+        let kind = csv_type(kind).ok_or_else(|| Failure::usage("unknown CSV parameter type"))?;
         names
             .insert(name, GqlParameterValue::Int64(0))
             .map_err(Failure::usage)?;

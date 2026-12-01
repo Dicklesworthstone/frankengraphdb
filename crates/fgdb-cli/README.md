@@ -158,7 +158,7 @@ offset) without echoing its value.
   argument.
 - `--types-file` holds one `kind<TAB>name` per line with kinds `int64`,
   `uint64`, `int`, `text`, `bool`, `null`, `float`, `decimal`, `bytes`, `date`,
-  `localtime`, `time`, `localdatetime` or `duration`.
+  `localtime`, `time`, `localdatetime`, `timestamp` or `duration`.
   Undeclared parameters keep native inference (stored-property operands default
   to `int64`); values never choose a type.
 - `--max-input-bytes N` bounds the encoded CSV including its header. The
@@ -198,7 +198,7 @@ script (`MERGE (a ...); MERGE (b ...); MATCH (a ...), (b ...) MERGE
 
 ### Temporal CSV columns
 
-The five temporal declarations use the same ISO parsers as native GQL.
+Local imports and remote CSV argument files share these temporal declarations.
 
 | Declaration | Example | Stored value |
 | --- | --- | --- |
@@ -206,6 +206,7 @@ The five temporal declarations use the same ISO parsers as native GQL.
 | `localtime` | `23:59:59.000000001` | Local time of day with nanosecond precision |
 | `time` | `00:15:00-02:30` | Time of day and its fixed UTC offset. An omitted offset defaults to UTC. |
 | `localdatetime` | `2024-02-29T12:34:56` | Local date and time |
+| `timestamp` | `2024-02-29T12:34:56.123456789-05:00` | UTC instant and original offset. Requires `T` and an explicit offset or `Z`. |
 | `duration` | `P1M2DT3.25S` | Calendar months, days, seconds and nanoseconds |
 
 Unquoted `\N` supplies NULL. An invalid calendar date, offset or duration
