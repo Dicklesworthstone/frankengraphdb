@@ -930,6 +930,10 @@ pub(crate) struct AdjacencyIndex {
     // entry. Pinned predecessors keep their original counts.
     shared_outgoing: IndexMap<VId, usize>,
     shared_incoming: IndexMap<VId, usize>,
+    /// Every statement of each EId seen so far names one endpoint pair.
+    /// Authenticated snapshots satisfy this. Raw index comparisons may
+    /// exercise changed endpoints and must then refresh every affected face.
+    fixed_endpoints: bool,
     /// Overlay identities the base does not hold.
     added: usize,
     work: u64,
@@ -1163,7 +1167,12 @@ impl AdjacencyIndex {
         }
         drop(statements);
         base.incoming = FlatFace::build(incoming);
+        // Each face deduplicates (endpoint, EId), and every EId occurs on
+        // both faces. Equal cardinalities therefore prove one pair per EId.
+        let fixed_endpoints =
+            base.outgoing.ids.len() == base.ids.len() && base.incoming.ids.len() == base.ids.len();
         Self {
+            fixed_endpoints,
             base: std::sync::Arc::new(base),
             histories: IndexMap::new(),
             outgoing: IndexMap::new(),
@@ -1298,18 +1307,38 @@ impl AdjacencyIndex {
                 self.histories = self
                     .histories
                     .insert(entry.eid, history.clone(), &mut self.work);
-                // Every face entry for this identity must carry its new
-                // history. Published statements of one identity name the same
-                // endpoints (the history validator refuses otherwise), so this
-                // is the new statement's two; any other an earlier statement
-                // named is refreshed too, rather than left stale.
-                let (mut sources, mut targets) = (vec![entry.src], vec![entry.dst]);
-                for (&(_, earlier_block, earlier_row), ()) in previous.iter() {
-                    let earlier = &blocks[earlier_block].as_ref()[earlier_row];
-                    sources.push(earlier.src);
-                    targets.push(earlier.dst);
+                // If all prior statements agree, any one coordinate
+                // witnesses this identity's old endpoints. Only a change
+                // invalidates that invariant; retirement and restatement of
+                // a fixed pair need no payload walk, regardless of age.
+                if self.fixed_endpoints
+                    && let Some(node) = previous.0.as_deref()
+                {
+                    let (_, prior_block, prior_row) = node.key;
+                    let prior = &blocks[prior_block].as_ref()[prior_row];
+                    self.fixed_endpoints = (prior.src, prior.dst) == (entry.src, entry.dst);
                 }
-                for (face, base, shared, mut endpoints) in [
+                let (mut prior_sources, mut prior_targets) = (Vec::new(), Vec::new());
+                let (sources, targets) = if self.fixed_endpoints {
+                    (
+                        std::slice::from_ref(&entry.src),
+                        std::slice::from_ref(&entry.dst),
+                    )
+                } else {
+                    prior_sources.push(entry.src);
+                    prior_targets.push(entry.dst);
+                    for (&(_, earlier_block, earlier_row), ()) in previous.iter() {
+                        let earlier = &blocks[earlier_block].as_ref()[earlier_row];
+                        prior_sources.push(earlier.src);
+                        prior_targets.push(earlier.dst);
+                    }
+                    prior_sources.sort_unstable();
+                    prior_sources.dedup();
+                    prior_targets.sort_unstable();
+                    prior_targets.dedup();
+                    (prior_sources.as_slice(), prior_targets.as_slice())
+                };
+                for (face, base, shared, endpoints) in [
                     (
                         &mut self.outgoing,
                         &self.base.outgoing,
@@ -1323,9 +1352,7 @@ impl AdjacencyIndex {
                         targets,
                     ),
                 ] {
-                    endpoints.sort_unstable();
-                    endpoints.dedup();
-                    for endpoint in endpoints {
+                    for &endpoint in endpoints {
                         let incidence = face.get(&endpoint).cloned().unwrap_or_else(IndexMap::new);
                         // Count overlap once, when this base posting first
                         // enters the overlay. Replacing its history preserves
@@ -2890,6 +2917,55 @@ mod indexed_tests {
         assert_flat(&built);
         assert_eq!(built.base.ids.len(), 6_000);
         assert!(built.base.outgoing.ids.len() > 4_096 && built.base.incoming.ids.len() > 4_096);
+    }
+
+    #[test]
+    fn fixed_endpoint_restatement_reads_at_most_one_prior_payload_block() {
+        struct CountedBlock {
+            entries: Vec<AdjacencyEntry>,
+            reads: std::cell::Cell<usize>,
+        }
+        impl AsRef<[AdjacencyEntry]> for CountedBlock {
+            fn as_ref(&self) -> &[AdjacencyEntry] {
+                self.reads.set(self.reads.get() + 1);
+                &self.entries
+            }
+        }
+
+        let blocks: Vec<_> = (0..130)
+            .map(|seq| CountedBlock {
+                entries: vec![AdjacencyEntry {
+                    src: VId(7),
+                    dst: VId(11),
+                    relation: RelationId(3),
+                    eid: EId(u128::MAX),
+                    created_at: CommitSeq(seq),
+                    retired_at: None,
+                }],
+                reads: std::cell::Cell::new(0),
+            })
+            .collect();
+        let base = AdjacencyIndex::build(&blocks[..128]);
+        let mut index = base.clone();
+        for added in 128..blocks.len() {
+            for block in &blocks {
+                block.reads.set(0);
+            }
+            index = index.extend(&blocks[..=added], added);
+            let prior_reads: usize = blocks[..added].iter().map(|block| block.reads.get()).sum();
+            assert!(
+                prior_reads <= 1,
+                "{prior_reads} old blocks for one restatement"
+            );
+            assert_eq!(
+                index.statement_at(&blocks, EId(u128::MAX), CommitSeq(200)),
+                Some((added, 0))
+            );
+        }
+        assert_eq!(
+            base.statement_at(&blocks, EId(u128::MAX), CommitSeq(200)),
+            Some((127, 0))
+        );
     }
 
     /// A visit reads each incident identity's history from its face entry. It
