@@ -96,7 +96,26 @@ type EdgeStatementKey = (VId, RelationId, VId, EId, CommitSeq);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingStatement {
     entry: AdjacencyEntry,
-    props: EdgePropertyRow,
+    props: SharedEdgeProperties,
+}
+
+/// Immutable statement content shared by staging, live state and preparation
+/// anchors. Property-free edges require no extra allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SharedEdgeProperties(Option<Arc<EdgePropertyRow>>);
+
+impl From<EdgePropertyRow> for SharedEdgeProperties {
+    fn from(row: EdgePropertyRow) -> Self {
+        Self((!row.is_empty()).then(|| Arc::new(row)))
+    }
+}
+
+impl core::ops::Deref for SharedEdgeProperties {
+    type Target = [(PropertyKeyId, CanonicalPropertyValue)];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The live-map record of one edge (see the `live` field's doc).
@@ -106,7 +125,7 @@ struct LiveEdge {
     relation: RelationId,
     dst: VId,
     created_at: CommitSeq,
-    props: EdgePropertyRow,
+    props: SharedEdgeProperties,
     /// Intrusive incidence links, source first. A self-loop uses only the
     /// source links. Dense slots are local to this live map, never IDs.
     incident: [IncidentLinks; 2],
@@ -310,10 +329,10 @@ impl core::error::Error for WriteError {}
 /// Folds delta rows into sealed blocks for one partition.
 ///
 /// `Clone` preserves an exact independent fold, including live rows and spent
-/// identities, for historical preparation. Sealed payloads are immutable and
-/// shared individually, so the clone copies maps and object metadata without
-/// copying historical encoded bytes. Continued folding changes only the
-/// clone's private staging/live state and appends new sealed objects.
+/// identities, for historical preparation. Sealed payloads and live edge
+/// property rows are immutable and shared individually, so the clone copies
+/// maps and object metadata without copying their payloads. Continued folding
+/// changes only the clone's private staging/live state and appends new sealed objects.
 /// `publish_in_place` serves the retained live writer without a clone. A
 /// clone-publish at sequence k remains byte-identical to a fresh writer
 /// replaying rows 1..k; `tests/incremental_publish_equals_rebuild.rs` pins that
@@ -512,7 +531,7 @@ impl BlockWriter {
                     relation: entry.relation,
                     dst: entry.dst,
                     created_at: entry.created_at,
-                    props,
+                    props: props.into(),
                     incident: [IncidentLinks::EMPTY; 2],
                 },
             );
@@ -653,7 +672,7 @@ impl BlockWriter {
     /// The property row of the LIVE statement of `eid`, when one exists —
     /// the before-image source for an update's derivation (fgdb-ls5b).
     pub fn live_edge_row(&self, eid: EId) -> Option<EdgePropertyRow> {
-        self.live.get(&eid).map(|edge| edge.props.clone())
+        self.live.get(&eid).map(|edge| edge.props.to_vec())
     }
 
     /// Was `eid` ever admitted in this fold's history? Identities are
@@ -724,7 +743,7 @@ impl BlockWriter {
                 edge.relation,
                 edge.dst,
                 edge.created_at,
-                edge.props.clone(),
+                edge.props.to_vec(),
             )
         })
     }
@@ -937,6 +956,7 @@ impl BlockWriter {
                             eid: *eid,
                             endpoint,
                         })?;
+                let props = SharedEdgeProperties::from(props.clone());
                 self.push(keys, entry, props.clone())?;
                 self.live.insert(
                     *eid,
@@ -945,7 +965,7 @@ impl BlockWriter {
                         relation: *relation,
                         dst: *dst,
                         created_at: seq,
-                        props: props.clone(),
+                        props,
                         incident: [IncidentLinks::EMPTY; 2],
                     },
                 );
@@ -1236,7 +1256,7 @@ impl BlockWriter {
         &self,
         eid: EId,
         seq: CommitSeq,
-    ) -> Result<Option<(AdjacencyEntry, EdgePropertyRow)>, WriteError> {
+    ) -> Result<Option<(AdjacencyEntry, SharedEdgeProperties)>, WriteError> {
         let edge = self.live.get(&eid).ok_or(WriteError::UnknownEdge { eid })?;
         if edge.created_at == seq {
             let is_same_run = self
@@ -1299,7 +1319,7 @@ impl BlockWriter {
         &mut self,
         keys: (&[u8; 32], DatabaseSecurityNamespaceId),
         entry: AdjacencyEntry,
-        props: EdgePropertyRow,
+        props: SharedEdgeProperties,
     ) -> Result<(), WriteError> {
         validate_entry(0, &entry).map_err(WriteError::Block)?;
         // Statement-keyed since V7 (fgdb-ls5b): a retire and its content
@@ -1452,7 +1472,7 @@ impl BlockWriter {
                 if statement.props.is_empty() {
                     locators.push(0u8);
                 } else {
-                    rows.push(statement.props.clone());
+                    rows.push(statement.props.to_vec());
                     locators.push(u8::try_from(rows.len()).expect("chunked to the ceiling"));
                 }
             }
@@ -1578,7 +1598,7 @@ impl BlockWriter {
             .get(&eid)
             .cloned()
             .ok_or(WriteError::UnknownEdge { eid })?;
-        let mut successor_row = current.props.clone();
+        let mut successor_row = current.props.to_vec();
         match successor_row.binary_search_by_key(&key, |(k, _)| *k) {
             Ok(at) => match value {
                 Some(value) => successor_row[at].1 = value,
@@ -1592,6 +1612,7 @@ impl BlockWriter {
                 }
             }
         }
+        let successor_row = SharedEdgeProperties::from(successor_row);
         let statement_key = (current.src, current.relation, current.dst, eid, seq);
         if current.created_at == seq {
             if self
@@ -1975,6 +1996,97 @@ mod tests {
             props: vec![],
             valid_time: None,
         }
+    }
+
+    #[test]
+    fn preparation_copies_share_edge_payloads_and_keep_content_versions_independent() {
+        use std::sync::Arc;
+
+        let mut writer = BlockWriter::new(GraphId(1), BranchId(1), 0);
+        for vid in [VId(1), VId(2)] {
+            writer
+                .apply(keys(), CommitSeq(1), &incident_vertex(vid, vid.0 as u64))
+                .unwrap();
+        }
+        let eid = EId((1_u128 << 100) + 10);
+        let key = PropertyKeyId(7);
+        let payload = CanonicalScalar::Text(
+            fgdb_types::CanonicalText::new_ucs_basic(&"edge payload ".repeat(1024)).unwrap(),
+        );
+        let mut create = incident_edge(eid, VId(1), VId(2));
+        let DeltaRow::CreateEdge {
+            props, relation, ..
+        } = &mut create
+        else {
+            unreachable!();
+        };
+        *props = vec![(key, payload.clone().into())];
+        let relation = *relation;
+        writer.apply(keys(), CommitSeq(1), &create).unwrap();
+        let statement = (VId(1), relation, VId(2), eid, CommitSeq(1));
+        let original = writer.live.get(&eid).unwrap().props.0.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            original,
+            writer.pending[&statement].props.0.as_ref().unwrap(),
+        ));
+        let anchor = writer.clone();
+        assert!(Arc::ptr_eq(
+            original,
+            anchor.live.get(&eid).unwrap().props.0.as_ref().unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            original,
+            anchor.pending[&statement].props.0.as_ref().unwrap(),
+        ));
+        let published = anchor.clone().publish(keys(), CommitSeq(1)).unwrap();
+        writer.seal(keys()).unwrap();
+        writer.seal_vertices(keys()).unwrap();
+
+        writer
+            .apply(
+                keys(),
+                CommitSeq(2),
+                &DeltaRow::Property {
+                    elem: ElementId::Edge(eid),
+                    property: key,
+                    before: Some(payload.clone().into()),
+                    after: Some(CanonicalScalar::Int(99).into()),
+                },
+            )
+            .unwrap();
+        let retained = anchor.live.get(&eid).unwrap().props.0.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            retained,
+            writer.pending[&statement].props.0.as_ref().unwrap(),
+        ));
+        assert!(!Arc::ptr_eq(
+            retained,
+            writer.live.get(&eid).unwrap().props.0.as_ref().unwrap(),
+        ));
+        assert_eq!(anchor.live_edge_row(eid), Some(vec![(key, payload.into())]));
+        let mut owned = writer.live_edge_row(eid).unwrap();
+        owned.clear();
+        assert_eq!(
+            writer.live_edge_row(eid),
+            Some(vec![(key, CanonicalScalar::Int(99).into())])
+        );
+
+        let mut retired = writer.clone();
+        retired
+            .apply(
+                keys(),
+                CommitSeq(3),
+                &DeltaRow::DeleteVertex {
+                    vid: VId(2),
+                    before_version: fgdb_types::ObjectId([0; 32]),
+                    sorted_retired_incident_edges: vec![eid],
+                },
+            )
+            .unwrap();
+        assert!(retired.live_edge_row(eid).is_none());
+        assert_eq!(writer.live_incident_edges(VId(2)), vec![eid]);
+        assert_eq!(anchor.publish(keys(), CommitSeq(1)).unwrap(), published);
+        assert!(super::SharedEdgeProperties::from(vec![]).0.is_none());
     }
 
     #[test]
@@ -2806,7 +2918,7 @@ mod tests {
                     created_at: CommitSeq(0),
                     retired_at: None,
                 },
-                props: vec![],
+                props: Default::default(),
             },
         );
 
@@ -2839,7 +2951,7 @@ mod tests {
                     created_at: CommitSeq(1),
                     retired_at: None,
                 },
-                props: vec![],
+                props: Default::default(),
             },
         );
         writer.pending.insert(
@@ -2853,7 +2965,7 @@ mod tests {
                     created_at: CommitSeq(1),
                     retired_at: Some(CommitSeq(1)),
                 },
-                props: vec![],
+                props: Default::default(),
             },
         );
 
@@ -2934,7 +3046,7 @@ mod tests {
                         created_at: CommitSeq(0),
                         retired_at: None,
                     },
-                    props: vec![],
+                    props: Default::default(),
                 },
             );
         }
@@ -3116,7 +3228,7 @@ mod tests {
                         created_at: CommitSeq(0),
                         retired_at: None,
                     },
-                    props: vec![],
+                    props: Default::default(),
                 },
             );
         }
@@ -3228,7 +3340,7 @@ mod tests {
                         created_at: CommitSeq(0),
                         retired_at: None,
                     },
-                    props: vec![],
+                    props: Default::default(),
                 },
             );
         }
@@ -3405,7 +3517,7 @@ mod tests {
                         created_at: CommitSeq(0),
                         retired_at: None,
                     },
-                    props: vec![],
+                    props: Default::default(),
                 },
             );
         }
