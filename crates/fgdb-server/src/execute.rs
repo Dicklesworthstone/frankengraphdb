@@ -1167,7 +1167,10 @@ impl ReturningTemplate {
     /// PREPARE checks the representative domains without observing a clock or
     /// retaining any operand. The epoch only inhabits the implicit timestamp
     /// slot for this discarded validation binding.
-    fn validate_parameters(&self, parameters: &fgdb_gql::GqlParameters) -> Result<(), Refusal> {
+    fn validate_parameters(
+        &self,
+        parameters: &fgdb_gql::GqlParameters,
+    ) -> Result<Returning, Refusal> {
         let parameters = if self
             .parameter_schema()
             .iter()
@@ -1185,7 +1188,7 @@ impl ReturningTemplate {
         } else {
             std::borrow::Cow::Borrowed(parameters)
         };
-        self.bind(&parameters).map(drop)
+        self.bind(&parameters)
     }
 
     pub(crate) fn bind(&self, parameters: &fgdb_gql::GqlParameters) -> Result<Returning, Refusal> {

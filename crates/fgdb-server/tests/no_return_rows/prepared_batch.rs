@@ -19,6 +19,420 @@ fn refusal(error: ClientError) -> ErrorCode {
     }
 }
 
+const UNWIND_COUNTER: &str = "UNWIND $rows AS row MERGE (n:Person {name:row.name}) \
+    ON CREATE SET n.age=row.age ON MATCH SET n.age=n.age+row.age";
+
+fn unwind_rows(rows: &[(&str, i64)]) -> WireValue {
+    WireValue::List(
+        rows.iter()
+            .map(|(name, age)| {
+                WireValue::Map(vec![
+                    ("age".into(), WireValue::Int(*age)),
+                    ("name".into(), WireValue::Text((*name).into())),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn unwind_arguments(rows: WireValue) -> Vec<(String, WireValue)> {
+    vec![("rows".into(), rows)]
+}
+
+#[test]
+fn prepared_unwind_merges_reuse_empty_null_and_nonempty_samples_over_fgp() {
+    run(async |cx| {
+        let fixture = Fixture::start(cx, "prepared-unwind-sources", |config| {
+            config.max_statements = 3;
+        })
+        .await;
+        let mut writer = fixture.client(cx, &grant(Rights::ReadWrite, 0)).await;
+        let mut observer = fixture.client(cx, &grant(Rights::Read, 100)).await;
+        let mut handles = Vec::new();
+        for sample in [
+            unwind_rows(&[]),
+            WireValue::Null,
+            unwind_rows(&[("representative only", 99)]),
+        ] {
+            handles.push(
+                writer
+                    .prepare_write(cx, UNWIND_COUNTER, unwind_arguments(sample))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let initial = state(cx, &mut observer).await;
+        assert!(initial.0.rows.is_empty());
+        assert_eq!(initial.0.outcome, Outcome::Rows { seq: 0 });
+        for handle in &handles {
+            for empty in [WireValue::Null, unwind_rows(&[])] {
+                assert_eq!(
+                    writer
+                        .execute_prepared_write(cx, *handle, unwind_arguments(empty))
+                        .await
+                        .unwrap(),
+                    Outcome::ReadClosed {
+                        seq: 0,
+                        statements: 1,
+                    },
+                    "zero source occurrences keep the prepared write class"
+                );
+            }
+        }
+        for (handle, rows, seq) in [
+            (handles[0], unwind_rows(&[("Ada", 2), ("Ada", 3)]), 1),
+            (handles[1], unwind_rows(&[("Ada", 4), ("Bob", 7)]), 2),
+            (handles[2], unwind_rows(&[("Cy", 11)]), 3),
+        ] {
+            assert_eq!(
+                writer
+                    .execute_prepared_write(cx, handle, unwind_arguments(rows))
+                    .await
+                    .unwrap(),
+                Outcome::WriteCommitted { seq, statements: 1 }
+            );
+        }
+        assert_eq!(
+            writer
+                .execute_prepared_batch(
+                    cx,
+                    handles[0],
+                    vec![
+                        unwind_arguments(unwind_rows(&[("Ada", 1)])),
+                        unwind_arguments(unwind_rows(&[])),
+                        unwind_arguments(WireValue::Null),
+                    ],
+                )
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 4,
+                statements: 3,
+            }
+        );
+        assert_eq!(
+            writer
+                .execute_prepared_batch(
+                    cx,
+                    handles[0],
+                    vec![
+                        unwind_arguments(unwind_rows(&[])),
+                        unwind_arguments(WireValue::Null)
+                    ],
+                )
+                .await
+                .unwrap(),
+            Outcome::ReadClosed {
+                seq: 4,
+                statements: 2,
+            }
+        );
+        let document = writer
+            .prepare_write(
+                cx,
+                "UNWIND $document.rows AS row MERGE (n:Person {name:row.name}) SET n.age=row.age",
+                vec![("document".into(), WireValue::Null)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .execute_prepared_write(
+                    cx,
+                    document,
+                    vec![(
+                        "document".into(),
+                        WireValue::Map(vec![("rows".into(), unwind_rows(&[("Dee", 13)]))]),
+                    )],
+                )
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 5,
+                statements: 1,
+            },
+            "a NULL document sample retains its structural Map source type"
+        );
+        assert_eq!(
+            refusal(
+                writer
+                    .execute_prepared(cx, handles[0], vec![])
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Statement,
+            "empty preparation does not create a read handle"
+        );
+        let final_state = state(cx, &mut observer).await;
+        assert_eq!(
+            final_state
+                .0
+                .rows
+                .iter()
+                .map(|row| row[1..].to_vec())
+                .collect::<Vec<_>>(),
+            [("Ada", 10), ("Bob", 7), ("Cy", 11), ("Dee", 13)]
+                .map(|(name, age)| vec![WireValue::Text(name.into()), WireValue::Int(age)])
+        );
+        assert!(final_state.1.rows.is_empty());
+        observer.close(cx).await.unwrap();
+        writer.close(cx).await.unwrap();
+        fixture.stop(cx, 5, 4, 0).await;
+    });
+}
+
+#[test]
+fn prepared_unwind_merges_bound_each_reuse_and_all_batch_prefixes_before_writing() {
+    run(async |cx| {
+        let fixture = Fixture::start(cx, "prepared-unwind-caps", |config| {
+            config.max_statements = 3;
+        })
+        .await;
+        let mut writer = fixture.client(cx, &grant(Rights::ReadWrite, 0)).await;
+        let mut observer = fixture.client(cx, &grant(Rights::Read, 100)).await;
+        let handle = writer
+            .prepare_write(cx, UNWIND_COUNTER, unwind_arguments(WireValue::Null))
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(
+                writer
+                    .execute_prepared_write(
+                        cx,
+                        handle,
+                        unwind_arguments(unwind_rows(&[("A", 1), ("B", 2), ("C", 3), ("D", 4)])),
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Budget,
+            "one native chain still retains the source's three-row ceiling"
+        );
+        assert_eq!(
+            refusal(
+                writer
+                    .execute_prepared_batch(
+                        cx,
+                        handle,
+                        vec![
+                            unwind_arguments(unwind_rows(&[("A", 1), ("B", 2)])),
+                            unwind_arguments(unwind_rows(&[("C", 3), ("D", 4)])),
+                        ],
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Budget,
+            "two individually legal records cannot reset the source ceiling"
+        );
+        let nested = writer
+            .prepare_write(
+                cx,
+                "UNWIND $rows AS row UNWIND row.items AS item \
+                 MERGE (n:Person {name:item.name}) SET n.age=item.age",
+                unwind_arguments(unwind_rows(&[])),
+            )
+            .await
+            .unwrap();
+        let empty_prefix = |count| {
+            unwind_arguments(WireValue::List(vec![
+                WireValue::Map(vec![(
+                    "items".into(),
+                    WireValue::List(vec![])
+                )]);
+                count
+            ]))
+        };
+        assert_eq!(
+            writer
+                .execute_prepared_write(cx, nested, empty_prefix(3))
+                .await
+                .unwrap(),
+            Outcome::ReadClosed {
+                seq: 0,
+                statements: 1,
+            }
+        );
+        assert_eq!(
+            refusal(
+                writer
+                    .execute_prepared_batch(cx, nested, vec![empty_prefix(3), empty_prefix(1)])
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Budget,
+            "a final empty expansion cannot erase earlier prefix occurrences"
+        );
+        let malformed = unwind_arguments(WireValue::List(vec![WireValue::Map(vec![
+            ("age".into(), WireValue::List(vec![WireValue::Int(9)])),
+            ("name".into(), WireValue::Text("bad".into())),
+        ])]));
+        let error = writer
+            .execute_prepared_batch(
+                cx,
+                handle,
+                vec![unwind_arguments(unwind_rows(&[("prefix", 1)])), malformed],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Server { code: ErrorCode::Statement, message }
+                if message.contains("argument set 1")),
+            "{error:?}"
+        );
+        for parameters in [
+            vec![],
+            unwind_arguments(WireValue::Int(1)),
+            vec![
+                ("rows".into(), unwind_rows(&[])),
+                ("unused".into(), WireValue::Int(1)),
+            ],
+        ] {
+            assert_eq!(
+                refusal(
+                    writer
+                        .execute_prepared_write(cx, handle, parameters)
+                        .await
+                        .unwrap_err()
+                ),
+                ErrorCode::Statement,
+                "a reusable handle retains the complete source argument contract"
+            );
+        }
+        let unchanged = state(cx, &mut observer).await;
+        assert!(unchanged.0.rows.is_empty() && unchanged.1.rows.is_empty());
+        assert_eq!(unchanged.0.outcome, Outcome::Rows { seq: 0 });
+        assert_eq!(
+            writer
+                .execute_prepared_batch(
+                    cx,
+                    handle,
+                    vec![
+                        unwind_arguments(unwind_rows(&[("Ada", 2), ("Ada", 3)])),
+                        unwind_arguments(unwind_rows(&[("Ada", 4)])),
+                    ],
+                )
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 1,
+                statements: 2,
+            }
+        );
+        assert_eq!(
+            state(cx, &mut observer).await.0.rows[0][2],
+            WireValue::Int(9)
+        );
+        observer.close(cx).await.unwrap();
+        writer.close(cx).await.unwrap();
+        fixture.stop(cx, 1, 1, 0).await;
+    });
+}
+
+#[test]
+fn prepared_unwind_static_authority_and_native_chain_ownership_survive_empty_inputs() {
+    use std::collections::BTreeSet;
+
+    run(async |cx| {
+        let fixture = Fixture::start(cx, "prepared-unwind-static", |_| {}).await;
+        let mut writer = fixture.client(cx, &grant(Rights::ReadWrite, 0)).await;
+        let mut observer = fixture.client(cx, &grant(Rights::Read, 100)).await;
+        let mut write_only = fixture.client(cx, &grant(Rights::Write, 0)).await;
+        assert_eq!(
+            refusal(
+                write_only
+                    .prepare_write(cx, UNWIND_COUNTER, unwind_arguments(WireValue::Null))
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::PermissionDenied,
+            "MERGE requires read authority even with no representative rows"
+        );
+        let mut scope = grant(Rights::ReadWrite, 0);
+        scope.properties = Scope::Only(BTreeSet::from([fgdb_delta_types::PropertyKeyId(1)]));
+        let mut restricted = fixture.client(cx, &scope).await;
+        assert_eq!(
+            refusal(
+                restricted
+                    .prepare_write(cx, UNWIND_COUNTER, unwind_arguments(unwind_rows(&[])))
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::PermissionDenied,
+            "empty source rows cannot hide a forbidden static ON action"
+        );
+        for statement in [
+            "UNWIND $rows AS row MERGE (n:Person {name:row.name}) SET n.age=missing",
+            "UNWIND $rows AS row MERGE (n:Missing {name:row.name})",
+            "UNWIND $rows AS row MATCH (n:Person {name:row.name}) SET n.age=row.age",
+        ] {
+            for empty in [WireValue::Null, unwind_rows(&[])] {
+                assert_eq!(
+                    refusal(
+                        writer
+                            .prepare_write(cx, statement, unwind_arguments(empty))
+                            .await
+                            .unwrap_err()
+                    ),
+                    ErrorCode::Statement,
+                    "static refusals and frozen MATCH ownership survive an empty input"
+                );
+            }
+        }
+        let runtime = writer
+            .prepare_write(
+                cx,
+                "UNWIND $rows AS row MERGE (n:Person {name:row.name}) SET n.age=100/row.age",
+                unwind_arguments(unwind_rows(&[])),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            refusal(
+                writer
+                    .execute_prepared_batch(
+                        cx,
+                        runtime,
+                        vec![
+                            unwind_arguments(unwind_rows(&[("prefix", 2)])),
+                            unwind_arguments(unwind_rows(&[("zero", 0)])),
+                        ],
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Execution | ErrorCode::Statement
+        ));
+        assert!(state(cx, &mut observer).await.0.rows.is_empty());
+        let native = writer
+            .prepare_write(
+                cx,
+                "UNWIND $rows AS row UNWIND [2,1] AS repeat \
+                 MERGE (a:Person {name:row.name}) MERGE (b:Person {name:'peer'}) \
+                 MERGE (a)-[:KNOWS]->(b)",
+                unwind_arguments(unwind_rows(&[])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .execute_prepared_write(cx, native, unwind_arguments(unwind_rows(&[("Ada", 1)])),)
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 1,
+                statements: 1
+            },
+            "existing native chains keep their broader nested-literal grammar"
+        );
+        restricted.close(cx).await.unwrap();
+        write_only.close(cx).await.unwrap();
+        observer.close(cx).await.unwrap();
+        writer.close(cx).await.unwrap();
+        fixture.stop(cx, 1, 2, 1).await;
+    });
+}
+
 #[test]
 fn prepared_batches_rebind_once_per_record_and_reopen_without_failed_prefixes() {
     run(async |cx| {

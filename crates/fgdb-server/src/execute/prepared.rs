@@ -3,9 +3,12 @@
 
 use super::*;
 use fgdb::{PreparedNativeRead, PreparedNativeWriteScript};
+use fgdb_gql::unwind_write::{GraphUnwindInputAdmission, GraphUnwindWriteText};
 use fgdb_gql::{GqlParameters, PreparedGraphBranchText, PreparedGraphWriteScript};
 use fgdb_protocol::body::{Prepare, PrepareMode, PreparedExecutionMode};
 use std::sync::Arc;
+
+mod unwind;
 
 #[derive(Clone)]
 pub(crate) struct PreparedRead {
@@ -89,6 +92,9 @@ pub(crate) struct PreparedReturning {
     template: ReturningTemplate,
     generation: Generation,
     source_bytes: usize,
+    // Only a source-only single vertex MERGE retains this full scalar-batch
+    // contract. Native chains and frozen MATCH batches keep their own owners.
+    unwind: Option<GraphUnwindWriteText>,
 }
 
 /// The compiler determines a handle's class once. Client delivery modes can
@@ -143,7 +149,7 @@ pub(crate) async fn prepare_statement(
         PrepareMode::Write => prepare_write(cx, db, token, request)
             .await
             .map(PreparedDefinition::Write),
-        PrepareMode::WriteReturning => prepare_row_write(cx, db, token, request, true)
+        PrepareMode::WriteReturning => prepare_row_write(cx, db, token, request, true, None)
             .await
             .map(PreparedDefinition::WriteReturning),
     }
@@ -375,8 +381,16 @@ async fn prepare_write(
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
     generation.check().map_err(Refusal::from)?;
-    if chain? {
-        return prepare_row_write(cx, db, token, request, false)
+    let chain = chain?;
+    let unwind = if chain {
+        None
+    } else {
+        // The native classifier stays first: nested literal sources and
+        // whole-map writes must never inherit the narrower batch grammar.
+        unwind::Control::new(&query, &mut permit, &generation).candidate(&request.statement)?
+    };
+    if chain || unwind.is_some() {
+        return prepare_row_write(cx, db, token, request, false, unwind)
             .await
             .map(PreparedWrite::Chain);
     }
@@ -419,6 +433,7 @@ async fn prepare_row_write(
     token: &CapabilityToken,
     request: &Prepare,
     returns_rows: bool,
+    unwind: Option<GraphUnwindWriteText>,
 ) -> Result<PreparedReturning, Refusal> {
     let generation = db.db.generation().map_err(Refusal::from)?;
     let _operation = generation.enter().map_err(Refusal::from)?;
@@ -444,16 +459,33 @@ async fn prepare_row_write(
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
     let parameters = write_arguments(&query, &mut permit, &generation, &request.parameters)?;
+    if unwind.is_some() {
+        unwind::Control::new(&query, &mut permit, &generation).require_read()?;
+    }
     let (symbols, published_generation) = write_catalog(cx, db, token).await?;
-    let definition = query.with_restriction(|| {
-        let template = ReturningTemplate::prepare(db, &symbols, &request.statement, &parameters)?
-            .filter(|template| template.returns_rows() == returns_rows)
-            .ok_or_else(mode_refusal)?;
-        // Validate representative types/constant expressions, then discard
-        // their values. They can never become an execution's implicit defaults.
-        template.validate_parameters(&parameters)?;
-        Ok::<_, Refusal>(template)
-    });
+    let definition = if let Some(source) = &unwind {
+        // Controlled source work can stop the permit. Preserve its first
+        // refusal immediately instead of polling the stopped permit below.
+        Ok(
+            unwind::Control::new(&query, &mut permit, &generation).prepare(
+                db,
+                &symbols,
+                source,
+                &parameters,
+            )?,
+        )
+    } else {
+        query.with_restriction(|| {
+            let template =
+                ReturningTemplate::prepare(db, &symbols, &request.statement, &parameters)?
+                    .filter(|template| template.returns_rows() == returns_rows)
+                    .ok_or_else(mode_refusal)?;
+            // Validate representative types/constant expressions, then discard
+            // their values. They can never become an execution's implicit defaults.
+            template.validate_parameters(&parameters)?;
+            Ok::<_, Refusal>(template)
+        })
+    };
     permit
         .checkpoint_at(unix_millis())
         .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
@@ -466,6 +498,7 @@ async fn prepare_row_write(
         template: definition?,
         generation,
         source_bytes: request.statement.len(),
+        unwind,
     })
 }
 
@@ -645,6 +678,7 @@ async fn write_chain_prepared_batch(
                 "native chain batch capacity could not be reserved",
             )
         })?;
+        let mut source_total = GraphUnwindInputAdmission::default();
         for (index, parameters) in admitted.iter().enumerate() {
             query
                 .checkpoint()
@@ -653,6 +687,26 @@ async fn write_chain_prepared_batch(
                 .checkpoint_at(unix_millis())
                 .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
             prepared.generation.check().map_err(Refusal::from)?;
+            if let Some(source) = &prepared.unwind {
+                let mut control = unwind::Control::new(&query, &mut permit, &prepared.generation);
+                let admission =
+                    control
+                        .admit(source, parameters, max_statements)
+                        .map_err(|error| {
+                            Refusal::new(
+                                error.code,
+                                format!("argument set {index}: {}", error.message),
+                            )
+                        })?;
+                control
+                    .accumulate(&mut source_total, admission, max_statements)
+                    .map_err(|error| {
+                        Refusal::new(
+                            error.code,
+                            format!("argument set {index}: {}", error.message),
+                        )
+                    })?;
+            }
             let bound = prepared.template.bind_current(&query, db, parameters);
             // Expiry or generation fencing wins over a binding error as it
             // does for one prepared chain. Representative values are never
@@ -670,6 +724,9 @@ async fn write_chain_prepared_batch(
                     format!("argument set {index}: {}", error.message),
                 )
             })?;
+            if prepared.unwind.is_some() {
+                unwind::check_bound(&bound)?;
+            }
             let Returning::Chain(chain) = bound else {
                 return Err(mode_refusal());
             };
@@ -772,6 +829,13 @@ async fn write_returning_prepared(
             .checkpoint()
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
         let parameters = write_arguments(&query, &mut permit, &prepared.generation, parameters)?;
+        if let Some(source) = &prepared.unwind {
+            unwind::Control::new(&query, &mut permit, &prepared.generation).admit(
+                source,
+                &parameters,
+                db.max_statements,
+            )?;
+        }
         let bound = prepared.template.bind_current(&query, db, &parameters);
         permit
             .checkpoint_at(unix_millis())
@@ -781,6 +845,9 @@ async fn write_returning_prepared(
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
         prepared.generation.check().map_err(Refusal::from)?;
         let bound = bound?;
+        if prepared.unwind.is_some() {
+            unwind::check_bound(&bound)?;
+        }
         // Carry the definition debit into the native owner's signed ceiling.
         // Appending a restriction can only narrow this verified capability.
         let execution_token = write_execution_token(&permit, token)?;
