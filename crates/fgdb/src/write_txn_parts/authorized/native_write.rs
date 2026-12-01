@@ -211,6 +211,49 @@ fn is_chain_admitted<Clock: FnMut() -> u64>(
         .map_err(|error| Fault::ChainBinding(fgdb_gql::GraphWriteChainTextError::Insert(error)))
 }
 
+// Zero occurrences require the ordinary row-chain owner, not an empty program
+// stripped of its operation requirements. Rights precede parameter inspection;
+// the same live permit covers bounded source traversal and complete compilation.
+#[allow(clippy::result_large_err)]
+fn empty_unwind_input_admitted<Clock: FnMut() -> u64>(
+    cx: &QueryCx,
+    execution: &mut Execution<'_, '_, Clock>,
+    text: &str,
+    params: &GqlParameters,
+    scope: &PlannerPredicates,
+    max_rows: usize,
+) -> Result<bool, Fault> {
+    let parsed = GraphUnwindWriteText::parse_if_supported(text);
+    if parsed.is_err() {
+        checkpoint(cx, execution).map_err(admission)?;
+    }
+    let Some(parsed) = parsed.map_err(Fault::UnwindBinding)? else {
+        return Ok(false);
+    };
+    if !scope.rights().can_read() {
+        return Err(admission(WriteTxnError::Authorization(
+            Error::PermissionDenied,
+        )));
+    }
+    let probed = parsed.input_is_empty_controlled(params, max_rows, |event| {
+        cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        match event {
+            GraphUnwindBindEvent::Work(units) => execution.work(units),
+            GraphUnwindBindEvent::Definition(_) => execution.checkpoint(),
+        }
+    });
+    match probed {
+        Ok(empty) => Ok(empty),
+        Err(GraphUnwindBindError::Binding(error)) => {
+            checkpoint(cx, execution).map_err(admission)?;
+            Err(Fault::UnwindBinding(error))
+        }
+        // The first live-control refusal is authoritative; another poll could
+        // replace budget exhaustion or expiry with ExecutionStopped.
+        Err(GraphUnwindBindError::Interrupted(error)) => Err(admission(error)),
+    }
+}
+
 // The trusted host still owns catalog semantics. This wrapper controls when
 // that host can be called, not the content of a tenant's symbol catalog.
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
@@ -351,7 +394,7 @@ fn prepare_chain_admitted<Clock: FnMut() -> u64>(
         let mut failure = None;
         let prepared = {
             let mut control = || checkpoint(cx, execution);
-            fgdb_gql::PreparedGraphWriteChainText::prepare_with_parameter_types(
+            fgdb_gql::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
                 text,
                 relation,
                 &declarations,
@@ -854,9 +897,20 @@ impl<V: Vfs + Clone> Database<V> {
             let is_chain = query_cx.with_restriction(|| {
                 let classified = fgdb_gql::PreparedGraphWriteChainText::is_chain(text);
                 checkpoint(query_cx, &mut execution).map_err(admission)?;
-                classified.map_err(|error| {
+                let classified = classified.map_err(|error| {
                     Fault::ChainBinding(fgdb_gql::GraphWriteChainTextError::Insert(error))
-                })
+                })?;
+                Ok::<_, Fault>(
+                    classified
+                        || empty_unwind_input_admitted(
+                            query_cx,
+                            &mut execution,
+                            text,
+                            captured.as_ref(),
+                            verified.predicates(),
+                            fgdb_gql::MAX_GRAPH_MUTATION_STATEMENTS,
+                        )?,
+                )
             })?;
             Ok::<_, Fault>((is_chain, captured))
         })?;

@@ -637,8 +637,7 @@ fn document_shape_and_late_row_type_refusals_never_enter_catalog_or_publish() {
                 ("score", GraphValue::Scalar(CanonicalScalar::Bool(true))),
             ]),
         ]);
-        let empty = arguments(vec![]);
-        for (at, arguments) in [wrong_root, wrong_tail, empty].iter().enumerate() {
+        for (at, arguments) in [wrong_root, wrong_tail].iter().enumerate() {
             let error = db
                 .query_write(
                     &txcx,
@@ -671,11 +670,128 @@ fn document_shape_and_late_row_type_refusals_never_enter_catalog_or_publish() {
                         ..
                     }),
                 ) => {}
-                (2, QueryWriteError::UnwindBinding(GraphUnwindWriteError::Empty)) => {}
                 (_, error) => panic!("wrong admission refusal: {error:?}"),
             }
             assert_eq!(db.frontier().unwrap(), CommitSeq(0));
             assert!(db.vertices_at(CommitSeq(0)).unwrap().is_empty());
+            assert_eq!(txcx.outstanding_obligations(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn empty_parameter_writes_keep_definition_validation_without_staging_or_allocating() {
+    let ((), report) = run_async_under_lab(0x646f_6308, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let (cx, commit, txcx) = (contexts.query(), contexts.commit(), contexts.txn());
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let mut seed = fgdb::WriteBatch::new(R);
+        seed.create_vertex(
+            VId(1),
+            vec![LabelId(1)],
+            vec![
+                (PropertyKeyId(1), CanonicalScalar::Int(1)),
+                (PropertyKeyId(2), CanonicalScalar::Int(10)),
+            ],
+        );
+        db.write(&commit, seed).await.unwrap();
+        let before = db.frontier().unwrap();
+        let vertices = db.vertices().unwrap();
+        let empty = GqlParameters::new().with_list("rows", vec![]).unwrap();
+        let null = GqlParameters::new()
+            .with_scalar("rows", CanonicalScalar::Null)
+            .unwrap();
+        let nested = GqlParameters::new()
+            .with_list(
+                "rows",
+                vec![object(vec![("children", list(vec![]))]), object(vec![])],
+            )
+            .unwrap();
+        for (text, params) in [
+            (UPSERT, arguments(vec![])),
+            (
+                "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) SET n.score=row.score",
+                empty.clone(),
+            ),
+            ("UNWIND $rows AS row MERGE (n:Entity {id:row.id})", null),
+            (
+                "UNWIND $rows AS row MATCH (n:Entity) SET n.score=99",
+                empty.clone(),
+            ),
+            (
+                "UNWIND $rows AS row MATCH (n:Entity) DETACH DELETE n",
+                empty.clone(),
+            ),
+            (
+                "UNWIND $rows AS row UNWIND row.children AS child MERGE (n:Entity {id:child.id})",
+                nested,
+            ),
+            (
+                "UNWIND $rows AS row WITH row WHERE false MERGE (n:Entity {id:row.id})",
+                GqlParameters::new()
+                    .with_list("rows", vec![object(vec![("id", int(2))])])
+                    .unwrap(),
+            ),
+        ] {
+            let result = db
+                .query_write(
+                    &txcx,
+                    &cx,
+                    &commit,
+                    text,
+                    &params,
+                    symbols,
+                    R,
+                    writes(),
+                    |_| -> Result<ElementId, Infallible> {
+                        panic!("zero occurrences allocate no identity")
+                    },
+                )
+                .await
+                .unwrap();
+            let QueryResult::Write {
+                receipt,
+                completion: Some(completion),
+            } = result
+            else {
+                panic!("an empty write still returns its native write receipt")
+            };
+            assert_eq!(receipt.stats().proposed_effects(), 0);
+            assert!(matches!(
+                completion,
+                EmbeddedTxnCompletion::ReadClosed { .. }
+            ));
+            assert_eq!(db.frontier().unwrap(), before);
+            assert_eq!(db.vertices().unwrap(), vertices);
+            assert_eq!(txcx.outstanding_obligations(), 0);
+        }
+        for text in [
+            "UNWIND $rows AS row MERGE (n:Missing {id:row.id})",
+            "UNWIND $rows AS row MATCH (n:Entity) SET n.score=",
+            "UNWIND $rows AS row MATCH (n:Entity) SET n.score=$missing",
+            "UNWIND $rows AS row MATCH (n:Entity) SET missing.score=1",
+        ] {
+            assert!(
+                db.query_write(
+                    &txcx,
+                    &cx,
+                    &commit,
+                    text,
+                    &empty,
+                    symbols,
+                    R,
+                    writes(),
+                    |_| -> Result<ElementId, Infallible> {
+                        panic!("invalid definition allocates nothing")
+                    },
+                )
+                .await
+                .is_err(),
+                "{text}"
+            );
+            assert_eq!(db.frontier().unwrap(), before);
+            assert_eq!(db.vertices().unwrap(), vertices);
             assert_eq!(txcx.outstanding_obligations(), 0);
         }
     });

@@ -561,7 +561,7 @@ fn prepare_write_chain(
     relation: RelationId,
 ) -> Result<PreparedGraphWriteChain, GraphWriteChainTextError> {
     let declarations = write_return_declarations(params);
-    PreparedGraphWriteChainText::prepare_with_parameter_types(
+    PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
         text,
         relation,
         &declarations,
@@ -827,7 +827,14 @@ impl<V: Vfs + Clone> Database<V> {
     ) -> Result<QueryResult, QueryWriteError<A>> {
         // A chain claims its text before CREATE RETURN, whose classifier
         // would otherwise see the final RETURN of a multi-write statement.
-        if PreparedGraphWriteChainText::is_chain(text).map_err(QueryWriteError::InsertText)? {
+        if PreparedGraphWriteChainText::is_chain(text).map_err(QueryWriteError::InsertText)?
+            || fgdb_gql::unwind_write::GraphUnwindWriteText::has_empty_input(
+                text,
+                params,
+                fgdb_gql::PreparedGraphWriteScript::MAX_BATCH_STATEMENTS,
+            )
+            .map_err(QueryWriteError::UnwindBinding)?
+        {
             let chain = prepare_write_chain(text, params, resolver, relation)
                 .map_err(QueryWriteError::ChainText)?;
             let columns = chain.columns().to_vec();
@@ -1055,7 +1062,14 @@ impl WriteTxn {
         budget: GraphWriteProgramPolicy,
         mut allocate: impl FnMut(GraphWriteIdentityRequest) -> Result<ElementId, A>,
     ) -> Result<QueryResult, QueryWriteError<A>> {
-        if PreparedGraphWriteChainText::is_chain(text).map_err(QueryWriteError::InsertText)? {
+        if PreparedGraphWriteChainText::is_chain(text).map_err(QueryWriteError::InsertText)?
+            || fgdb_gql::unwind_write::GraphUnwindWriteText::has_empty_input(
+                text,
+                params,
+                fgdb_gql::PreparedGraphWriteScript::MAX_BATCH_STATEMENTS,
+            )
+            .map_err(QueryWriteError::UnwindBinding)?
+        {
             let chain = prepare_write_chain(text, params, resolver, relation)
                 .map_err(QueryWriteError::ChainText)?;
             let columns = chain.columns().to_vec();

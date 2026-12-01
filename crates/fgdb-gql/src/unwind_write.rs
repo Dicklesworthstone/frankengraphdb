@@ -312,7 +312,9 @@ impl GraphUnwindWriteText {
     /// an alias used as another UNWIND source must resolve to a list or null.
     /// A list-valued alias can be expanded directly or indexed with a static
     /// signed index. No collection is coerced to a stored scalar property.
-    /// An entirely empty expansion retains the explicit Empty refusal.
+    /// This program-only binder retains the explicit Empty refusal. Public
+    /// text writers route empty sources through the native row-chain compiler,
+    /// preserving the original write definition and its authorization checks.
     ///
     /// Original UTF-8 diagnostics and batch locations survive lowering, even
     /// when a one-byte alias needs a longer generated parameter token. Native
@@ -474,6 +476,110 @@ mod tests {
     }
     fn rows(values: Vec<GraphValue>) -> GqlParameters {
         GqlParameters::new().with_list("rows", values).unwrap()
+    }
+
+    #[test]
+    fn empty_source_probe_preserves_null_occurrences_and_complete_statement_binding() {
+        let empty = rows(vec![]);
+        let null_source = GqlParameters::new()
+            .with_scalar("rows", CanonicalScalar::Null)
+            .unwrap();
+        for arguments in [&empty, &null_source] {
+            assert!(GraphUnwindWriteText::has_empty_input(QUERY, arguments, 64).unwrap());
+            let declarations: Vec<_> = arguments.parameter_types().collect();
+            let prepared =
+                crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+                    QUERY,
+                    RelationId(1),
+                    &declarations,
+                    resolve,
+                )
+                .unwrap();
+            let bound = prepared.bind_parameters(arguments).unwrap();
+            assert!(!bound.returns_rows());
+            assert!(
+                !bound.steps().is_empty(),
+                "the write definition survives an empty source"
+            );
+            assert!(
+                crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+                    "UNWIND $rows AS row MERGE (n:Missing {id:row.id})",
+                    RelationId(1),
+                    &declarations,
+                    resolve,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            !GraphUnwindWriteText::has_empty_input(
+                QUERY,
+                &rows(vec![GraphValue::Scalar(CanonicalScalar::Null)]),
+                64,
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            GraphUnwindWriteText::has_empty_input(QUERY, &GqlParameters::new(), 64),
+            Err(GraphUnwindWriteError::SourceParameter)
+        ));
+        assert!(matches!(
+            GraphUnwindWriteText::has_empty_input(
+                QUERY,
+                &empty.with_int64("unused", 1).unwrap(),
+                64,
+            ),
+            Err(GraphUnwindWriteError::ArgumentNames)
+        ));
+    }
+
+    #[test]
+    fn empty_source_probe_retains_nested_bounds_shapes_and_live_controls() {
+        let text = "UNWIND $rows AS row UNWIND row.children AS child \
+            MERGE (n:Entity {id:child.id})";
+        let plan = GraphUnwindWriteText::parse(text).unwrap();
+        let empty_children = GraphValue::map(vec![(
+            "children".into(),
+            GraphValue::List(vec![].into_boxed_slice()),
+        )])
+        .unwrap();
+        let arguments = rows(vec![
+            empty_children.clone(),
+            GraphValue::map(vec![]).unwrap(),
+        ]);
+        assert!(GraphUnwindWriteText::has_empty_input(text, &arguments, 64).unwrap());
+        assert!(matches!(
+            GraphUnwindWriteText::has_empty_input(text, &arguments, 1),
+            Err(GraphUnwindWriteError::TooManyRows {
+                limit: 1,
+                observed: 2
+            })
+        ));
+        assert!(matches!(
+            plan.input_is_empty_controlled(&arguments, 64, |_| Err(7_u8)),
+            Err(GraphUnwindBindError::Interrupted(7))
+        ));
+        let malformed = rows(vec![
+            empty_children,
+            map(&[("children", CanonicalScalar::Int(1))]),
+        ]);
+        assert!(matches!(
+            GraphUnwindWriteText::has_empty_input(text, &malformed, 64),
+            Err(GraphUnwindWriteError::Expansion {
+                kind: GraphUnwindRowError::ExpectedListField,
+                ..
+            })
+        ));
+        let independent = "UNWIND $rows AS row UNWIND $other AS child \
+            MERGE (n:Entity {id:child.id})";
+        let malformed = rows(vec![]).with_int64("other", 1).unwrap();
+        assert!(matches!(
+            GraphUnwindWriteText::has_empty_input(independent, &malformed, 64),
+            Err(GraphUnwindWriteError::Expansion {
+                kind: GraphUnwindRowError::ExpectedListField,
+                ..
+            })
+        ));
     }
 
     #[test]

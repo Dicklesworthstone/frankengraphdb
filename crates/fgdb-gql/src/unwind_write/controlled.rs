@@ -112,6 +112,82 @@ fn membership_list<'a, C>(
 }
 
 impl GraphUnwindWriteText {
+    /// Whether this parameter-only source has no input occurrences. This is
+    /// dispatch metadata, not a successful write: the native row compiler must
+    /// still prepare, bind and authorize the complete original statement.
+    /// Nonempty inputs keep the ordinary scalar batch owner. In particular, a
+    /// NULL item is one occurrence, unlike a NULL source or an empty list.
+    pub fn has_empty_input(
+        text: &str,
+        arguments: &GqlParameters,
+        max_rows: usize,
+    ) -> Result<bool, GraphUnwindWriteError> {
+        let Some(input) = Self::parse_if_supported(text)? else {
+            return Ok(false);
+        };
+        input
+            .input_is_empty_controlled(arguments, max_rows, |_| {
+                Ok::<(), core::convert::Infallible>(())
+            })
+            .map_err(|error| match error {
+                GraphUnwindBindError::Binding(error) => error,
+                GraphUnwindBindError::Interrupted(never) => match never {},
+            })
+    }
+
+    /// Inspect a possible empty source under the caller's live admission
+    /// control, before choosing its native row owner. No graph, catalog or
+    /// synthetic row is consulted. Every visited prefix is bounded and
+    /// interrupted cooperatively; finding the first occurrence ends the probe.
+    /// Callers must admit the definition's read/write rights before this probe.
+    pub fn input_is_empty_controlled<C>(
+        &self,
+        arguments: &GqlParameters,
+        max_rows: usize,
+        mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    ) -> Result<bool, GraphUnwindBindError<C>> {
+        work(&mut control, 1)?;
+        let source = arguments
+            .get(&self.source_parameter)
+            .ok_or(GraphUnwindWriteError::SourceParameter)?;
+        if arguments.len() != self.external_parameters.len() + 1 {
+            return Err(GraphUnwindWriteError::ArgumentNames.into());
+        }
+        for name in self.external_parameters.iter() {
+            work(&mut control, 1)?;
+            if arguments.get(name).is_none() {
+                return Err(GraphUnwindWriteError::ArgumentNames.into());
+            }
+        }
+        let roots = if self.source_path.is_empty() {
+            match &source {
+                GqlParameterValue::List(value) => value.values(),
+                GqlParameterValue::Scalar(value) if value.kind() == CanonicalScalarKind::Null => {
+                    &[]
+                }
+                _ => return Err(GraphUnwindWriteError::SourceParameter.into()),
+            }
+        } else {
+            expansion::parameter_list(
+                &source,
+                &self.source_path,
+                self.source_offset,
+                0,
+                &mut control,
+            )?
+        };
+        let limit = max_rows.min(PreparedGraphWriteScript::MAX_BATCH_STATEMENTS);
+        if roots.len() > limit {
+            return Err(GraphUnwindWriteError::TooManyRows {
+                limit,
+                observed: roots.len(),
+            }
+            .into());
+        }
+        let parameters = expansion::prepare_parameter_sources(self, arguments, &mut control)?;
+        expansion::input_is_empty(self, roots, &parameters, limit, &mut control)
+    }
+
     /// Bind through the ordinary UNWIND compiler with cooperative admission.
     ///
     /// The host receives one unit per bounded lookup/row, metadata reservations

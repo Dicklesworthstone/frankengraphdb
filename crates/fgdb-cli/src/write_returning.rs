@@ -151,6 +151,7 @@ pub(super) fn prepare_statement(
     params: &GqlParameters,
     options: &Options,
 ) -> Result<Option<Returning>, Failure> {
+    let original = (statement, params);
     // A map argument standing for a property map (`SET n += $props`) binds as
     // the literal map of its keys (fgdb-0s2pq), reported at the caller's bytes.
     let lowered = GqlMapArgumentText::lower(statement, params);
@@ -165,8 +166,14 @@ pub(super) fn prepare_statement(
     // the whole statement to CREATE RETURN.
     if PreparedGraphWriteChainText::is_chain(statement)
         .map_err(|error| statement_failure(lowered, error))?
+        || fgdb_gql::unwind_write::GraphUnwindWriteText::has_empty_input(
+            original.0,
+            original.1,
+            fgdb_gql::PreparedGraphWriteScript::MAX_BATCH_STATEMENTS,
+        )
+        .map_err(Failure::statement)?
     {
-        let template = PreparedGraphWriteChainText::prepare_with_parameter_types(
+        let template = PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
             statement,
             options.coordinate,
             &declarations,
@@ -414,6 +421,61 @@ mod edge_upsert_tests {
 
     fn options() -> Options {
         options_for("write", &["CREATE (n)"])
+    }
+
+    #[test]
+    fn empty_unwind_keeps_native_definitions_and_chain_first_classification() {
+        use fgdb_gql::algebra::GraphValue;
+        use fgdb_types::CanonicalScalar;
+
+        let options = options();
+        let empty = GqlParameters::new().with_list("rows", vec![]).unwrap();
+        let null = GqlParameters::new()
+            .with_scalar("rows", CanonicalScalar::Null)
+            .unwrap();
+        let rows = GqlParameters::new()
+            .with_list(
+                "rows",
+                vec![
+                    GraphValue::map(vec![
+                        ("p".into(), GraphValue::Scalar(CanonicalScalar::Int(1))),
+                        ("q".into(), GraphValue::Scalar(CanonicalScalar::Int(2))),
+                    ])
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let statement = "UNWIND $rows AS row MERGE (n:Person {p:row.p})";
+        for parameters in [&empty, &null] {
+            assert!(matches!(
+                prepare_statement(statement, parameters, &options).unwrap(),
+                Some(Returning::Chain(_)),
+            ));
+            assert!(
+                prepare_statement(
+                    "UNWIND $rows AS row MERGE (n:Missing {p:row.p})",
+                    parameters,
+                    &options,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            prepare_statement(statement, &rows, &options)
+                .unwrap()
+                .is_none()
+        );
+        // Literal and composed source expressions belong to the full chain
+        // parser; the narrower scalar-batch probe must never claim them.
+        let chain = "UNWIND $rows AS row UNWIND [2,1] AS repeat \
+            MERGE (a:Person {p:row.p}) MERGE (b:Person {p:row.q}) \
+            MERGE (a)-[:R]->(b)";
+        for parameters in [&empty, &rows] {
+            assert!(matches!(
+                prepare_statement(chain, parameters, &options).unwrap(),
+                Some(Returning::Chain(_)),
+            ));
+        }
     }
 
     #[test]

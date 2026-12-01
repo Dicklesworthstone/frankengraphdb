@@ -139,6 +139,31 @@ pub(super) fn expand_with_parameters<'a, C>(
     limit: usize,
     control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
 ) -> Result<InputRows<'a>, GraphUnwindBindError<C>> {
+    expand_until(definition, roots, parameters, limit, control, false)
+}
+
+pub(super) fn input_is_empty<C>(
+    definition: &GraphUnwindWriteText,
+    roots: &[GraphValue],
+    parameters: &[Option<GqlParameterValue>],
+    limit: usize,
+    control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+) -> Result<bool, GraphUnwindBindError<C>> {
+    match expand_until(definition, roots, parameters, limit, control, true) {
+        Ok(rows) => Ok(rows.len() == 0),
+        Err(GraphUnwindBindError::Binding(GraphUnwindWriteError::Empty)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn expand_until<'a, C>(
+    definition: &GraphUnwindWriteText,
+    roots: &'a [GraphValue],
+    parameters: &'a [Option<GqlParameterValue>],
+    limit: usize,
+    control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+    first_only: bool,
+) -> Result<InputRows<'a>, GraphUnwindBindError<C>> {
     if definition.sources.is_empty() {
         return Ok(InputRows::Roots(roots));
     }
@@ -176,8 +201,11 @@ pub(super) fn expand_with_parameters<'a, C>(
     for (root, value) in roots.iter().enumerate() {
         work(control, 1)?;
         frame.push(value);
-        state.visit(root, &mut frame, control)?;
+        state.visit(root, &mut frame, control, first_only)?;
         frame.pop();
+        if first_only && !state.rows.is_empty() {
+            break;
+        }
     }
     work(control, 1)?;
     if state.rows.is_empty() {
@@ -201,6 +229,7 @@ impl<'a> Expansion<'a, '_> {
         root: usize,
         frame: &mut Vec<&'a GraphValue>,
         control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+        first_only: bool,
     ) -> Result<(), GraphUnwindBindError<C>> {
         let at = frame.len() - 1;
         if at == self.sources.len() {
@@ -254,8 +283,11 @@ impl<'a> Expansion<'a, '_> {
             // validate list shape; mutation operands validate scalar shape.
             // Retain each item by reference, including scalar/null/list items.
             frame.push(item);
-            self.visit(root, frame, control)?;
+            self.visit(root, frame, control, first_only)?;
             frame.pop();
+            if first_only && !self.rows.is_empty() {
+                break;
+            }
         }
         Ok(())
     }

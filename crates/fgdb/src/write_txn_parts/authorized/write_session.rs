@@ -998,7 +998,17 @@ where
                                 text,
                                 std::slice::from_ref(params),
                             )?;
-                            super::is_chain_admitted(cx, &mut execution, text)
+                            Ok::<_, Fault>(
+                                super::is_chain_admitted(cx, &mut execution, text)?
+                                    || super::empty_unwind_input_admitted(
+                                        cx,
+                                        &mut execution,
+                                        text,
+                                        params,
+                                        capability.predicates(),
+                                        *max_statements,
+                                    )?,
+                            )
                         })?;
                         let captured = super::statement_parameters(
                             database.statement_clock.as_ref(),

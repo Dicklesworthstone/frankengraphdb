@@ -107,6 +107,195 @@ fn receipt(result: QueryResult) -> (GraphWriteProgramReceipt, EmbeddedTxnComplet
         other => panic!("expected exactly one completed native receipt: {other:?}"),
     }
 }
+
+#[test]
+fn empty_unwind_writes_keep_authority_definitions_and_nonempty_row_caps() {
+    lab(0xa611_0009, |contexts| async move {
+        let (commit, query, txn) = (contexts.commit(), contexts.query(), contexts.txn());
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), NOW).unwrap();
+        let empty = arguments(&[]);
+        let null = GqlParameters::new()
+            .with_scalar("rows", CanonicalScalar::Null)
+            .unwrap();
+        let before = db.frontier().unwrap();
+        for params in [&empty, &null] {
+            let (receipt, completion) = receipt(
+                db.query_write_authorized(
+                    &txn,
+                    &query,
+                    &commit,
+                    &issuer,
+                    &token,
+                    "main",
+                    COUNTER,
+                    params,
+                    symbols,
+                    R,
+                    policy(),
+                    || NOW,
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(receipt.stats().proposed_effects(), 0);
+            assert!(matches!(
+                completion,
+                EmbeddedTxnCompletion::ReadClosed { .. }
+            ));
+            assert_eq!(db.frontier().unwrap(), before);
+            assert!(db.vertices().unwrap().is_empty());
+        }
+        for rights in [Rights::Read, Rights::Write] {
+            let mut scope = grant();
+            scope.rights = rights;
+            let denied = issuer.issue_at(&scope, NOW).unwrap();
+            let error = db
+                .query_write_authorized(
+                    &txn,
+                    &query,
+                    &commit,
+                    &issuer,
+                    &denied,
+                    "main",
+                    COUNTER,
+                    &empty,
+                    |_: GraphSymbolKind, _: &str| panic!("rights precede catalog"),
+                    R,
+                    policy(),
+                    || NOW,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(authorization(&error), Some(Error::PermissionDenied));
+        }
+        let forbidden = "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) SET n.secret=1";
+        let error = db
+            .query_write_authorized(
+                &txn,
+                &query,
+                &commit,
+                &issuer,
+                &token,
+                "main",
+                forbidden,
+                &empty,
+                symbols,
+                R,
+                policy(),
+                || NOW,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(authorization(&error), Some(Error::ScopeDenied));
+
+        // Even zero occurrences still resolve and authorize the original body.
+        // A late control refusal must win over the resulting missing symbol.
+        let now = AtomicU64::new(NOW);
+        let calls = AtomicUsize::new(0);
+        let error = db
+            .query_write_authorized(
+                &txn,
+                &query,
+                &commit,
+                &issuer,
+                &token,
+                "main",
+                COUNTER,
+                &empty,
+                |_: GraphSymbolKind, _: &str| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    now.store(EXPIRES + 1, Ordering::Relaxed);
+                    None
+                },
+                R,
+                policy(),
+                || now.load(Ordering::Relaxed),
+            )
+            .await
+            .unwrap_err();
+        assert!(authorization(&error).is_some(), "{error:?}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(db.frontier().unwrap(), before);
+        assert!(db.vertices().unwrap().is_empty());
+
+        // Empty source admission cannot exempt later nonempty requests from
+        // the session's original expanded-row ceiling.
+        let mut session = db
+            .authorized_write_session(
+                &txn,
+                &commit,
+                &issuer,
+                &token,
+                "main",
+                symbols,
+                R,
+                policy(),
+                1,
+                || NOW,
+            )
+            .unwrap();
+        for params in [&empty, &null] {
+            let (receipt, completion) = session.query(&query, COUNTER, params).await.unwrap();
+            assert_eq!(receipt.stats().proposed_effects(), 0);
+            assert!(matches!(
+                completion,
+                EmbeddedTxnCompletion::ReadClosed { .. }
+            ));
+        }
+        let error = session
+            .query(&query, COUNTER, &arguments(&[(1, 2), (1, 3)]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Fault::UnwindBinding(GraphUnwindWriteError::TooManyRows {
+                    limit: 1,
+                    observed: 2,
+                })
+            ),
+            "{error:?}"
+        );
+        drop(session);
+        assert_eq!(db.frontier().unwrap(), before);
+        assert!(db.vertices().unwrap().is_empty());
+
+        // A later admitted nonempty write uses the original batch owner and
+        // first engine identity: no empty or refused request reserved one.
+        let (receipt, _) = receipt(
+            db.query_write_authorized(
+                &txn,
+                &query,
+                &commit,
+                &issuer,
+                &token,
+                "main",
+                COUNTER,
+                &arguments(&[(1, 2), (1, 3)]),
+                symbols,
+                R,
+                policy(),
+                || NOW,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(receipt.stats().created_vertices, 1);
+        let vertex = db.vertex(engine_vertex(1)).unwrap().unwrap();
+        assert_eq!(
+            vertex.props,
+            vec![
+                (P, CanonicalScalar::Int(1).into()),
+                (Q, CanonicalScalar::Int(5).into()),
+            ]
+        );
+        assert_eq!(db.frontier().unwrap().0, before.0 + 1);
+        assert_eq!(txn.outstanding_obligations(), 0);
+    });
+}
+
 fn authorization(error: &Fault) -> Option<Error> {
     let mut cause: Option<&(dyn core::error::Error + 'static)> = Some(error);
     while let Some(error) = cause {
@@ -927,6 +1116,18 @@ fn binding_exhaustion_does_not_refresh_the_execution_permit() {
                 Ok::<_, ()>(())
             })
             .unwrap();
+        let mut probe_work = 0;
+        assert!(
+            !GraphUnwindWriteText::parse(text)
+                .unwrap()
+                .input_is_empty_controlled(&args, 64, |event| {
+                    if let GraphUnwindBindEvent::Work(units) = event {
+                        probe_work += units;
+                    }
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+        );
         let mut scope = grant();
         // Ingress spends one authorization checkpoint before the two lexical
         // dispatch checkpoints. Keep both original below-binding limits.
@@ -957,12 +1158,14 @@ fn binding_exhaustion_does_not_refresh_the_execution_permit() {
         assert_eq!(db.frontier().unwrap(), before);
         assert!(db.vertices().unwrap().is_empty());
         let original_boundary = text.len() as u64 + 3 + binding_work;
-        let binding_boundary = original_boundary + args.canonical_byte_len() as u64;
-        // Retain the two historical thresholds and the last unit before the
-        // complete argument transcript and controlled binding are paid.
+        let transcript_boundary = original_boundary + args.canonical_byte_len() as u64;
+        let binding_boundary = transcript_boundary + probe_work;
+        // Retain every historical threshold, then check the last unit before
+        // the complete transcript, source probe and controlled binding are paid.
         for limit in [
             original_boundary - 1,
             original_boundary,
+            transcript_boundary - 1,
             binding_boundary - 1,
         ] {
             scope.limits.max_work = limit;
