@@ -265,21 +265,6 @@ impl<K: Ord + Clone, V: Clone> IndexMap<K, V> {
         }
         iter
     }
-    fn at(&self, mut rank: usize) -> Option<(&K, &V)> {
-        let mut cursor = self.0.as_deref();
-        while let Some(node) = cursor {
-            let left = node.left.len();
-            if rank < left {
-                cursor = node.left.0.as_deref();
-            } else if rank == left {
-                return Some((&node.key, &node.value));
-            } else {
-                rank -= left + 1;
-                cursor = node.right.0.as_deref();
-            }
-        }
-        None
-    }
 }
 
 #[derive(Clone)]
@@ -339,7 +324,7 @@ mod persistent_index_tests {
         for key in (0..400).rev() {
             map = map.remove(&key, &mut work);
         }
-        assert_eq!(map.at(0), Some((&401, &802)));
+        assert_eq!(map.iter().next(), Some((&401, &802)));
         assert_eq!(map.len(), 1);
         assert_eq!(pinned.len(), 400);
     }
@@ -572,25 +557,6 @@ impl RelationEdgeIndex {
             candidate_edges,
         }
     }
-}
-
-/// The `(block, row)` of the latest statement in `history` created at or
-/// before `as_of`. Keys order `(created_at, block, row)`, so among one
-/// statement's restatements the later block wins, as in the merge.
-fn latest_statement(history: &History, as_of: CommitSeq) -> Option<(usize, usize)> {
-    let mut low = 0;
-    let mut high = history.len();
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if history.at(middle).expect("history rank").0.0 <= as_of {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    low.checked_sub(1)
-        .and_then(|at| history.at(at))
-        .map(|(&(_, block, row), _)| (block, row))
 }
 
 /// One base statement: `(created_at, block, row)`. A generation's blocks and
@@ -826,7 +792,11 @@ impl<'a> HistoryRef<'a> {
                 .partition_point(|statement| statement.0 <= as_of)
                 .checked_sub(1)
                 .map(|at| (statements[at].1 as usize, statements[at].2 as usize)),
-            Self::Tree(history) => latest_statement(history, as_of),
+            Self::Tree(_) => {
+                let Ok(winner) =
+                    self.latest_charged(as_of, &mut || Ok::<(), core::convert::Infallible>(()));
+                winner
+            }
         }
     }
 
@@ -955,6 +925,11 @@ pub(crate) struct AdjacencyIndex {
     histories: IndexMap<EId, History>,
     outgoing: IndexMap<VId, Incidence>,
     incoming: IndexMap<VId, Incidence>,
+    // Per endpoint, the number of identities present in both the base and
+    // this generation's overlay. Only endpoints with actual overlap have an
+    // entry. Pinned predecessors keep their original counts.
+    shared_outgoing: IndexMap<VId, usize>,
+    shared_incoming: IndexMap<VId, usize>,
     /// Overlay identities the base does not hold.
     added: usize,
     work: u64,
@@ -1000,20 +975,16 @@ impl AdjacencyIndex {
 
     /// How many identities `face` holds at `endpoint`.
     fn face_len(&self, face: Face, endpoint: VId) -> usize {
-        let (base, overlay) = match face {
-            Face::Outgoing => (&self.base.outgoing, &self.outgoing),
-            Face::Incoming => (&self.base.incoming, &self.incoming),
+        let (base, overlay, shared) = match face {
+            Face::Outgoing => (&self.base.outgoing, &self.outgoing, &self.shared_outgoing),
+            Face::Incoming => (&self.base.incoming, &self.incoming, &self.shared_incoming),
         };
-        let (members, _) = base.members(endpoint);
-        let Some(overlay) = overlay.get(&endpoint) else {
-            return members.len();
-        };
-        // Overlay entries the base also holds here are one identity.
-        let shared = overlay
-            .iter()
-            .filter(|&(eid, _)| members.binary_search(eid).is_ok())
-            .count();
-        members.len() + overlay.len() - shared
+        let base_len = base.members(endpoint).0.len();
+        let overlay_len = overlay.get(&endpoint).map_or(0, IndexMap::len);
+        if base_len == 0 || overlay_len == 0 {
+            return base_len + overlay_len;
+        }
+        base_len - shared.get(&endpoint).copied().unwrap_or(0) + overlay_len
     }
 
     /// Incidences (live or retired) of `endpoint` along `direction`: an upper
@@ -1035,8 +1006,8 @@ impl AdjacencyIndex {
 
     /// Cheap historical incidence upper bound for choosing a traversal side.
     /// Read only endpoint-directory lengths: base/overlay overlap and a self
-    /// loop's two faces may be counted twice. Unlike `degree`, this does not
-    /// walk overlay postings to deduplicate them or inspect edge payloads.
+    /// loop's two faces may be counted twice. This skips the exact count's
+    /// overlap-directory lookup and never inspects edge payloads.
     pub(crate) fn degree_upper_bound(
         &self,
         endpoint: VId,
@@ -1197,6 +1168,8 @@ impl AdjacencyIndex {
             histories: IndexMap::new(),
             outgoing: IndexMap::new(),
             incoming: IndexMap::new(),
+            shared_outgoing: IndexMap::new(),
+            shared_incoming: IndexMap::new(),
             added: 0,
             work,
         }
@@ -1336,13 +1309,34 @@ impl AdjacencyIndex {
                     sources.push(earlier.src);
                     targets.push(earlier.dst);
                 }
-                for (face, mut endpoints) in
-                    [(&mut self.outgoing, sources), (&mut self.incoming, targets)]
-                {
+                for (face, base, shared, mut endpoints) in [
+                    (
+                        &mut self.outgoing,
+                        &self.base.outgoing,
+                        &mut self.shared_outgoing,
+                        sources,
+                    ),
+                    (
+                        &mut self.incoming,
+                        &self.base.incoming,
+                        &mut self.shared_incoming,
+                        targets,
+                    ),
+                ] {
                     endpoints.sort_unstable();
                     endpoints.dedup();
                     for endpoint in endpoints {
                         let incidence = face.get(&endpoint).cloned().unwrap_or_else(IndexMap::new);
+                        // Count overlap once, when this base posting first
+                        // enters the overlay. Replacing its history preserves
+                        // the cardinality of the merged incidence stream.
+                        if previous.len() != 0
+                            && incidence.get(&entry.eid).is_none()
+                            && base.members(endpoint).0.binary_search(&entry.eid).is_ok()
+                        {
+                            let count = shared.get(&endpoint).copied().unwrap_or(0) + 1;
+                            *shared = shared.insert(endpoint, count, &mut self.work);
+                        }
                         let incidence =
                             incidence.insert(entry.eid, history.clone(), &mut self.work);
                         *face = face.insert(endpoint, incidence, &mut self.work);
@@ -2994,13 +2988,31 @@ mod indexed_tests {
                         GlaDirection::Reverse,
                         GlaDirection::Undirected,
                     ] {
+                        let endpoint = VId(vid);
+                        let postings = |outgoing: bool| {
+                            blocks
+                                .iter()
+                                .flatten()
+                                .filter(|edge| {
+                                    (if outgoing { edge.src } else { edge.dst }) == endpoint
+                                })
+                                .map(|edge| edge.eid)
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len()
+                        };
+                        let expected = match direction {
+                            GlaDirection::Forward => postings(true),
+                            GlaDirection::Reverse => postings(false),
+                            GlaDirection::Undirected => postings(true) + postings(false),
+                        };
+                        let degree = index.degree(endpoint, direction);
+                        assert_eq!(degree, expected);
+                        let upper = index.degree_upper_bound(endpoint, direction);
+                        assert!(upper >= degree);
+                        assert!(upper <= degree.saturating_mul(2));
+                        loose_hints += usize::from(upper > degree);
                         for as_of in 0..=11 {
-                            let (endpoint, as_of) = (VId(vid), CommitSeq(as_of));
-                            let degree = index.degree(endpoint, direction);
-                            let upper = index.degree_upper_bound(endpoint, direction);
-                            assert!(upper >= degree);
-                            assert!(upper <= degree.saturating_mul(2));
-                            loose_hints += usize::from(upper > degree);
+                            let as_of = CommitSeq(as_of);
                             let mut seen = Vec::new();
                             let mut control = |_| Ok::<(), ()>(());
                             index
