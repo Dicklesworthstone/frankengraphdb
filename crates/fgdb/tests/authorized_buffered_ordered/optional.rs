@@ -184,24 +184,26 @@ fn successive_cold_scopes_share_one_signed_source_allowance_and_restore_on_refus
                 )
                 .await;
                 let prepared = ordered.prepare(&cx, TWO_OPTIONALS, &args).unwrap();
-                let result = ordered
-                    .execute_ordered(&cx, &prepared, &args)
-                    .unwrap()
-                    .await;
-                if nodes == 13 {
-                    assert!(matches!(result, Err(NativeSpoolError::Authorized(error))
-                        if matches!(*error, QueryError::Authorization(
-                            Error::LimitExceeded(LimitDimension::Nodes)))));
-                } else {
-                    let mut cursor = result.unwrap();
-                    let mut actual = values(&mut cursor).await;
-                    actual.sort();
-                    let mut want: Vec<_> = expected(false, 0, 0)
-                        .into_iter()
-                        .map(|row| vec![row[0].clone(), row[2].clone(), row[4].clone()])
-                        .collect();
-                    want.sort();
-                    assert_eq!(actual, want);
+                {
+                    let result = ordered
+                        .execute_ordered(&cx, &prepared, &args)
+                        .unwrap()
+                        .await;
+                    if nodes == 13 {
+                        assert!(matches!(result, Err(NativeSpoolError::Authorized(error))
+                            if matches!(*error, QueryError::Authorization(
+                                Error::LimitExceeded(LimitDimension::Nodes)))));
+                    } else {
+                        let mut cursor = result.unwrap();
+                        let mut actual = values(&mut cursor).await;
+                        actual.sort();
+                        let mut want: Vec<_> = expected(false, 0, 0)
+                            .into_iter()
+                            .map(|row| vec![row[0].clone(), row[2].clone(), row[4].clone()])
+                            .collect();
+                        want.sort();
+                        assert_eq!(actual, want);
+                    }
                 }
                 assert!(!ordered.is_closed());
                 let retry = ordered

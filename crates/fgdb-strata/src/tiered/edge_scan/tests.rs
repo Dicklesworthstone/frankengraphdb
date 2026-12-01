@@ -4157,7 +4157,7 @@ async fn repeated_native_suffix_fixture(
     DeltaBlockVersion,
 ) {
     use crate::manifest::ManifestRecord;
-    use crate::root::AdjRunRef;
+    use crate::root::runs::AdjRunRef;
     use crate::store::PublishReceipts;
     use crate::tiered::sealed::{AdjRunSegment, OriginBirthOrder, SealedLimits};
     use fgdb_crypto::Digest;

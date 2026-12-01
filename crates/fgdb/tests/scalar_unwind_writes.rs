@@ -2695,7 +2695,7 @@ fn nested_merge_map_patches_keep_fields_and_replacement_clears_omitted_keys() {
                     &commit,
                     &statement,
                     &input,
-                    |kind, name| {
+                    |kind, name: &str| {
                         if kind == GraphSymbolKind::Property && name == "display name" {
                             Some(GraphSymbol::Property(P))
                         } else {

@@ -2949,6 +2949,7 @@ mod tests {
         assert!(
             defaults.databases[0]
                 .history_backup_schedule()
+                .map_err(|error| error.message)
                 .unwrap()
                 .is_none()
         );
@@ -2967,6 +2968,7 @@ mod tests {
         .unwrap_or_else(|error| panic!("{}", error.message));
         let backups = configured.databases[0]
             .history_backup_schedule()
+            .map_err(|error| error.message)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2977,6 +2979,7 @@ mod tests {
         assert!(
             configured.databases[1]
                 .history_backup_schedule()
+                .map_err(|error| error.message)
                 .unwrap()
                 .is_none()
         );

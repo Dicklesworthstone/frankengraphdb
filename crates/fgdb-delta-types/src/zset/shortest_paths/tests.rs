@@ -188,7 +188,7 @@ fn alternate_shortest_witnesses_parallel_arcs_cycles_and_cutoffs() {
             .unwrap();
         assert_eq!(
             pending.affected_vertices(),
-            usize::from(pending.delta().len() > 0)
+            usize::from(!pending.delta().is_empty())
         );
         pending.commit();
     }
