@@ -1530,31 +1530,57 @@ fn vertex_merge_steps_apply_on_and_set_clauses_per_row() {
             assert_eq!(db.edges().unwrap().len(), 1);
         }
         // The MERGE merges the very vertex the row carries: RETURN reads the
-        // carried element's property after the SET.
+        // carried element's properties after the SET (fgdb-wkm0q).
+        let text =
+            |value: &str| GraphValue::Scalar(CanonicalScalar::ucs_basic_text(value).unwrap());
+        let key_list = |names: &[&str]| {
+            QueryValue::Value(GraphValue::List(
+                names.iter().map(|&name| text(name)).collect(),
+            ))
+        };
+        let fields = |entries: &[(&str, i64)]| {
+            QueryValue::Value(
+                GraphValue::map(
+                    entries
+                        .iter()
+                        .map(|&(key, value)| {
+                            (key.into(), GraphValue::Scalar(CanonicalScalar::Int(value)))
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            )
+        };
         let same = write(
             &mut db,
             "MATCH (person:Person {born: 1}) MERGE (same:Person {born: 1}) SET same.q = 3 \
-             RETURN person.q AS q",
+             RETURN person.q AS q, keys(person) AS keys, properties(person) AS props",
         )
         .await
         .unwrap();
-        assert_eq!(rows(same), [vec![int(3)]]);
-        // A carried element's labels after the clauses read its final state
-        // (fgdb-a1bx3): one row per matched person, the two born 5.
+        assert_eq!(
+            rows(same),
+            [vec![
+                int(3),
+                key_list(&["born", "q"]),
+                fields(&[("born", 1), ("q", 3)])
+            ]]
+        );
+        // The other MERGE target's writes do not appear on the carried people.
+        // Keep both people born in year 5, even with identical metadata.
         let labelled = write(
             &mut db,
             "MATCH (person:Person {born: 5}) MERGE (c:Copy {p: 4}) SET c.q = 9 \
-             RETURN labels(person) AS l",
+             RETURN labels(person) AS l, keys(person) AS keys, properties(person) AS props",
         )
         .await
         .unwrap();
-        let person = QueryValue::Value(GraphValue::List(
-            vec![GraphValue::Scalar(
-                CanonicalScalar::ucs_basic_text("Person").unwrap(),
-            )]
-            .into_boxed_slice(),
-        ));
-        assert_eq!(rows(labelled), [vec![person.clone()], vec![person]]);
+        let person = vec![
+            key_list(&["Person"]),
+            key_list(&["born"]),
+            fields(&[("born", 5)]),
+        ];
+        assert_eq!(rows(labelled), [person.clone(), person]);
         // Anonymous ON clauses still need a named MERGE vertex; a dropped
         // alias cannot be restored by the native carried-target SET owner.
         let frontier = db.frontier().unwrap();
