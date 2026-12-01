@@ -274,3 +274,120 @@ fn triangle_save_ceiling_and_cumulative_replay_refusals_preserve_the_saved_and_l
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn native_triangle_count_save_admission_preserves_the_named_checkpoint_and_live_rows() {
+    let ((), report) = run_async_under_lab(0xc198_0022, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        for clustering in [false, true] {
+            let vfs = MemVfs::new().unwrap();
+            let mut db =
+                Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                    .await
+                    .unwrap();
+            db.write(&commit, seed()).await.unwrap();
+            let original = if clustering {
+                db.register_standing_clustering_coefficients(&query, None, policy())
+            } else {
+                db.register_standing_triangle_counts(&query, None, policy())
+            }
+            .unwrap();
+            let before = db
+                .export_standing_triangle_counts_checkpoint(&query, &original, usize::MAX)
+                .unwrap();
+            let before_rows = db.standing_native_bag(&query, &original, policy()).unwrap();
+            let limit = before.1.len();
+            assert!(limit > 0);
+            assert!(matches!(
+                db.save_standing_triangle_counts_checkpoint_bounded(
+                    &commit,
+                    &query,
+                    &original,
+                    "per-vertex",
+                    0,
+                )
+                .await,
+                Err(DerivedCheckpointError::Extent(
+                    ExtentError::PlaintextTooLarge { .. }
+                ))
+            ));
+            assert!(
+                vfs.metadata(&vfs.database_dir().join("derived"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                db.save_standing_triangle_counts_checkpoint_bounded(
+                    &commit,
+                    &query,
+                    &original,
+                    "per-vertex",
+                    limit,
+                )
+                .await
+                .unwrap(),
+                before.0,
+            );
+            let path = vfs
+                .database_dir()
+                .join(db.standing_triangle_counts_checkpoint_relative_path("per-vertex"));
+            let saved = vfs.read(&path).await.unwrap();
+            for ceiling in [0, limit - 1] {
+                assert!(matches!(
+                    db.save_standing_triangle_counts_checkpoint_bounded(
+                        &commit, &query, &original, "per-vertex", ceiling,
+                    )
+                    .await,
+                    Err(DerivedCheckpointError::Extent(
+                        ExtentError::PlaintextTooLarge { limit, observed }
+                    )) if limit == ceiling as u64 && observed > limit
+                ));
+                assert_eq!(vfs.read(&path).await.unwrap(), saved);
+                assert_eq!(
+                    db.standing_native_bag(&query, &original, policy()).unwrap(),
+                    before_rows,
+                );
+                assert_eq!(
+                    db.export_standing_triangle_counts_checkpoint(&query, &original, limit)
+                        .unwrap(),
+                    before,
+                );
+            }
+            let no_scan = GqlQueryPolicy::new(0, 100, 1_000_000, 1_000_000);
+            let (restored, outcome) = if clustering {
+                db.load_or_rebuild_standing_clustering_coefficients_checkpoint(
+                    &commit,
+                    &query,
+                    "per-vertex",
+                    None,
+                    no_scan,
+                )
+                .await
+            } else {
+                db.load_or_rebuild_standing_triangle_counts_checkpoint(
+                    &commit,
+                    &query,
+                    "per-vertex",
+                    None,
+                    no_scan,
+                )
+                .await
+            }
+            .unwrap();
+            assert!(matches!(
+                outcome,
+                DerivedCheckpointOutcome::CatchUp {
+                    commits_replayed: 0,
+                    ..
+                }
+            ));
+            assert_eq!(
+                db.standing_native_bag(&query, &restored, policy()).unwrap(),
+                before_rows,
+            );
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

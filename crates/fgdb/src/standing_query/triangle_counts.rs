@@ -12,6 +12,7 @@ use components::relation::{Definition, VertexSupport, project_rows, support_erro
 use fgdb_delta_types::zset::ZSetUpdate;
 use fgdb_delta_types::zset::committed::CommittedEdgeInput;
 use fgdb_delta_types::zset::set::SetOperation;
+use fgdb_delta_types::zset::triangles::counts_checkpoint::VertexTriangleCounts as Counters;
 use fgdb_delta_types::zset::triangles::{IncrementalTriangles, TriangleError, TriangleQuantifier};
 use fgdb_delta_types::{LimbLimit, ZWeight};
 use fgdb_gql::algebra::GraphValue;
@@ -21,6 +22,8 @@ use std::collections::BTreeMap;
 const LIMBS: LimbLimit = LimbLimit::new(4);
 type Pair = (VId, VId);
 type Triple = (VId, VId, VId);
+
+mod checkpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Output {
@@ -55,15 +58,6 @@ impl Output {
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Counters {
-    triangles: u64,
-    degree: u64,
-    // Physical selected-edge incidence, including both ends of self-loops.
-    // This is liveness support, not the projected simple-graph degree.
-    incidences: i128,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -528,14 +522,26 @@ impl State {
             vertices,
             edges,
         } = components::topology_input(snapshot, relation, meter)?;
+        Self::from_topology(input, &vertices, &edges, relation, output, meter)
+    }
+
+    fn from_topology(
+        input: CommittedEdgeInput,
+        vertices: &ZSet<VId>,
+        edges: &ZSet<Pair>,
+        relation: Option<RelationId>,
+        output: Output,
+        meter: &mut Meter<'_>,
+    ) -> Result<Self, StandingQueryFailure> {
+        let frontier = input.frontier();
         let mut triangles = IncrementalTriangles::new(TriangleQuantifier::Distinct);
         let pending = triangles
-            .prepare(&edges, LIMBS, &mut |event| meter.charge(event))
+            .prepare(edges, LIMBS, &mut |event| meter.charge(event))
             .map_err(triangle_error)?;
         let mut counts = Counts::new(output, meter)?;
         let sink = counts.prepare(
-            &vertices,
-            &edges,
+            vertices,
+            edges,
             pending.edge_presence_updates(),
             pending.delta(),
             meter,
@@ -551,7 +557,7 @@ impl State {
             relation,
             selected: None,
             policy: meter.policy,
-            frontier: snapshot.frontier,
+            frontier,
             stats: meter.stats,
             failure: None,
         })
@@ -559,6 +565,84 @@ impl State {
 }
 
 impl<V: Vfs + Clone> Database<V> {
+    /// Maintain exact per-vertex triangle counts over one relation, or over
+    /// all current and future relation types when passed `None`. Every live
+    /// graph vertex has one native `vertex, triangles` row, including isolates
+    /// with zero. Parallel and opposite edges collapse to one simple edge;
+    /// loops preserve lifetime support but do not contribute triangles.
+    ///
+    /// Ordinary committed writes atomically advance topology, counters and
+    /// rows. A failed update fences this view without undoing the durable
+    /// write or healthy sibling views. Result quotas count distinct vertices;
+    /// bootstrap admits vertex/edge history and work/scratch bound the source,
+    /// exact derivative and row sink. Triangle values use the native Int64
+    /// result domain, with overflow reported rather than narrowed.
+    ///
+    /// This owner-level API selects complete topology, without label/property
+    /// filtering or capability masking. The handle composes with ordinary
+    /// native standing rows, queries and delta consumers. Optional named state
+    /// can be saved with `save_standing_triangle_counts_checkpoint` and restored
+    /// with `load_or_rebuild_standing_triangle_counts_checkpoint`; registrations
+    /// and prior delivery history are not automatically persisted.
+    pub fn register_standing_triangle_counts(
+        &mut self,
+        cx: &QueryCx,
+        relation: impl Into<Option<RelationId>>,
+        policy: GqlQueryPolicy,
+    ) -> Result<StandingQueryHandle, StandingQueryError> {
+        self.register_direct_triangle_counts(cx, relation.into(), Output::Triangles, policy)
+    }
+
+    /// Maintain native `vertex, score` clustering rows using the same complete
+    /// topology, lifetime, admission and atomicity contract as
+    /// [`Self::register_standing_triangle_counts`]. Distinct degree below two
+    /// yields zero; otherwise exact integer products form
+    /// `2 * triangles / (degree * (degree - 1))` before binary64 division.
+    ///
+    /// The shared checkpoint saver retains these exact integer counters and
+    /// binds the clustering definition. Use
+    /// `load_or_rebuild_standing_clustering_coefficients_checkpoint` to restore
+    /// it; a count-only checkpoint cannot substitute for this definition.
+    pub fn register_standing_clustering_coefficients(
+        &mut self,
+        cx: &QueryCx,
+        relation: impl Into<Option<RelationId>>,
+        policy: GqlQueryPolicy,
+    ) -> Result<StandingQueryHandle, StandingQueryError> {
+        self.register_direct_triangle_counts(cx, relation.into(), Output::Clustering, policy)
+    }
+
+    fn register_direct_triangle_counts(
+        &mut self,
+        cx: &QueryCx,
+        relation: Option<RelationId>,
+        output: Output,
+        policy: GqlQueryPolicy,
+    ) -> Result<StandingQueryHandle, StandingQueryError> {
+        cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
+        if self.active_registration_scope.is_some() {
+            return Err(StandingQueryError::Unsupported);
+        }
+        let state = self.prepare_standing_triangle_counts(cx, relation, output, policy)?;
+        self.store_standing_triangle_counts(cx, state)
+    }
+
+    fn store_standing_triangle_counts(
+        &mut self,
+        cx: &QueryCx,
+        state: State,
+    ) -> Result<StandingQueryHandle, StandingQueryError> {
+        // Counts::new admits this fixed presentation copy. It exposes the
+        // same registry node, rather than introducing another evaluator.
+        let layout = Arc::new(native::Layout::Rows {
+            columns: state.columns().to_vec(),
+        });
+        cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
+        let mut handle = self.store_standing_query(StandingQuery::TriangleCounts(Box::new(state)));
+        handle.native = Some(layout);
+        Ok(handle)
+    }
+
     /// Maintain per-vertex triangle counts over an earlier maintained row source.
     /// `endpoints` selects two zero-based Vertex columns, checked even on empty
     /// input. The vertex population is exactly the non-NULL identities supported
@@ -623,15 +707,7 @@ impl<V: Vfs + Clone> Database<V> {
         let definition = self.admit_standing_topology_source(cx, source, endpoints)?;
         let state =
             self.prepare_standing_selected_triangle_counts(cx, definition, output, policy)?;
-        // The fixed presentation copy was admitted by Counts::new. This is
-        // another view of one registry node, not another maintained evaluator.
-        let layout = Arc::new(native::Layout::Rows {
-            columns: state.columns().to_vec(),
-        });
-        cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
-        let mut handle = self.store_standing_query(StandingQuery::TriangleCounts(Box::new(state)));
-        handle.native = Some(layout);
-        Ok(handle)
+        self.store_standing_triangle_counts(cx, state)
     }
 
     pub(super) fn prepare_standing_selected_triangle_counts(

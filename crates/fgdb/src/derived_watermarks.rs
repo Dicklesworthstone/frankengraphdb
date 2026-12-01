@@ -69,6 +69,7 @@ enum CheckpointKind {
     RippleComponents = 3,
     RippleCoreNumbers = 4,
     RippleTriangles = 5,
+    RippleTriangleCounts = 6,
 }
 
 impl CheckpointKind {
@@ -78,7 +79,8 @@ impl CheckpointKind {
             Self::RippleReachability
             | Self::RippleComponents
             | Self::RippleCoreNumbers
-            | Self::RippleTriangles => "ripple",
+            | Self::RippleTriangles
+            | Self::RippleTriangleCounts => "ripple",
         }
     }
 }
@@ -1541,6 +1543,240 @@ impl<V: Vfs + Clone> Database<V> {
                 reason: discard_reason,
             },
         ))
+    }
+
+    /// Save a direct native per-vertex triangle-count or clustering-coefficient
+    /// registration. The checkpoint binds the relation selector and output
+    /// definition, complete edge identities and lifetimes, and exact integer
+    /// counters, including zero-valued rows for isolated vertices. Clustering
+    /// coefficients are rederived from those counters when restored.
+    ///
+    /// Selected-parent and capability-contained registrations refuse export.
+    /// Admission failures preserve the previous named checkpoint; a directory
+    /// sync error after atomic replacement may leave the complete new bytes
+    /// visible without confirming durability. Delivery state and subscriber
+    /// acknowledgements are not persisted.
+    pub async fn save_standing_triangle_counts_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        self.save_standing_triangle_counts_checkpoint_bounded(
+            cx,
+            query_cx,
+            handle,
+            name,
+            MAX_DERIVED_CHECKPOINT_PLAIN_BYTES as usize,
+        )
+        .await
+    }
+
+    async fn save_standing_triangle_counts_checkpoint_bounded(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        handle: &StandingQueryHandle,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<CommitSeq, DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let (watermark_seq, payload) =
+            self.export_standing_triangle_counts_checkpoint(query_cx, handle, max_bytes)?;
+        let chain_hash =
+            chain_commitment_at(self.coordinator.chain(), watermark_seq).ok_or_else(|| {
+                DerivedCheckpointError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing Chronicle chain commitment at current triangle-count frontier",
+                ))
+            })?;
+        let container = encode_checkpoint_container(
+            &self.keys,
+            CheckpointKind::RippleTriangleCounts,
+            watermark_seq,
+            chain_hash,
+            &payload,
+        )?;
+        let db_dir = self.coordinator.database_dir();
+        let paths = checkpoint_paths(
+            db_dir,
+            &self.keys,
+            CheckpointKind::RippleTriangleCounts,
+            name,
+        );
+        write_checkpoint_atomic(cx, &self.vfs, db_dir, &paths, &container).await?;
+        Ok(watermark_seq)
+    }
+
+    /// Restore a direct native per-vertex triangle-count registration and replay
+    /// authenticated Chronicle batches through the current committed head.
+    /// Saved counts are verified against reconstructed topology before a handle
+    /// is installed. Decode, reconstruction and replay share one cumulative
+    /// work/scratch allowance, and restoration performs no base Strata scan.
+    ///
+    /// Missing, corrupt, ahead-of-head or incompatible optional state rebuilds
+    /// from Chronicle under the supplied policy. Cancellation, resource refusal
+    /// and invalid authoritative history remain errors. `None` selects every
+    /// relation, including types introduced after the saved watermark.
+    ///
+    /// The new handle begins at the current accepted result baseline. Historical
+    /// delivery deltas and subscriber acknowledgements are not restored; future
+    /// commits produce ordinary native row deltas.
+    pub async fn load_or_rebuild_standing_triangle_counts_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: impl Into<Option<RelationId>>,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        self.load_or_rebuild_standing_triangle_counts_checkpoint_internal(
+            cx,
+            query_cx,
+            name,
+            (relation.into(), false),
+            policy,
+        )
+        .await
+    }
+
+    /// Restore a direct native per-vertex clustering-coefficient registration
+    /// under the same bounded recovery contract as triangle counts. The output
+    /// definition is part of the checkpoint: loading saved triangle-count rows
+    /// as clustering rows, or changing the relation selector, rebuilds from
+    /// Chronicle. Scores are recomputed with the native canonical formula from
+    /// verified integer triangle, distinct-neighbor and incidence counters.
+    pub async fn load_or_rebuild_standing_clustering_coefficients_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: impl Into<Option<RelationId>>,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        self.load_or_rebuild_standing_triangle_counts_checkpoint_internal(
+            cx,
+            query_cx,
+            name,
+            (relation.into(), true),
+            policy,
+        )
+        .await
+    }
+
+    async fn load_or_rebuild_standing_triangle_counts_checkpoint_internal(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        definition: (Option<RelationId>, bool),
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        if name.is_empty() {
+            return Err(DerivedCheckpointError::EmptyName);
+        }
+        cx.checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        query_cx
+            .checkpoint()
+            .map_err(DerivedCheckpointError::Interrupted)?;
+        let head_seq = self.frontier().map_err(DerivedCheckpointError::Read)?;
+        let db_dir = self.coordinator.database_dir().to_path_buf();
+        let paths = checkpoint_paths(
+            &db_dir,
+            &self.keys,
+            CheckpointKind::RippleTriangleCounts,
+            name,
+        );
+        let discard_reason = match read_checkpoint_optional(
+            cx,
+            &self.vfs,
+            &paths.final_path,
+            checkpoint_encoded_limit(&self.keys),
+        )
+        .await?
+        {
+            ReadOutcome::Missing => DerivedRebuildReason::Missing,
+            ReadOutcome::Unreadable => DerivedRebuildReason::CorruptOrIncompatible,
+            ReadOutcome::Present(raw) => match verify_and_decode_container(
+                &self.keys,
+                CheckpointKind::RippleTriangleCounts,
+                head_seq,
+                self.coordinator.chain(),
+                &raw,
+            ) {
+                LoadedContainer::Discard(reason) => reason,
+                LoadedContainer::Valid {
+                    watermark_seq,
+                    plaintext,
+                    healed_by_raptorq,
+                } => {
+                    match self
+                        .catch_up_or_none_standing_triangle_counts(
+                            cx,
+                            query_cx,
+                            &plaintext,
+                            watermark_seq,
+                            definition,
+                            policy,
+                        )
+                        .await
+                    {
+                        Err(error) if replay_was_retired(&error) => {
+                            DerivedRebuildReason::DeltaWindowUnavailable { watermark_seq }
+                        }
+                        Err(error) => return Err(error),
+                        Ok(None) => DerivedRebuildReason::CorruptOrIncompatible,
+                        Ok(Some((state, commits_replayed))) => {
+                            let handle = self
+                                .install_restored_standing_triangle_counts(query_cx, state)
+                                .map_err(DerivedCheckpointError::Standing)?;
+                            return Ok((
+                                handle,
+                                DerivedCheckpointOutcome::CatchUp {
+                                    watermark_seq,
+                                    head_seq,
+                                    commits_replayed,
+                                    touched_vertices: 0,
+                                    healed_by_raptorq,
+                                },
+                            ));
+                        }
+                    }
+                }
+            },
+        };
+        let rebuilt = if definition.1 {
+            self.register_standing_clustering_coefficients(query_cx, definition.0, policy)
+        } else {
+            self.register_standing_triangle_counts(query_cx, definition.0, policy)
+        }
+        .map_err(DerivedCheckpointError::Standing)?;
+        Ok((
+            rebuilt,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: discard_reason,
+            },
+        ))
+    }
+
+    /// Relative path of a native per-vertex triangle-count or clustering
+    /// checkpoint for scrubbing or fault injection. Both output definitions
+    /// share this namespace and are checked against the saved payload on load.
+    #[must_use]
+    pub fn standing_triangle_counts_checkpoint_relative_path(&self, name: &str) -> PathBuf {
+        checkpoint_paths(
+            Path::new(""),
+            &self.keys,
+            CheckpointKind::RippleTriangleCounts,
+            name,
+        )
+        .final_path
     }
 
     /// Relative path of a direct triangle checkpoint for scrubbing or fault
