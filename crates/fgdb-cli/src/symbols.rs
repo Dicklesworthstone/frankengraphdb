@@ -289,7 +289,9 @@ pub(super) async fn discover(
                 .map_err(|error| {
                     catalog_unreadable = matches!(
                         error,
-                        fgdb::BufferedOpenError::Memory(_) | fgdb::BufferedOpenError::Read(_)
+                        fgdb::BufferedOpenError::Memory(_)
+                            | fgdb::BufferedOpenError::Read(_)
+                            | fgdb::BufferedOpenError::RecoveryRequired
                     );
                     super::buffered::open_failure(error)
                 })?

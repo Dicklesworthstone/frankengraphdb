@@ -3640,9 +3640,24 @@ fn bounded_catalog_discovery_refuses_lagging_publication_without_resident_recove
     });
 
     let before = directory_bytes(&fixture.db());
-    for arguments in [
-        vec!["--buffered", "MATCH (n:Person) RETURN n,n.id AS id"],
-        vec![
+    let statement = ["--buffered", "MATCH (n:Person) RETURN n,n.id AS id"];
+    let declared = fixture.robot("query", &statement);
+    let discovered = fixture.discovered("query", &statement);
+    refused(&discovered, 4, "open");
+    assert!(terminal(&discovered).contains("published root is missing or behind the commit log"));
+    assert_eq!(discovered.stdout, declared.stdout);
+    assert_eq!(discovered.status.code(), declared.status.code());
+    assert!(rows(&discovered).is_empty());
+    assert_eq!(directory_bytes(&fixture.db()), before);
+
+    let malformed = fixture.discovered("query", &["--buffered", "MATCH ("]);
+    refused(&malformed, 3, "query");
+    assert!(terminal(&malformed).contains("\"code\":\"syntax\""));
+    assert_eq!(directory_bytes(&fixture.db()), before);
+
+    let sealed = fixture.robot(
+        "query",
+        &[
             "--sealed",
             "--graph-relation",
             "KNOWS",
@@ -3650,22 +3665,20 @@ fn bounded_catalog_discovery_refuses_lagging_publication_without_resident_recove
             "KNOWS=7",
             "CALL fnx.weakly_connected_components() YIELD vertex,component",
         ],
-    ] {
-        let refused_source = fixture.robot("query", &arguments);
-        refused(&refused_source, 4, "open");
-        assert!(rows(&refused_source).is_empty());
-        assert_eq!(directory_bytes(&fixture.db()), before);
-    }
+    );
+    refused(&sealed, 4, "open");
+    assert!(rows(&sealed).is_empty());
+    assert_eq!(directory_bytes(&fixture.db()), before);
 
     // Ordinary admission may recover the committed catalog. A subsequent
     // bounded invocation sees that current checkpoint without a fallback.
     let recovered = fixture.discovered("query", &["CALL db.labels()"]);
     assert_eq!(succeeded(&recovered, "rows"), 3);
     assert_eq!(rows(&recovered).len(), 2);
-    let buffered = fixture.discovered(
-        "query",
-        &["--buffered", "MATCH (n:Person) RETURN n,n.id AS id"],
-    );
+    let buffered = fixture.discovered("query", &statement);
     assert_eq!(succeeded(&buffered, "rows"), 3);
     assert_eq!(rows(&buffered).len(), 1);
+    let absent = fixture.discovered("query", &["--buffered", "MATCH (n:Absent) RETURN n"]);
+    refused(&absent, 3, "query");
+    assert!(terminal(&absent).contains("\"code\":\"not_found\""));
 }
