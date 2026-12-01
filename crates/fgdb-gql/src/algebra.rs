@@ -164,6 +164,57 @@ pub enum GraphMatchMode {
     RepeatableElements,
 }
 
+/// Path-local repetition rules, applied before a shortest selector counts
+/// occurrences or distinct lengths. The clause's DIFFERENT EDGES constraint
+/// may independently impose a stronger relationship restriction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphWalkRepetition {
+    Walk,
+    Trail,
+    Acyclic,
+    Simple,
+}
+
+/// A checked shortest selector with a count greater than one. Construct it
+/// through `GraphWalkSearch::shortest_paths` or `shortest_groups`; count one
+/// normalizes to the original selectors and preserves their canonical bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphShortestSelection {
+    count: core::num::NonZeroU32,
+    groups: bool,
+    repetition: GraphWalkRepetition,
+}
+
+impl GraphShortestSelection {
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.count.get()
+    }
+
+    /// Count distinct path lengths, retaining every occurrence tied at each
+    /// selected length, instead of counting individual path occurrences.
+    #[must_use]
+    pub const fn groups(self) -> bool {
+        self.groups
+    }
+
+    #[must_use]
+    pub const fn repetition(self) -> GraphWalkRepetition {
+        self.repetition
+    }
+
+    pub(crate) fn append_canonical(self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.count().to_be_bytes());
+        bytes.push(u8::from(self.groups));
+        bytes.push(match self.repetition {
+            GraphWalkRepetition::Walk => 0,
+            GraphWalkRepetition::Trail => 1,
+            GraphWalkRepetition::Acyclic => 2,
+            GraphWalkRepetition::Simple => 3,
+        });
+    }
+}
+
 /// Search semantics of one finite path atom, not a terminal row quantifier.
 /// ALL and repetition-restricted modes retain edge-occurrence multiplicity;
 /// ANY selects one occurrence per endpoint pair. DISTINCT remains a separate
@@ -205,9 +256,70 @@ pub enum GraphWalkSearch {
     AllShortestSimple,
     /// One deterministic shortest path with unique vertices except its closing return.
     AnyShortestSimple,
+    /// The first k occurrences, or every occurrence in the first k distinct
+    /// length groups, per endpoint pair within a finite hop interval. Actual
+    /// admissible paths are selected in hop-first, edge-identity order.
+    Shortest(GraphShortestSelection),
 }
 
 impl GraphWalkSearch {
+    /// Select up to `count` shortest admissible occurrences per endpoint pair.
+    /// Zero is invalid; counts greater than one require an upper hop bound.
+    #[must_use]
+    pub fn shortest_paths(count: u32, repetition: GraphWalkRepetition) -> Option<Self> {
+        Self::shortest_selection(count, false, repetition)
+    }
+
+    /// Select up to `count` distinct admissible lengths per endpoint pair,
+    /// retaining all occurrences tied at each selected length. Zero is invalid;
+    /// counts greater than one require an upper hop bound.
+    #[must_use]
+    pub fn shortest_groups(count: u32, repetition: GraphWalkRepetition) -> Option<Self> {
+        Self::shortest_selection(count, true, repetition)
+    }
+
+    fn shortest_selection(
+        count: u32,
+        groups: bool,
+        repetition: GraphWalkRepetition,
+    ) -> Option<Self> {
+        let count = core::num::NonZeroU32::new(count)?;
+        Some(if count.get() == 1 {
+            match (groups, repetition) {
+                (false, GraphWalkRepetition::Walk) => Self::AnyShortest,
+                (true, GraphWalkRepetition::Walk) => Self::AllShortest,
+                (false, GraphWalkRepetition::Trail) => Self::AnyShortestTrail,
+                (true, GraphWalkRepetition::Trail) => Self::AllShortestTrail,
+                (false, GraphWalkRepetition::Acyclic) => Self::AnyShortestAcyclic,
+                (true, GraphWalkRepetition::Acyclic) => Self::AllShortestAcyclic,
+                (false, GraphWalkRepetition::Simple) => Self::AnyShortestSimple,
+                (true, GraphWalkRepetition::Simple) => Self::AllShortestSimple,
+            }
+        } else {
+            Self::Shortest(GraphShortestSelection {
+                count,
+                groups,
+                repetition,
+            })
+        })
+    }
+
+    pub(crate) fn repetition(self) -> GraphWalkRepetition {
+        match self {
+            Self::All | Self::AllShortest | Self::AnyShortest => GraphWalkRepetition::Walk,
+            Self::Trail | Self::AllShortestTrail | Self::AnyShortestTrail => {
+                GraphWalkRepetition::Trail
+            }
+            Self::Acyclic | Self::AllShortestAcyclic | Self::AnyShortestAcyclic => {
+                GraphWalkRepetition::Acyclic
+            }
+            Self::Simple | Self::AllShortestSimple | Self::AnyShortestSimple => {
+                GraphWalkRepetition::Simple
+            }
+            Self::Shortest(selection) => selection.repetition,
+        }
+    }
+
     pub(crate) fn is_shortest(self) -> bool {
         matches!(
             self,
@@ -219,6 +331,7 @@ impl GraphWalkSearch {
                 | Self::AnyShortestAcyclic
                 | Self::AllShortestSimple
                 | Self::AnyShortestSimple
+                | Self::Shortest(_)
         )
     }
 
@@ -233,29 +346,18 @@ impl GraphWalkSearch {
     }
 
     pub(crate) fn forbids_repeated_edges(self) -> bool {
-        matches!(
-            self,
-            Self::Trail | Self::AllShortestTrail | Self::AnyShortestTrail
-        )
+        self.repetition() == GraphWalkRepetition::Trail
     }
 
     pub(crate) fn forbids_repeated_vertices(self) -> bool {
         matches!(
-            self,
-            Self::Acyclic
-                | Self::Simple
-                | Self::AllShortestAcyclic
-                | Self::AnyShortestAcyclic
-                | Self::AllShortestSimple
-                | Self::AnyShortestSimple
+            self.repetition(),
+            GraphWalkRepetition::Acyclic | GraphWalkRepetition::Simple
         )
     }
 
     pub(crate) fn permits_closing_return(self) -> bool {
-        matches!(
-            self,
-            Self::Simple | Self::AllShortestSimple | Self::AnyShortestSimple
-        )
+        self.repetition() == GraphWalkRepetition::Simple
     }
 
     /// Whether an atom with no upper hop bound still ends: TRAIL reuses no
@@ -264,8 +366,8 @@ impl GraphWalkSearch {
     /// its first admissible depth, and no shortest walk revisits a vertex
     /// after its first `max(minimum, 1)` hops (cutting that cycle out would
     /// be shorter), so its breadth-first layers end once a layer reaches no
-    /// new vertex (fgdb-20foe). Only a WALK that may repeat edges and selects
-    /// every walk could revisit a cycle forever.
+    /// new vertex (fgdb-20foe). Counted selectors currently require an explicit
+    /// upper bound: their later lengths need a different termination proof.
     #[must_use]
     pub fn ends_unbounded(self, mode: GraphMatchMode) -> bool {
         match self {
@@ -281,6 +383,7 @@ impl GraphWalkSearch {
             | Self::AllShortestSimple
             | Self::AnyShortestSimple => true,
             Self::All => mode == GraphMatchMode::DifferentEdges,
+            Self::Shortest(_) => false,
         }
     }
 }
@@ -972,7 +1075,8 @@ impl<Row> GlaPlan<Row> {
                             | GraphWalkSearch::AllShortestAcyclic
                             | GraphWalkSearch::AnyShortestAcyclic
                             | GraphWalkSearch::AllShortestSimple
-                            | GraphWalkSearch::AnyShortestSimple,
+                            | GraphWalkSearch::AnyShortestSimple
+                            | GraphWalkSearch::Shortest(_),
                         ..
                     }
             ) || matches!(op, GlaOperator::VarLengthExpand { edge_predicates, .. }
@@ -1245,6 +1349,7 @@ impl<Row> GlaPlan<Row> {
                         GraphWalkSearch::AnyShortestAcyclic => 45,
                         GraphWalkSearch::AllShortestSimple => 46,
                         GraphWalkSearch::AnyShortestSimple => 47,
+                        GraphWalkSearch::Shortest(_) => 48,
                     };
                     if relation.one().is_some() {
                         bytes.push(tag);
@@ -1259,6 +1364,9 @@ impl<Row> GlaPlan<Row> {
                     bytes.push(direction_tag(*direction));
                     bytes.extend_from_slice(&bounds.minimum().to_be_bytes());
                     bytes.extend_from_slice(&bounds.maximum().to_be_bytes());
+                    if let GraphWalkSearch::Shortest(selection) = search {
+                        selection.append_canonical(&mut bytes);
+                    }
                 }
                 GlaOperator::Project { slot } => {
                     bytes.push(6);

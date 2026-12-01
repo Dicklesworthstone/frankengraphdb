@@ -625,7 +625,8 @@ fn oracle(
                         | GraphWalkSearch::AllShortestAcyclic
                         | GraphWalkSearch::AnyShortestAcyclic
                         | GraphWalkSearch::AllShortestSimple
-                        | GraphWalkSearch::AnyShortestSimple => {
+                        | GraphWalkSearch::AnyShortestSimple
+                        | GraphWalkSearch::Shortest(_) => {
                             unreachable!("this oracle covers admitted streaming search modes")
                         }
                     };
@@ -860,6 +861,8 @@ fn unsupported_definitions_refuse_before_a_zero_limit_or_source() {
         "MATCH (a)-[:R*0..2 {p:{nested:1}}]->(b) RETURN b LIMIT 0",
         "MATCH (a)-[:R*0..2]->(b) WHERE EXISTS { MATCH (b)-[:R]->(c) } RETURN b LIMIT 0",
         "MATCH (a)-[:R*0..2]->(b) OPTIONAL MATCH (b)-[:R]->(c) RETURN b LIMIT 0",
+        "MATCH REPEATABLE ELEMENTS p = SHORTEST 2 (a)-[:R*0..3]->(b) RETURN p LIMIT 0",
+        "MATCH REPEATABLE ELEMENTS p = SHORTEST 2 GROUPS (a)-[:R*0..3]->(b) RETURN p LIMIT 0",
     ] {
         let logical = prepared(text);
         assert!(
@@ -1358,7 +1361,10 @@ fn scalar_edge_maps_keep_numeric_domains_nulls_and_conjunctions_native() {
                 vertices: source.data.vertices.clone(),
             };
             let expected = oracle(&selected, GlaDirection::Undirected, 0, 3, search, false);
-            assert_eq!(native_with_edge_properties(&logical, &source.data), expected);
+            assert_eq!(
+                native_with_edge_properties(&logical, &source.data),
+                expected
+            );
             assert_eq!(drain(logical, source), expected, "{map} {search:?}");
         }
     }

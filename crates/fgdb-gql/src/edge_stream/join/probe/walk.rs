@@ -273,7 +273,8 @@ impl Endpoints {
             | GraphWalkSearch::AllShortestAcyclic
             | GraphWalkSearch::AnyShortestAcyclic
             | GraphWalkSearch::AllShortestSimple
-            | GraphWalkSearch::AnyShortestSimple => {
+            | GraphWalkSearch::AnyShortestSimple
+            | GraphWalkSearch::Shortest(_) => {
                 unreachable!("restricted shortest paths require the captured-path executor")
             }
         }

@@ -1445,7 +1445,11 @@ impl<'a> Parser<'a> {
                     return Err(error(
                         bound_at,
                         GraphPatternTextErrorKind::Expected(
-                            "an upper hop bound, or TRAIL, ACYCLIC, SIMPLE, a shortest selector or DIFFERENT EDGES for an unbounded quantifier",
+                            if matches!(search, GraphWalkSearch::Shortest(_)) {
+                                "a finite upper hop bound for a path count greater than one"
+                            } else {
+                                "an upper hop bound, or TRAIL, ACYCLIC, SIMPLE, a shortest selector or DIFFERENT EDGES for an unbounded quantifier"
+                            },
                         ),
                     ));
                 }

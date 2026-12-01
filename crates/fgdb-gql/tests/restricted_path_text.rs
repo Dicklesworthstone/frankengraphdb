@@ -2,7 +2,7 @@
 use fgdb_delta_types::{PropertyKeyId, RelationId};
 use fgdb_gql::algebra::{
     GlaDirection, GlaOperator, GraphColumn, GraphMatchMode, GraphPatternBuilder, GraphValue,
-    GraphValueRow, GraphWalkSearch, PreparedGraphPattern,
+    GraphValueRow, GraphWalkRepetition, GraphWalkSearch, PreparedGraphPattern,
 };
 use fgdb_gql::{
     GqlParameters, GqlQueryError, GqlQueryExecution, GqlQueryPolicy, GraphSymbol, GraphSymbolKind,
@@ -110,6 +110,226 @@ fn native_modes_equal_typed_atoms_and_keep_distinct_transcripts() {
         assert!(native.plan().operators().iter().any(|op|
             matches!(op, GlaOperator::VarLengthExpand { search: actual, .. } if *actual == search)));
         assert!(transcripts.insert(native.canonical_bytes()));
+    }
+}
+
+#[test]
+fn counted_selectors_bind_to_typed_modes_and_distinct_canonical_transcripts() {
+    let mut templates = BTreeSet::new();
+    let mut transcripts = BTreeSet::new();
+    for (name, repetition) in [
+        ("WALK", GraphWalkRepetition::Walk),
+        ("TRAIL", GraphWalkRepetition::Trail),
+        ("ACYCLIC", GraphWalkRepetition::Acyclic),
+        ("SIMPLE", GraphWalkRepetition::Simple),
+    ] {
+        assert!(GraphWalkSearch::shortest_paths(0, repetition).is_none());
+        assert!(GraphWalkSearch::shortest_groups(0, repetition).is_none());
+        for count in [1, 2, 3, u32::MAX] {
+            for groups in [false, true] {
+                let suffix = if groups { " GROUPS" } else { "" };
+                let selector = format!("SHORTEST {count}{suffix} {name}");
+                let text = format!("MATCH {selector} (a)-[:R*0..4]->(b) RETURN ALL a,b");
+                let native = prepare(&text);
+                assert!(
+                    templates.insert(
+                        PreparedGraphSetText::prepare(&text, symbols)
+                            .unwrap()
+                            .canonical_template_bytes()
+                    )
+                );
+                let search = if groups {
+                    GraphWalkSearch::shortest_groups(count, repetition)
+                } else {
+                    GraphWalkSearch::shortest_paths(count, repetition)
+                }
+                .unwrap();
+                let mut builder = GraphPatternBuilder::new();
+                builder.match_mode(GraphMatchMode::DifferentEdges);
+                builder.vertex("a").unwrap().vertex("b").unwrap();
+                builder
+                    .walk_with_search(
+                        "a",
+                        R,
+                        GlaDirection::Forward,
+                        "b",
+                        GraphWalkBounds::new(0, 4).unwrap(),
+                        search,
+                    )
+                    .unwrap();
+                let typed = builder
+                    .prepare_values(
+                        &[GraphColumn::vertex("a", "a"), GraphColumn::vertex("b", "b")],
+                        0,
+                        None,
+                    )
+                    .unwrap()
+                    .with_duplicates();
+                assert_eq!(native, typed, "{selector}");
+                assert_eq!(native.canonical_bytes(), typed.canonical_bytes());
+                assert!(transcripts.insert(native.canonical_bytes()));
+                if count == 1 {
+                    let legacy = if groups {
+                        "ALL SHORTEST"
+                    } else {
+                        "ANY SHORTEST"
+                    };
+                    let previous = prepare(&format!(
+                        "MATCH {legacy} {name} (a)-[:R*0..4]->(b) RETURN ALL a,b"
+                    ));
+                    assert_eq!(previous, native);
+                    assert_eq!(previous.canonical_bytes(), native.canonical_bytes());
+                } else {
+                    assert!(native.plan().requires_identified_edges());
+                    if !groups {
+                        let any = prepare(&format!(
+                            "MATCH ANY {count} PATHS {name} (a)-[:R]->{{0,4}}(b) RETURN ALL a,b"
+                        ));
+                        assert_eq!(native, any);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(templates.len(), 32);
+    assert_eq!(transcripts.len(), 32);
+}
+
+#[test]
+fn counted_paths_rank_valid_occurrences_and_length_groups_keep_all_ties() {
+    let vertices = [VId(1), VId(2), VId(3), VId(4), VId(5)];
+    let edges = [
+        (VId(1), R, VId(4)),
+        (VId(1), R, VId(4)),
+        (VId(1), R, VId(2)),
+        (VId(2), R, VId(4)),
+        (VId(1), R, VId(3)),
+        (VId(3), R, VId(4)),
+        (VId(2), R, VId(3)),
+        (VId(1), R, VId(1)),
+    ];
+    for match_mode in ["DIFFERENT EDGES", "REPEATABLE ELEMENTS"] {
+        for restriction in ["WALK", "TRAIL", "ACYCLIC", "SIMPLE"] {
+            for groups in [false, true] {
+                let suffix = if groups { " GROUPS" } else { "" };
+                let query = format!(
+                    "MATCH {match_mode} route = SHORTEST 3{suffix} {restriction} \
+                     (a)-[:R*1..3]->(b) WHERE a.p=1 AND b.p=4 \
+                     RETURN ALL route,PATH_LENGTH(route) AS hops"
+                );
+                let rows = run(&query, &vertices, &edges);
+                let mut actual = rows
+                    .iter()
+                    .map(|row| {
+                        let path = row.get(0).unwrap().as_path().unwrap();
+                        assert_eq!(path.start(), VId(1));
+                        assert_eq!(path.steps().last().unwrap().1, VId(4));
+                        assert_eq!(
+                            row.get(1).unwrap().as_scalar(),
+                            Some(&CanonicalScalar::Int(path.len() as i64)),
+                        );
+                        path.edges().map(|edge| edge.0).collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                actual.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                let mut expected = vec![vec![0], vec![1], vec![2, 3]];
+                if groups {
+                    expected.extend([vec![4, 5], vec![2, 6, 5]]);
+                    if restriction == "WALK" || restriction == "TRAIL" {
+                        expected.extend([vec![7, 0], vec![7, 1], vec![7, 2, 3], vec![7, 4, 5]]);
+                        if match_mode == "REPEATABLE ELEMENTS" && restriction == "WALK" {
+                            expected.extend([vec![7, 7, 0], vec![7, 7, 1]]);
+                        }
+                    }
+                    expected.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                }
+                assert_eq!(actual, expected, "{query}");
+            }
+        }
+    }
+    let rows = run(
+        "MATCH (a) OPTIONAL MATCH p = SHORTEST 2 GROUPS ACYCLIC (a)-[:R*1..3]->(b) \
+         RETURN ALL a,p",
+        &vertices,
+        &edges,
+    );
+    assert!(rows.iter().any(|row| row.values()
+        == [
+            GraphValue::Vertex(VId(5)),
+            GraphValue::Scalar(CanonicalScalar::Null)
+        ]));
+    assert_eq!(
+        endpoints(&run(
+            "MATCH (a) WHERE EXISTS { MATCH SHORTEST 2 ACYCLIC (a)-[:R*1..3]->(b) } RETURN a",
+            &vertices,
+            &edges,
+        )),
+        [Some(VId(1)), Some(VId(2)), Some(VId(3))],
+    );
+}
+
+#[test]
+fn counted_unbounded_and_invalid_counts_refuse_before_catalog_even_under_limit_zero() {
+    for selector in [
+        "SHORTEST 0",
+        "ANY 0",
+        "SHORTEST 0 GROUPS",
+        "SHORTEST 4294967296",
+        "SHORTEST 4294967296 GROUPS",
+        "ANY 18446744073709551616",
+        "SHORTEST $count",
+    ] {
+        let query = format!("MATCH {selector} (a)-[:R*0..3]->(b) RETURN b LIMIT 0");
+        assert!(
+            PreparedGraphText::prepare(&query, |_: GraphSymbolKind, _: &str| {
+                panic!("resolved a symbol for invalid selector {selector}")
+            })
+            .is_err()
+        );
+    }
+    for repetition in [
+        GraphWalkRepetition::Walk,
+        GraphWalkRepetition::Trail,
+        GraphWalkRepetition::Acyclic,
+        GraphWalkRepetition::Simple,
+    ] {
+        for groups in [false, true] {
+            let search = if groups {
+                GraphWalkSearch::shortest_groups(2, repetition)
+            } else {
+                GraphWalkSearch::shortest_paths(2, repetition)
+            }
+            .unwrap();
+            assert!(!search.ends_unbounded(GraphMatchMode::DifferentEdges));
+            assert!(!search.ends_unbounded(GraphMatchMode::RepeatableElements));
+            let suffix = if groups { " GROUPS" } else { "" };
+            let query = format!(
+                "MATCH SHORTEST 2{suffix} {repetition:?} (a)-[:R*1..]->(b) RETURN b LIMIT 0"
+            );
+            assert!(
+                PreparedGraphText::prepare(&query, |_: GraphSymbolKind, _: &str| {
+                    panic!("resolved a symbol for unbounded counted selector")
+                })
+                .is_err()
+            );
+            let mut builder = GraphPatternBuilder::new();
+            builder.vertex("a").unwrap().vertex("b").unwrap();
+            builder
+                .walk_with_search(
+                    "a",
+                    R,
+                    GlaDirection::Forward,
+                    "b",
+                    GraphWalkBounds::unbounded(1).unwrap(),
+                    search,
+                )
+                .unwrap();
+            assert!(
+                builder
+                    .prepare_values(&[GraphColumn::vertex("b", "b")], 0, Some(0))
+                    .is_err()
+            );
+        }
     }
 }
 
@@ -430,6 +650,10 @@ fn all_query_limits_and_every_interrupt_boundary_cover_restriction_checks() {
         "ANY SHORTEST ACYCLIC",
         "ALL SHORTEST SIMPLE",
         "ANY SHORTEST SIMPLE",
+        "SHORTEST 2 WALK",
+        "SHORTEST 2 GROUPS TRAIL",
+        "SHORTEST 2 ACYCLIC",
+        "SHORTEST 2 GROUPS SIMPLE",
     ] {
         let pattern = prepare(&format!("MATCH {mode} (a)-[:R*0..4]->(b) RETURN ALL a,b"));
         let mut calls = 0;
@@ -489,7 +713,12 @@ fn aggregate_row_pipeline_and_write_script_consumers_keep_path_multiplicity() {
         (VId(1), R, VId(2)),
         (VId(2), R, VId(1)),
     ];
-    for (mode, count) in [("ACYCLIC", 3), ("SIMPLE", 7)] {
+    for (mode, count) in [
+        ("ACYCLIC", 3),
+        ("SIMPLE", 7),
+        ("SHORTEST 2", 7),
+        ("SHORTEST 2 GROUPS", 9),
+    ] {
         let prefix = format!("MATCH {mode} (a)-[:R*1..3]->(b)");
         let query = PreparedGraphAggregateText::prepare(
             &format!("{prefix} RETURN COUNT(*) AS paths"),
@@ -498,8 +727,8 @@ fn aggregate_row_pipeline_and_write_script_consumers_keep_path_multiplicity() {
         .unwrap()
         .bind_parameters(&GqlParameters::new())
         .unwrap();
-        let rows = query
-            .execute_governed(
+        let anonymous = || {
+            query.execute_governed(
                 5,
                 vertices,
                 edges,
@@ -508,8 +737,29 @@ fn aggregate_row_pipeline_and_write_script_consumers_keep_path_multiplicity() {
                 wide(),
                 || Ok::<_, ()>(()),
             )
-            .unwrap()
-            .value;
+        };
+        let rows = if mode.starts_with("SHORTEST") {
+            assert!(matches!(
+                anonymous(),
+                Err(GqlQueryError::IdentifiedEdgesRequired)
+            ));
+            query.execute_governed_with_identified_properties(
+                5,
+                vertices,
+                edges
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(a, relation, b))| (EId(index as u128), a, relation, b)),
+                |_, _| Ok::<_, ()>(true),
+                |_, _| Ok::<Option<&CanonicalPropertyValue>, ()>(None),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+        } else {
+            anonymous()
+        }
+        .unwrap()
+        .value;
         assert_eq!(rows[0].values()[0].as_count(), Some(count));
         let pipeline = PreparedGraphSetText::prepare(
             &format!("{prefix} WITH b AS endpoint WHERE endpoint IS NOT NULL RETURN endpoint"),

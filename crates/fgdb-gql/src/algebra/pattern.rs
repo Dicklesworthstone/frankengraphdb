@@ -56,8 +56,8 @@ pub enum PatternBuildError {
     RequiresValueProjection,
     InvalidPathCapture,
     InvalidPropertyValue,
-    /// A quantified atom with no upper hop bound whose repetition rule does
-    /// not end it: a WALK that may repeat edges and selects every walk.
+    /// A quantified atom with no supported finite-search proof: an unrestricted
+    /// WALK or a shortest selector counting more than one occurrence or group.
     UnboundedWalk,
     LimitExceeded {
         dimension: PatternLimitDimension,
@@ -86,7 +86,7 @@ impl core::fmt::Display for PatternBuildError {
             ),
             Self::InvalidPathCapture => f.write_str("path capture requires an ordered connected root chain or a single WALK atom"),
             Self::InvalidPropertyValue => f.write_str("walk predicate requires a bounded canonical property value"),
-            Self::UnboundedWalk => f.write_str("an unbounded quantified atom requires TRAIL, ACYCLIC, SIMPLE, a shortest selector or DIFFERENT EDGES"),
+            Self::UnboundedWalk => f.write_str("this quantified path search requires a finite upper hop bound"),
             Self::LimitExceeded {
                 dimension,
                 limit,
@@ -321,6 +321,11 @@ fn walk_can_repeat_an_edge(edge: &Edge) -> bool {
             !directed || bounds.minimum() > 1
         }
         GraphWalkSearch::All => true,
+        GraphWalkSearch::Shortest(selection) => match selection.repetition() {
+            super::GraphWalkRepetition::Trail | super::GraphWalkRepetition::Acyclic => false,
+            super::GraphWalkRepetition::Simple => !directed,
+            super::GraphWalkRepetition::Walk => true,
+        },
     }
 }
 
@@ -555,7 +560,11 @@ impl GraphPatternBuilder {
                 GraphWalkSearch::AnyShortestAcyclic => 9,
                 GraphWalkSearch::AllShortestSimple => 10,
                 GraphWalkSearch::AnyShortestSimple => 11,
+                GraphWalkSearch::Shortest(_) => 12,
             });
+            if let GraphWalkSearch::Shortest(selection) = edge.search {
+                selection.append_canonical(&mut bytes);
+            }
             if walk_predicates {
                 super::append_walk_predicates(&mut bytes, &edge.predicates);
             }

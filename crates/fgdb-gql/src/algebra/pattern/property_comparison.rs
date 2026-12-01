@@ -121,6 +121,7 @@ impl GraphPatternBuilder {
             && !self.edges.iter().any(|edge| {
                 edge.search.forbids_repeated_edges()
                     || (edge.search.is_shortest() && edge.search.forbids_repeated_vertices())
+                    || matches!(edge.search, super::GraphWalkSearch::Shortest(_))
                     || !edge.predicates.is_empty()
             })
         {
