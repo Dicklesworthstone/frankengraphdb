@@ -967,6 +967,18 @@ impl GraphPatternBuilder {
         key: PropertyKeyId,
         value: CanonicalPropertyValue,
     ) -> Result<&mut Self, PatternBuildError> {
+        self.compare_walk_edge(edge, key, IntegerComparison::Equal, value)
+    }
+
+    /// Test each relationship before it can enter a route or settle a shortest
+    /// distance. Only TRUE admits a hop, using the stored-property comparator.
+    pub fn compare_walk_edge(
+        &mut self,
+        edge: usize,
+        key: PropertyKeyId,
+        comparison: IntegerComparison,
+        value: CanonicalPropertyValue,
+    ) -> Result<&mut Self, PatternBuildError> {
         let atom = self
             .edges
             .get_mut(edge)
@@ -980,7 +992,11 @@ impl GraphPatternBuilder {
             MAX_PATTERN_PREDICATES,
             PatternLimitDimension::Predicates,
         )?;
-        atom.predicates.push(WalkEdgePredicate { key, value });
+        atom.predicates.push(WalkEdgePredicate {
+            key,
+            comparison,
+            value,
+        });
         self.predicate_count += 1;
         Ok(self)
     }

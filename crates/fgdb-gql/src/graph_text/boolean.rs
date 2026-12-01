@@ -268,6 +268,30 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// An operand in a quantified relationship's WHERE. The resolver supplies
+    /// no graph or row columns. Reading at operand precedence leaves AND for
+    /// the next per-hop comparison.
+    pub(super) fn walk_comparison_operand(
+        &mut self,
+    ) -> Result<Box<crate::set_text::ReadValueTemplate>, GraphPatternTextError> {
+        let at = self.current.at;
+        let value = self
+            .read_resolved_value(&mut |_| Ok(None), 0)
+            .map_err(|source| {
+                error(
+                    source.offset,
+                    match source.kind {
+                        crate::GraphSetTextErrorKind::Pattern(kind) => kind,
+                        _ => GraphPatternTextErrorKind::StoredLiteral,
+                    },
+                )
+            })?;
+        if !admit_literal_template(&value, None) {
+            return Err(error(at, GraphPatternTextErrorKind::StoredLiteral));
+        }
+        Ok(Box::new(value))
+    }
+
     /// `v.k = <value>`, or `<value> = v.k`, where `v` is this pattern's
     /// vertex and the value reads only literals and parameters through
     /// unary conversions and binary arithmetic (fgdb-2npty): the root

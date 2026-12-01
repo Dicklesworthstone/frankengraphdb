@@ -194,6 +194,111 @@ fn scoped_any_aggregation_counts_pairs_and_existence_never_multiplies_outer_rows
 }
 
 #[test]
+fn per_hop_bounds_select_the_shortest_admissible_route_before_settlement() {
+    use fgdb_gql::{GqlParameterType, GraphIntegerError};
+    use fgdb_types::CanonicalScalar;
+
+    let edges = [
+        (EId(10), VId(1), R, VId(3)),
+        (EId(11), VId(1), R, VId(2)),
+        (EId(12), VId(2), R, VId(3)),
+        (EId(13), VId(2), R, VId(3)),
+        (EId(14), VId(1), R, VId(3)),
+        (EId(15), VId(1), R, VId(3)),
+    ];
+    let weights: Vec<CanonicalPropertyValue> = [
+        CanonicalScalar::Int(10),
+        CanonicalScalar::Int(2),
+        CanonicalScalar::Int(3),
+        CanonicalScalar::Int(3),
+        CanonicalScalar::Null,
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    for atom in [
+        "[r:R*0..3 WHERE r.p >= 2 AND r.p <= $bound]->",
+        "[r:R WHERE r.p >= 2 AND r.p <= $bound]->{0,3}",
+    ] {
+        let text = format!("MATCH p = ALL SHORTEST WALK (a)-{atom}(b) RETURN a,b,p");
+        let prepared = PreparedGraphText::prepare_with_parameter_types(
+            &text,
+            &[("bound", GqlParameterType::Int64)],
+            symbols,
+        )
+        .unwrap();
+        for (bound, expected) in [
+            (2, vec![]),
+            (3, vec![vec![EId(11), EId(12)], vec![EId(11), EId(13)]]),
+            (10, vec![vec![EId(10)]]),
+        ] {
+            let args = GqlParameters::new().with_int64("bound", bound).unwrap();
+            let query = prepared.bind_parameters(&args).unwrap();
+            let rows = query
+                .plan()
+                .execute_with_element_properties_control(
+                    [VId(1), VId(2), VId(3), VId(4)],
+                    edges,
+                    |_, _| Ok::<_, GraphIntegerError>(true),
+                    |_, _| Ok(None),
+                    |edge, key| {
+                        assert_eq!(key, P);
+                        Ok(weights.get((edge.0 - 10) as usize))
+                    },
+                    |_| Ok(None),
+                    |_| Ok(None),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let routes = |start, end| {
+                let mut found = rows
+                    .iter()
+                    .filter(|row| {
+                        row.values()[0].as_vertex() == Some(start)
+                            && row.values()[1].as_vertex() == Some(end)
+                    })
+                    .map(|row| row.values()[2].as_path().unwrap().edges().collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                found.sort();
+                found
+            };
+            assert_eq!(routes(VId(1), VId(3)), expected, "{atom}, bound={bound}");
+            assert_eq!(routes(VId(4), VId(4)), vec![Vec::<EId>::new()]);
+        }
+    }
+}
+
+#[test]
+fn walk_guard_definition_commits_the_comparison_and_rejects_unbound_operands() {
+    let mut templates = BTreeSet::new();
+    let mut plans = BTreeSet::new();
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        let text = format!("MATCH (a)-[r:R*1..3 WHERE r.p {op} 3]->(b) RETURN a,b");
+        let template = PreparedGraphText::prepare(&text, symbols).unwrap();
+        assert!(templates.insert(template.template_bytes()));
+        let bound = template.bind_parameters(&GqlParameters::new()).unwrap();
+        assert!(plans.insert(bound.canonical_bytes()));
+    }
+    let map = prepare("MATCH (a)-[r:R*1..3 {p:3}]->(b) RETURN a,b");
+    let equal = prepare("MATCH (a)-[r:R*1..3 WHERE r.p = 3]->(b) RETURN a,b");
+    assert_eq!(map.canonical_bytes(), equal.canonical_bytes());
+    for text in [
+        "MATCH (a)-[r:R*1..3 WHERE x.p > 0]->(b) RETURN a",
+        "MATCH (a)-[r:R*1..3 WHERE r.p > a.p]->(b) RETURN a",
+        "MATCH (a)-[r:R*1..3 WHERE r.p > 0 OR r.q < 2]->(b) RETURN a",
+        "MATCH (a)-[r:R*1..3 WHERE r.p > 0 AND]->(b) RETURN a",
+    ] {
+        let calls = Cell::new(0);
+        let result = PreparedGraphText::prepare(text, |kind, name| {
+            calls.set(calls.get() + 1);
+            symbols(kind, name)
+        });
+        assert!(result.is_err(), "{text}");
+        assert_eq!(calls.get(), 0, "{text}");
+    }
+}
+
+#[test]
 fn malformed_any_selectors_and_compound_paths_refuse_before_catalog_access() {
     for text in [
         "MATCH ANY 2 WALK (a)-[:R*1..3]->(b) RETURN a",

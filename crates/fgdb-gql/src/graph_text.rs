@@ -880,6 +880,13 @@ impl Number {
     }
 }
 
+struct WalkProperty<'a> {
+    key: Name<'a>,
+    comparison: IntegerComparison,
+    value: Box<crate::set_text::ReadValueTemplate>,
+    at: usize,
+}
+
 struct Edge<'a> {
     variable: Option<Name<'a>>,
     source: Name<'a>,
@@ -895,9 +902,9 @@ struct Edge<'a> {
     destination: Name<'a>,
     walk: Option<crate::GraphWalkBounds>,
     search: crate::algebra::GraphWalkSearch,
-    /// Equality constraints on every traversed relationship, before path
-    /// selection. The values are constant templates rebound per execution.
-    walk_properties: Vec<(Name<'a>, Box<crate::set_text::ReadValueTemplate>, usize)>,
+    /// Comparisons on every traversed relationship, before path selection.
+    /// The values are closed templates rebound once per execution.
+    walk_properties: Vec<WalkProperty<'a>>,
 }
 enum Filter<'a> {
     PathCapture(Name<'a>),
@@ -2495,6 +2502,7 @@ enum BoundFilter {
     WalkProperty {
         edge: usize,
         key: PropertyKeyId,
+        comparison: IntegerComparison,
         value: Box<crate::set_text::ReadValueTemplate>,
         at: usize,
     },
@@ -2891,9 +2899,18 @@ impl PreparedGraphText {
         fn append_filter(bytes: &mut Vec<u8>, filter: &BoundFilter) {
             match filter {
                 BoundFilter::WalkProperty {
-                    edge, key, value, ..
+                    edge,
+                    key,
+                    comparison,
+                    value,
+                    ..
                 } => {
-                    bytes.push(4);
+                    if *comparison == IntegerComparison::Equal {
+                        bytes.push(4);
+                    } else {
+                        bytes.push(5);
+                        bytes.push(comparison_tag(*comparison));
+                    }
                     bytes.extend_from_slice(&(*edge as u64).to_be_bytes());
                     bytes.extend_from_slice(&key.0.to_be_bytes());
                     value.append_template_transcript(bytes);

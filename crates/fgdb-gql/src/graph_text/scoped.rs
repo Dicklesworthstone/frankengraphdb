@@ -365,15 +365,16 @@ fn resolve_pattern_with_captures<'a>(
             ),
         };
         built(edge.relation.map_or(edge.source.at, |name| name.at), result)?;
-        for (key, value, at) in &edge.walk_properties {
-            let GraphSymbol::Property(key) = symbol(GraphSymbolKind::Property, *key)? else {
+        for predicate in &edge.walk_properties {
+            let GraphSymbol::Property(key) = symbol(GraphSymbolKind::Property, predicate.key)? else {
                 unreachable!("symbol domain is checked by the shared resolver")
             };
             numeric.push(BoundFilter::WalkProperty {
                 edge: edge_at,
                 key,
-                value: value.clone(),
-                at: *at,
+                comparison: predicate.comparison,
+                value: predicate.value.clone(),
+                at: predicate.at,
             });
         }
         if let Some(variable) = edge.variable {
@@ -550,12 +551,13 @@ pub(super) fn bind_builder(
         if let BoundFilter::WalkProperty {
             edge,
             key,
+            comparison,
             value,
             at,
         } = filter
         {
             let value = boolean::bind_stored_literal(value, values, *at)?;
-            built(*at, builder.filter_walk_edge(*edge, *key, value))?;
+            built(*at, builder.compare_walk_edge(*edge, *key, *comparison, value))?;
             continue;
         }
         if let BoundFilter::PathLength {
@@ -1235,9 +1237,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        if ahead.next()?.kind != TokenKind::Punct(b']')
-            || ahead.next()?.kind != TokenKind::Punct(b'-')
-        {
+        let after_map = ahead.next()?.kind;
+        // A guard after the map belongs to the same per-hop filter. Its
+        // quantifier is checked after the complete relationship is read.
+        if matches!(after_map, TokenKind::Word(word) if word.eq_ignore_ascii_case("WHERE")) {
+            return Ok(true);
+        }
+        if after_map != TokenKind::Punct(b']') || ahead.next()?.kind != TokenKind::Punct(b'-') {
             return Ok(false);
         }
         let mut next = ahead.next()?.kind;
@@ -1246,6 +1252,51 @@ impl<'a> Parser<'a> {
         }
         Ok(next == TokenKind::Punct(b'{'))
     }
+    /// Each conjunct tests the current relationship. Outer graph bindings
+    /// and the destination become available only after traversal.
+    fn walk_property_guard(
+        &mut self,
+        variable: Option<Name<'a>>,
+        properties: &mut Vec<WalkProperty<'a>>,
+    ) -> Result<Option<usize>, GraphPatternTextError> {
+        let start = self.current.at;
+        if !self.take_word("WHERE")? {
+            return Ok(None);
+        }
+        let variable = variable.ok_or_else(|| {
+            error(
+                start,
+                GraphPatternTextErrorKind::Expected("named relationship in per-hop WHERE"),
+            )
+        })?;
+        loop {
+            self.capacity(
+                self.predicates,
+                MAX_PATTERN_PREDICATES,
+                crate::algebra::PatternLimitDimension::Predicates,
+            )?;
+            let binding = self.name()?;
+            if binding.text != variable.text {
+                return Err(error(binding.at, GraphPatternTextErrorKind::UnknownVariable));
+            }
+            self.punct(b'.', ".")?;
+            let key = self.schema_name()?;
+            let comparison = self.comparison()?;
+            let at = self.current.at;
+            let value = self.walk_comparison_operand()?;
+            properties.push(WalkProperty {
+                key,
+                comparison,
+                value,
+                at,
+            });
+            self.predicates += 1;
+            if !self.take_word("AND")? {
+                return Ok(Some(start));
+            }
+        }
+    }
+
     /// One positive-pattern parser, used at the root and in each scope. Both
     /// relationship quantifier spellings retain the native path semantics.
     /// Restricted native patterns contain one finite atom; separate MATCH
@@ -1311,8 +1362,8 @@ impl<'a> Parser<'a> {
                 let incoming = self.take(b'<')?;
                 self.punct(b'-', "-")?;
                 let mut alternatives = Vec::new();
-                let mut walk_properties = Vec::new();
-                let (variable, relation, walk) = if self.take(b'[')? {
+                let mut walk_properties: Vec<WalkProperty<'a>> = Vec::new();
+                let (variable, relation, walk, guard_at) = if self.take(b'[')? {
                     let variable = if matches!(self.current.kind, TokenKind::Word(_)) {
                         Some(self.name()?)
                     } else {
@@ -1353,11 +1404,7 @@ impl<'a> Parser<'a> {
                                         PatternLimitDimension::Predicates,
                                     )?;
                                     let key = self.schema_name()?;
-                                    if walk_properties.iter().any(
-                                        |(existing, _, _): &(Name<'a>, _, _)| {
-                                            existing.text == key.text
-                                        },
-                                    ) {
+                                    if walk_properties.iter().any(|test| test.key.text == key.text) {
                                         return Err(error(
                                             key.at,
                                             GraphPatternTextErrorKind::Expected(
@@ -1373,7 +1420,12 @@ impl<'a> Parser<'a> {
                                             "constant property parser returns its template"
                                         )
                                     };
-                                    walk_properties.push((key, value, at));
+                                    walk_properties.push(WalkProperty {
+                                        key,
+                                        comparison: IntegerComparison::Equal,
+                                        value,
+                                        at,
+                                    });
                                     self.predicates += 1;
                                     if !self.take(b',')? {
                                         break;
@@ -1393,16 +1445,27 @@ impl<'a> Parser<'a> {
                     } else {
                         variable
                     };
+                    let guard_at = self.walk_property_guard(variable, &mut walk_properties)?;
                     self.punct(b']', "]")?;
-                    (variable, relation, walk)
+                    (variable, relation, walk, guard_at)
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 };
                 let bound_at = self.current.at;
                 self.punct(b'-', "-")?;
                 // openCypher `<-->` matches either direction, as `--` does.
                 let outgoing = self.take(b'>')?;
                 let walk = self.relationship_walk_bounds(walk)?;
+                if let Some(at) = guard_at
+                    && walk.is_none()
+                {
+                    return Err(error(
+                        at,
+                        GraphPatternTextErrorKind::Expected(
+                            "a quantified relationship for per-hop WHERE",
+                        ),
+                    ));
+                }
                 // Shape only, so before any catalog call: an omitted upper
                 // bound needs a repetition rule that ends (the compiler
                 // checks the same rule for every builder).

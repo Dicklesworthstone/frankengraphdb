@@ -100,6 +100,18 @@ EXPLAIN (CERTIFICATE) MATCH (a:Person)-[:KNOWS]->(b) RETURN count(*);
 
 ---
 
+### Shortest paths with per-hop property filters
+
+A quantified relationship can test each candidate edge before shortest-path selection. This query finds the fewest flights from a given airport when every flight costs at most the supplied fare:
+
+```gql
+MATCH p = ALL SHORTEST WALK
+    (a:Airport {code: $origin})-[f:FLIGHT WHERE f.fare <= $maxFare]->{1,4}(b)
+RETURN b.code, p
+```
+
+The guard compares a property of the named relationship with a literal, a parameter or a closed expression. It accepts `=`, `<>`, `!=`, `<`, `<=`, `>` and `>=`, with `AND` between comparisons. Missing or NULL properties fail ordinary comparisons. The same guard works inside `[f:FLIGHT*1..4 WHERE ...]` and with ordinary quantified walks. An ineligible direct edge leaves a longer qualifying route available. `ALL SHORTEST` retains tied qualifying routes, including parallel edges.
+
 ### Correlated filters in OPTIONAL MATCH
 
 An `OPTIONAL MATCH` after `WITH`, `UNWIND` or a returning `CALL` can filter its candidate matches with correlated `EXISTS`/`NOT EXISTS`, `COUNT { ... }`, and pattern-comprehension or list predicates. For example:

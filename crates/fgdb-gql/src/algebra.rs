@@ -225,11 +225,12 @@ pub enum IntegerComparison {
     LessOrEqual,
 }
 
-/// A checked per-hop equality operand. Plan diagnostics reveal its property
+/// A checked per-hop comparison operand. Plan diagnostics reveal its property
 /// key, but never the bound property value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WalkEdgePredicate {
     pub(crate) key: PropertyKeyId,
+    pub(crate) comparison: IntegerComparison,
     pub(crate) value: CanonicalPropertyValue,
 }
 impl core::fmt::Debug for WalkEdgePredicate {
@@ -242,9 +243,23 @@ impl core::fmt::Debug for WalkEdgePredicate {
 }
 
 pub(crate) fn append_walk_predicates(bytes: &mut Vec<u8>, predicates: &[WalkEdgePredicate]) {
-    bytes.extend_from_slice(&(predicates.len() as u64).to_be_bytes());
-    for WalkEdgePredicate { key, value } in predicates {
+    // The high bit distinguishes typed comparisons from the original
+    // equality-only encoding. Predicate counts are bounded by the builder.
+    let comparisons = predicates
+        .iter()
+        .any(|predicate| predicate.comparison != IntegerComparison::Equal);
+    let count = predicates.len() as u64 | (u64::from(comparisons) << 63);
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for WalkEdgePredicate {
+        key,
+        comparison,
+        value,
+    } in predicates
+    {
         bytes.extend_from_slice(&key.0.to_be_bytes());
+        if comparisons {
+            bytes.push(comparison.tag());
+        }
         let encoded = value
             .encode()
             .expect("walk predicate values are validated by the pattern builder");
@@ -1434,6 +1449,48 @@ mod tests {
             .with_relation("S", RelationId(2))
             .with_label("L", LabelId(3))
             .with_property("n", PropertyKeyId(4))
+    }
+
+    #[test]
+    fn equality_walk_filters_keep_the_original_bytes_and_ordered_tests_are_disjoint() {
+        let value = CanonicalPropertyValue::from(CanonicalScalar::Int(17));
+        let encoded = value.encode().unwrap();
+        let predicates = |comparison| WalkEdgePredicate {
+            key: PropertyKeyId(9),
+            comparison,
+            value: value.clone(),
+        };
+        let mut original = 1u64.to_be_bytes().to_vec();
+        original.extend_from_slice(&9u64.to_be_bytes());
+        original.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
+        original.extend_from_slice(&encoded);
+        let mut equality = Vec::new();
+        append_walk_predicates(&mut equality, &[predicates(IntegerComparison::Equal)]);
+        assert_eq!(equality, original);
+
+        let mut variants = std::collections::BTreeSet::new();
+        for comparison in [
+            IntegerComparison::Equal,
+            IntegerComparison::NotEqual,
+            IntegerComparison::Less,
+            IntegerComparison::LessOrEqual,
+            IntegerComparison::Greater,
+            IntegerComparison::GreaterOrEqual,
+        ] {
+            for ordering in [false, true] {
+                let mut pair = [predicates(IntegerComparison::Equal), predicates(comparison)];
+                if ordering {
+                    pair.reverse();
+                }
+                let mut bytes = Vec::new();
+                append_walk_predicates(&mut bytes, &pair);
+                assert_eq!(bytes[0] & 0x80 != 0, comparison != IntegerComparison::Equal);
+                assert_eq!(
+                    variants.insert(bytes),
+                    !ordering || comparison != IntegerComparison::Equal
+                );
+            }
+        }
     }
 
     #[test]

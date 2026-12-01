@@ -1234,6 +1234,7 @@ fn walk_field_bounds_are_independent_and_never_drop_hidden_sort_fields() {
     let edge_predicates: Vec<_> = (0..PropertySelection::CAPACITY)
         .map(|index| WalkEdgePredicate {
             key: PropertyKeyId(100 + index as u64),
+            comparison: crate::algebra::IntegerComparison::Equal,
             value: CanonicalScalar::Int(1).into(),
         })
         .collect();
@@ -1247,6 +1248,7 @@ fn walk_field_bounds_are_independent_and_never_drop_hidden_sort_fields() {
     let mut too_many_edges = edge_predicates.clone();
     too_many_edges.push(WalkEdgePredicate {
         key: PropertyKeyId(u64::MAX),
+        comparison: crate::algebra::IntegerComparison::Equal,
         value: CanonicalScalar::Int(1).into(),
     });
     physical.edge_predicates = Arc::from(too_many_edges);
@@ -1710,6 +1712,38 @@ fn shortest_scalar_edge_filters_precede_canonical_selection() {
                 native_with_edge_properties(&logical, &source.data),
                 expected
             );
+            assert_eq!(drain(logical, source), expected);
+        }
+    }
+}
+
+#[test]
+fn range_guard_matches_preselected_edge_oracle_in_eager_and_streaming_walks() {
+    for direction in [
+        GlaDirection::Forward,
+        GlaDirection::Reverse,
+        GlaDirection::Undirected,
+    ] {
+        let text = statement(direction, 0, 3).replace(
+            "[:R*0..3]",
+            "[r:R*0..3 WHERE r.p > 6 AND r.p <= 7 AND r.q <> true]",
+        );
+        for search in [
+            GraphWalkSearch::All,
+            GraphWalkSearch::AnyShortest,
+            GraphWalkSearch::AllShortest,
+        ] {
+            let source = scalar_edges(31);
+            let selected = Data {
+                // The lone admitted edge has p=7.0 and q=false. Other
+                // candidates have q=true, an absent field, or a text p.
+                edges: vec![(EId(5), IDS[0], IDS[1])],
+                edge_properties: BTreeMap::new(),
+                vertices: source.data.vertices.clone(),
+            };
+            let expected = oracle(&selected, direction, 0, 3, search, false);
+            let logical = definition(&text, search, false);
+            assert_eq!(native_with_edge_properties(&logical, &source.data), expected);
             assert_eq!(drain(logical, source), expected);
         }
     }

@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::GraphWalkBounds;
-use crate::algebra::{EdgeRelation, GraphWalkSearch, IntegerComparison, WalkEdgePredicate};
+use crate::algebra::{EdgeRelation, GraphWalkSearch, WalkEdgePredicate};
 use crate::stream::{AsyncVertexCandidate, AsyncVertexScanEvent, AsyncVertexScanRecord};
 
 mod projection;
@@ -975,7 +975,7 @@ fn accepted_target<S: AsyncGraphWalkSource, F: FnMut() -> Result<(), C>, C>(
             crate::algebra_exec::charge_stored_payload(actual, &mut control)?;
         }
         crate::algebra_exec::charge_stored_payload(&predicate.value, &mut control)?;
-        if !IntegerComparison::Equal.accepts_property_pair(
+        if !predicate.comparison.accepts_property_pair(
             actual,
             Some(&predicate.value),
             &mut control,

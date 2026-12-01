@@ -2151,6 +2151,7 @@ fn trail_collection_admission_keeps_unproved_profiles_refused_before_reads() {
                 };
                 edge_predicates.push(WalkEdgePredicate {
                     key: P,
+                    comparison: crate::algebra::IntegerComparison::Equal,
                     value: CanonicalScalar::Int(1).into(),
                 });
             }

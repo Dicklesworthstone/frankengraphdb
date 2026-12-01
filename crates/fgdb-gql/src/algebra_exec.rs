@@ -572,7 +572,7 @@ fn filter_identified_index<'a, E: From<crate::GraphIntegerError>>(
                             charge_stored_payload(actual, control)?;
                         }
                         charge_stored_payload(expected, control)?;
-                        if !crate::algebra::IntegerComparison::Equal.accepts_property_pair(
+                        if !predicate.comparison.accepts_property_pair(
                             actual,
                             Some(expected),
                             control,
