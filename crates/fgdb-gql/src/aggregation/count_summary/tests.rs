@@ -189,7 +189,10 @@ fn run<const RUNS: bool>(
     let source = query.count_metadata_source().expect("checked count shape");
     let examined = match source {
         GraphCountSource::Vertices | GraphCountSource::Label(_) => vertices.len() as u64,
-        GraphCountSource::Edges | GraphCountSource::Relation(_) => edges.len() as u64,
+        GraphCountSource::Edges
+        | GraphCountSource::Relation(_)
+        | GraphCountSource::UndirectedEdges
+        | GraphCountSource::UndirectedRelation(_) => edges.len() as u64,
     };
     let matching = match source {
         GraphCountSource::Vertices | GraphCountSource::Edges => examined,
@@ -198,6 +201,14 @@ fn run<const RUNS: bool>(
             .iter()
             .filter(|&&(_, actual, _)| actual == relation)
             .count() as u64,
+        GraphCountSource::UndirectedEdges | GraphCountSource::UndirectedRelation(_) => edges
+            .iter()
+            .filter(|&&(_, relation, _)| {
+                source == GraphCountSource::UndirectedEdges
+                    || source == GraphCountSource::UndirectedRelation(relation)
+            })
+            .map(|&(src, _, dst)| 1 + u64::from(src != dst))
+            .sum(),
     };
     let records = vertices.len() as u64
         + if matches!(
@@ -539,6 +550,8 @@ fn universal_endpoint_labels_use_exact_population_proofs_and_the_native_finalize
         "MATCH (a:L)<-[:R]-(b:M) RETURN COUNT(*) AS n,COUNT(b) AS again",
         "MATCH (a:L:M)-[]->(b:L) RETURN COUNT(a) AS n HAVING COUNT(a) > 0",
         "MATCH (a:L)-[:R]->(b) RETURN COUNT(*) AS n ORDER BY n LIMIT 0",
+        "MATCH (a:L)-[:R]-(b:M) RETURN COUNT(*) AS n,COUNT(b) AS again",
+        "MATCH (a:L:M)-[]-(b:L) RETURN COUNT(a) AS n HAVING COUNT(a) > 0",
     ] {
         let query = query(text);
         assert!(query.count_metadata_source().is_none(), "{text}");
@@ -551,6 +564,9 @@ fn universal_endpoint_labels_use_exact_population_proofs_and_the_native_finalize
                     GraphCountSource::Edges => 4,
                     GraphCountSource::Relation(RelationId(1)) => 3,
                     GraphCountSource::Relation(_) => 1,
+                    GraphCountSource::UndirectedEdges => 7,
+                    GraphCountSource::UndirectedRelation(RelationId(1)) => 5,
+                    GraphCountSource::UndirectedRelation(_) => 2,
                 }))
             })
             .unwrap()
@@ -618,7 +634,7 @@ fn endpoint_label_metadata_refuses_unknown_subsets_and_unsupported_intersections
     }
     for text in [
         "MATCH (a:L)-[:R]->(b) WHERE a.p = 1 RETURN COUNT(*) AS n",
-        "MATCH (a:L)-[:R]-(b:L) RETURN COUNT(*) AS n",
+        "MATCH (a:L)-[:R]-(b:L) RETURN COUNT(DISTINCT b) AS n",
         "MATCH (a:L)-[:R]->(b)-[:R]->(c) RETURN COUNT(*) AS n",
         "MATCH (a:L)-[:R]->(a) RETURN COUNT(*) AS n",
         "MATCH (a:L)-[:R]->(b:L) RETURN COUNT(DISTINCT b) AS n",
@@ -687,7 +703,7 @@ fn wildcard_directed_counts_admit_only_exact_metadata() {
         }
     }
     for text in [
-        "MATCH (a)-[r]-(b) RETURN COUNT(*) AS n",
+        "MATCH (a)-[r]-(b) RETURN COUNT(DISTINCT r) AS n",
         "MATCH (a)-[:R|S]->(b) RETURN COUNT(*) AS n",
         "MATCH (a)-[r]->(b:L) RETURN COUNT(*) AS n",
         "MATCH (a)-[r]->(b) WHERE a.p IS NULL RETURN COUNT(*) AS n",
@@ -708,12 +724,32 @@ fn wildcard_directed_counts_admit_only_exact_metadata() {
 
 #[test]
 fn relation_alternations_sum_each_disjoint_population_once() {
-    let r = GraphCountSource::Relation(RelationId(1));
-    let s = GraphCountSource::Relation(RelationId(2));
-    for text in [
-        "MATCH (a)-[:S|R|S]->(b) RETURN COUNT(*) AS n, COUNT(b) AS m",
-        "MATCH (a)<-[e:S|R]-(b) RETURN COUNT(DISTINCT e) AS n",
+    for (text, undirected) in [
+        (
+            "MATCH (a)-[:S|R|S]->(b) RETURN COUNT(*) AS n, COUNT(b) AS m",
+            false,
+        ),
+        (
+            "MATCH (a)<-[e:S|R]-(b) RETURN COUNT(DISTINCT e) AS n",
+            false,
+        ),
+        (
+            "MATCH (a)-[:S|R|S]-(b) RETURN COUNT(*) AS n, COUNT(b) AS m",
+            true,
+        ),
+        ("MATCH (a)-[e:S|R]-(b) RETURN COUNT(e) AS n", true),
     ] {
+        let (r, s) = if undirected {
+            (
+                GraphCountSource::UndirectedRelation(RelationId(1)),
+                GraphCountSource::UndirectedRelation(RelationId(2)),
+            )
+        } else {
+            (
+                GraphCountSource::Relation(RelationId(1)),
+                GraphCountSource::Relation(RelationId(2)),
+            )
+        };
         let query = query(text);
         assert!(query.can_count_relation_alternation());
         assert!(
@@ -763,7 +799,7 @@ fn relation_alternations_sum_each_disjoint_population_once() {
         assert!(matches!(failure, Err("cancelled")));
     }
     for text in [
-        "MATCH (a)-[:R|S]-(b) RETURN COUNT(*) AS n",
+        "MATCH (a)-[r:R|S]-(b) RETURN COUNT(DISTINCT r) AS n",
         "MATCH (a)-[:R|S]->(b) RETURN COUNT(DISTINCT a) AS n",
         "MATCH (a)-[e:R|S]->(b) RETURN COUNT(e.p) AS n",
         "MATCH (a)-[:R|S]->(a) RETURN COUNT(*) AS n",
@@ -852,7 +888,7 @@ fn identity_counts_require_a_proven_nonnull_occurrence() {
         "MATCH (a)-[r:R]->(b) RETURN COUNT(DISTINCT b) AS n",
         "MATCH (a)-[r:R]->(b) RETURN COUNT(DISTINCT r) AS n, COUNT(DISTINCT b) AS m",
         "MATCH (a)-[r:R]->(a) RETURN COUNT(r) AS n",
-        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n",
         "MATCH (a:L)-[r:R]->(b) RETURN COUNT(r) AS n",
         "MATCH (a)-[r:R]->(b)-[:R]->(c) RETURN COUNT(r) AS n",
         "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) RETURN COUNT(r) AS n",
@@ -916,6 +952,132 @@ fn edge_identity_metadata_matches_real_parallel_and_loop_occurrences() {
             );
         }
     }
+}
+
+#[test]
+fn undirected_metadata_matches_independently_enumerated_orientations() {
+    let vertices = [VId(0), VId(7), VId(u128::MAX)];
+    let edges = [
+        (EId(0), vertices[0], RelationId(1), vertices[1]),
+        (EId(u128::MAX), vertices[0], RelationId(1), vertices[1]),
+        (EId(8), vertices[1], RelationId(1), vertices[0]),
+        (EId(9), vertices[1], RelationId(1), vertices[1]),
+        (EId(10), vertices[2], RelationId(2), vertices[0]),
+        (EId(11), vertices[2], RelationId(2), vertices[2]),
+    ];
+    let policy = GqlQueryPolicy::new(100, 100, 1_000_000, 100_000);
+    for text in [
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n, COUNT(a) AS m, COUNT(b) AS k, COUNT(*) AS total",
+        "MATCH (a)-[r]-(b) RETURN COUNT(r) AS n",
+        "MATCH (a)-[:S]-(b) RETURN COUNT(*) AS n",
+        "MATCH (a)-[r:T]-(b) RETURN COUNT(r) AS n",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) + 1 AS n HAVING n > 2 ORDER BY n DESC LIMIT 1",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n SKIP 1 LIMIT 0",
+        "MATCH (a)-[r:R]-(b) RETURN 1 / (COUNT(r) - COUNT(*)) AS n LIMIT 0",
+    ] {
+        let query = query(text);
+        let source = query.count_metadata_source().expect(text);
+        assert!(query.count_summary_source().is_none());
+        assert!(query.prepare_count_summary(source, 10, 10).is_none());
+        for wrong in [
+            GraphCountSource::Edges,
+            GraphCountSource::Relation(RelationId(1)),
+        ] {
+            assert!(query.prepare_count_metadata(wrong, 10).is_none());
+        }
+        for source_edges in [edges.as_slice(), &[]] {
+            let mut bindings = Vec::new();
+            for &(eid, src, relation, dst) in source_edges {
+                bindings.push((eid, src, relation, dst));
+                if src != dst {
+                    bindings.push((eid, dst, relation, src));
+                }
+            }
+            let matching = bindings
+                .iter()
+                .filter(|(_, _, relation, _)| match source {
+                    GraphCountSource::UndirectedEdges => true,
+                    GraphCountSource::UndirectedRelation(wanted) => *relation == wanted,
+                    _ => panic!("undirected root"),
+                })
+                .count() as u64;
+            let expected = query.execute_governed_with_identified_properties(
+                (vertices.len() + source_edges.len()) as u64,
+                vertices,
+                source_edges.iter().copied(),
+                |_, _| -> Result<bool, ()> { panic!("no vertex predicate") },
+                |_, _| -> Result<Option<&CanonicalPropertyValue>, ()> {
+                    panic!("identity counts cannot read a property")
+                },
+                policy,
+                || Ok::<(), usize>(()),
+            );
+            let actual = run_metadata::<false>(&query, matching, policy, None).0;
+            assert_eq!(
+                actual.as_ref().map(|result| &result.value),
+                expected.as_ref().map(|result| &result.value),
+                "{text}"
+            );
+        }
+    }
+    for text in [
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n, COUNT(DISTINCT r) AS m",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT a) AS n",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT b) AS n",
+        "MATCH (a)-[r:R]-(a) RETURN COUNT(*) AS n",
+        "MATCH (a)-[r:R]-(b) WHERE r.p IS NULL RETURN COUNT(*) AS n",
+    ] {
+        let query = query(text);
+        assert!(query.count_metadata_source().is_none(), "{text}");
+        assert!(
+            query
+                .prepare_count_metadata_with_universal_labels(|_| -> Result<Option<u64>, ()> {
+                    panic!("unsupported multiplicity must not touch metadata: {text}")
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn undirected_metadata_obeys_each_finalizer_budget_and_cancellation_boundary() {
+    fn check<const RUNS: bool>() {
+        for text in [
+            "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n, COUNT(*) AS m",
+            "MATCH (a)-[]-(b) RETURN COUNT(*) AS n HAVING n > 0 LIMIT 0",
+        ] {
+            let query = query(text);
+            let policy = GqlQueryPolicy::new(1, 10, 10_000, 10_000);
+            let (result, calls) = run_metadata::<RUNS>(&query, 7, policy, None);
+            let result = result.unwrap();
+            for stop in 1..=calls.len() {
+                let (outcome, observed) = run_metadata::<RUNS>(&query, 7, policy, Some(stop));
+                assert!(matches!(outcome, Err(GqlQueryError::Interrupted(at)) if at == stop));
+                assert_eq!(observed.len(), stop);
+            }
+            let exact = GqlQueryPolicy::new(
+                1,
+                result.rows.result_rows,
+                result.evaluator.work_units,
+                result.evaluator.scratch_entries,
+            );
+            assert_eq!(
+                run_metadata::<RUNS>(&query, 7, exact, None).0.unwrap(),
+                result
+            );
+            for refused in [
+                GqlQueryPolicy::new(0, 10, 10_000, 10_000),
+                GqlQueryPolicy::new(1, 10, result.evaluator.work_units - 1, 10_000),
+                GqlQueryPolicy::new(1, 10, 10_000, result.evaluator.scratch_entries - 1),
+            ] {
+                assert!(run_metadata::<RUNS>(&query, 7, refused, None).0.is_err());
+            }
+        }
+    }
+    check::<false>();
+    check::<true>();
 }
 
 fn run_metadata<const RUNS: bool>(
@@ -990,6 +1152,9 @@ fn exact_metadata_keeps_the_native_finalizer_and_has_cardinality_independent_wor
                     }
                     GraphCountSource::Relation(relation) => {
                         edges.iter().filter(|&&(_, r, _)| r == relation).count() as u64
+                    }
+                    GraphCountSource::UndirectedEdges | GraphCountSource::UndirectedRelation(_) => {
+                        panic!("directed fixture")
                     }
                 };
                 let expected = run::<RUNS>(&query, &vertices, &edges, false, policy, None);

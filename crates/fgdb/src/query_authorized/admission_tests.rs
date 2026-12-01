@@ -816,12 +816,21 @@ fn relation_count_summaries_are_bounded_and_accounted() {
             core.count_source(GraphCountSource::Relation(RelationId(0))),
             expected
         );
+        assert_eq!(
+            core.edge_population(RelationId(0)),
+            (relations <= COUNT_SUMMARY_RELATIONS).then_some((1, 1))
+        );
+        assert_eq!(
+            core.count_source(GraphCountSource::UndirectedRelation(RelationId(0))),
+            None,
+            "orientation metadata must not substitute a scoped scan transcript"
+        );
         let before = core.bytes();
         let counts = core.positioned.as_mut().unwrap().counts.take();
-        let bytes = counts
-            .as_ref()
-            .map_or(0, |counts| counts.capacity() * std::mem::size_of::<u64>());
+        let bytes = counts.as_ref().map_or(0, |counts| {
+            counts.capacity() * std::mem::size_of::<(u64, u64)>()
+        });
         assert_eq!(before - core.bytes(), bytes);
-        assert!(bytes <= COUNT_SUMMARY_RELATIONS * std::mem::size_of::<u64>());
+        assert!(bytes <= COUNT_SUMMARY_RELATIONS * std::mem::size_of::<(u64, u64)>());
     }
 }

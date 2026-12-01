@@ -170,18 +170,30 @@ fn relation_union_counts_use_exact_generation_records_only_with_full_visibility(
         let scoped = full
             .attenuate(Restriction::Relations(Scope::only([S])))
             .unwrap();
+        let visible_endpoints = full
+            .attenuate(Restriction::Labels(Scope::only([A])))
+            .unwrap();
+        let short_nodes = full.attenuate(Restriction::MaxNodes(5)).unwrap();
         let exact = GqlQueryPolicy::new(2, 1, 10_000, 1_000);
         let short = GqlQueryPolicy::new(1, 1, 10_000, 1_000);
-        for text in [
-            "MATCH (a)<-[:S|R]-(b) RETURN COUNT(*) AS n",
-            "MATCH (a)-[r:S|R]->(b) RETURN COUNT(DISTINCT r) AS n",
+        for (text, expected, scoped_expected, endpoints_expected, historical) in [
+            ("MATCH (a)<-[:S|R]-(b) RETURN COUNT(*) AS n", 7, 2, 5, 8),
+            (
+                "MATCH (a)-[r:S|R]->(b) RETURN COUNT(DISTINCT r) AS n",
+                7,
+                2,
+                5,
+                8,
+            ),
+            ("MATCH (a)-[:S|R]-(b) RETURN COUNT(*) AS n", 13, 4, 9, 15),
+            ("MATCH (a)-[r:S|R]-(b) RETURN COUNT(r) AS n", 13, 4, 9, 15),
         ] {
             let query = prepare(text);
             let owner = db
                 .execute_graph_aggregate_governed(&cx, &query, exact)
                 .unwrap();
             assert_eq!(owner.rows.snapshot_records, 2);
-            assert_eq!(count(&owner.value), 7);
+            assert_eq!(count(&owner.value), expected);
             let view = db.read_session().unwrap();
             assert_eq!(
                 view.execute_graph_aggregate_governed(&cx, &query, exact)
@@ -205,7 +217,7 @@ fn relation_union_counts_use_exact_generation_records_only_with_full_visibility(
                     )
                     .unwrap()
                 ),
-                7
+                expected
             );
             assert_eq!(
                 count(
@@ -220,13 +232,43 @@ fn relation_union_counts_use_exact_generation_records_only_with_full_visibility(
                     )
                     .unwrap()
                 ),
-                2
+                scoped_expected
             );
+            assert_eq!(
+                count(
+                    &db.execute_graph_aggregate_authorized(
+                        &cx,
+                        &authority,
+                        &visible_endpoints,
+                        "main",
+                        &query,
+                        policy(),
+                        || 100,
+                    )
+                    .unwrap()
+                ),
+                endpoints_expected,
+                "global metadata must not expose hidden endpoints: {text}"
+            );
+            assert!(matches!(
+                db.execute_graph_aggregate_authorized(
+                    &cx,
+                    &authority,
+                    &short_nodes,
+                    "main",
+                    &query,
+                    exact,
+                    || 100,
+                ),
+                Err(QueryError::Authorization(
+                    fgdb_warden::Error::LimitExceeded(fgdb_warden::LimitDimension::Nodes)
+                ))
+            ));
             // At seq 2 the two parallel edges and self-loop are still live.
             let previous = view
                 .execute_graph_aggregate_governed_at(&cx, &query, CommitSeq(2), policy())
                 .unwrap();
-            assert_eq!(count(&previous.value), 8);
+            assert_eq!(count(&previous.value), historical);
         }
     });
     assert!(report.lab_test_passed(), "{report:?}");

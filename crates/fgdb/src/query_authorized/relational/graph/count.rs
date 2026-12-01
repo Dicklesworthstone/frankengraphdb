@@ -104,7 +104,12 @@ pub(super) fn admit(
                     examined += 1;
                     matching += u64::from(edge.relation == requested);
                     if let Some(collector) = &mut collector {
-                        collector.edges(edge.relation, 1, control)?;
+                        collector.edges(
+                            edge.relation,
+                            1,
+                            u64::from(edge.src == edge.dst),
+                            control,
+                        )?;
                     }
                     if let Some(recording) = &recording {
                         recording
@@ -162,10 +167,10 @@ pub(super) fn collect_core(
             return Ok(None);
         };
         for &relation in &positioned.relations {
-            let Some((_, count)) = core.count_source(GraphCountSource::Relation(relation)) else {
+            let Some((count, self_loops)) = core.edge_population(relation) else {
                 return Ok(None);
             };
-            collector.edges(relation, count, control)?;
+            collector.edges(relation, count, self_loops, control)?;
         }
     }
     collector.finish(control).map(Some)

@@ -58,7 +58,10 @@ fn source_run(
                     assert_eq!(tables.snapshot_records, count);
                     (count, count)
                 }
-                GraphCountSource::Edges | GraphCountSource::Label(_) => {
+                GraphCountSource::Edges
+                | GraphCountSource::Label(_)
+                | GraphCountSource::UndirectedEdges
+                | GraphCountSource::UndirectedRelation(_) => {
                     panic!("this input does not admit scan summaries")
                 }
                 GraphCountSource::Relation(relation) => {
@@ -240,6 +243,9 @@ fn cold_counts_publish_only_after_complete_output_and_survive_every_cancellation
             ("(a)-[:R]->(b)", 5, 5),
             ("(a)-[r]->(b)", 5, 5),
             ("(a)<-[r]-(b)", 5, 5),
+            ("(a)-[:R]-(b)", 9, 5),
+            ("(a)-[r]-(b)", 9, 5),
+            ("(a)-[:T]-(b)", 0, 5),
         ] {
             let plain = query(&format!("MATCH {pattern} RETURN COUNT(*) AS total"));
             let source = plain.count_metadata_source().unwrap();
@@ -287,6 +293,33 @@ fn cold_counts_publish_only_after_complete_output_and_survive_every_cancellation
                     .unwrap(),
                 Some(matching)
             );
+            if matches!(
+                source,
+                GraphCountSource::UndirectedEdges | GraphCountSource::UndirectedRelation(_)
+            ) {
+                assert_eq!(
+                    db.snapshot
+                        .exact_counts
+                        .lookup(GraphCountSource::Vertices, &mut |_| Ok::<_, ()>(()))
+                        .unwrap(),
+                    None,
+                    "edge admission does not prove the complete vertex population"
+                );
+                for (source, expected) in [
+                    (GraphCountSource::Edges, 5),
+                    (GraphCountSource::UndirectedEdges, 9),
+                    (GraphCountSource::UndirectedRelation(RelationId(1)), 9),
+                    (GraphCountSource::UndirectedRelation(RelationId(3)), 0),
+                ] {
+                    assert_eq!(
+                        db.snapshot
+                            .exact_counts
+                            .lookup(source, &mut |_| Ok::<_, ()>(()))
+                            .unwrap(),
+                        Some(expected)
+                    );
+                }
+            }
             let warm = execute_at(&db, &plain, at, policy, || Ok::<_, usize>(())).unwrap();
             assert_eq!(warm.value, full.value);
             assert_eq!(warm.rows.snapshot_records, 1);
@@ -310,6 +343,23 @@ fn cold_counts_publish_only_after_complete_output_and_survive_every_cancellation
                 );
             }
         }
+        // Relation alternatives also populate the complete histogram from
+        // physical edges, rather than treating emitted orientations as EIDs.
+        std::sync::Arc::make_mut(&mut db.snapshot).exact_counts = Default::default();
+        let union = query("MATCH (a)-[r:R|S]-(b) RETURN COUNT(r) AS total");
+        let cold = execute_at(&db, &union, at, policy, || Ok::<_, usize>(())).unwrap();
+        assert_eq!(cold.value[0].values()[0].as_count(), Some(9));
+        assert_eq!(cold.rows.snapshot_records, 5);
+        let warm = execute_at(
+            &db,
+            &union,
+            at,
+            GqlQueryPolicy::new(2, 1, 100_000, 100_000),
+            || Ok::<_, usize>(()),
+        )
+        .unwrap();
+        assert_eq!(warm.value, cold.value);
+        assert_eq!(warm.rows.snapshot_records, 2);
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }

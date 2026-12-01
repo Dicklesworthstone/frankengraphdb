@@ -28,12 +28,18 @@ pub enum GraphCountSource {
     /// their predicate reads and interleaved work/scratch transcript.
     Label(LabelId),
     Relation(RelationId),
+    /// Undirected binding occurrences: each non-loop edge contributes both
+    /// orientations, while a self-loop contributes once. This is not a count
+    /// of distinct relationships or endpoints.
+    UndirectedEdges,
+    /// Undirected binding occurrences of one relationship type.
+    UndirectedRelation(RelationId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CountInput {
     Single(GraphCountSource),
-    Alternatives(EdgeRelationSet),
+    Alternatives(EdgeRelationSet, GlaDirection),
     LabelIntersection,
 }
 
@@ -41,7 +47,7 @@ impl CountInput {
     fn single(self) -> Option<GraphCountSource> {
         match self {
             Self::Single(source) => Some(source),
-            Self::Alternatives(_) | Self::LabelIntersection => None,
+            Self::Alternatives(_, _) | Self::LabelIntersection => None,
         }
     }
 }
@@ -87,21 +93,34 @@ impl PreparedGraphAggregate {
             return None;
         }
         let operators = self.input.plan().operators();
-        let (mut source, slots) = match operators.first()? {
-            GlaOperator::ScanVertices => (CountInput::Single(GraphCountSource::Vertices), 1),
+        let (mut source, slots, undirected) = match operators.first()? {
+            GlaOperator::ScanVertices => (CountInput::Single(GraphCountSource::Vertices), 1, false),
             GlaOperator::ScanEdges {
                 relation,
-                direction: GlaDirection::Forward | GlaDirection::Reverse,
-            } => (
+                direction,
+            } if metadata || *direction != GlaDirection::Undirected => (
                 match relation {
                     EdgeRelation::One(relation) => {
-                        CountInput::Single(GraphCountSource::Relation(*relation))
+                        CountInput::Single(if *direction == GlaDirection::Undirected {
+                            GraphCountSource::UndirectedRelation(*relation)
+                        } else {
+                            GraphCountSource::Relation(*relation)
+                        })
                     }
-                    EdgeRelation::Any => CountInput::Single(GraphCountSource::Edges),
-                    EdgeRelation::Set(set) if metadata => CountInput::Alternatives(*set),
+                    EdgeRelation::Any => {
+                        CountInput::Single(if *direction == GlaDirection::Undirected {
+                            GraphCountSource::UndirectedEdges
+                        } else {
+                            GraphCountSource::Edges
+                        })
+                    }
+                    EdgeRelation::Set(set) if metadata => {
+                        CountInput::Alternatives(*set, *direction)
+                    }
                     EdgeRelation::Set(_) => return None,
                 },
                 2,
+                *direction == GlaDirection::Undirected,
             ),
             _ => return None,
         };
@@ -137,7 +156,10 @@ impl PreparedGraphAggregate {
                         && matches!(
                             source,
                             CountInput::Single(
-                                GraphCountSource::Edges | GraphCountSource::Relation(_)
+                                GraphCountSource::Edges
+                                    | GraphCountSource::Relation(_)
+                                    | GraphCountSource::UndirectedEdges
+                                    | GraphCountSource::UndirectedRelation(_)
                             )
                         )
                         && slot.ordinal() < slots
@@ -158,7 +180,7 @@ impl PreparedGraphAggregate {
                     && matches!(segments.as_slice(), [end] if end.ordinal() == 1)
                     && !edge_captures.contains(capture) =>
                 {
-                    // A directed edge root binds one existing relationship per
+                    // An edge root binds one existing relationship per
                     // occurrence. Its one-edge capture cannot be null, filter a
                     // row, or collapse parallel edges. No expansion or OPTIONAL
                     // is admitted by this shape, so captures cannot refer to a
@@ -185,9 +207,9 @@ impl PreparedGraphAggregate {
                             // either endpoint through parallel edges, loops,
                             // or different incident relationships.
                             ValueProjection::Vertex { .. } => slots == 1,
-                            // Every admitted one-edge capture names the root
-                            // edge's distinct EId, not its endpoint pair.
-                            ValueProjection::Path { .. } => true,
+                            // Directed roots visit each EId once. Undirected
+                            // roots repeat a non-loop EId in both orientations.
+                            ValueProjection::Path { .. } => !undirected,
                             _ => false,
                         })
                         .collect();
@@ -240,21 +262,24 @@ impl PreparedGraphAggregate {
     pub fn count_summary_source(&self) -> Option<GraphCountSource> {
         self.count_shape(false)
             .and_then(|shape| match shape.source.single()? {
-                GraphCountSource::Edges | GraphCountSource::Label(_) => None,
+                GraphCountSource::Edges
+                | GraphCountSource::Label(_)
+                | GraphCountSource::UndirectedEdges
+                | GraphCountSource::UndirectedRelation(_) => None,
                 source => Some(source),
             })
     }
 
     /// The exact current-snapshot cardinality this definition may consume.
-    /// Filterless directed edges may name one relation or match every type;
+    /// Filterless edges may name one relation or match every type;
     /// one vertex-label predicate also qualifies. COUNT of the root vertex,
     /// either edge endpoint, or the captured one-hop edge is equivalent to
     /// COUNT(*) because each admitted occurrence has that identity. DISTINCT
-    /// also qualifies for the root vertex or captured edge, whose identities
-    /// are unique per occurrence; repeated edge endpoints do not. Multiple
-    /// labels, property
-    /// predicates and label-filtered edge counts do
-    /// not: independent populations cannot prove an intersection's size.
+    /// also qualifies for the root vertex or a directed captured edge, whose
+    /// identities are unique per occurrence. Repeated endpoints and undirected
+    /// relationship captures require their ordinary DISTINCT evaluation.
+    /// Multiple labels, property predicates and label-filtered edge counts
+    /// need additional proofs of their intersection's size.
     #[must_use]
     pub fn count_metadata_source(&self) -> Option<GraphCountSource> {
         self.count_shape(true)
@@ -270,7 +295,7 @@ impl PreparedGraphAggregate {
             .and_then(|shape| shape.source.single())
     }
 
-    /// Whether this directed count can sum exact populations of disjoint
+    /// Whether this count can sum exact populations of disjoint
     /// relationship types. A host without a complete relation histogram at
     /// its selected cut can keep its ordinary scan strategy.
     #[must_use]
@@ -312,7 +337,13 @@ impl PreparedGraphAggregate {
     ) -> Option<PreparedGraphCount<'_>> {
         let shape = self.count_shape(false)?;
         if shape.source.single() != Some(source)
-            || matches!(source, GraphCountSource::Edges | GraphCountSource::Label(_))
+            || matches!(
+                source,
+                GraphCountSource::Edges
+                    | GraphCountSource::Label(_)
+                    | GraphCountSource::UndirectedEdges
+                    | GraphCountSource::UndirectedRelation(_)
+            )
             || matching > examined
             || (source == GraphCountSource::Vertices && examined != matching)
         {
@@ -349,7 +380,7 @@ impl PreparedGraphAggregate {
         })
     }
 
-    /// Bind exact current-generation counts, summing disjoint directed relation
+    /// Bind exact current-generation counts, summing disjoint relation
     /// alternatives or proving vertex-label intersections and universal endpoint
     /// labels over that same live vertex population.
     ///
@@ -412,13 +443,18 @@ impl PreparedGraphAggregate {
                 }
                 size
             }
-            CountInput::Alternatives(set) => {
+            CountInput::Alternatives(set, direction) => {
                 // Every edge has exactly one relation. The selector has
                 // already sorted and deduplicated its members; charge and
                 // witness each required lookup, including zero populations.
                 let mut total = 0_u64;
                 for &relation in set.relations() {
-                    let Some(count) = lookup(GraphCountSource::Relation(relation))? else {
+                    let source = if direction == GlaDirection::Undirected {
+                        GraphCountSource::UndirectedRelation(relation)
+                    } else {
+                        GraphCountSource::Relation(relation)
+                    };
+                    let Some(count) = lookup(source)? else {
                         return Ok(None);
                     };
                     let Some(next) = total.checked_add(count) else {
@@ -533,7 +569,10 @@ impl PreparedGraphCount<'_> {
                 .expect("scan summaries admit one source")
             {
                 GraphCountSource::Vertices => u128::from(self.examined) * (2 + visit_work),
-                GraphCountSource::Edges | GraphCountSource::Label(_) => {
+                GraphCountSource::Edges
+                | GraphCountSource::Label(_)
+                | GraphCountSource::UndirectedEdges
+                | GraphCountSource::UndirectedRelation(_) => {
                     unreachable!("this input admits exact metadata, never scan summaries")
                 }
                 GraphCountSource::Relation(_) => {

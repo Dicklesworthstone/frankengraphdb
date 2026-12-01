@@ -75,7 +75,7 @@ pub(super) type EdgeIdentity = (EId, VId, RelationId, VId);
 const POSITIONED_EDGE_BYTES: usize = 512 * 1024 * 1024;
 
 /// A fixed counter-table capacity, not a timing crossover. Counts reuse a
-/// positioned core's relation ordinals and retain at most 32 KiB. A wider
+/// positioned core's relation ordinals and retain at most 64 KiB. A wider
 /// catalog keeps the ordinary exact edge visitor without a summary.
 const COUNT_SUMMARY_RELATIONS: usize = 4096;
 
@@ -99,7 +99,8 @@ fn positioned_edge_bytes() -> usize {
 pub(super) struct PositionedEdges {
     pub(super) relations: Vec<RelationId>,
     pub(super) edges: Vec<fgdb_gql::PositionedEdge>,
-    counts: Option<Vec<u64>>,
+    /// (edge identities, self-loop identities), computed in the same pass.
+    counts: Option<Vec<(u64, u64)>>,
 }
 
 impl PositionedEdges {
@@ -109,7 +110,7 @@ impl PositionedEdges {
             + self
                 .counts
                 .as_ref()
-                .map_or(0, |counts| counts.capacity() * size_of::<u64>())
+                .map_or(0, |counts| counts.capacity() * size_of::<(u64, u64)>())
     }
 }
 
@@ -177,20 +178,31 @@ impl AdmittedCore {
             }
             // Labels and wildcard edges use exact metadata, never this
             // scan-summary transcript. Scoped admission keeps its predicates.
-            fgdb_gql::GraphCountSource::Label(_) | fgdb_gql::GraphCountSource::Edges => None,
+            fgdb_gql::GraphCountSource::Label(_)
+            | fgdb_gql::GraphCountSource::Edges
+            | fgdb_gql::GraphCountSource::UndirectedEdges
+            | fgdb_gql::GraphCountSource::UndirectedRelation(_) => None,
             fgdb_gql::GraphCountSource::Relation(relation) => {
-                if self.edges.is_empty() {
-                    return Some((0, 0));
-                }
-                let positioned = self.positioned.as_ref()?;
-                let counts = positioned.counts.as_ref()?;
-                let matching = positioned
-                    .relations
-                    .binary_search(&relation)
-                    .map_or(0, |at| counts[at]);
+                let (matching, _) = self.edge_population(relation)?;
                 Some((u64::try_from(self.edges.len()).ok()?, matching))
             }
         }
+    }
+
+    /// Exact relation populations from the already admitted, positioned core.
+    /// Loop counts share its bounded table; no query rescans the edge corpus.
+    pub(super) fn edge_population(&self, relation: RelationId) -> Option<(u64, u64)> {
+        if self.edges.is_empty() {
+            return Some((0, 0));
+        }
+        let positioned = self.positioned.as_ref()?;
+        let counts = positioned.counts.as_ref()?;
+        Some(
+            positioned
+                .relations
+                .binary_search(&relation)
+                .map_or((0, 0), |at| counts[at]),
+        )
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -355,11 +367,13 @@ impl Recording {
             }
             positioned.relations.sort_unstable();
             let mut counts = (positioned.relations.len() <= COUNT_SUMMARY_RELATIONS)
-                .then(|| vec![0_u64; positioned.relations.len()]);
+                .then(|| vec![(0_u64, 0_u64); positioned.relations.len()]);
             for edge in &mut positioned.edges {
                 edge.relation = renumbered[edge.relation as usize];
                 if let Some(counts) = &mut counts {
-                    counts[edge.relation as usize] += 1;
+                    let (edges, loops) = &mut counts[edge.relation as usize];
+                    *edges += 1;
+                    *loops += u64::from(edge.source == edge.destination);
                 }
             }
             positioned.counts = counts;

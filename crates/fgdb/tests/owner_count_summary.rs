@@ -189,6 +189,81 @@ fn owner_and_pinned_native_counts_keep_history_and_live_multiplicity() {
 }
 
 #[test]
+fn undirected_owner_counts_keep_historical_and_pinned_binding_multiplicity() {
+    let ((), report) = run_async_under_lab(0xc017_0028, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let commit = contexts.commit();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let first = history(&mut db, &commit).await;
+        let pinned = db.read_session().unwrap();
+        let one = GqlQueryPolicy::new(1, 10, 100_000, 100_000);
+        // The initial R fixture contributes 2 + 2 + 1 + 2 bindings. S adds
+        // two; deleting one parallel R edge removes exactly two bindings.
+        for (cut, expected) in [
+            (0, [0, 0, 0]),
+            (1, [7, 7, 0]),
+            (2, [9, 7, 2]),
+            (3, [7, 5, 2]),
+        ] {
+            for (pattern, expected) in ["(a)-[r]-(b)", "(a)-[r:R]-(b)", "(a)-[r:S]-(b)"]
+                .into_iter()
+                .zip(expected)
+            {
+                let query = aggregate(&format!("MATCH {pattern} RETURN COUNT(r) AS total"));
+                assert!(query.count_metadata_source().is_some());
+                assert!(query.count_summary_source().is_none());
+                let owned = db
+                    .execute_graph_aggregate_governed_at(&cx, &query, CommitSeq(cut), policy())
+                    .unwrap();
+                let viewed = pinned
+                    .execute_graph_aggregate_governed_at(&cx, &query, CommitSeq(cut), policy())
+                    .unwrap();
+                assert_eq!(owned, viewed);
+                assert_eq!(owned.value[0].values()[0].as_count(), Some(expected));
+                if cut == 3 {
+                    assert_eq!(owned.rows.snapshot_records, 1);
+                }
+                let native = format!(
+                    "MATCH {pattern} FOR SYSTEM_TIME AS OF SEQ {cut} RETURN COUNT(r) AS total"
+                );
+                assert_eq!(
+                    db.query(&cx, &native, &GqlParameters::new(), symbols, policy())
+                        .unwrap(),
+                    count_result(expected)
+                );
+            }
+        }
+        let query = aggregate("MATCH (a)-[r]-(b) RETURN COUNT(r) AS total");
+        let mut cascade = WriteBatch::new(R);
+        cascade.delete_vertex(VId(2));
+        db.write(&commit, cascade).await.unwrap();
+        let current = db
+            .execute_graph_aggregate_governed(&cx, &query, one)
+            .unwrap();
+        assert_eq!(current.value[0].values()[0].as_count(), Some(2));
+        assert_eq!(current.rows.snapshot_records, 1);
+        for view in [&first, &pinned] {
+            assert_eq!(
+                view.execute_graph_aggregate_governed(&cx, &query, one)
+                    .unwrap()
+                    .value[0]
+                    .values()[0]
+                    .as_count(),
+                Some(7)
+            );
+        }
+        db.compact(&commit).await.unwrap();
+        assert_eq!(
+            db.execute_graph_aggregate_governed(&cx, &query, one)
+                .unwrap(),
+            current
+        );
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn owner_count_limits_and_output_expressions_keep_the_native_finalizer() {
     let ((), report) = run_async_under_lab(0xc017_0012, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
@@ -204,9 +279,11 @@ fn owner_count_limits_and_output_expressions_keep_the_native_finalizer() {
             "MATCH (n) RETURN COUNT(*) + 1 AS total ORDER BY total DESC LIMIT 1",
             "MATCH (n) RETURN COUNT(*) AS total HAVING total < 0",
             "MATCH (a)-[:R]->(b) RETURN COUNT(*) AS total SKIP 1 LIMIT 0",
+            "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS total,COUNT(*) AS again",
+            "MATCH (a)-[]-(b) RETURN COUNT(*) AS total SKIP 1 LIMIT 0",
         ] {
             let query = aggregate(text);
-            assert!(query.count_summary_source().is_some(), "{text}");
+            assert!(query.count_metadata_source().is_some(), "{text}");
             let full = db
                 .execute_graph_aggregate_governed(&contexts.query(), &query, policy())
                 .unwrap();
@@ -355,6 +432,7 @@ fn exact_current_counts_do_not_grow_with_graph_or_require_query_warmup_after_reo
             .unwrap();
         let vertices = aggregate("MATCH (n) RETURN COUNT(*) AS total");
         let edges = aggregate("MATCH (a)-[:R]->(b) RETURN COUNT(*) AS total");
+        let undirected = aggregate("MATCH (a)-[:R]-(b) RETURN COUNT(*) AS total");
         let mut baseline = None;
         let mut pinned = None;
         for total in [1_u128, 32, 512] {
@@ -371,7 +449,7 @@ fn exact_current_counts_do_not_grow_with_graph_or_require_query_warmup_after_reo
                 batch.add_edge(EId(id), VId(id), VId(id), vec![]);
             }
             db.write(&contexts.commit(), batch).await.unwrap();
-            for query in [&vertices, &edges] {
+            for query in [&vertices, &edges, &undirected] {
                 let result = db
                     .execute_graph_aggregate_governed(&contexts.query(), query, policy())
                     .unwrap();
@@ -432,7 +510,7 @@ fn exact_current_counts_do_not_grow_with_graph_or_require_query_warmup_after_reo
             Database::open_read_view_with_vfs(&contexts.commit(), vfs.clone(), &dir, keys())
                 .await
                 .unwrap();
-        for (query, expected) in [(&vertices, 511), (&edges, 510)] {
+        for (query, expected) in [(&vertices, 511), (&edges, 510), (&undirected, 510)] {
             let first = reader
                 .execute_graph_aggregate_governed(&contexts.query(), query, one)
                 .unwrap();
@@ -442,6 +520,11 @@ fn exact_current_counts_do_not_grow_with_graph_or_require_query_warmup_after_reo
         let mut reopened = Database::open_with_vfs(&contexts.commit(), vfs, &dir, keys())
             .await
             .unwrap();
+        let undirected_cold = reopened
+            .execute_graph_aggregate_governed(&contexts.query(), &undirected, one)
+            .unwrap();
+        assert_eq!(undirected_cold.value[0].values()[0].as_count(), Some(510));
+        assert_eq!(undirected_cold.rows.snapshot_records, 1);
         let cold = reopened
             .execute_graph_aggregate_governed(&contexts.query(), &edges, one)
             .unwrap();
@@ -469,6 +552,24 @@ fn exact_current_counts_do_not_grow_with_graph_or_require_query_warmup_after_reo
             .unwrap();
         assert_eq!(old.value[0].values()[0].as_count(), Some(510));
         assert_eq!(old.rows.snapshot_records, 1);
+        assert_eq!(
+            reopened
+                .execute_graph_aggregate_governed(&contexts.query(), &undirected, one)
+                .unwrap()
+                .value[0]
+                .values()[0]
+                .as_count(),
+            Some(511)
+        );
+        assert_eq!(
+            reader
+                .execute_graph_aggregate_governed(&contexts.query(), &undirected, one)
+                .unwrap()
+                .value[0]
+                .values()[0]
+                .as_count(),
+            Some(510)
+        );
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }

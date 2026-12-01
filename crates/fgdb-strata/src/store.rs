@@ -5024,8 +5024,12 @@ pub enum AdmittedCountEvent<'a> {
     Work,
     /// The labels of one live vertex at the admitted root's frontier.
     Vertex(&'a [fgdb_delta_types::LabelId]),
-    /// The relation of one live edge at the admitted root's frontier.
-    Edge(fgdb_delta_types::RelationId),
+    /// One live edge at the admitted root's frontier. A self-loop binds one
+    /// orientation in an undirected scan; every other edge binds two.
+    Edge {
+        relation: fgdb_delta_types::RelationId,
+        self_loop: bool,
+    },
 }
 
 impl RootWalk {
@@ -5037,7 +5041,10 @@ impl RootWalk {
         for entry in self.history.latest_statements() {
             visit(AdmittedCountEvent::Work)?;
             if entry.visible_at(frontier) {
-                visit(AdmittedCountEvent::Edge(entry.relation))?;
+                visit(AdmittedCountEvent::Edge {
+                    relation: entry.relation,
+                    self_loop: entry.src == entry.dst,
+                })?;
             }
         }
         Ok(())

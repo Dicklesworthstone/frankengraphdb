@@ -3,9 +3,27 @@
 // neither the live graph nor its property payloads are materialized.
 
 struct CountMembership {
-    before: bool,
-    after: bool,
+    before: u8,
+    after: u8,
     live: bool,
+}
+
+fn count_edge_multiplicity(
+    source: fgdb_gql::GraphCountSource,
+    relation: RelationId,
+    src: VId,
+    dst: VId,
+) -> u8 {
+    use fgdb_gql::GraphCountSource;
+    match source {
+        GraphCountSource::Edges => 1,
+        GraphCountSource::Relation(wanted) => u8::from(relation == wanted),
+        GraphCountSource::UndirectedEdges => 1 + u8::from(src != dst),
+        GraphCountSource::UndirectedRelation(wanted) if relation == wanted => {
+            1 + u8::from(src != dst)
+        }
+        _ => 0,
+    }
 }
 
 fn count_label_member<E>(
@@ -45,9 +63,9 @@ fn count_basis_membership<E>(
                     }
                     _ => false,
                 };
-                (true, member)
+                (true, u8::from(member))
             } else {
-                (false, false)
+                (false, 0)
             }
         }
         ElementId::Edge(eid) => {
@@ -58,16 +76,11 @@ fn count_basis_membership<E>(
                 control,
             )? {
                 control(SourceEvent::SnapshotRecord)?;
-                let member = match source {
-                    GraphCountSource::Edges => true,
-                    GraphCountSource::Relation(relation) => {
-                        snapshot.blocks[block][row].relation == relation
-                    }
-                    _ => false,
-                };
+                let edge = &snapshot.blocks[block][row];
+                let member = count_edge_multiplicity(source, edge.relation, edge.src, edge.dst);
                 (true, member)
             } else {
-                (false, false)
+                (false, 0)
             }
         }
     };
@@ -101,7 +114,7 @@ fn count_transition<'a, E>(
 fn count_created<E>(
     changes: &mut BTreeMap<ElementId, CountMembership>,
     element: ElementId,
-    member: bool,
+    member: u8,
     control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
 ) -> Result<(), E> {
     use std::collections::btree_map::Entry;
@@ -117,7 +130,7 @@ fn count_created<E>(
             // Canonical creates already prove absence at the preparation's
             // basis. Do not probe or copy an unrelated stored payload again.
             entry.insert(CountMembership {
-                before: false,
+                before: 0,
                 after: member,
                 live: true,
             });
@@ -190,7 +203,12 @@ impl WriteTxn {
                             }
                             _ => true,
                         };
-                        count_created(&mut changes, ElementId::Vertex(*vid), member, control)?;
+                        count_created(
+                            &mut changes,
+                            ElementId::Vertex(*vid),
+                            u8::from(member),
+                            control,
+                        )?;
                     }
                     DeltaRow::LabelMembership {
                         vid, label, after, ..
@@ -203,13 +221,16 @@ impl WriteTxn {
                             ElementId::Vertex(*vid),
                             control,
                         )?;
-                        change.after = change.live && *after;
+                        change.after = u8::from(change.live && *after);
                     }
-                    DeltaRow::CreateEdge { eid, relation, .. } if !vertices => {
-                        let member = match source {
-                            GraphCountSource::Relation(wanted) => *relation == wanted,
-                            _ => true,
-                        };
+                    DeltaRow::CreateEdge {
+                        eid,
+                        src,
+                        relation,
+                        dst,
+                        ..
+                    } if !vertices => {
+                        let member = count_edge_multiplicity(source, *relation, *src, *dst);
                         count_created(&mut changes, ElementId::Edge(*eid), member, control)?;
                     }
                     DeltaRow::DeleteEdge { eid, .. } if !vertices => {
@@ -221,7 +242,7 @@ impl WriteTxn {
                             ElementId::Edge(*eid),
                             control,
                         )?;
-                        change.after = false;
+                        change.after = 0;
                         change.live = false;
                     }
                     DeltaRow::DeleteVertex {
@@ -238,7 +259,7 @@ impl WriteTxn {
                                 ElementId::Vertex(*vid),
                                 control,
                             )?;
-                            change.after = false;
+                            change.after = 0;
                             change.live = false;
                         } else {
                             // Cascades contain actual edge identities across
@@ -253,7 +274,7 @@ impl WriteTxn {
                                     ElementId::Edge(*eid),
                                     control,
                                 )?;
-                                change.after = false;
+                                change.after = 0;
                                 change.live = false;
                             }
                         }

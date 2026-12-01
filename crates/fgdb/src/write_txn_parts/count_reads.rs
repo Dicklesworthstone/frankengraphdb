@@ -19,9 +19,10 @@ impl CountReads {
         use fgdb_gql::GraphCountSource;
         match source {
             GraphCountSource::Vertices => self.vertices,
-            GraphCountSource::Edges => self.edges,
+            GraphCountSource::Edges | GraphCountSource::UndirectedEdges => self.edges,
             GraphCountSource::Label(label) => self.labels.contains(&label),
-            GraphCountSource::Relation(relation) => self.relations.contains(&relation),
+            GraphCountSource::Relation(relation)
+            | GraphCountSource::UndirectedRelation(relation) => self.relations.contains(&relation),
         }
     }
 
@@ -29,11 +30,12 @@ impl CountReads {
         use fgdb_gql::GraphCountSource;
         match source {
             GraphCountSource::Vertices => self.vertices = true,
-            GraphCountSource::Edges => self.edges = true,
+            GraphCountSource::Edges | GraphCountSource::UndirectedEdges => self.edges = true,
             GraphCountSource::Label(label) => {
                 self.labels.insert(label);
             }
-            GraphCountSource::Relation(relation) => {
+            GraphCountSource::Relation(relation)
+            | GraphCountSource::UndirectedRelation(relation) => {
                 self.relations.insert(relation);
             }
         }
@@ -162,7 +164,9 @@ impl WriteTxn {
             // callback runs while the transaction's witness owner is borrowed.
             if matches!(
                 source,
-                fgdb_gql::GraphCountSource::Label(_) | fgdb_gql::GraphCountSource::Relation(_)
+                fgdb_gql::GraphCountSource::Label(_)
+                    | fgdb_gql::GraphCountSource::Relation(_)
+                    | fgdb_gql::GraphCountSource::UndirectedRelation(_)
             ) {
                 control(SourceEvent::ScratchEntry)?;
             }

@@ -3199,8 +3199,10 @@ mod admitted_counts {
         work: usize,
         vertices: u64,
         edges: u64,
+        self_loops: u64,
         labels: BTreeMap<LabelId, u64>,
         relations: BTreeMap<RelationId, u64>,
+        relation_self_loops: BTreeMap<RelationId, u64>,
     }
 
     impl Counts {
@@ -3213,9 +3215,16 @@ mod admitted_counts {
                         *self.labels.entry(label).or_default() += 1;
                     }
                 }
-                AdmittedCountEvent::Edge(relation) => {
+                AdmittedCountEvent::Edge {
+                    relation,
+                    self_loop,
+                } => {
                     self.edges += 1;
                     *self.relations.entry(relation).or_default() += 1;
+                    if self_loop {
+                        self.self_loops += 1;
+                        *self.relation_self_loops.entry(relation).or_default() += 1;
+                    }
                 }
             }
             Ok(())
@@ -3361,8 +3370,10 @@ mod admitted_counts {
                         work: 8,
                         vertices: 3,
                         edges: 3,
+                        self_loops: 1,
                         labels: BTreeMap::from([(LabelId(1), 2), (LabelId(2), 1)]),
                         relations: BTreeMap::from([(REL, 2), (RelationId(2), 1)]),
+                        relation_self_loops: BTreeMap::from([(RelationId(2), 1)]),
                     },
                 ),
                 (
@@ -3371,8 +3382,10 @@ mod admitted_counts {
                         work: 11,
                         vertices: 3,
                         edges: 3,
+                        self_loops: 2,
                         labels: BTreeMap::from([(LabelId(2), 2), (LabelId(3), 1)]),
                         relations: BTreeMap::from([(REL, 1), (RelationId(2), 2)]),
+                        relation_self_loops: BTreeMap::from([(RelationId(2), 2)]),
                     },
                 ),
             ] {

@@ -30,6 +30,9 @@ const ALL_EDGES: &str = "MATCH (a)-[r]->(b) RETURN count(*) AS n";
 const R_EDGES: &str = "MATCH (a)-[r:R]->(b) RETURN count(*) AS n";
 const R_OR_T_EDGES: &str = "MATCH (a)-[r:R|T]->(b) RETURN count(DISTINCT r) AS n";
 const S_EDGES: &str = "MATCH (a)-[r:S]->(b) RETURN count(*) AS n";
+const UNDIRECTED_EDGES: &str = "MATCH (a)-[r]-(b) RETURN count(*) AS n";
+const UNDIRECTED_R: &str = "MATCH (a)-[r:R]-(b) RETURN count(r) AS n";
+const UNDIRECTED_S: &str = "MATCH (a)-[r:S]-(b) RETURN count(*) AS n";
 const POPULATIONS: [&str; 6] = [
     VERTICES, A_VERTICES, B_VERTICES, ALL_EDGES, R_EDGES, S_EDGES,
 ];
@@ -182,6 +185,9 @@ fn clean_transaction_counts_use_one_record_independent_of_population() {
                 ("MATCH (a)-[r:R]->(b) RETURN count(DISTINCT r) AS n", total),
                 ("MATCH (a)<-[r:R]-(b) RETURN count(r) AS n", total),
                 ("MATCH (a)-[r]->(b) RETURN count(DISTINCT r) AS n", total),
+                (UNDIRECTED_EDGES, total),
+                (UNDIRECTED_R, total),
+                (UNDIRECTED_S, 0),
             ] {
                 let query = prepare(text);
                 let result = transaction
@@ -296,6 +302,103 @@ fn staged_counts_follow_net_effects_cross_relation_cascades_and_savepoints() {
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
+#[test]
+fn staged_undirected_counts_keep_orientation_weights_through_cascades_and_rollback() {
+    let ((), report) = run_async_under_lab(0xc071_0018, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let commit = c.commit();
+        let txcx = c.txn();
+        let cx = c.query();
+        let mut db = fixture(&commit).await;
+        let pinned = db.read_session().unwrap();
+        let mut transaction = db.begin(&txcx).unwrap();
+        let assert_counts = |transaction: &WriteTxn, db: &Database<MemVfs>, expected: [u64; 3]| {
+            for (text, expected) in [UNDIRECTED_EDGES, UNDIRECTED_R, UNDIRECTED_S]
+                .into_iter()
+                .zip(expected)
+            {
+                let result = transaction
+                    .execute_graph_aggregate_governed(db, &cx, &prepare(text), policy())
+                    .unwrap();
+                assert_eq!(count(&result.value), expected, "{text}");
+                assert_eq!(
+                    native_count(
+                        transaction
+                            .query(db, &cx, text, &GqlParameters::new(), symbols, policy(),)
+                            .unwrap()
+                    ),
+                    expected,
+                    "native facade: {text}"
+                );
+            }
+        };
+        // Physical R identities 1,2,3,4 contribute 2,2,1,2 bindings; each
+        // physical S identity contributes two. These counts are independent
+        // of the count implementation's edge/loop metadata representation.
+        assert_counts(&transaction, &db, [11, 7, 4]);
+        let mixed = transaction
+            .execute_graph_aggregate_governed(
+                &db,
+                &cx,
+                &prepare("MATCH (a)-[r]-(b) RETURN count(DISTINCT r) AS n, count(r) AS bindings"),
+                policy(),
+            )
+            .unwrap();
+        assert_eq!(mixed.value[0].get(0).unwrap().as_count(), Some(6));
+        assert_eq!(mixed.value[0].get(1).unwrap().as_count(), Some(11));
+        transaction.savepoint(&db, "original").unwrap();
+        let mut first = WriteBatch::new(R);
+        first.add_edge(EId(7), VId(2), VId(1), vec![]); // opposite orientation
+        first.add_edge(EId(8), VId(3), VId(3), vec![]); // one binding
+        transaction.write(&mut db, first).unwrap();
+        assert_counts(&transaction, &db, [14, 10, 4]);
+        transaction.savepoint(&db, "grown").unwrap();
+        let mut second = WriteBatch::new(S);
+        second.add_edge(EId(9), VId(2), VId(3), vec![]); // parallel S edge
+        second.add_edge(EId(10), VId(3), VId(3), vec![]);
+        transaction.write(&mut db, second).unwrap();
+        assert_counts(&transaction, &db, [17, 10, 7]);
+        let mut retire = WriteBatch::new(R);
+        retire.delete_vertex(VId(2));
+        retire.delete_edge(EId(8));
+        transaction.write(&mut db, retire).unwrap();
+        // R 3->4, S 5->6 and S 3->3 survive: two, two and one bindings.
+        assert_counts(&transaction, &db, [5, 2, 3]);
+        transaction.rollback_to_savepoint(&db, "grown").unwrap();
+        assert_counts(&transaction, &db, [14, 10, 4]);
+        transaction.rollback_to_savepoint(&db, "original").unwrap();
+        assert_counts(&transaction, &db, [11, 7, 4]);
+        let mut retire = WriteBatch::new(R);
+        retire.delete_vertex(VId(2));
+        transaction.write(&mut db, retire).unwrap();
+        assert_counts(&transaction, &db, [4, 2, 2]);
+        transaction.finish(&mut db, &commit).await.unwrap();
+        for (text, current, old) in [
+            (UNDIRECTED_EDGES, 4, 11),
+            (UNDIRECTED_R, 2, 7),
+            (UNDIRECTED_S, 2, 4),
+        ] {
+            let query = prepare(text);
+            let result = db
+                .execute_graph_aggregate_governed(&cx, &query, one_record())
+                .unwrap();
+            assert_eq!(count(&result.value), current);
+            assert_eq!(result.rows.snapshot_records, 1);
+            assert_eq!(
+                count(
+                    &pinned
+                        .execute_graph_aggregate_governed(&cx, &query, one_record())
+                        .unwrap()
+                        .value
+                ),
+                old
+            );
+        }
+        assert_eq!(txcx.outstanding_obligations(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Change {
     CreateA,
@@ -397,6 +500,14 @@ fn count_conflicts_cover_negative_changes_without_locking_unrelated_domains() {
             (ALL_EDGES, Change::CreateS, true),
             (ALL_EDGES, Change::DeleteA, true),
             (ALL_EDGES, Change::CreateA, false),
+            (UNDIRECTED_R, Change::DeleteR, true),
+            (UNDIRECTED_R, Change::DeleteA, true),
+            (UNDIRECTED_R, Change::CreateR, true),
+            (UNDIRECTED_R, Change::CreateS, false),
+            (UNDIRECTED_R, Change::DeleteS, false),
+            (UNDIRECTED_R, Change::EdgeProperty, false),
+            (UNDIRECTED_EDGES, Change::CreateS, true),
+            (UNDIRECTED_EDGES, Change::DeleteA, true),
         ] {
             let mut db = fixture(&commit).await;
             let mut transaction = db.begin(&txcx).unwrap();

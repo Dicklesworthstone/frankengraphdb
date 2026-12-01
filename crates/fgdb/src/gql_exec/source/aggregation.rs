@@ -267,6 +267,7 @@ fn execute_at<R: GqlSnapshotReader + ?Sized, C>(
     // events when no exact cardinality is available.
     let mut label_builder = None;
     let mut rebuild_edges = false;
+    let mut edge_collector = None;
     if let Some(snapshot) = admitted.snapshot
         && as_of == snapshot.frontier
     {
@@ -292,6 +293,17 @@ fn execute_at<R: GqlSnapshotReader + ?Sized, C>(
             label_builder = snapshot.exact_counts.label_builder();
         }
         rebuild_edges = source == Some(GraphCountSource::Edges);
+        if (source.is_some() || aggregate.can_count_relation_alternation())
+            && matches!(
+                aggregate.input_pattern().plan().operators().first(),
+                Some(fgdb_gql::algebra::GlaOperator::ScanEdges {
+                    direction: GlaDirection::Undirected,
+                    ..
+                })
+            )
+        {
+            edge_collector = snapshot.exact_counts.edge_collector();
+        }
     }
     let metadata_records = usage.snapshot_records();
     // The same MVCC visitors can admit a plain count without retaining their
@@ -360,6 +372,32 @@ fn execute_at<R: GqlSnapshotReader + ?Sized, C>(
     // A refused universal-label proof can still have read exact metadata.
     // Keep those records in the same allowance and reported source total.
     admitted.snapshot_records += metadata_records;
+    // Checked filterless undirected roots admit every physical edge once,
+    // before GLA emits its orientations. Rebuild only from that complete
+    // private current-cut source, never from matching bindings or endpoints.
+    // Keep the completion private until output expressions also succeed.
+    let edge_counts = if let Some(mut collector) = edge_collector {
+        let tables = admitted
+            .borrowed
+            .as_ref()
+            .expect("exact edge metadata requires the private snapshot source");
+        let mut control = |event| {
+            checkpoint().map_err(GqlQueryError::Interrupted)?;
+            usage.observe::<GraphAggregateError<ReadError>, C>(policy, event)
+        };
+        for &((_, src, relation, dst), _) in &tables.edges {
+            collector
+                .edges(relation, 1, u64::from(src == dst), &mut control)
+                .map_err(|error| error.map_source(|error| error.map_source(GqlError::Read)))?;
+        }
+        Some(
+            collector
+                .finish(&mut control)
+                .map_err(|error| error.map_source(|error| error.map_source(GqlError::Read)))?,
+        )
+    } else {
+        None
+    };
     // A single-label count admits every live vertex, then evaluates its one
     // label predicate in GLA. Build from that complete admitted population,
     // never from matching output rows or an independently pruned candidate set.
@@ -430,6 +468,9 @@ fn execute_at<R: GqlSnapshotReader + ?Sized, C>(
         if let Some(labels) = labels {
             snapshot.exact_counts.publish_labels(labels);
         }
+        if let Some(counts) = edge_counts {
+            snapshot.exact_counts.publish(counts);
+        }
         if rebuild_edges {
             // This is the complete ordinary, current-cut wildcard source.
             // Publish only after output expressions and final delivery succeed.
@@ -486,7 +527,10 @@ fn count_input_with_builder<E>(
             })?;
             matching = examined;
         }
-        GraphCountSource::Edges | GraphCountSource::Label(_) => {
+        GraphCountSource::Edges
+        | GraphCountSource::Label(_)
+        | GraphCountSource::UndirectedEdges
+        | GraphCountSource::UndirectedRelation(_) => {
             unreachable!("this input uses ordinary admission when metadata is unavailable")
         }
         GraphCountSource::Relation(relation) => {

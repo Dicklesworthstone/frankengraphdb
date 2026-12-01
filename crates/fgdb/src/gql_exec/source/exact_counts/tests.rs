@@ -5,6 +5,38 @@ fn read(counts: &ExactCounts, source: GraphCountSource) -> Option<u64> {
     counts.lookup(source, &mut |_| Ok::<_, ()>(())).unwrap()
 }
 
+fn assert_orientation_counts(
+    counts: &ExactCounts,
+    edges: &std::collections::BTreeMap<EId, (VId, RelationId, VId)>,
+) {
+    // Enumerate bindings from the independent live-edge map. Parallel and
+    // opposite directed edges retain their separate identities; loops emit
+    // only their original binding. Do not repeat the metadata arithmetic.
+    let mut bindings = Vec::new();
+    for (&eid, &(src, relation, dst)) in edges {
+        bindings.push((eid, src, relation, dst));
+        if src != dst {
+            bindings.push((eid, dst, relation, src));
+        }
+    }
+    assert_eq!(
+        read(counts, GraphCountSource::UndirectedEdges),
+        Some(bindings.len() as u64)
+    );
+    for relation in 1..=4 {
+        let relation = RelationId(relation);
+        assert_eq!(
+            read(counts, GraphCountSource::UndirectedRelation(relation)),
+            Some(
+                bindings
+                    .iter()
+                    .filter(|(_, _, r, _)| *r == relation)
+                    .count() as u64
+            )
+        );
+    }
+}
+
 #[test]
 fn cold_unknown_is_never_zero_and_relation_builder_preserves_multiplicity() {
     let counts = ExactCounts::default();
@@ -44,13 +76,15 @@ fn complete_collection_publishes_all_populations_only_when_the_host_accepts_it()
     ] {
         collector.vertex(&labels, &mut control).unwrap();
     }
-    collector.edges(RelationId(8), 3, &mut control).unwrap();
-    collector.edges(RelationId(2), 1, &mut control).unwrap();
+    collector.edges(RelationId(8), 3, 1, &mut control).unwrap();
+    collector.edges(RelationId(2), 1, 1, &mut control).unwrap();
     let completed = collector.finish(&mut control).unwrap();
     for source in [
         GraphCountSource::Vertices,
         GraphCountSource::Edges,
+        GraphCountSource::UndirectedEdges,
         GraphCountSource::Relation(RelationId(8)),
+        GraphCountSource::UndirectedRelation(RelationId(8)),
         GraphCountSource::Label(LabelId(1)),
     ] {
         assert_eq!(
@@ -63,6 +97,10 @@ fn complete_collection_publishes_all_populations_only_when_the_host_accepts_it()
     for (source, expected) in [
         (GraphCountSource::Vertices, 3),
         (GraphCountSource::Edges, 4),
+        (GraphCountSource::UndirectedEdges, 6),
+        (GraphCountSource::UndirectedRelation(RelationId(8)), 5),
+        (GraphCountSource::UndirectedRelation(RelationId(2)), 1),
+        (GraphCountSource::UndirectedRelation(RelationId(9)), 0),
         (GraphCountSource::Relation(RelationId(8)), 3),
         (GraphCountSource::Relation(RelationId(2)), 1),
         (GraphCountSource::Relation(RelationId(9)), 0),
@@ -93,8 +131,8 @@ fn every_collection_control_failure_leaves_the_public_generation_unknown() {
         let result = (|| {
             collector.vertex(&[LabelId(2), LabelId(3)], &mut control)?;
             collector.vertex(&[LabelId(3)], &mut control)?;
-            collector.edges(RelationId(7), 3, &mut control)?;
-            collector.edges(RelationId(1), 2, &mut control)?;
+            collector.edges(RelationId(7), 3, 1, &mut control)?;
+            collector.edges(RelationId(1), 2, 0, &mut control)?;
             collector.finish(&mut control)
         })();
         assert_eq!(read(&counts, GraphCountSource::Vertices), None);
@@ -233,6 +271,7 @@ fn committed_deltas_and_pinned_generations_agree_with_independent_maps() {
                     Some(expected)
                 );
             }
+            assert_orientation_counts(&counts, &edges);
         };
         for slot in 1..=20 {
             apply(
@@ -306,6 +345,7 @@ fn committed_deltas_and_pinned_generations_agree_with_independent_maps() {
         .unwrap();
     edges.retain(|_, (source, _, target)| *source != vertex && *target != vertex);
     assert_eq!(read(&counts, GraphCountSource::Vertices), Some(19));
+    assert_orientation_counts(&counts, &edges);
     assert_eq!(
         read(&counts, GraphCountSource::Edges),
         Some(edges.len() as u64)
@@ -318,6 +358,7 @@ fn committed_deltas_and_pinned_generations_agree_with_independent_maps() {
         );
     }
     for (pinned, vertex_count, edges) in retained {
+        assert_orientation_counts(&pinned, &edges);
         assert_eq!(
             read(&pinned, GraphCountSource::Vertices),
             Some(vertex_count)
@@ -364,6 +405,11 @@ fn overflow_or_missing_delete_image_discards_counts_instead_of_manufacturing_zer
         None
     );
     assert_eq!(read(&counts, GraphCountSource::Edges), None);
+    assert_eq!(read(&counts, GraphCountSource::UndirectedEdges), None);
+    assert_eq!(
+        read(&counts, GraphCountSource::UndirectedRelation(RelationId(1))),
+        None
+    );
     counts.edges = OnceLock::from(u64::MAX);
     counts.apply_before(
         &writer,
@@ -379,6 +425,80 @@ fn overflow_or_missing_delete_image_discards_counts_instead_of_manufacturing_zer
         },
     );
     assert_eq!(read(&counts, GraphCountSource::Edges), None);
+}
+
+#[test]
+fn undirected_metadata_requires_complete_consistent_and_representable_populations() {
+    for (edges, loops, expected) in [
+        (0, 0, Some(0)),
+        (3, 1, Some(5)),
+        (u64::MAX, u64::MAX, Some(u64::MAX)),
+        (u64::MAX, 0, None),
+        (1, 2, None),
+    ] {
+        let counts = ExactCounts {
+            edges: OnceLock::from(edges),
+            self_loops: OnceLock::from(loops),
+            ..ExactCounts::default()
+        };
+        assert_eq!(read(&counts, GraphCountSource::Edges), Some(edges));
+        assert_eq!(read(&counts, GraphCountSource::UndirectedEdges), expected);
+    }
+    let counts = ExactCounts::default();
+    counts.publish_edges(7);
+    assert_eq!(read(&counts, GraphCountSource::UndirectedEdges), None);
+
+    let mut collector = ExactCounts::default().collector(true).unwrap();
+    collector
+        .edges(RelationId(1), 1, 2, &mut |_| Ok::<_, ()>(()))
+        .unwrap();
+    let counts = collector.finish(&mut |_| Ok::<_, ()>(())).unwrap();
+    assert_eq!(
+        read(&counts, GraphCountSource::Relation(RelationId(1))),
+        Some(1)
+    );
+    assert_eq!(read(&counts, GraphCountSource::UndirectedEdges), None);
+    assert_eq!(
+        read(&counts, GraphCountSource::UndirectedRelation(RelationId(1))),
+        None
+    );
+}
+
+#[test]
+fn every_undirected_lookup_event_can_refuse_before_delivery() {
+    let mut collector = ExactCounts::default().collector(true).unwrap();
+    for relation in 1..=32 {
+        collector
+            .edges(RelationId(relation), 4, 1, &mut |_| Ok::<_, ()>(()))
+            .unwrap();
+    }
+    let counts = collector.finish(&mut |_| Ok::<_, ()>(())).unwrap();
+    for (source, expected) in [
+        (GraphCountSource::UndirectedEdges, 224),
+        (GraphCountSource::UndirectedRelation(RelationId(17)), 7),
+        (GraphCountSource::UndirectedRelation(RelationId(33)), 0),
+    ] {
+        let mut calls = 0;
+        assert_eq!(
+            counts.lookup(source, &mut |_| {
+                calls += 1;
+                Ok::<_, usize>(())
+            }),
+            Ok(Some(expected))
+        );
+        for stop in 1..=calls {
+            let mut seen = 0;
+            assert_eq!(
+                counts.lookup(source, &mut |_| {
+                    seen += 1;
+                    if seen == stop { Err(stop) } else { Ok(()) }
+                }),
+                Err(stop)
+            );
+            assert_eq!(seen, stop);
+        }
+        assert_eq!(read(&counts, source), Some(expected));
+    }
 }
 
 #[test]
@@ -710,7 +830,13 @@ fn admitted_count_events_keep_exact_multiplicities_and_control_every_step() {
             collector.observe_admitted(AdmittedCountEvent::Work, &mut control)?;
             for relation in [RelationId(u64::MAX), RelationId(3), RelationId(u64::MAX)] {
                 collector.observe_admitted(AdmittedCountEvent::Work, &mut control)?;
-                collector.observe_admitted(AdmittedCountEvent::Edge(relation), &mut control)?;
+                collector.observe_admitted(
+                    AdmittedCountEvent::Edge {
+                        relation,
+                        self_loop: relation == RelationId(3),
+                    },
+                    &mut control,
+                )?;
             }
             for labels in [
                 &[][..],
@@ -730,6 +856,13 @@ fn admitted_count_events_keep_exact_multiplicities_and_control_every_step() {
     for (source, expected) in [
         (GraphCountSource::Vertices, 3),
         (GraphCountSource::Edges, 3),
+        (GraphCountSource::UndirectedEdges, 5),
+        (
+            GraphCountSource::UndirectedRelation(RelationId(u64::MAX)),
+            4,
+        ),
+        (GraphCountSource::UndirectedRelation(RelationId(3)), 1),
+        (GraphCountSource::UndirectedRelation(RelationId(4)), 0),
         (GraphCountSource::Relation(RelationId(u64::MAX)), 2),
         (GraphCountSource::Relation(RelationId(3)), 1),
         (GraphCountSource::Relation(RelationId(4)), 0),
@@ -747,6 +880,8 @@ fn admitted_count_events_keep_exact_multiplicities_and_control_every_step() {
         for source in [
             GraphCountSource::Vertices,
             GraphCountSource::Edges,
+            GraphCountSource::UndirectedEdges,
+            GraphCountSource::UndirectedRelation(RelationId(3)),
             GraphCountSource::Relation(RelationId(3)),
             GraphCountSource::Label(LabelId(1)),
         ] {
@@ -768,7 +903,10 @@ fn admitted_count_collection_bounds_maps_without_discarding_exact_totals() {
             .unwrap();
         collector
             .observe_admitted(
-                AdmittedCountEvent::Edge(RelationId(id as u64)),
+                AdmittedCountEvent::Edge {
+                    relation: RelationId(id as u64),
+                    self_loop: id % 2 == 0,
+                },
                 &mut control,
             )
             .unwrap();
@@ -776,6 +914,12 @@ fn admitted_count_collection_bounds_maps_without_discarding_exact_totals() {
     for builder in [
         collector.labels.as_ref().unwrap().rows.capacity(),
         collector.relations.as_ref().unwrap().rows.capacity(),
+        collector
+            .relation_self_loops
+            .as_ref()
+            .unwrap()
+            .rows
+            .capacity(),
     ] {
         assert!(builder <= MAX_COUNTERS);
     }
@@ -787,6 +931,17 @@ fn admitted_count_collection_bounds_maps_without_discarding_exact_totals() {
     assert_eq!(
         read(&counts, GraphCountSource::Edges),
         Some(MAX_COUNTERS as u64 + 1)
+    );
+    let bindings = (0..=MAX_COUNTERS)
+        .map(|id| if id % 2 == 0 { 1 } else { 2 })
+        .sum();
+    assert_eq!(
+        read(&counts, GraphCountSource::UndirectedEdges),
+        Some(bindings)
+    );
+    assert_eq!(
+        read(&counts, GraphCountSource::UndirectedRelation(RelationId(0))),
+        None
     );
     assert_eq!(read(&counts, GraphCountSource::Label(LabelId(0))), None);
     assert_eq!(

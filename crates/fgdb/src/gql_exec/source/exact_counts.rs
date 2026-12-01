@@ -18,7 +18,9 @@ type Labels = Option<IndexMap<LabelId, u64>>;
 pub(crate) struct ExactCounts {
     vertices: OnceLock<u64>,
     edges: OnceLock<u64>,
+    self_loops: OnceLock<u64>,
     relations: OnceLock<Relations>,
+    relation_self_loops: OnceLock<Relations>,
     labels: OnceLock<Labels>,
 }
 
@@ -28,7 +30,9 @@ impl ExactCounts {
             Self {
                 vertices: OnceLock::from(0),
                 edges: OnceLock::from(0),
+                self_loops: OnceLock::from(0),
                 relations: OnceLock::from(Some(IndexMap::new())),
+                relation_self_loops: OnceLock::from(Some(IndexMap::new())),
                 labels: OnceLock::from(Some(IndexMap::new())),
             }
         } else {
@@ -56,19 +60,34 @@ impl ExactCounts {
     pub(crate) fn collector(&self, edges: bool) -> Option<CountCollector> {
         let labels = self.label_builder();
         let relations = edges.then(|| self.relation_builder()).flatten();
+        let relation_self_loops =
+            (edges && self.relation_self_loops.get().is_none()).then(RelationBuilder::default);
         if self.vertices.get().is_some()
-            && (!edges || self.edges.get().is_some())
+            && (!edges || (self.edges.get().is_some() && self.self_loops.get().is_some()))
             && labels.is_none()
             && relations.is_none()
+            && relation_self_loops.is_none()
         {
             return None;
         }
         Some(CountCollector {
-            vertices: 0,
+            vertices: Some(0),
             edges: edges.then_some(0),
+            self_loops: edges.then_some(0),
             labels,
             relations,
+            relation_self_loops,
         })
+    }
+
+    /// Collect only the complete unrestricted edge population. Edge-rooted
+    /// admission need not contain isolated vertices or their labels, so this
+    /// completion must leave those independent populations untouched.
+    pub(super) fn edge_collector(&self) -> Option<CountCollector> {
+        let mut collector = self.collector(true)?;
+        collector.vertices = None;
+        collector.labels = None;
+        Some(collector)
     }
 
     /// Publish only a completed, privately built summary. The authorized host
@@ -81,8 +100,14 @@ impl ExactCounts {
         if let Some(edges) = counts.edges.into_inner() {
             let _ = self.edges.set(edges);
         }
+        if let Some(self_loops) = counts.self_loops.into_inner() {
+            let _ = self.self_loops.set(self_loops);
+        }
         if let Some(relations) = counts.relations.into_inner() {
             let _ = self.relations.set(relations);
+        }
+        if let Some(relation_self_loops) = counts.relation_self_loops.into_inner() {
+            let _ = self.relation_self_loops.set(relation_self_loops);
         }
         if let Some(labels) = counts.labels.into_inner() {
             let _ = self.labels.set(labels);
@@ -97,6 +122,11 @@ impl ExactCounts {
         let value = match source {
             GraphCountSource::Vertices => self.vertices.get().copied(),
             GraphCountSource::Edges => self.edges.get().copied(),
+            GraphCountSource::UndirectedEdges => self
+                .edges
+                .get()
+                .zip(self.self_loops.get())
+                .and_then(|(&edges, &loops)| undirected_count(edges, loops)),
             GraphCountSource::Label(label) => {
                 let Some(Some(index)) = self.labels.get() else {
                     return Ok(None);
@@ -108,6 +138,17 @@ impl ExactCounts {
                     return Ok(None);
                 };
                 Some(lookup_key(index, relation, control)?)
+            }
+            GraphCountSource::UndirectedRelation(relation) => {
+                let (Some(Some(edges)), Some(Some(loops))) =
+                    (self.relations.get(), self.relation_self_loops.get())
+                else {
+                    return Ok(None);
+                };
+                undirected_count(
+                    lookup_key(edges, relation, control)?,
+                    lookup_key(loops, relation, control)?,
+                )
             }
         };
         if value.is_some() {
@@ -182,6 +223,7 @@ impl ExactCounts {
             self.vertices = next.map_or_else(OnceLock::new, OnceLock::from);
         }
         self.apply_edges_before(writer, row);
+        self.apply_self_loops_before(writer, row);
         self.apply_labels_before(writer, row);
         let Some(Some(counts)) = self.relations.get_mut() else {
             // A topology change can bring an oversized relation population
@@ -246,6 +288,66 @@ impl ExactCounts {
         self.edges = next.map_or_else(OnceLock::new, OnceLock::from);
     }
 
+    fn apply_self_loops_before(&mut self, writer: &BlockWriter, row: &DeltaRow) {
+        if matches!(self.relation_self_loops.get(), Some(None))
+            && matches!(
+                row,
+                DeltaRow::CreateEdge { .. }
+                    | DeltaRow::DeleteEdge { .. }
+                    | DeltaRow::DeleteVertex { .. }
+            )
+        {
+            self.relation_self_loops = OnceLock::new();
+        }
+        let mut adjust = |relation: RelationId, is_loop: bool, created: bool| {
+            if !is_loop {
+                return true;
+            }
+            if let Some(count) = self.self_loops.get().copied() {
+                let next = if created {
+                    count.checked_add(1)
+                } else {
+                    count.checked_sub(1)
+                };
+                self.self_loops = next.map_or_else(OnceLock::new, OnceLock::from);
+            }
+            if let Some(Some(counts)) = self.relation_self_loops.get_mut() {
+                let valid = if created {
+                    increment(counts, relation, &mut 0)
+                } else {
+                    decrement(counts, relation, &mut 0)
+                };
+                if !valid {
+                    self.relation_self_loops = OnceLock::new();
+                }
+            }
+            true
+        };
+        let valid = match row {
+            DeltaRow::CreateEdge {
+                src, relation, dst, ..
+            } => adjust(*relation, src == dst, true),
+            DeltaRow::DeleteEdge { eid, .. } => writer
+                .live_edge(*eid)
+                .is_some_and(|(src, relation, dst, _)| adjust(relation, src == dst, false)),
+            DeltaRow::DeleteVertex {
+                vid,
+                sorted_retired_incident_edges,
+                ..
+            } if writer.is_vertex_live(*vid) => sorted_retired_incident_edges.iter().all(|eid| {
+                writer
+                    .live_edge(*eid)
+                    .is_some_and(|(src, relation, dst, _)| adjust(relation, src == dst, false))
+            }),
+            DeltaRow::DeleteVertex { .. } => false,
+            _ => true,
+        };
+        if !valid {
+            self.self_loops = OnceLock::new();
+            self.relation_self_loops = OnceLock::new();
+        }
+    }
+
     fn apply_labels_before(&mut self, writer: &BlockWriter, row: &DeltaRow) {
         let Some(Some(counts)) = self.labels.get_mut() else {
             if matches!(self.labels.get(), Some(None))
@@ -297,13 +399,16 @@ impl ExactCounts {
     }
 }
 
-/// The caller must feed each live unrestricted vertex once and, for an edge
-/// source, every live edge occurrence. This builder never chooses a scope.
+/// The caller must feed every live unrestricted member of each collected
+/// population once. An edge-only collector never publishes vertex metadata.
+/// This builder never chooses a scope.
 pub(crate) struct CountCollector {
-    vertices: u64,
+    vertices: Option<u64>,
     edges: Option<u64>,
+    self_loops: Option<u64>,
     labels: Option<LabelBuilder>,
     relations: Option<RelationBuilder>,
+    relation_self_loops: Option<RelationBuilder>,
 }
 
 impl CountCollector {
@@ -317,7 +422,10 @@ impl CountCollector {
         match event {
             AdmittedCountEvent::Work => control(SourceEvent::Work),
             AdmittedCountEvent::Vertex(labels) => self.vertex(labels, control),
-            AdmittedCountEvent::Edge(relation) => self.edges(relation, 1, control),
+            AdmittedCountEvent::Edge {
+                relation,
+                self_loop,
+            } => self.edges(relation, 1, u64::from(self_loop), control),
         }
     }
 
@@ -327,7 +435,10 @@ impl CountCollector {
         control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
     ) -> Result<(), E> {
         control(SourceEvent::Work)?;
-        self.vertices += 1;
+        *self
+            .vertices
+            .as_mut()
+            .expect("the source admitted vertices") += 1;
         if let Some(builder) = &mut self.labels {
             for label in labels {
                 control(SourceEvent::Work)?;
@@ -341,6 +452,7 @@ impl CountCollector {
         &mut self,
         relation: RelationId,
         count: u64,
+        self_loops: u64,
         control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
     ) -> Result<(), E> {
         control(SourceEvent::Work)?;
@@ -351,6 +463,20 @@ impl CountCollector {
         if let Some(builder) = &mut self.relations {
             builder.observe_many(relation, count, control)?;
         }
+        if self_loops > count {
+            // A malformed summary cannot manufacture a multiplicity. The
+            // directed population remains independent of this optional proof.
+            self.self_loops = None;
+            self.relation_self_loops = None;
+        }
+        if let Some(total) = &mut self.self_loops {
+            *total = total
+                .checked_add(self_loops)
+                .expect("self-loops are bounded by the admitted edge population");
+        }
+        if let Some(builder) = &mut self.relation_self_loops {
+            builder.observe_many(relation, self_loops, control)?;
+        }
         Ok(())
     }
 
@@ -359,18 +485,32 @@ impl CountCollector {
         control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
     ) -> Result<ExactCounts, E> {
         let counts = ExactCounts::default();
-        counts.publish_vertices(self.vertices);
+        if let Some(vertices) = self.vertices {
+            counts.publish_vertices(vertices);
+        }
         if let Some(edges) = self.edges {
             counts.publish_edges(edges);
         }
+        if let Some(loops) = self.self_loops {
+            let _ = counts.self_loops.set(loops);
+        }
         if let Some(builder) = self.relations {
             counts.publish_relations(builder.finish(control)?);
+        }
+        if let Some(builder) = self.relation_self_loops {
+            let _ = counts.relation_self_loops.set(builder.finish(control)?);
         }
         if let Some(builder) = self.labels {
             counts.publish_labels(builder.finish(control)?);
         }
         Ok(counts)
     }
+}
+
+fn undirected_count(edges: u64, self_loops: u64) -> Option<u64> {
+    // Addition after subtraction admits a full-u64 population of self-loops
+    // without overflowing an unnecessary intermediate 2 * edges.
+    edges.checked_add(edges.checked_sub(self_loops)?)
 }
 
 fn lookup_key<K: Ord, E>(
