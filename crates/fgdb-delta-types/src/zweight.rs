@@ -234,7 +234,7 @@ impl ZWeight {
         }
     }
 
-    fn magnitude_limb(&self, index: usize) -> u64 {
+    pub(crate) fn magnitude_limb(&self, index: usize) -> u64 {
         match &self.repr {
             Repr::Fast(value) => {
                 let magnitude = value.unsigned_abs();

@@ -6,6 +6,8 @@
 //! One prepared guard couples both publications and exposes a tentative delta
 //! and total for downstream admission. No new log, decoder or commit authority.
 
+pub mod checkpoint;
+
 use super::{IncrementalTriangles, TriangleError, TriangleQuantifier, TriangleUpdate};
 use crate::zset::committed::snapshot::EdgeSnapshot;
 use crate::zset::committed::{
