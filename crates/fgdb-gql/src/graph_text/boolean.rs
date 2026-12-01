@@ -188,10 +188,14 @@ impl<'a> Parsed<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn collection_property_operand(
+    /// Collections and closed expressions in fixed relationship maps compare
+    /// the stored value on the captured element. Closed vertex expressions
+    /// keep their scalar index-probe lowering.
+    pub(super) fn stored_property_operand(
         &mut self,
         variable: Name<'a>,
         key: Name<'a>,
+        edge: bool,
     ) -> Result<Option<Filter<'a>>, GraphPatternTextError> {
         let collection = match self.current.kind {
             TokenKind::Punct(b'[' | b'{') => true,
@@ -201,7 +205,7 @@ impl<'a> Parser<'a> {
             ),
             _ => false,
         };
-        if !collection {
+        if !collection && !(edge && self.computed_value_follows()?) {
             return Ok(None);
         }
         let at = self.current.at;

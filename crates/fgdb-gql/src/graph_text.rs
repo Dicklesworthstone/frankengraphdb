@@ -1963,8 +1963,8 @@ impl<'a> Parser<'a> {
     /// Inline maps are conjunctions in this positive pattern, not assignments
     /// or a separate evaluator. In particular, OPTIONAL owns these predicates
     /// before null extension, and equality with NULL is not an IS NULL test.
-    /// A relationship's map (`edge`) filters its captured edge the same way;
-    /// only a node map correlates with an earlier row binding.
+    /// A fixed relationship's map filters its captured occurrence, including
+    /// when its comparison value comes from a preceding WITH or UNWIND row.
     fn property_map(
         &mut self,
         variable: Name<'a>,
@@ -1992,9 +1992,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.punct(b':', ":")?;
-            let row = if edge {
-                None
-            } else if self.row_value_is_computed()? {
+            let row = if self.row_value_is_computed()? {
                 // A key computed from the leading row is a private join
                 // column, as `row.key` is (fgdb-2npty).
                 Some(self.computed_imported_operand()?)
@@ -2004,7 +2002,7 @@ impl<'a> Parser<'a> {
             if let Some(row) = row {
                 self.read_correlations
                     .push((variable, CorrelationTarget::Property(key), row));
-            } else if let Some(predicate) = self.collection_property_operand(variable, key)? {
+            } else if let Some(predicate) = self.stored_property_operand(variable, key, edge)? {
                 self.syntax.filters.push(predicate);
             } else if !edge && self.computed_value_follows()? {
                 let predicate = self.constant_property_operand(variable, key)?;

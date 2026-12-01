@@ -700,6 +700,66 @@ async fn write(
 }
 
 #[test]
+fn fixed_relationship_maps_match_incoming_rows_and_closed_expressions() {
+    run(async |commit, cx| {
+        let mut db = Database::open_memory(commit, keys()).await.unwrap();
+        let mut batch = graph();
+        for (id, target, weight) in [(11, 2, 7), (12, 2, 7), (13, 3, 8)] {
+            batch.add_edge_values(
+                fgdb_types::EId(id),
+                VId(1),
+                VId(target),
+                vec![(FIRST, CanonicalScalar::Int(weight).into())],
+            );
+        }
+        db.write(commit, batch).await.unwrap();
+        let arguments = GqlParameters::new()
+            .with_list(
+                "rows",
+                vec![
+                    map(&[("w", int(7))]),
+                    map(&[("w", int(7))]),
+                    map(&[("w", int(9))]),
+                    map(&[]),
+                ],
+            )
+            .unwrap();
+        for pattern in ["[r:R {first:row.w}]", "[:R {first:row.w}]"] {
+            let query =
+                format!("UNWIND $rows AS row MATCH (a)-{pattern}->(b) RETURN b.name AS target");
+            assert_eq!(
+                cells(db.query(cx, &query, &arguments, symbols, policy()).unwrap()),
+                vec![vec![text("b")]; 4],
+                "{query}"
+            );
+        }
+        let optional = "UNWIND $rows AS row WITH row.w AS w \
+            OPTIONAL MATCH (a)-[r:R {first:w + 1}]->(b) \
+            RETURN w, b.name AS target ORDER BY w NULLS LAST";
+        assert_eq!(
+            cells(
+                db.query(cx, optional, &arguments, symbols, policy())
+                    .unwrap()
+            ),
+            vec![
+                vec![int(7), text("c")],
+                vec![int(7), text("c")],
+                vec![int(9), null()],
+                vec![null(), null()],
+            ]
+        );
+        let expression = "MATCH (a)-[:R {first:3 + 4}]->(b) RETURN b.name AS target";
+        assert_eq!(
+            cells(
+                db.query(cx, expression, &GqlParameters::new(), symbols, policy())
+                    .unwrap()
+            ),
+            vec![vec![text("b")]; 2]
+        );
+    });
+}
+
+#[test]
 fn inline_collection_maps_execute_in_database_node_edge_and_optional_reads() {
     use fgdb_types::{CanonicalF64, EId};
     run(async |commit, cx| {
