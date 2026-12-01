@@ -175,9 +175,10 @@ fn directory_allocation_is_admitted_and_all_construction_refusals_refund() {
                 MemoryError::ResourceExhausted { .. }
             ))
         ));
-        assert_eq!(calls, 0, "no directory work precedes allocation admission");
+        assert_eq!(calls, 2, "the second fence disproves publication order");
         assert_eq!(short.used(), 0);
         let pool = MemoryPool::new(bytes, 0).unwrap();
+        calls = 0;
         let directory = PatchDirectory::new(&patches, &cx, &pool, &mut || {
             calls += 1;
             Ok(())
@@ -185,11 +186,7 @@ fn directory_allocation_is_admitted_and_all_construction_refusals_refund() {
         .unwrap();
         let total = calls;
         assert_eq!(pool.used(), bytes);
-        assert_eq!(
-            directory.ranges.len(),
-            17,
-            "empty patches contribute no interval"
-        );
+        assert!(matches!(&directory, PatchDirectory::Indexed(index) if index.ranges.len() == 17));
         drop(directory);
         assert_eq!(pool.used(), 0);
         for stop in 1..=total {
@@ -210,6 +207,63 @@ fn directory_allocation_is_admitted_and_all_construction_refusals_refund() {
             assert_eq!(calls, stop);
             assert_eq!(pool.used(), 0, "construction refused at control {stop}");
         }
+    });
+    assert!(report.invariant_violations.is_empty(), "{report:?}");
+}
+
+#[test]
+fn ordered_full_width_patches_seek_in_a_zero_byte_directory_pool() {
+    let (_, report) = run_async_under_lab(0xb0_13, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let pool = MemoryPool::new(0, 0).unwrap();
+        let extent =
+            crate::tiered::buffer::ExtentKey::new(ObjectId([7; 32]), 0, 1, [8; 32]).unwrap();
+        let patches: Vec<_> = (0..1024u128)
+            .map(|at| {
+                let last = u128::MAX - (1023 - at) * 4;
+                PatchDescriptor {
+                    extent,
+                    first: Some((VId(last - 1), CommitSeq(1))),
+                    last: Some(VId(last)),
+                    rows: 2,
+                }
+            })
+            .collect();
+        let mut inspected = 0;
+        let directory = PatchDirectory::new(&patches, &cx, &pool, &mut || {
+            inspected += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inspected, patches.len());
+        for vid in (u128::MAX - 4096..=u128::MAX).chain([0]) {
+            let vid = VId(vid);
+            let expected = patches.iter().position(|patch| patch.may_contain(vid));
+            let mut visits = 0;
+            let mut cursor = directory.candidates(vid);
+            assert_eq!(
+                directory.next(&patches, &mut cursor, &mut || Err("stop")),
+                Err("stop")
+            );
+            let found = directory
+                .next(&patches, &mut cursor, &mut || {
+                    visits += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(found, expected);
+            assert!(cursor.is_exhausted());
+            assert!(visits <= 11);
+        }
+        assert_eq!(pool.used(), 0);
+        let mut touching = patches;
+        touching[1].first = touching[0].last.map(|vid| (vid, CommitSeq(2)));
+        assert!(matches!(
+            PatchDirectory::new(&touching, &cx, &pool, &mut || Ok(())),
+            Err(BufferedReadError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            ))
+        ));
     });
     assert!(report.invariant_violations.is_empty(), "{report:?}");
 }

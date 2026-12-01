@@ -82,7 +82,8 @@ fn patch_directory_overhead(patches: usize) -> (usize, usize) {
     // invokes at most 3P/2 sifts, each with two controls per tree level;
     // extraction also spends at most P controls on swaps.
     let height = patches.checked_ilog2().unwrap_or(0) as usize;
-    let work = patches * (3 * height + 3);
+    // An unordered input can first spend P controls checking its fences.
+    let work = patches * (3 * height + 4);
     (reserved_bytes, work)
 }
 
@@ -3125,14 +3126,15 @@ fn vertex_property_history_larger_than_the_resident_cap_opens_and_refaults() {
         bounded.max_root_bytes = 32 * 1024;
         bounded.max_source_bytes = source_bytes;
         bounded.max_vertex_patches = COUNT;
-        let (directory_bytes, directory_work) = patch_directory_overhead(COUNT);
+        // The same per-call work ceiling also governs the full scan below.
+        let (_, directory_work) = patch_directory_overhead(COUNT);
         bounded.max_work = 2 * COUNT + directory_work;
         let mut view = store
             .open_buffered_root(&query, id, pool.clone(), bounded)
             .await
             .unwrap();
-        let retained_floor = directory_bytes
-            + 512 * (bounded.buffer.max_frames + bounded.buffer.max_ghost_entries)
+        // The disjoint patch descriptors are the point index.
+        let retained_floor = 512 * (bounded.buffer.max_frames + bounded.buffer.max_ghost_entries)
             + 4096
             + view.root().blocks.capacity() * size_of::<BlockRef>()
             + view.root().vertex_patches.capacity() * size_of::<PatchRef>();
@@ -3141,7 +3143,7 @@ fn vertex_property_history_larger_than_the_resident_cap_opens_and_refaults() {
             "retained root and cache-policy metadata remains charged"
         );
         assert!(
-            pool.used() < bounded.metadata_bytes().unwrap() + directory_bytes,
+            pool.used() < bounded.metadata_bytes().unwrap(),
             "temporary root decoding capacity is refunded after admission"
         );
         for index in [1, COUNT, 1] {

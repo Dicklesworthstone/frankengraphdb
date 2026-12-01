@@ -1683,7 +1683,7 @@ impl<V: Vfs + Clone> BlockStore<V> {
                     // still spend their actual bytes/work during validation.
                     let height = patches.len().checked_ilog2().unwrap_or(0) as usize;
                     planned_work =
-                        planned_work.saturating_add(patches.len().saturating_mul(3 * height + 3));
+                        planned_work.saturating_add(patches.len().saturating_mul(3 * height + 4));
                     if edge_admission::may_exhaust_routed_history(rows, &pool)
                         && source <= limits.max_source_bytes
                         && work.saturating_add(planned_work) <= limits.max_work
@@ -2552,9 +2552,11 @@ impl<V: Vfs> BufferedPartition<V> {
         let mut ready = None;
         let mut last: Option<(usize, BufferHandle)> = None;
         let mut candidates = self.patch_directory.candidates(vid);
-        while let Some(at) = self
-            .patch_directory
-            .next(&mut candidates, &mut || control(PointReadEvent::Directory))?
+        while let Some(at) =
+            self.patch_directory
+                .next(&self.patches, &mut candidates, &mut || {
+                    control(PointReadEvent::Directory)
+                })?
         {
             let descriptor = self.patches[at];
             if self.root.vertex_patches[at].first_seq > as_of || !descriptor.may_contain(vid) {

@@ -1,7 +1,7 @@
 //! Immutable interval routing over fully admitted vertex-patch fences.
 //!
-//! The balanced tree retains one fixed-width entry per patch, never identities
-//! or graph fields. A point read prunes subtrees whose identity ranges cannot
+//! Disjoint patches in publication order are their own search index. Other
+//! layouts use a balanced tree. A point read prunes subtrees whose ranges cannot
 //! contain its key. Overlapping histories remain candidates, including patches
 //! that only restate a retirement. Payload admission and decoding stay with the
 //! ordinary reader, which resolves ties by publication order explicitly.
@@ -21,7 +21,12 @@ struct Range {
     maximum: VId,
 }
 
-pub(super) struct PatchDirectory {
+pub(super) enum PatchDirectory {
+    PublicationOrder { count: usize },
+    Indexed(PatchIndex),
+}
+
+pub(super) struct PatchIndex {
     ranges: Vec<Range>,
     // Declaration order refunds only after the corresponding allocation drops.
     _charge: MemoryCharge,
@@ -34,6 +39,28 @@ impl PatchDirectory {
         pool: &MemoryPool,
         control: &mut impl FnMut() -> Result<(), BufferedReadError>,
     ) -> Result<Self, BufferedReadError> {
+        // Bulk loaders commonly publish successive disjoint VID ranges. Prove
+        // that order directly on the retained descriptors before reserving a
+        // second index. An empty patch, overlap or inversion takes the tree.
+        let mut previous = None;
+        let mut ordered = true;
+        for descriptor in patches {
+            control()?;
+            let Some(((first, _), last)) = descriptor.first.zip(descriptor.last) else {
+                ordered = false;
+                break;
+            };
+            if first > last || previous.is_some_and(|upper| upper >= first) {
+                ordered = false;
+                break;
+            }
+            previous = Some(last);
+        }
+        if ordered {
+            return Ok(Self::PublicationOrder {
+                count: patches.len(),
+            });
+        }
         let bytes = patches
             .len()
             .checked_mul(size_of::<Range>())
@@ -63,10 +90,10 @@ impl PatchDirectory {
         }
         crate::tiered::edge_scan::sort(&mut ranges, control)?;
         augment(&mut ranges, control)?;
-        Ok(Self {
+        Ok(Self::Indexed(PatchIndex {
             ranges,
             _charge: charge,
-        })
+        }))
     }
 
     /// Mark publication ordinals whose inclusive VID range intersects no other
@@ -88,21 +115,39 @@ impl PatchDirectory {
         if isolated.capacity() > count {
             return Err(BufferedReadError::SizeOverflow);
         }
-        isolated.resize(count, false);
-        mark_isolated(&self.ranges, &mut isolated, control)?;
+        match self {
+            Self::PublicationOrder { .. } => {
+                for _ in 0..count {
+                    control()?;
+                    isolated.push(true);
+                }
+            }
+            Self::Indexed(index) => {
+                isolated.resize(count, false);
+                mark_isolated(&index.ranges, &mut isolated, control)?;
+            }
+        }
         Ok(super::BufferedValue::from_reserved(isolated, charge))
     }
 
     pub(super) fn candidates(&self, vid: VId) -> Candidates {
-        Candidates::new(self.ranges.len(), vid)
+        let length = match self {
+            Self::PublicationOrder { count } => *count,
+            Self::Indexed(index) => index.ranges.len(),
+        };
+        Candidates::new(length, vid)
     }
 
     pub(super) fn next<E>(
         &self,
+        patches: &[PatchDescriptor],
         cursor: &mut Candidates,
         control: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
-        cursor.next(&self.ranges, control)
+        match self {
+            Self::Indexed(index) => cursor.next(&index.ranges, control),
+            Self::PublicationOrder { .. } => cursor.next_disjoint(patches, control),
+        }
     }
 }
 
@@ -178,6 +223,31 @@ impl Candidates {
     // makes no claim about whether its remaining ranges contain the identity.
     pub(super) fn is_exhausted(&self) -> bool {
         self.depth == 0
+    }
+
+    fn next_disjoint<E>(
+        &mut self,
+        patches: &[PatchDescriptor],
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        // There can be at most one match. Preserve the uninspected interval
+        // in the cursor if the caller stops us before its next comparison.
+        while self.depth != 0 {
+            control()?;
+            let (first, end) = self.pending[0];
+            self.depth = 0;
+            let middle = first + (end - first) / 2;
+            let patch = &patches[middle];
+            let ((lower, _), upper) = patch.first.zip(patch.last).expect("ordered nonempty patch");
+            if self.vid < lower {
+                self.push(first, middle);
+            } else if self.vid > upper {
+                self.push(middle + 1, end);
+            } else {
+                return Ok(Some(middle));
+            }
+        }
+        Ok(None)
     }
 
     fn next<E>(
