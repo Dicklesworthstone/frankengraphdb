@@ -608,7 +608,7 @@ impl GraphUnwindWriteText {
             .count();
         let mut cursor = 0;
         let mut fields: Vec<UnwindField> = Vec::new();
-        let mut field_index = BTreeMap::new();
+        let mut field_index: BTreeMap<_, usize> = BTreeMap::new();
         let mut lowered = text.as_bytes().to_vec();
         let mut short = Vec::new();
         let mut growth = 0;
@@ -667,9 +667,11 @@ impl GraphUnwindWriteText {
                 continue;
             }
             let (path, next, end) = field_path(tokens, index)?;
+            let membership_operand = previous.is_some_and(|(token, _)| is_word(token, "IN"));
             let identity = (source, path);
-            let field = if let Some(existing) = field_index.get(&identity) {
-                *existing
+            let field = if let Some(&existing) = field_index.get(&identity) {
+                fields[existing].membership_operand &= membership_operand;
+                existing
             } else {
                 if global_parameter_count + fields.len() + 1
                     > crate::parameters::MAX_GQL_PARAMETER_COUNT
@@ -685,6 +687,7 @@ impl GraphUnwindWriteText {
                     parameter,
                     offset: current.at,
                     map_sites: Some(Vec::new()),
+                    membership_operand,
                 });
                 field_index.insert(identity, field);
                 field

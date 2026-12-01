@@ -137,6 +137,57 @@ fn map_assignments_use_the_expanded_alias_and_report_the_failing_occurrence() {
 }
 
 #[test]
+fn membership_lists_bind_per_row_and_shape_failures_precede_catalog_access() {
+    let statement =
+        "UNWIND $rows AS row MATCH (n:Entity) WHERE n.id IN row.ids SET n.name=row.name";
+    let group = |ids| object(vec![("ids", ids), ("name", text("hit"))]);
+    let parsed = GraphUnwindWriteText::parse(statement).unwrap();
+    let inputs = [
+        vec![int(3), int(3), GraphValue::Scalar(CanonicalScalar::Null)],
+        vec![],
+        vec![int(5)],
+    ];
+    let batch = parsed
+        .bind(
+            &args(inputs.iter().map(|ids| group(list(ids.clone()))).collect()),
+            RelationId(1),
+            resolve,
+        )
+        .unwrap();
+    let explicit = PreparedGraphWriteScript::prepare_with_parameter_types(
+        "MATCH (n:Entity) WHERE n.id IN $ids SET n.name='hit'",
+        RelationId(1),
+        &[("ids", crate::GqlParameterType::List)],
+        resolve,
+    )
+    .unwrap();
+    for (i, ids) in inputs.into_iter().enumerate() {
+        let expected = explicit
+            .bind_parameters(&GqlParameters::new().with_list("ids", ids).unwrap())
+            .unwrap();
+        assert_eq!(batch.program().statements()[i], expected.statements()[0]);
+    }
+    for (bad, expected) in [
+        (int(7), GraphUnwindRowError::IncompatibleFieldTypes),
+        (
+            GraphValue::Scalar(CanonicalScalar::Null),
+            GraphUnwindRowError::ExpectedListField,
+        ),
+        (
+            list(vec![object(vec![("id", int(1))])]),
+            GraphUnwindRowError::ExpectedScalarField,
+        ),
+    ] {
+        let input = args(vec![group(list(vec![int(1)])), group(bad)]);
+        assert!(matches!(
+            parsed.bind(&input, RelationId(1), |_, _| panic!("catalog")),
+            Err(GraphUnwindWriteError::Row { row: 1, offset, kind })
+                if offset == statement.find("row.ids").unwrap() && kind == expected
+        ));
+    }
+}
+
+#[test]
 fn absent_null_and_out_of_range_paths_propagate_null_without_index_overflow() {
     let row = document(3, GraphValue::Scalar(CanonicalScalar::Null));
     for path in [

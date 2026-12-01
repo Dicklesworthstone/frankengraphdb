@@ -7,7 +7,8 @@
 //!
 //! The admitted source is a nonempty list of native values. A bare alias binds
 //! a scalar; static selectors traverse maps/lists (missing fields yield null).
-//! Selected operands must be scalar and have one exact non-null
+//! An `IN` operand may select a list of scalar values from each row. Other
+//! selected operands must be scalar and have one exact non-null
 //! kind per column; no numeric coercion is introduced. Static nested map fields
 //! and signed list indexes select scalar leaves without copying their containers.
 //! Chained UNWIND clauses expand nested lists, retaining earlier aliases as
@@ -234,6 +235,8 @@ pub(crate) struct UnwindField {
     pub(crate) offset: usize,
     /// Parameter offsets when every use is a whole-map SET operand.
     pub(crate) map_sites: Option<Vec<usize>>,
+    /// Every occurrence is the right operand of IN, so a list may bind here.
+    pub(crate) membership_operand: bool,
 }
 
 /// Lexically admitted UNWIND text. Parsing uses the native lexer. Binding also
@@ -303,7 +306,9 @@ impl GraphUnwindWriteText {
     /// list cannot conceal an unbounded intermediate expansion. Missing/null
     /// sources and empty lists produce no child bindings; a list's null item
     /// does produce a binding. Scalar, map and list items retain their earlier
-    /// aliases. An alias used as a mutation operand must resolve to a scalar;
+    /// aliases. A direct IN operand can bind a per-row list of scalars. If a
+    /// column has list type, each occurrence must supply a list, including an
+    /// empty list or a list containing NULL. Other mutation operands are scalar;
     /// an alias used as another UNWIND source must resolve to a list or null.
     /// A list-valued alias can be expanded directly or indexed with a static
     /// signed index. No collection is coerced to a stored scalar property.

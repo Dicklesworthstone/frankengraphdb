@@ -78,6 +78,39 @@ fn reserve_scalar<C>(
     Ok(())
 }
 
+// Membership is evaluated by the native predicate including duplicates, NULL
+// elements and the empty-list case. Charge the selected payload before it is
+// cloned and encoded. A missing list must never become an empty list.
+fn membership_list<'a, C>(
+    row: &'a GraphValue,
+    field: &UnwindField,
+    at: usize,
+    control: &mut impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
+) -> Result<&'a [GraphValue], GraphUnwindBindError<C>> {
+    let value = field_value(row, &field.path, field.offset, at, control)?;
+    let Some(GraphValue::List(members)) = value else {
+        return Err(GraphUnwindWriteError::Row {
+            row: at,
+            offset: field.offset,
+            kind: GraphUnwindRowError::ExpectedListField,
+        }
+        .into());
+    };
+    work(control, members.len() as u64 + 1)?;
+    for member in members.iter() {
+        let GraphValue::Scalar(value) = member else {
+            return Err(GraphUnwindWriteError::Row {
+                row: at,
+                offset: field.offset,
+                kind: GraphUnwindRowError::ExpectedScalarField,
+            }
+            .into());
+        };
+        reserve_scalar(Some(value), control)?;
+    }
+    Ok(members)
+}
+
 impl GraphUnwindWriteText {
     /// Bind through the ordinary UNWIND compiler with cooperative admission.
     ///
@@ -185,26 +218,37 @@ impl GraphUnwindWriteText {
         mut control: impl FnMut(GraphUnwindBindEvent<'_>) -> Result<(), C>,
     ) -> Result<BoundGraphWriteScriptBatch, GraphUnwindBindError<C>> {
         work(&mut control, self.fields.len() as u64 + 1)?;
-        let mut kinds = vec![CanonicalScalarKind::Null; self.fields.len()];
+        let null = GqlParameterType::Scalar(CanonicalScalarKind::Null);
+        let mut kinds = vec![null; self.fields.len()];
         for row_index in 0..rows.len() {
             work(&mut control, 1)?;
             for (field, kind) in self.fields.iter().zip(kinds.iter_mut()) {
                 let row = rows.at(row_index, field.source);
-                if let Some(value) = scalar_field(row, field, row_index, &mut control)? {
-                    let actual = CanonicalScalarKind::of(value);
-                    if actual == CanonicalScalarKind::Null {
-                        continue;
+                let value = field_value(row, &field.path, field.offset, row_index, &mut control)?;
+                let actual = match value {
+                    None | Some(GraphValue::Scalar(CanonicalScalar::Null)) => continue,
+                    Some(GraphValue::Scalar(value)) => {
+                        GqlParameterType::Scalar(CanonicalScalarKind::of(value))
                     }
-                    if *kind != CanonicalScalarKind::Null && *kind != actual {
+                    Some(GraphValue::List(_)) if field.membership_operand => GqlParameterType::List,
+                    _ => {
                         return Err(GraphUnwindWriteError::Row {
                             row: row_index,
                             offset: field.offset,
-                            kind: GraphUnwindRowError::IncompatibleFieldTypes,
+                            kind: GraphUnwindRowError::ExpectedScalarField,
                         }
                         .into());
                     }
-                    *kind = actual;
+                };
+                if *kind != null && *kind != actual {
+                    return Err(GraphUnwindWriteError::Row {
+                        row: row_index,
+                        offset: field.offset,
+                        kind: GraphUnwindRowError::IncompatibleFieldTypes,
+                    }
+                    .into());
                 }
+                *kind = actual;
             }
         }
 
@@ -237,7 +281,7 @@ impl GraphUnwindWriteText {
             self.fields
                 .iter()
                 .zip(&kinds)
-                .map(|(field, kind)| (field.parameter.as_str(), GqlParameterType::Scalar(*kind))),
+                .map(|(field, kind)| (field.parameter.as_str(), *kind)),
         );
 
         work(&mut control, rows.len() as u64)?;
@@ -246,19 +290,23 @@ impl GraphUnwindWriteText {
         for row_index in 0..rows.len() {
             work(&mut control, globals.canonical_byte_len() as u64 + 1)?;
             let mut values = globals.clone();
-            for field in self.fields.iter() {
+            for (field, kind) in self.fields.iter().zip(&kinds) {
                 let row = rows.at(row_index, field.source);
-                let value = scalar_field(row, field, row_index, &mut control)?;
-                reserve_scalar(value, &mut control)?;
-                values = values
-                    .with_scalar(
+                values = if *kind == GqlParameterType::List {
+                    let members = membership_list(row, field, row_index, &mut control)?;
+                    values.with_list(field.parameter.clone(), members.to_vec())
+                } else {
+                    let value = scalar_field(row, field, row_index, &mut control)?;
+                    reserve_scalar(value, &mut control)?;
+                    values.with_scalar(
                         field.parameter.clone(),
                         value.cloned().unwrap_or(CanonicalScalar::Null),
                     )
-                    .map_err(|source| GraphUnwindWriteError::Parameter {
-                        row: row_index,
-                        source,
-                    })?;
+                }
+                .map_err(|source| GraphUnwindWriteError::Parameter {
+                    row: row_index,
+                    source,
+                })?;
             }
             expanded_bytes += values.canonical_byte_len() as u128;
             if expanded_bytes > MAX_UNWIND_BOUND_PARAMETER_BYTES as u128 {
@@ -491,6 +539,7 @@ impl GraphUnwindWriteText {
                     parameter,
                     offset: field.offset,
                     map_sites: None,
+                    membership_operand: false,
                 });
             }
             operand.push('}');

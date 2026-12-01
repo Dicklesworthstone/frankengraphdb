@@ -97,6 +97,58 @@ fn staged(result: QueryResult, statements: usize) {
 }
 
 #[test]
+fn row_membership_updates_select_each_matching_vertex_once_per_group() {
+    let ((), report) = run_async_under_lab(0x7363_2b17, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let mut seed = WriteBatch::new(R);
+        for id in 1..=3 {
+            seed.create_vertex(
+                VId(id),
+                vec![ENTITY],
+                vec![
+                    (ID, CanonicalScalar::Int(id as i64)),
+                    (P, CanonicalScalar::Int(0)),
+                ],
+            );
+        }
+        db.write(&commit, seed).await.unwrap();
+        let input = args(vec![
+            list(vec![int(1), int(1), int(2), null()]),
+            list(vec![]),
+            list(vec![int(2)]),
+        ]);
+        let mut txn = db.begin(&contexts.txn()).unwrap();
+        txn.query_write(
+            &mut db,
+            &contexts.query(),
+            "UNWIND $rows AS ids MATCH (n:Entity) WHERE n.id IN ids SET n.p=n.p+1",
+            &input,
+            symbols,
+            R,
+            policy(100, 0),
+            no_allocation,
+        )
+        .unwrap();
+        txn.finish(&mut db, &commit).await.unwrap();
+        let vertices = db.vertices().unwrap();
+        for (id, count) in [(1, 1), (2, 2), (3, 0)] {
+            let vertex = vertices
+                .iter()
+                .find(|vertex| vertex.vid == VId(id))
+                .unwrap();
+            assert!(
+                vertex
+                    .props
+                    .contains(&(P, CanonicalScalar::Int(count).into()))
+            );
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn rekey_and_label_feedback_freeze_while_cascades_refuse_and_disjoint_updates_commit() {
     let ((), report) = run_async_under_lab(0x7363_6122, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
