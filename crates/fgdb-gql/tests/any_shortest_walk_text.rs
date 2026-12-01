@@ -307,7 +307,7 @@ fn walk_guard_definition_commits_the_comparison_and_rejects_unbound_operands() {
 #[test]
 fn malformed_any_selectors_and_compound_paths_refuse_before_catalog_access() {
     for text in [
-        "MATCH ANY 2 WALK (a)-[:R*1..3]->(b) RETURN a",
+        "MATCH ANY 0 WALK (a)-[:R*1..3]->(b) RETURN a",
         "MATCH ANY ALL SHORTEST WALK (a)-[:R*1..3]->(b) RETURN a",
         "MATCH ANY SHORTEST WALK (a) RETURN a",
         "MATCH ANY SHORTEST WALK (a)-[:R]->(b) RETURN a",

@@ -45,7 +45,8 @@ impl<'a> IdentifiedExpansion<'a> {
             | GraphWalkSearch::AllShortestAcyclic
             | GraphWalkSearch::AnyShortestAcyclic
             | GraphWalkSearch::AllShortestSimple
-            | GraphWalkSearch::AnyShortestSimple => search,
+            | GraphWalkSearch::AnyShortestSimple
+            | GraphWalkSearch::Shortest(_) => search,
         };
         CapturedPathCursor::new(source, bounds, mode, adjacency, control)
             .map(|cursor| Self::Layered(cursor.with_different_edges(forbidden)))
@@ -83,7 +84,8 @@ impl<'a> IdentifiedExpansion<'a> {
             | GraphWalkSearch::AllShortestAcyclic
             | GraphWalkSearch::AnyShortestAcyclic
             | GraphWalkSearch::AllShortestSimple
-            | GraphWalkSearch::AnyShortestSimple => search,
+            | GraphWalkSearch::AnyShortestSimple
+            | GraphWalkSearch::Shortest(_) => search,
         };
         // The identified index is already sorted by (EId, VId). Share
         // reachability, not path histories or bags of tied path prefixes.

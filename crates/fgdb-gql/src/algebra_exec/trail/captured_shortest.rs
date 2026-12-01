@@ -11,6 +11,8 @@
 //! DIFFERENT EDGES adds actual EId history and earlier clause segments to
 //! descent checks. Restricted shortest searches settle only completed valid
 //! histories; shared WALK layers remain an overapproximation of reachability.
+//! Counted selectors retain per-endpoint occurrence or distinct-length counts,
+//! without collecting an output bag. A group retains every tie at its depth.
 //! This is bounded query scratch, not a storage or spill implementation.
 //!
 //! A shortest search without an upper hop bound (fgdb-20foe) still ends.
@@ -39,6 +41,11 @@ struct Frame {
     next: usize,
 }
 
+struct Selection {
+    depth: u32,
+    count: u32,
+}
+
 pub(super) type CaptureMode = super::GraphWalkSearch;
 
 pub(crate) struct CapturedPathCursor<'a> {
@@ -48,7 +55,7 @@ pub(crate) struct CapturedPathCursor<'a> {
     mode: CaptureMode,
     depth: u32,
     layers: Vec<BTreeSet<VId>>,
-    settled: BTreeMap<VId, u32>,
+    settled: BTreeMap<VId, Selection>,
     different_edges: Option<Vec<EId>>,
     // Reverse order: viable[k] can reach this output layer in exactly k hops.
     viable: Vec<BTreeSet<VId>>,
@@ -57,10 +64,12 @@ pub(crate) struct CapturedPathCursor<'a> {
     started: bool,
     emitted_layer: bool,
     done: bool,
-    /// An unbounded shortest search only: every vertex any layer reached,
-    /// the last depth that added one, and whether this output layer settled
-    /// an endpoint no earlier layer had.
+    /// Unbounded shortest and bounded counted searches track every reachable
+    /// vertex. A counted search can end once reachability is closed and every
+    /// endpoint has filled its quota (after consuming all current-group ties).
     reached: BTreeSet<VId>,
+    reached_closed: bool,
+    saturated: usize,
     eccentricity: u32,
     settled_new: bool,
 }
@@ -79,7 +88,7 @@ impl<'a> CapturedPathCursor<'a> {
         control(GlaExecutionEvent::ScratchEntry)?;
         control(GlaExecutionEvent::ScratchEntry)?;
         let mut reached = BTreeSet::new();
-        if Self::unbounded_shortest(bounds, mode) {
+        if Self::unbounded_shortest(bounds, mode) || matches!(mode, CaptureMode::Shortest(_)) {
             control(GlaExecutionEvent::ScratchEntry)?;
             reached.insert(source);
         }
@@ -99,6 +108,8 @@ impl<'a> CapturedPathCursor<'a> {
             emitted_layer: false,
             done: false,
             reached,
+            reached_closed: false,
+            saturated: 0,
             eccentricity: 0,
             settled_new: false,
         })
@@ -111,6 +122,9 @@ impl<'a> CapturedPathCursor<'a> {
     /// Whether an unbounded DIFFERENT EDGES shortest search that just
     /// finished an output layer can settle no later endpoint (module note).
     fn settled_every_endpoint(&self) -> bool {
+        if matches!(self.mode, CaptureMode::Shortest(_)) {
+            return self.reached_closed && self.saturated == self.reached.len();
+        }
         let Some(forbidden) = &self.different_edges else {
             return false;
         };
@@ -149,6 +163,7 @@ impl<'a> CapturedPathCursor<'a> {
         self.frames = Vec::new();
         self.steps = Vec::new();
         self.reached = BTreeSet::new();
+        self.saturated = 0;
     }
 
     fn next_controlled<E>(
@@ -157,6 +172,14 @@ impl<'a> CapturedPathCursor<'a> {
     ) -> Result<Option<GraphPath>, E> {
         loop {
             if self.done {
+                return Ok(None);
+            }
+            if matches!(self.mode, CaptureMode::Shortest(selection) if !selection.groups())
+                && self.settled_every_endpoint()
+            {
+                // Occurrence quotas may finish in the middle of a large tie
+                // group. Groups must still enumerate their remaining ties.
+                self.finish();
                 return Ok(None);
             }
             if let Some(path) = self.next_path(control)? {
@@ -231,15 +254,21 @@ impl<'a> CapturedPathCursor<'a> {
         if next.is_empty() {
             return Ok(false);
         }
-        if unbounded {
+        if unbounded || matches!(self.mode, CaptureMode::Shortest(_)) {
+            let mut added = false;
             for &vertex in &next {
                 control(GlaExecutionEvent::Work)?;
                 if !self.reached.contains(&vertex) {
                     control(GlaExecutionEvent::ScratchEntry)?;
                     self.reached.insert(vertex);
                     self.eccentricity = self.depth + 1;
+                    added = true;
                 }
             }
+            // If no vertex is first reached at this depth, every outgoing
+            // edge of every reached vertex has already been visited at an
+            // earlier depth. Later WALK layers cannot discover a new endpoint.
+            self.reached_closed |= !added;
         }
         control(GlaExecutionEvent::ScratchEntry)?;
         self.layers.push(next);
@@ -257,7 +286,13 @@ impl<'a> CapturedPathCursor<'a> {
             for &vertex in self.layers.last().expect("an active cursor has a layer") {
                 control(GlaExecutionEvent::Work)?;
                 control(GlaExecutionEvent::ScratchEntry)?;
-                self.settled.insert(vertex, self.depth);
+                self.settled.insert(
+                    vertex,
+                    Selection {
+                        depth: self.depth,
+                        count: 1,
+                    },
+                );
             }
         }
         self.viable = Vec::new();
@@ -371,19 +406,54 @@ impl<'a> CapturedPathCursor<'a> {
                 // even if this endpoint was already selected at an earlier
                 // depth. Do not confuse suppressed output with no valid path.
                 self.emitted_layer = true;
-                if self.mode.is_shortest()
+                if let CaptureMode::Shortest(selection) = self.mode {
+                    control(GlaExecutionEvent::Work)?;
+                    let endpoint = self.frames[at].vertex;
+                    if let Some(previous) = self.settled.get_mut(&endpoint) {
+                        // A selected length group keeps every tie, even after
+                        // its group count reaches the requested quota.
+                        if !(selection.groups() && previous.depth == self.depth) {
+                            if previous.count == selection.count() {
+                                self.pop_frame();
+                                continue;
+                            }
+                            previous.count += 1;
+                            previous.depth = self.depth;
+                            if previous.count == selection.count() {
+                                self.saturated += 1;
+                            }
+                        }
+                    } else {
+                        control(GlaExecutionEvent::ScratchEntry)?;
+                        // Counted selectors have count > 1, so this endpoint
+                        // cannot be saturated by its first admitted occurrence.
+                        self.settled.insert(
+                            endpoint,
+                            Selection {
+                                depth: self.depth,
+                                count: 1,
+                            },
+                        );
+                    }
+                } else if self.mode.is_shortest()
                     && (self.different_edges.is_some() || self.mode.forbids_repeated_vertices())
                 {
                     control(GlaExecutionEvent::Work)?;
                     let endpoint = self.frames[at].vertex;
-                    if let Some(&depth) = self.settled.get(&endpoint) {
-                        if depth < self.depth || self.mode.selects_one() {
+                    if let Some(previous) = self.settled.get(&endpoint) {
+                        if previous.depth < self.depth || self.mode.selects_one() {
                             self.pop_frame();
                             continue;
                         }
                     } else {
                         control(GlaExecutionEvent::ScratchEntry)?;
-                        self.settled.insert(endpoint, self.depth);
+                        self.settled.insert(
+                            endpoint,
+                            Selection {
+                                depth: self.depth,
+                                count: 1,
+                            },
+                        );
                         self.settled_new = true;
                     }
                 }
@@ -425,6 +495,7 @@ impl<'a> CapturedPathCursor<'a> {
 mod tests {
     use super::super::{GraphWalkSearch, IdentifiedExpansion};
     use super::*;
+    use crate::algebra::GraphWalkRepetition;
 
     /// The fixtures' ordered map; the cursors read it through the trait.
     type Adjacency = BTreeMap<VId, Vec<(EId, VId)>>;
@@ -551,6 +622,262 @@ mod tests {
             paths.retain(|path| emitted.insert(path.steps().last().map_or(source, |step| step.1)));
         }
         paths
+    }
+
+    fn counted_search(count: u32, groups: bool, repetition: GraphWalkRepetition) -> CaptureMode {
+        if groups {
+            GraphWalkSearch::shortest_groups(count, repetition)
+        } else {
+            GraphWalkSearch::shortest_paths(count, repetition)
+        }
+        .unwrap()
+    }
+
+    /// Enumerate all bounded walks, filter complete histories, group their
+    /// indices by endpoint, then take k indices or k distinct lengths. This
+    /// has no shared reachability, quota settlement or production mode tests.
+    fn counted_oracle(
+        source: VId,
+        bounds: GraphWalkBounds,
+        count: u32,
+        groups: bool,
+        repetition: GraphWalkRepetition,
+        forbidden: Option<&[EId]>,
+        adjacency: &Adjacency,
+    ) -> Vec<GraphPath> {
+        let mut paths = oracle(source, bounds, CaptureMode::All, adjacency);
+        paths.retain(|path| {
+            let edges = path.edges().collect::<Vec<_>>();
+            if (repetition == GraphWalkRepetition::Trail || forbidden.is_some())
+                && edges.iter().collect::<BTreeSet<_>>().len() != edges.len()
+            {
+                return false;
+            }
+            if forbidden.is_some_and(|prior| edges.iter().any(|edge| prior.contains(edge))) {
+                return false;
+            }
+            let mut vertices = path.vertices().collect::<Vec<_>>();
+            match repetition {
+                GraphWalkRepetition::Walk | GraphWalkRepetition::Trail => true,
+                GraphWalkRepetition::Acyclic | GraphWalkRepetition::Simple => {
+                    if repetition == GraphWalkRepetition::Simple
+                        && vertices.len() > 1
+                        && vertices.first() == vertices.last()
+                    {
+                        let _ = vertices.pop();
+                    }
+                    vertices.iter().collect::<BTreeSet<_>>().len() == vertices.len()
+                }
+            }
+        });
+        let mut endpoints = BTreeMap::<VId, Vec<usize>>::new();
+        for (index, path) in paths.iter().enumerate() {
+            let endpoint = path.steps().last().map_or(source, |step| step.1);
+            endpoints.entry(endpoint).or_default().push(index);
+        }
+        let mut selected = BTreeSet::new();
+        for indices in endpoints.values() {
+            if groups {
+                let lengths = indices
+                    .iter()
+                    .map(|&index| paths[index].len())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .take(count as usize)
+                    .collect::<BTreeSet<_>>();
+                selected.extend(
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| lengths.contains(&paths[index].len())),
+                );
+            } else {
+                selected.extend(indices.iter().copied().take(count as usize));
+            }
+        }
+        paths
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, path)| selected.contains(&index).then_some(path))
+            .collect()
+    }
+
+    #[test]
+    fn counted_selectors_match_unpruned_walks_on_every_three_vertex_graph() {
+        for mask in 0..512_u32 {
+            let mut adjacency = Adjacency::new();
+            for source in 0..3_u128 {
+                for target in 0..3_u128 {
+                    let bit = source * 3 + target;
+                    if mask & (1 << bit) != 0 {
+                        let neighbors = adjacency.entry(VId(source)).or_default();
+                        neighbors.push((EId(2 * bit), VId(target)));
+                        if source == target {
+                            neighbors.push((EId(2 * bit + 1), VId(target)));
+                        }
+                    }
+                }
+            }
+            for source in (0..4).map(VId) {
+                for minimum in 0..=3 {
+                    let bounds = GraphWalkBounds::new(minimum, 3).unwrap();
+                    for repetition in [
+                        GraphWalkRepetition::Walk,
+                        GraphWalkRepetition::Trail,
+                        GraphWalkRepetition::Acyclic,
+                        GraphWalkRepetition::Simple,
+                    ] {
+                        for groups in [false, true] {
+                            for count in [1, 2, 3] {
+                                let search = counted_search(count, groups, repetition);
+                                let mut cursor = IdentifiedExpansion::new(
+                                    source,
+                                    bounds,
+                                    search,
+                                    Some(&adjacency),
+                                    true,
+                                    &mut |_| Ok::<_, ()>(()),
+                                )
+                                .unwrap();
+                                let mut actual = Vec::new();
+                                while let Some((_, path)) =
+                                    cursor.next_with_control(&mut |_| Ok::<_, ()>(())).unwrap()
+                                {
+                                    actual.push(path.unwrap());
+                                }
+                                assert_eq!(
+                                    actual,
+                                    counted_oracle(
+                                        source, bounds, count, groups, repetition, None, &adjacency
+                                    ),
+                                    "mask={mask}, source={source:?}, minimum={minimum}, search={search:?}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counted_selectors_apply_prior_edges_and_undirected_identity_before_ranking() {
+        let edges = [(10, 0, 0), (11, 0, 1), (12, 0, 1), (13, 1, 2), (14, 2, 0)];
+        for mask in 0..32 {
+            for undirected in [false, true] {
+                let mut adjacency = Adjacency::new();
+                for (at, &(edge, source, target)) in edges.iter().enumerate() {
+                    if mask & (1 << at) != 0 {
+                        adjacency
+                            .entry(VId(source))
+                            .or_default()
+                            .push((EId(edge), VId(target)));
+                        if undirected && source != target {
+                            adjacency
+                                .entry(VId(target))
+                                .or_default()
+                                .push((EId(edge), VId(source)));
+                        }
+                    }
+                }
+                for neighbors in adjacency.values_mut() {
+                    neighbors.sort();
+                }
+                for source in [VId(0), VId(1), VId(3)] {
+                    for minimum in [0, 2] {
+                        let bounds = GraphWalkBounds::new(minimum, 3).unwrap();
+                        for repetition in [
+                            GraphWalkRepetition::Walk,
+                            GraphWalkRepetition::Trail,
+                            GraphWalkRepetition::Acyclic,
+                            GraphWalkRepetition::Simple,
+                        ] {
+                            for groups in [false, true] {
+                                for count in [2, u32::MAX] {
+                                    for forbidden in [vec![], vec![EId(11)]] {
+                                        let search = counted_search(count, groups, repetition);
+                                        let mut cursor = IdentifiedExpansion::new_different_edges(
+                                            source,
+                                            bounds,
+                                            search,
+                                            Some(&adjacency),
+                                            forbidden.clone(),
+                                            &mut |_| Ok::<_, ()>(()),
+                                        )
+                                        .unwrap();
+                                        let mut actual = Vec::new();
+                                        while let Some((_, path)) = cursor
+                                            .next_with_control(&mut |_| Ok::<_, ()>(()))
+                                            .unwrap()
+                                        {
+                                            actual.push(path.unwrap());
+                                        }
+                                        assert_eq!(
+                                            actual,
+                                            counted_oracle(
+                                                source,
+                                                bounds,
+                                                count,
+                                                groups,
+                                                repetition,
+                                                Some(&forbidden),
+                                                &adjacency
+                                            ),
+                                            "mask={mask}, undirected={undirected}, source={source:?}, minimum={minimum}, search={search:?}, forbidden={forbidden:?}",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occurrence_quotas_stop_inside_a_large_tie_group_and_groups_keep_every_tie() {
+        let adjacency = Adjacency::from([(VId(1), vec![(EId(1), VId(1)), (EId(2), VId(1))])]);
+        let mut events = 0;
+        let actual = collect(
+            VId(1),
+            GraphWalkBounds::new(crate::MAX_GRAPH_WALK_HOPS, crate::MAX_GRAPH_WALK_HOPS).unwrap(),
+            counted_search(2, false, GraphWalkRepetition::Walk),
+            Some(&adjacency),
+            &mut |_| {
+                events += 1;
+                if events > 50_000 {
+                    Err("enumerated a completed quota")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(actual.len(), 2);
+        assert!(actual[0].edges().all(|edge| edge == EId(1)));
+        assert_eq!(actual[1].steps().last(), Some(&(EId(2), VId(1))));
+
+        let mut events = 0;
+        let groups = collect(
+            VId(1),
+            GraphWalkBounds::new(1, crate::MAX_GRAPH_WALK_HOPS).unwrap(),
+            counted_search(2, true, GraphWalkRepetition::Walk),
+            Some(&adjacency),
+            &mut |_| {
+                events += 1;
+                if events > 500 {
+                    Err("searched beyond completed groups")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            groups.iter().map(GraphPath::len).collect::<Vec<_>>(),
+            [1, 1, 2, 2, 2, 2]
+        );
     }
 
     #[test]
@@ -727,6 +1054,10 @@ mod tests {
             CaptureMode::AnyShortestAcyclic,
             CaptureMode::AllShortestSimple,
             CaptureMode::AnyShortestSimple,
+            counted_search(2, false, GraphWalkRepetition::Walk),
+            counted_search(2, true, GraphWalkRepetition::Walk),
+            counted_search(2, false, GraphWalkRepetition::Simple),
+            counted_search(2, true, GraphWalkRepetition::Simple),
         ] {
             let bounds = GraphWalkBounds::new(2, 4).unwrap();
             let mut total = 0;
@@ -981,7 +1312,16 @@ mod tests {
             (VId(1), vec![(EId(1), VId(1)), (EId(2), VId(2))]),
             (VId(2), vec![(EId(3), VId(1)), (EId(4), VId(3))]),
         ]);
-        for mode in MODES {
+        for mode in MODES.into_iter().chain([
+            counted_search(2, false, GraphWalkRepetition::Walk),
+            counted_search(2, true, GraphWalkRepetition::Walk),
+            counted_search(2, false, GraphWalkRepetition::Trail),
+            counted_search(2, true, GraphWalkRepetition::Trail),
+            counted_search(2, false, GraphWalkRepetition::Acyclic),
+            counted_search(2, true, GraphWalkRepetition::Acyclic),
+            counted_search(2, false, GraphWalkRepetition::Simple),
+            counted_search(2, true, GraphWalkRepetition::Simple),
+        ]) {
             for minimum in [0, 1, 3] {
                 let bounds = GraphWalkBounds::new(minimum, 4).unwrap();
                 let mut total = 0;
@@ -1023,6 +1363,8 @@ mod tests {
                     assert!(cursor.done);
                     assert!(cursor.adjacency.is_none());
                     assert!(cursor.settled.is_empty());
+                    assert!(cursor.reached.is_empty());
+                    assert_eq!(cursor.saturated, 0);
                     assert_eq!(cursor.layers.capacity(), 0);
                     assert_eq!(cursor.viable.capacity(), 0);
                     assert_eq!(cursor.frames.capacity(), 0);

@@ -33,61 +33,46 @@ impl Parser<'_> {
 
     /// Select the existing physical search, never enumerate all paths and
     /// post-filter them. ALL is nonselective; ANY may deterministically choose
-    /// a shortest admissible occurrence. SHORTEST 1 selects one, whereas
-    /// SHORTEST [1] GROUP[S] and ALL SHORTEST retain all tied minima.
+    /// shortest admissible occurrences. SHORTEST k counts occurrences,
+    /// whereas SHORTEST k GROUP[S] counts distinct lengths and retains every
+    /// tie at those lengths. ALL SHORTEST selects the first length group.
     /// Bare SHORTEST is a native shorthand for SHORTEST 1. PATH/PATHS are
     /// optional selector noise words. The default path mode remains WALK;
     /// the enclosing match mode independently controls relationship reuse.
     /// TRAIL, ACYCLIC and SIMPLE constrain candidate histories before
-    /// shortest selection. Counts beyond one remain outside this profile.
+    /// shortest selection. Counts beyond one require a finite hop interval.
     pub(super) fn path_search(&mut self) -> Result<GraphWalkSearch, GraphPatternTextError> {
-        let search = if self.take_word("ALL")? {
+        let (count, groups) = if self.take_word("ALL")? {
             if self.take_word("SHORTEST")? {
                 self.path_selector_words()?;
-                GraphWalkSearch::AllShortest
+                (1, true)
             } else {
                 self.path_selector_words()?;
                 return self.all_path_mode();
             }
         } else if self.take_word("ANY")? {
-            if !self.take_word("SHORTEST")? {
-                self.single_path_count()?;
-            }
-            self.path_selector_words()?;
-            GraphWalkSearch::AnyShortest
-        } else if self.take_word("SHORTEST")? {
-            self.single_path_count()?;
-            self.path_selector_words()?;
-            if self.take_word("GROUP")? || self.take_word("GROUPS")? {
-                GraphWalkSearch::AllShortest
+            let count = if self.take_word("SHORTEST")? {
+                1
             } else {
-                GraphWalkSearch::AnyShortest
-            }
+                self.path_count()?
+            };
+            self.path_selector_words()?;
+            (count, false)
+        } else if self.take_word("SHORTEST")? {
+            let count = self.path_count()?;
+            self.path_selector_words()?;
+            let groups = self.take_word("GROUP")? || self.take_word("GROUPS")?;
+            (count, groups)
         } else {
             return self.all_path_mode();
         };
-        let mode = self.all_path_mode()?;
-        Ok(match (search, mode) {
-            (GraphWalkSearch::AllShortest, GraphWalkSearch::Trail) => {
-                GraphWalkSearch::AllShortestTrail
-            }
-            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Trail) => {
-                GraphWalkSearch::AnyShortestTrail
-            }
-            (GraphWalkSearch::AllShortest, GraphWalkSearch::Acyclic) => {
-                GraphWalkSearch::AllShortestAcyclic
-            }
-            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Acyclic) => {
-                GraphWalkSearch::AnyShortestAcyclic
-            }
-            (GraphWalkSearch::AllShortest, GraphWalkSearch::Simple) => {
-                GraphWalkSearch::AllShortestSimple
-            }
-            (GraphWalkSearch::AnyShortest, GraphWalkSearch::Simple) => {
-                GraphWalkSearch::AnyShortestSimple
-            }
-            _ => search,
-        })
+        let repetition = self.all_path_mode()?.repetition();
+        Ok(if groups {
+            GraphWalkSearch::shortest_groups(count, repetition)
+        } else {
+            GraphWalkSearch::shortest_paths(count, repetition)
+        }
+        .expect("the parser checked a positive u32 path count"))
     }
 
     fn path_selector_words(&mut self) -> Result<(), GraphPatternTextError> {
@@ -97,20 +82,29 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn single_path_count(&mut self) -> Result<(), GraphPatternTextError> {
+    fn path_count(&mut self) -> Result<u32, GraphPatternTextError> {
         let at = self.current.at;
         match self.current.kind {
-            TokenKind::Digits(digits)
-                if crate::graph_text::integer_magnitude(digits) == Some(1) =>
-            {
+            TokenKind::Digits(digits) => {
+                let count = crate::graph_text::integer_magnitude(digits)
+                    .and_then(|count| u32::try_from(count).ok())
+                    .filter(|count| *count != 0)
+                    .ok_or_else(|| {
+                        error(
+                            at,
+                            GraphPatternTextErrorKind::Expected(
+                                "a positive u32 literal path count",
+                            ),
+                        )
+                    })?;
                 self.advance()?;
-                Ok(())
+                Ok(count)
             }
-            TokenKind::Digits(_) | TokenKind::Parameter(_) => Err(error(
+            TokenKind::Parameter(_) => Err(error(
                 at,
-                GraphPatternTextErrorKind::Expected("supported literal path count (1)"),
+                GraphPatternTextErrorKind::Expected("a positive u32 literal path count"),
             )),
-            _ => Ok(()),
+            _ => Ok(1),
         }
     }
 
@@ -180,6 +174,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algebra::GraphWalkRepetition;
     use crate::{GqlQueryPolicy, PreparedGraphWriteScript};
     use fgdb_types::{CanonicalPropertyValue, CanonicalScalar, EId, VId};
 
@@ -476,6 +471,22 @@ mod tests {
             ("ANY SHORTEST SIMPLE", GraphWalkSearch::AnyShortestSimple),
             ("SHORTEST 1 ACYCLIC", GraphWalkSearch::AnyShortestAcyclic),
             ("SHORTEST GROUP TRAIL", GraphWalkSearch::AllShortestTrail),
+            (
+                "SHORTEST 2",
+                GraphWalkSearch::shortest_paths(2, GraphWalkRepetition::Walk).unwrap(),
+            ),
+            (
+                "ANY 3 TRAIL",
+                GraphWalkSearch::shortest_paths(3, GraphWalkRepetition::Trail).unwrap(),
+            ),
+            (
+                "SHORTEST 2 PATHS GROUPS ACYCLIC",
+                GraphWalkSearch::shortest_groups(2, GraphWalkRepetition::Acyclic).unwrap(),
+            ),
+            (
+                "SHORTEST 4294967295 GROUP SIMPLE",
+                GraphWalkSearch::shortest_groups(u32::MAX, GraphWalkRepetition::Simple).unwrap(),
+            ),
         ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,3}}(b) RETURN a,b");
             assert_eq!(parse(&text).edges[0].search, search, "{selector}");
@@ -564,15 +575,15 @@ mod tests {
     fn unsupported_selectors_never_degrade_to_an_existing_but_different_search() {
         for selector in [
             "SHORTEST 0",
-            "SHORTEST 2",
-            "SHORTEST 2 GROUPS",
-            "ANY 2",
+            "ANY 0",
+            "SHORTEST 0 GROUPS",
+            "SHORTEST 4294967296",
+            "ANY 4294967296",
             "ANY $count",
             "SHORTEST $count",
             "SHORTEST 18446744073709551616",
             "ALL SHORTEST TRAIL WALK",
             "ANY SHORTEST SIMPLE TRAIL",
-            "SHORTEST 2 ACYCLIC",
             "ALL PATHS PATHS",
         ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,3}}(b) RETURN b LIMIT 0");
@@ -588,7 +599,13 @@ mod tests {
             assert_eq!(resolutions, 0);
         }
         // A selector applies to a whole pattern, not each atom independently.
-        for selector in ["SHORTEST 1", "ALL SHORTEST", "ANY"] {
+        for selector in [
+            "SHORTEST 1",
+            "ALL SHORTEST",
+            "ANY",
+            "SHORTEST 2",
+            "SHORTEST 2 GROUPS",
+        ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,2}}(b)-[:R]->{{1,2}}(c) RETURN c");
             assert!(Parser::new(&text).unwrap().parse().is_err());
         }
@@ -628,7 +645,14 @@ mod tests {
 
     #[test]
     fn expanded_syntax_keeps_work_result_and_cancellation_governance() {
-        for selector in ["ALL", "ANY", "ALL SHORTEST", "SHORTEST 1"] {
+        for selector in [
+            "ALL",
+            "ANY",
+            "ALL SHORTEST",
+            "SHORTEST 1",
+            "SHORTEST 2",
+            "SHORTEST 2 GROUPS",
+        ] {
             let text = format!("MATCH {selector} (a)-[:R]->{{1,3}}(b) RETURN b");
             let prepared = PreparedGraphText::prepare(&text, symbols)
                 .unwrap()

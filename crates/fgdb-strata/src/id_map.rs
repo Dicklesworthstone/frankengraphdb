@@ -17,6 +17,8 @@
 
 use fgdb_types::{EId, VId};
 use std::collections::BTreeMap;
+use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 /// Probe-run length before an identity goes to the ordered overflow.
 const PROBE_LIMIT: usize = 32;
@@ -24,6 +26,142 @@ const PROBE_LIMIT: usize = 32;
 const EMPTY: u32 = u32::MAX;
 /// A slot whose entry was removed. Probes pass over it.
 const TOMBSTONE: u32 = u32::MAX - 1;
+
+/// A retained preparation basis shares the dense records and probe slots.
+/// Mutation copies at most one bounded page per indexed access, instead of
+/// copying the entire live or spent identity table on the first write.
+const PAGE_ENTRIES: usize = 128;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Page<T>(Vec<T>);
+
+impl<T: Clone> Clone for Page<T> {
+    fn clone(&self) -> Self {
+        // Keep a partially filled page's spare capacity. Vec::clone alone
+        // shrinks it to len, moving a second allocation onto the next append.
+        let mut values = Vec::with_capacity(self.0.capacity());
+        values.extend_from_slice(&self.0);
+        Self(values)
+    }
+}
+
+/// A dense sequence whose directory and immutable pages are shared separately.
+/// Only the final page may be short; dense slot identities therefore remain
+/// stable across clones, appends and page detachments.
+#[derive(Debug, PartialEq, Eq)]
+struct Pages<T> {
+    pages: Arc<Vec<Arc<Page<T>>>>,
+    len: usize,
+}
+
+impl<T> Clone for Pages<T> {
+    fn clone(&self) -> Self {
+        Self {
+            pages: Arc::clone(&self.pages),
+            len: self.len,
+        }
+    }
+}
+
+impl<T> Pages<T> {
+    fn new() -> Self {
+        Self {
+            pages: Arc::default(),
+            len: 0,
+        }
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        let mut pages = Vec::new();
+        if capacity != 0 {
+            pages.reserve(
+                capacity
+                    .div_ceil(PAGE_ENTRIES)
+                    .checked_next_power_of_two()
+                    .expect("an identity page directory fits usize"),
+            );
+        }
+        Self {
+            pages: Arc::new(pages),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, index: usize) -> Option<&T> {
+        (index < self.len).then(|| &self.pages[index / PAGE_ENTRIES].0[index % PAGE_ENTRIES])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.pages.iter().flat_map(|page| page.0.iter())
+    }
+}
+
+impl<T: Clone> Pages<T> {
+    fn filled(len: usize, value: T) -> Self {
+        let pages = (0..len.div_ceil(PAGE_ENTRIES))
+            .map(|page| {
+                Arc::new(Page(vec![
+                    value.clone();
+                    (len - page * PAGE_ENTRIES).min(PAGE_ENTRIES)
+                ]))
+            })
+            .collect();
+        Self {
+            pages: Arc::new(pages),
+            len,
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        let at = self.len / PAGE_ENTRIES;
+        let pages = Arc::make_mut(&mut self.pages);
+        if at == pages.len() {
+            pages.push(Arc::new(Page(Vec::new())));
+        }
+        Arc::make_mut(&mut pages[at]).0.push(value);
+        self.len += 1;
+    }
+
+    fn swap_remove(&mut self, index: usize) -> T {
+        assert!(index < self.len);
+        let pages = Arc::make_mut(&mut self.pages);
+        let last = Arc::make_mut(pages.last_mut().expect("a nonempty sequence has a page"));
+        let value = last.0.pop().expect("the final page is nonempty");
+        if last.0.is_empty() {
+            pages.pop();
+        }
+        self.len -= 1;
+        if index == self.len {
+            value
+        } else {
+            std::mem::replace(&mut self[index], value)
+        }
+    }
+}
+
+impl<T> Index<usize> for Pages<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &T {
+        self.get(index).expect("an identity slot is in bounds")
+    }
+}
+
+impl<T: Clone> IndexMut<usize> for Pages<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        assert!(index < self.len);
+        let pages = Arc::make_mut(&mut self.pages);
+        &mut Arc::make_mut(&mut pages[index / PAGE_ENTRIES]).0[index % PAGE_ENTRIES]
+    }
+}
 
 /// An identity a map can be keyed by: both halves feed the bucket mix.
 pub trait IdKey: Copy + Ord {
@@ -63,22 +201,22 @@ enum Place {
 #[derive(Clone)]
 pub(crate) struct IdMap<K, V> {
     /// The entries, dense: removal swaps the last entry into the hole.
-    entries: Vec<(K, V)>,
+    entries: Pages<(K, V)>,
     /// `EMPTY`, `TOMBSTONE`, or an index into `entries`. Zero or a power of
     /// two long, at most three-quarters entries plus tombstones.
-    slots: Vec<u32>,
+    slots: Pages<u32>,
     tombstones: usize,
     /// Keys whose probe run was full when they arrived, with their indices.
-    overflow: BTreeMap<K, u32>,
+    overflow: Arc<BTreeMap<K, u32>>,
 }
 
 impl<K, V> Default for IdMap<K, V> {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
-            slots: Vec::new(),
+            entries: Pages::new(),
+            slots: Pages::new(),
             tombstones: 0,
-            overflow: BTreeMap::new(),
+            overflow: Arc::default(),
         }
     }
 }
@@ -92,13 +230,9 @@ impl<K: IdKey, V> IdMap<K, V> {
     /// row vector supplies. The slot count is exactly the one ordinary
     /// insertion reaches at this length, avoiding intermediate rehashes
     /// without changing the final probe layout or its bounded overflow.
-    /// Keep the ordinary entry vector's geometric spare capacity as well,
-    /// so the first post-open insertion does not inherit a deferred copy.
+    /// Reserve the page directory up front. Dense record growth remains local
+    /// to one page, including the first post-open insertion.
     /// Do not infer this count from an iterator that may repeat identities.
-    #[allow(
-        clippy::reserve_after_initialization,
-        reason = "reserve preserves Vec's type-dependent minimum and post-open spare capacity"
-    )]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         if capacity == 0 {
             return Self::new();
@@ -111,17 +245,11 @@ impl<K: IdKey, V> IdMap<K, V> {
             .and_then(usize::checked_next_power_of_two)
             .expect("an identity map capacity fits usize")
             .max(64);
-        let mut entries = Vec::new();
-        entries.reserve(
-            capacity
-                .checked_next_power_of_two()
-                .expect("an identity map capacity fits usize"),
-        );
         Self {
-            entries,
-            slots: vec![EMPTY; slots],
+            entries: Pages::with_capacity(capacity),
+            slots: Pages::filled(slots, EMPTY),
             tombstones: 0,
-            overflow: BTreeMap::new(),
+            overflow: Arc::default(),
         }
     }
 
@@ -165,7 +293,10 @@ impl<K: IdKey, V> IdMap<K, V> {
         Some(&self.entries[self.index_at(*key, &place)].1)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V>
+    where
+        V: Clone,
+    {
         let place = self.locate(*key)?;
         let index = self.index_at(*key, &place);
         Some(&mut self.entries[index].1)
@@ -187,7 +318,10 @@ impl<K: IdKey, V> IdMap<K, V> {
         (key, value)
     }
 
-    pub(crate) fn at_slot_mut(&mut self, slot: u32) -> &mut V {
+    pub(crate) fn at_slot_mut(&mut self, slot: u32) -> &mut V
+    where
+        V: Clone,
+    {
         &mut self.entries[slot as usize].1
     }
 
@@ -196,7 +330,10 @@ impl<K: IdKey, V> IdMap<K, V> {
     }
 
     /// Insert `value` under `key`, returning the value it replaces.
-    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        V: Clone,
+    {
         if let Some(place) = self.locate(key) {
             let index = self.index_at(key, &place);
             return Some(std::mem::replace(&mut self.entries[index].1, value));
@@ -232,23 +369,26 @@ impl<K: IdKey, V> IdMap<K, V> {
                 _ => at = (at + 1) & mask,
             }
         }
-        self.overflow.insert(key, index);
+        Arc::make_mut(&mut self.overflow).insert(key, index);
     }
 
     /// Re-place every entry in a table sized for `needed` entries, dropping
     /// every tombstone.
     fn rebuild(&mut self, needed: usize) {
         let slots = (needed * 2).next_power_of_two().max(64);
-        self.slots = vec![EMPTY; slots];
+        self.slots = Pages::filled(slots, EMPTY);
         self.tombstones = 0;
-        self.overflow.clear();
+        self.overflow = Arc::default();
         for index in 0..self.entries.len() {
             let key = self.entries[index].0;
             self.place(key, index as u32);
         }
     }
 
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
         let place = self.locate(*key)?;
         let index = self.index_at(*key, &place);
         match place {
@@ -257,7 +397,7 @@ impl<K: IdKey, V> IdMap<K, V> {
                 self.tombstones += 1;
             }
             Place::Overflow => {
-                self.overflow.remove(key);
+                Arc::make_mut(&mut self.overflow).remove(key);
             }
         }
         let (_, value) = self.entries.swap_remove(index);
@@ -267,7 +407,7 @@ impl<K: IdKey, V> IdMap<K, V> {
             match self.locate_index(moved, old) {
                 Some(Place::Slot(at)) => self.slots[at] = index as u32,
                 Some(Place::Overflow) => {
-                    self.overflow.insert(moved, index as u32);
+                    Arc::make_mut(&mut self.overflow).insert(moved, index as u32);
                 }
                 None => unreachable!("a held key has a place"),
             }
@@ -298,7 +438,7 @@ impl<K: IdKey, V> IdMap<K, V> {
     }
 }
 
-impl<K: IdKey, V> FromIterator<(K, V)> for IdMap<K, V> {
+impl<K: IdKey, V: Clone> FromIterator<(K, V)> for IdMap<K, V> {
     /// A later pair replaces an earlier one with an equal key, as inserting in
     /// order does.
     fn from_iter<I: IntoIterator<Item = (K, V)>>(pairs: I) -> Self {

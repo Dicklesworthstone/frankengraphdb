@@ -245,7 +245,8 @@ impl<'a> WalkExpansion<'a> {
             | GraphWalkSearch::AllShortestAcyclic
             | GraphWalkSearch::AnyShortestAcyclic
             | GraphWalkSearch::AllShortestSimple
-            | GraphWalkSearch::AnyShortestSimple => {
+            | GraphWalkSearch::AnyShortestSimple
+            | GraphWalkSearch::Shortest(_) => {
                 unreachable!("this path search requires the identified-edge execution lane")
             }
         }

@@ -4,6 +4,8 @@
 use super::{IdKey, IdMap, IdSet};
 use fgdb_types::{EId, VId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// xorshift64*: deterministic, dependency-free.
 struct Rng(u64);
@@ -115,24 +117,27 @@ fn equality_and_collection_ignore_insertion_order() {
 
 #[test]
 fn known_unique_counts_preserve_the_ordinary_final_probe_layout() {
+    fn capacities<T>(pages: &super::Pages<T>) -> Vec<usize> {
+        pages.pages.iter().map(|page| page.0.capacity()).collect()
+    }
     fn check<K: IdKey + std::fmt::Debug>(all_keys: &[K]) {
         let (keys, next) = all_keys.split_at(all_keys.len() - 9);
         let mut ordinary = IdMap::new();
         let mut reserved = IdMap::with_capacity(keys.len());
-        let entry_base = reserved.entries.as_ptr();
-        let slot_base = reserved.slots.as_ptr();
+        let entry_base = reserved.entries.pages.as_ptr();
+        let slot_base = reserved.slots.pages.as_ptr();
         let slots = reserved.slots.len();
         for (at, &key) in keys.iter().enumerate() {
             assert_eq!(ordinary.insert(key, at as u64), None);
             assert_eq!(reserved.insert(key, at as u64), None);
-            assert_eq!(reserved.entries.as_ptr(), entry_base);
-            assert_eq!(reserved.slots.as_ptr(), slot_base);
+            assert_eq!(reserved.entries.pages.as_ptr(), entry_base);
+            assert_eq!(reserved.slots.pages.as_ptr(), slot_base);
             assert_eq!(reserved.slots.len(), slots, "no intermediate rehash");
         }
         assert_eq!(reserved.entries, ordinary.entries);
-        assert_eq!(reserved.entries.capacity(), ordinary.entries.capacity());
+        assert_eq!(capacities(&reserved.entries), capacities(&ordinary.entries));
         assert_eq!(reserved.slots, ordinary.slots);
-        assert_eq!(reserved.slots.capacity(), ordinary.slots.capacity());
+        assert_eq!(capacities(&reserved.slots), capacities(&ordinary.slots));
         assert_eq!(reserved.overflow, ordinary.overflow);
         assert_eq!(reserved.tombstones, ordinary.tombstones);
         assert_eq!(reserved, ordinary);
@@ -143,9 +148,9 @@ fn known_unique_counts_preserve_the_ordinary_final_probe_layout() {
             let value = keys.len() as u64 + at as u64;
             assert_eq!(reserved.insert(key, value), ordinary.insert(key, value));
             assert_eq!(reserved.entries, ordinary.entries);
-            assert_eq!(reserved.entries.capacity(), ordinary.entries.capacity());
+            assert_eq!(capacities(&reserved.entries), capacities(&ordinary.entries));
             assert_eq!(reserved.slots, ordinary.slots);
-            assert_eq!(reserved.slots.capacity(), ordinary.slots.capacity());
+            assert_eq!(capacities(&reserved.slots), capacities(&ordinary.slots));
             assert_eq!(reserved.overflow, ordinary.overflow);
         }
     }
@@ -174,5 +179,186 @@ fn known_unique_counts_preserve_the_ordinary_final_probe_layout() {
         }
         check(&spread);
         check(&collisions);
+    }
+}
+
+#[derive(Debug)]
+struct Counted {
+    value: u64,
+    copies: Arc<AtomicUsize>,
+}
+
+impl Clone for Counted {
+    fn clone(&self) -> Self {
+        self.copies.fetch_add(1, Ordering::Relaxed);
+        Self {
+            value: self.value,
+            copies: Arc::clone(&self.copies),
+        }
+    }
+}
+
+#[test]
+fn preparation_clones_share_tables_and_mutations_copy_only_touched_pages() {
+    let copies = Arc::new(AtomicUsize::new(0));
+    let count = super::PAGE_ENTRIES * 32;
+    let original: IdMap<_, _> = (0..count)
+        .map(|n| {
+            (
+                EId((1_u128 << 100) + n as u128),
+                Counted {
+                    value: n as u64,
+                    copies: Arc::clone(&copies),
+                },
+            )
+        })
+        .collect();
+    assert_eq!(copies.load(Ordering::Relaxed), 0);
+    let mut updated = original.clone();
+    assert!(Arc::ptr_eq(&updated.entries.pages, &original.entries.pages));
+    assert!(Arc::ptr_eq(&updated.slots.pages, &original.slots.pages));
+    assert!(Arc::ptr_eq(&updated.overflow, &original.overflow));
+    assert_eq!(
+        copies.load(Ordering::Relaxed),
+        0,
+        "clones borrow all records"
+    );
+
+    let key = EId((1_u128 << 100) + super::PAGE_ENTRIES as u128 + 3);
+    updated.get_mut(&key).unwrap().value = u64::MAX;
+    assert_eq!(copies.load(Ordering::Relaxed), super::PAGE_ENTRIES);
+    let slot = updated.dense_slot(&key).unwrap();
+    updated.at_slot_mut(slot).value = u64::MAX - 1;
+    assert_eq!(copies.load(Ordering::Relaxed), super::PAGE_ENTRIES);
+    assert_eq!(
+        original.get(&key).unwrap().value,
+        super::PAGE_ENTRIES as u64 + 3
+    );
+    assert_eq!(updated.get(&key).unwrap().value, u64::MAX - 1);
+    assert_eq!(
+        updated
+            .entries
+            .pages
+            .iter()
+            .zip(original.entries.pages.iter())
+            .filter(|(a, b)| !Arc::ptr_eq(a, b))
+            .count(),
+        1,
+    );
+
+    copies.store(0, Ordering::Relaxed);
+    let mut removed = original.clone();
+    let removed_key = EId((1_u128 << 100) + 1);
+    let last_key = EId((1_u128 << 100) + count as u128 - 1);
+    assert_eq!(removed.remove(&removed_key).unwrap().value, 1);
+    assert_eq!(copies.load(Ordering::Relaxed), 2 * super::PAGE_ENTRIES);
+    assert_eq!(removed.dense_slot(&last_key), Some(1));
+    assert_eq!(*removed.at_slot(1).0, last_key);
+    assert_eq!(original.dense_slot(&last_key), Some(count as u32 - 1));
+    assert_eq!(original.get(&removed_key).unwrap().value, 1);
+    assert_eq!(original.len(), count);
+
+    copies.store(0, Ordering::Relaxed);
+    let mut appended = original.clone();
+    appended.insert(
+        EId(u128::MAX),
+        Counted {
+            value: u64::MAX,
+            copies: Arc::clone(&copies),
+        },
+    );
+    assert_eq!(
+        copies.load(Ordering::Relaxed),
+        0,
+        "a new page copies no records"
+    );
+    assert!(original.get(&EId(u128::MAX)).is_none());
+    assert!(
+        appended
+            .entries
+            .pages
+            .iter()
+            .zip(original.entries.pages.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    );
+    assert!(
+        appended
+            .slots
+            .pages
+            .iter()
+            .zip(original.slots.pages.iter())
+            .filter(|(a, b)| !Arc::ptr_eq(a, b))
+            .count()
+            <= 2,
+        "a bounded probe touches at most two slot pages",
+    );
+}
+
+#[test]
+fn retained_folds_survive_removals_rehashes_and_colliding_overflow_updates() {
+    fn check<K: IdKey + std::fmt::Debug>(keys: &[K]) {
+        let original: IdMap<_, _> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, i as u64))
+            .collect();
+        let mut fork = original.clone();
+        let mut oracle: BTreeMap<_, _> = original.iter().map(|(&k, &v)| (k, v)).collect();
+        for (i, key) in keys.iter().enumerate() {
+            if i % 3 == 0 {
+                assert_eq!(fork.remove(key), oracle.remove(key));
+            } else {
+                *fork.get_mut(key).unwrap() += 100;
+                *oracle.get_mut(key).unwrap() += 100;
+            }
+        }
+        let middle = fork.clone();
+        let middle_oracle = oracle.clone();
+        for &key in keys.iter().rev() {
+            assert_eq!(fork.insert(key, u64::MAX), oracle.insert(key, u64::MAX));
+        }
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(original.get(key), Some(&(i as u64)));
+            assert_eq!(middle.get(key), middle_oracle.get(key));
+            assert_eq!(fork.get(key), oracle.get(key));
+            let slot = fork.dense_slot(key).unwrap();
+            assert_eq!(fork.at_slot(slot), (key, oracle.get(key).unwrap()));
+        }
+        for &key in keys.iter().rev() {
+            assert_eq!(fork.remove(&key), oracle.remove(&key));
+        }
+        assert!(fork.is_empty());
+        assert!(fork.entries.pages.is_empty());
+        assert_eq!(original.len(), keys.len());
+        assert_eq!(middle.len(), middle_oracle.len());
+    }
+    let count = super::PAGE_ENTRIES * 8 + 1;
+    check(
+        &(0..count)
+            .map(|n| EId((n as u128) << 64 | n as u128))
+            .collect::<Vec<_>>(),
+    );
+    check(&(0..count).map(|n| Colliding(n as u64)).collect::<Vec<_>>());
+}
+
+#[test]
+fn appending_to_a_shared_partial_page_preserves_its_growth_capacity() {
+    for count in [1, 3, 17, 65, super::PAGE_ENTRIES - 1] {
+        let mut pages = super::Pages::new();
+        for value in 0..count {
+            pages.push(value);
+        }
+        let retained = pages.clone();
+        pages.push(count);
+        assert_eq!(
+            retained.iter().copied().collect::<Vec<_>>(),
+            (0..count).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            pages.iter().copied().collect::<Vec<_>>(),
+            (0..=count).collect::<Vec<_>>()
+        );
+        assert!(pages.pages[0].0.capacity() <= super::PAGE_ENTRIES);
+        assert!(pages.pages[0].0.capacity() >= retained.pages[0].0.capacity());
     }
 }

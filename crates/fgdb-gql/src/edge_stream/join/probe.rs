@@ -476,6 +476,7 @@ impl Probe {
                             | GraphWalkSearch::AnyShortestAcyclic
                             | GraphWalkSearch::AllShortestSimple
                             | GraphWalkSearch::AnyShortestSimple
+                            | GraphWalkSearch::Shortest(_)
                     )
                     && edge_predicates.is_empty() =>
                 {
