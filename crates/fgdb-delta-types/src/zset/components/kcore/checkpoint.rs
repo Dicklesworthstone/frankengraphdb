@@ -1,4 +1,4 @@
-//! FGKC v1 checkpoints for direct, single-relation undirected core numbers.
+//! FGKC v1 checkpoints for direct, single-relation core numbers.
 //!
 //! The optional authenticated owner supplies the coordinate, relation and
 //! Chronicle boundary. Full EIds, every relation epoch and all live vertices
@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use super::CoreProjection;
 use crate::zset::committed::{Anchor, CommittedEdgeInput};
 use crate::zset::event;
 use crate::{LimbLimit, RelationId, SchemaEpoch, ZSet, ZSetError, ZSetEvent, ZWeight};
@@ -71,6 +72,40 @@ pub fn encode<E>(
     max_bytes: usize,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<Vec<u8>, CoreCheckpointError<E>> {
+    encode_projected(
+        input,
+        relation,
+        CoreProjection::Undirected,
+        numbers,
+        max_bytes,
+        control,
+    )
+}
+
+fn projection_tag(projection: CoreProjection) -> u8 {
+    match projection {
+        CoreProjection::Undirected => 0,
+        CoreProjection::Directed => 1,
+    }
+}
+
+fn maximum_core(projection: CoreProjection, vertices: usize) -> u128 {
+    let neighbors = vertices.saturating_sub(1) as u128;
+    match projection {
+        CoreProjection::Undirected => neighbors,
+        CoreProjection::Directed => 2 * neighbors,
+    }
+}
+
+/// Encode the direct kernel's degree definition along with its topology.
+pub fn encode_projected<E>(
+    input: &CommittedEdgeInput,
+    relation: RelationId,
+    projection: CoreProjection,
+    numbers: &ZSet<(VId, u64)>,
+    max_bytes: usize,
+    control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
+) -> Result<Vec<u8>, CoreCheckpointError<E>> {
     event(control, ZSetEvent::Work)?;
     let mut required = BASE_BYTES + usize::from(input.anchor.is_some()) * 72;
     for (count, width) in [
@@ -99,8 +134,7 @@ pub fn encode<E>(
         })?;
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    // Projection 0 = undirected simple support; byte 7 is reserved.
-    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&[projection_tag(projection), 0]);
     out.extend_from_slice(&input.graph.0.to_le_bytes());
     out.extend_from_slice(&input.branch.0.to_le_bytes());
     out.extend_from_slice(&relation.0.to_le_bytes());
@@ -133,7 +167,7 @@ pub fn encode<E>(
         event(control, ZSetEvent::Work)?;
         if weight != &ZWeight::ONE
             || previous.is_some_and(|known| known >= *vertex)
-            || u128::from(*number) >= numbers.len() as u128
+            || u128::from(*number) > maximum_core(projection, numbers.len())
         {
             return Err(CoreCheckpointError::Malformed("invalid core rows"));
         }
@@ -189,11 +223,33 @@ pub fn decode<E>(
     limbs: LimbLimit,
     control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
 ) -> Result<DecodedCoreNumbers, CoreCheckpointError<E>> {
+    decode_projected(
+        bytes,
+        graph,
+        branch,
+        relation,
+        CoreProjection::Undirected,
+        limbs,
+        control,
+    )
+}
+
+/// Require the caller's degree definition even for an empty graph or a
+/// topology whose directed and undirected core numbers happen to coincide.
+pub fn decode_projected<E>(
+    bytes: &[u8],
+    graph: GraphId,
+    branch: BranchId,
+    relation: RelationId,
+    projection: CoreProjection,
+    limbs: LimbLimit,
+    control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
+) -> Result<DecodedCoreNumbers, CoreCheckpointError<E>> {
     event(control, ZSetEvent::Work)?;
     let mut cursor = Cursor { bytes };
     if cursor.take(4)? != MAGIC
         || u16::from_le_bytes(cursor.array()?) != VERSION
-        || cursor.take(2)? != [0, 0]
+        || cursor.take(2)? != [projection_tag(projection), 0]
         || GraphId(cursor.u128()?) != graph
         || BranchId(cursor.u128()?) != branch
         || RelationId(cursor.u64()?) != relation
@@ -268,7 +324,7 @@ pub fn decode<E>(
         let vertex = VId(cursor.u128()?);
         let number = cursor.u64()?;
         if previous.is_some_and(|known| known >= vertex)
-            || u128::from(number) >= vertex_count as u128
+            || u128::from(number) > maximum_core(projection, vertex_count)
         {
             return Err(CoreCheckpointError::Malformed("invalid core rows"));
         }
@@ -409,6 +465,78 @@ mod tests {
             assert_eq!(kernel.core_number(&VId(1)), Some(expected));
             assert_eq!(kernel.core_number(&VId(10)), Some(0));
         }
+    }
+
+    #[test]
+    fn directed_projection_binds_bytes_and_admits_two_arcs_per_neighbor() {
+        let (mut input, _) = fixture();
+        let a = VId(9);
+        let b = VId(1_u128 << 100);
+        input.edges = BTreeMap::from([
+            (EId(1), (RelationId(7), a, b)),
+            (EId(2), (RelationId(7), b, a)),
+        ]);
+        let mut control = |_| Ok::<_, ()>(());
+        let numbers = ZSet::from_updates(
+            [((a, 2), ZWeight::ONE), ((b, 2), ZWeight::ONE)],
+            LIMBS,
+            &mut control,
+        )
+        .unwrap();
+        let bytes = encode_projected(
+            &input,
+            RelationId(7),
+            CoreProjection::Directed,
+            &numbers,
+            usize::MAX,
+            &mut control,
+        )
+        .unwrap();
+        assert_eq!(&bytes[..8], b"FGKC\x01\x00\x01\x00");
+        assert!(decode_fixture(&bytes).is_err());
+        let decode = |bytes: &[u8]| {
+            decode_projected(
+                bytes,
+                GraphId(1),
+                BranchId(2),
+                RelationId(7),
+                CoreProjection::Directed,
+                LIMBS,
+                &mut |_| Ok::<_, ()>(()),
+            )
+        };
+        let restored = decode(&bytes).unwrap();
+        assert_eq!(restored.numbers, numbers);
+        assert_eq!(restored.input, input);
+        // These empty arrangements differ only by the recorded projection:
+        // result values or degree bounds alone cannot distinguish them.
+        let origin = CommittedEdgeInput::new(GraphId(1), BranchId(2));
+        let undirected = encode(
+            &origin,
+            RelationId(7),
+            &ZSet::new(),
+            BASE_BYTES,
+            &mut control,
+        )
+        .unwrap();
+        assert!(decode(&undirected).is_err());
+        let directed = encode_projected(
+            &origin,
+            RelationId(7),
+            CoreProjection::Directed,
+            &ZSet::new(),
+            BASE_BYTES,
+            &mut control,
+        )
+        .unwrap();
+        assert!(decode_fixture(&directed).is_err());
+        let mut invalid = bytes;
+        let start = invalid.len() - 8;
+        invalid[start..].copy_from_slice(&3u64.to_le_bytes());
+        assert!(matches!(
+            decode(&invalid),
+            Err(CoreCheckpointError::Malformed("invalid core rows"))
+        ));
     }
 
     #[test]

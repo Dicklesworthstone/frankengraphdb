@@ -163,6 +163,7 @@ mod prepared_write;
 mod query;
 mod scrub;
 mod standing_query;
+pub use fgdb_delta_types::zset::components::kcore::CoreProjection;
 #[cfg(not(target_arch = "wasm32"))]
 pub use scrub::CapsuleRecoveryError;
 pub use scrub::{LostCapsule, ScrubCrashPoint, ScrubSummary};

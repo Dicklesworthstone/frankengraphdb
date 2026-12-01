@@ -35,6 +35,7 @@ use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use fgdb_crypto::zeroize::SharedSecret;
 use fgdb_crypto::{Digest, derive_key, keyed_hash, logical_object_id};
 use fgdb_delta_types::RelationId;
+use fgdb_delta_types::zset::components::kcore::CoreProjection;
 use fgdb_gql::GqlQueryPolicy;
 use fgdb_strata::store::ecs_extent::{
     ExtentError, ExtentObjectKind, StrataEcsConfig, decode_extent, encode_extent,
@@ -1177,14 +1178,14 @@ impl<V: Vfs + Clone> Database<V> {
         ))
     }
 
-    /// Save a healthy direct, single-relation undirected core-number
+    /// Save a healthy direct, single-relation core-number
     /// registration as an authenticated Chronicle-watermarked checkpoint.
     /// The checkpoint retains live vertices, complete edge identities and
     /// relation epochs, so isolates and parallel-edge support survive reopen.
     /// Its recorded core values are verified against the retained topology
     /// before restoration; they never become authoritative graph state.
     ///
-    /// Row-derived, all-relation, directed, native-presentation and
+    /// Row-derived, all-relation, native-presentation and
     /// capability-contained registrations refuse. Saves require exclusive
     /// writer ownership and admit plaintext before staging. Export and
     /// byte-budget refusals preserve the previous named checkpoint. A
@@ -1262,6 +1263,29 @@ impl<V: Vfs + Clone> Database<V> {
         relation: RelationId,
         policy: GqlQueryPolicy,
     ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
+        self.load_or_rebuild_standing_projected_core_numbers_checkpoint(
+            cx,
+            query_cx,
+            name,
+            relation,
+            CoreProjection::Undirected,
+            policy,
+        )
+        .await
+    }
+
+    /// Restore a direct core-number registration with the requested degree
+    /// definition. A checkpoint written for a different projection or
+    /// relation takes the same authoritative rebuild path as a cache miss.
+    pub async fn load_or_rebuild_standing_projected_core_numbers_checkpoint(
+        &mut self,
+        cx: &CommitCx,
+        query_cx: &QueryCx,
+        name: &str,
+        relation: RelationId,
+        projection: CoreProjection,
+        policy: GqlQueryPolicy,
+    ) -> Result<(StandingQueryHandle, DerivedCheckpointOutcome), DerivedCheckpointError> {
         if name.is_empty() {
             return Err(DerivedCheckpointError::EmptyName);
         }
@@ -1302,7 +1326,7 @@ impl<V: Vfs + Clone> Database<V> {
                             query_cx,
                             &plaintext,
                             watermark_seq,
-                            relation,
+                            (relation, projection),
                             policy,
                         )
                         .await
@@ -1332,7 +1356,7 @@ impl<V: Vfs + Clone> Database<V> {
             },
         };
         let rebuilt = self
-            .register_standing_core_numbers(query_cx, relation, policy)
+            .register_standing_projected_core_numbers(query_cx, relation, projection, policy)
             .map_err(DerivedCheckpointError::Standing)?;
         Ok((
             rebuilt,

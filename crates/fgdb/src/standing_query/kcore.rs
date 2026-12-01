@@ -309,13 +309,27 @@ impl<V: Vfs + Clone> Database<V> {
         relation: RelationId,
         policy: GqlQueryPolicy,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
-        let state = self.prepare_standing_core_numbers(
+        self.register_standing_projected_core_numbers(
             cx,
-            Some(relation),
-            policy,
+            relation,
             CoreProjection::Undirected,
-            false,
-        )?;
+            policy,
+        )
+    }
+
+    /// Maintain core numbers for the given relation and degree definition.
+    /// Directed counts incoming plus outgoing distinct arcs, so reciprocal
+    /// arcs contribute two. Both projections exclude self-loops, collapse
+    /// parallel copies of each arc, and retain isolated live vertices.
+    pub fn register_standing_projected_core_numbers(
+        &mut self,
+        cx: &QueryCx,
+        relation: RelationId,
+        projection: CoreProjection,
+        policy: GqlQueryPolicy,
+    ) -> Result<StandingQueryHandle, StandingQueryError> {
+        let state =
+            self.prepare_standing_core_numbers(cx, Some(relation), policy, projection, false)?;
         Ok(self.store_standing_query(StandingQuery::CoreNumbers(Box::new(state))))
     }
 

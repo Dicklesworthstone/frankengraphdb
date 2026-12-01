@@ -2,7 +2,7 @@
 //!
 //! Saved numbers are verified by reconstructing the existing kernel from the
 //! authenticated topology. Restoration avoids a base Strata scan; it does not
-//! claim O(delta) total work. Only direct single-relation undirected state is
+//! claim O(delta) total work. Only direct single-relation state is
 //! accepted here, with no implicit capability or row-source reconstruction.
 
 use super::*;
@@ -14,7 +14,6 @@ impl State {
         if !matches!(self.input, Input::Committed(_))
             || self.selected.is_some()
             || self.relational.is_some()
-            || self.projection() != CoreProjection::Undirected
         {
             return Err(StandingQueryError::Unsupported);
         }
@@ -51,9 +50,14 @@ impl State {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            let bytes = codec::encode(input, relation, &self.rows, max_bytes, &mut |event| {
-                meter.charge(event)
-            })
+            let bytes = codec::encode_projected(
+                input,
+                relation,
+                self.projection(),
+                &self.rows,
+                max_bytes,
+                &mut |event| meter.charge(event),
+            )
             .map_err(|error| match error {
                 CoreCheckpointError::Control(error) => DerivedCheckpointError::Standing(
                     StandingQueryError::Delivery(zset_error(error)),
@@ -89,7 +93,7 @@ impl State {
         cx: &QueryCx,
         bytes: &[u8],
         watermark: CommitSeq,
-        relation: RelationId,
+        definition: (RelationId, CoreProjection),
         policy: GqlQueryPolicy,
         boundary: &fgdb_delta_types::LocalDeltaBatchIndex,
     ) -> Result<Option<Self>, StandingQueryError> {
@@ -104,11 +108,13 @@ impl State {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            let decoded = match codec::decode(
+            let (relation, projection) = definition;
+            let decoded = match codec::decode_projected(
                 bytes,
                 crate::GRAPH,
                 crate::BRANCH,
                 relation,
+                projection,
                 LIMBS,
                 &mut |event| meter.charge(event),
             ) {
@@ -139,7 +145,7 @@ impl State {
             }
             components::result_bound(numbers.len(), policy)
                 .map_err(StandingQueryError::Maintenance)?;
-            let mut cores = IncrementalCoreNumbers::new();
+            let mut cores = IncrementalCoreNumbers::with_projection(projection);
             let pending =
                 match cores.prepare(&vertices, &edges, LIMBS, &mut |event| meter.charge(event)) {
                     Ok(pending) => pending,
@@ -300,7 +306,7 @@ impl<V: Vfs + Clone> Database<V> {
         query: &QueryCx,
         bytes: &[u8],
         watermark: CommitSeq,
-        relation: RelationId,
+        definition: (RelationId, CoreProjection),
         policy: GqlQueryPolicy,
     ) -> Result<Option<(State, u64)>, DerivedCheckpointError> {
         query
@@ -311,7 +317,7 @@ impl<V: Vfs + Clone> Database<V> {
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, watermark)
             .map_err(DeltaReplayError::from)?;
         let Some(mut state) =
-            State::decode_checkpoint(query, bytes, watermark, relation, policy, &boundary)
+            State::decode_checkpoint(query, bytes, watermark, definition, policy, &boundary)
                 .map_err(DerivedCheckpointError::Standing)?
         else {
             return Ok(None);

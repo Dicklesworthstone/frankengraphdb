@@ -13,9 +13,9 @@ use asupersync::fs::{Metadata, OpenOptions, Permissions, ReadDir, Vfs, VfsFile};
 use asupersync::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 use asupersync::lab::run_async_under_lab;
 use fgdb::{
-    Database, DatabaseKeys, DerivedCheckpointError, DerivedCheckpointOutcome, DerivedRebuildReason,
-    MaintainedBeaconError, MemVfs, ResidentIndexError, StandingQueryError, StandingQueryFailure,
-    StandingQueryHandle, WriteBatch,
+    CoreProjection, Database, DatabaseKeys, DerivedCheckpointError, DerivedCheckpointOutcome,
+    DerivedRebuildReason, MaintainedBeaconError, MemVfs, ResidentIndexError, StandingQueryError,
+    StandingQueryFailure, StandingQueryHandle, WriteBatch,
 };
 use fgdb_beacon::expansion::{ExpansionDirection, ExpansionLimits, ExpansionSpec};
 use fgdb_beacon::read::{ReadOptions, ReadPolicy, Search};
@@ -197,6 +197,101 @@ fn assert_checkpoint_cores<V: Vfs + Clone>(
         })
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn directed_core_checkpoint_replays_orientation_support_and_binds_its_projection() {
+    let ((), report) = run_async_under_lab(0xc198_0021, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let mut seed = WriteBatch::new(LINKS);
+        for vertex in [VId(0), VId(CORE_WIDE)] {
+            seed.create_vertex(vertex, vec![], vec![]);
+        }
+        for (eid, src, dst) in [
+            (1, 0, CORE_WIDE),
+            (2, 0, CORE_WIDE),
+            (3, CORE_WIDE, 0),
+            (4, 0, 0),
+        ] {
+            seed.add_edge(EId(eid), VId(src), VId(dst), vec![]);
+        }
+        let watermark = db.write(&commit, seed).await.unwrap();
+        let directed = db
+            .register_standing_projected_core_numbers(
+                &query,
+                LINKS,
+                CoreProjection::Directed,
+                rebuild_policy(),
+            )
+            .unwrap();
+        // A reciprocal pair has directed core two despite having only one neighbor.
+        let reciprocal = [(0, 2), (CORE_WIDE, 2)];
+        assert_checkpoint_cores(&db, &query, &directed, &reciprocal);
+        db.save_standing_core_numbers_checkpoint(&commit, &query, &directed, "arc-core")
+            .await
+            .unwrap();
+        let mut partial = WriteBatch::new(LINKS);
+        partial.delete_edge(EId(1));
+        let head = db.write(&commit, partial).await.unwrap();
+        drop(db);
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let (restored, outcome) = assert_send(
+            db.load_or_rebuild_standing_projected_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "arc-core",
+                LINKS,
+                CoreProjection::Directed,
+                zero_scan_policy(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::CatchUp {
+                watermark_seq: watermark,
+                head_seq: head,
+                commits_replayed: 1,
+                touched_vertices: 0,
+                healed_by_raptorq: false,
+            }
+        );
+        assert_checkpoint_cores(&db, &query, &restored, &reciprocal);
+        // The same name must not install a directed kernel for an undirected caller.
+        let (undirected, outcome) = db
+            .load_or_rebuild_standing_core_numbers_checkpoint(
+                &commit,
+                &query,
+                "arc-core",
+                LINKS,
+                rebuild_policy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            DerivedCheckpointOutcome::RebuiltFromChronicle {
+                reason: DerivedRebuildReason::CorruptOrIncompatible,
+            }
+        );
+        let single = [(0, 1), (CORE_WIDE, 1)];
+        assert_checkpoint_cores(&db, &query, &undirected, &single);
+        // Removing the last forward arc leaves only the reverse orientation.
+        let mut last = WriteBatch::new(LINKS);
+        last.delete_edge(EId(2));
+        db.write(&commit, last).await.unwrap();
+        assert_checkpoint_cores(&db, &query, &restored, &single);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
 }
 
 #[test]
