@@ -102,27 +102,23 @@ fn any_selects_endpoint_pairs_not_globally_distinct_projected_values() {
 
 #[test]
 fn selector_transcripts_are_distinct_and_ordinary_tags_stay_frozen() {
-    for (search, tag) in [
-        (GraphWalkSearch::All, 22),
-        (GraphWalkSearch::AllShortest, 23),
-        (GraphWalkSearch::AnyShortest, 24),
-    ] {
-        let mut b = builder(&["a", "b"]);
-        match search {
-            GraphWalkSearch::All => b.walk("a", R, GlaDirection::Forward, "b", bounds(0, 3)),
-            GraphWalkSearch::AllShortest => {
-                b.shortest_walk("a", R, GlaDirection::Forward, "b", bounds(0, 3))
-            }
-            GraphWalkSearch::AnyShortest => {
-                b.any_shortest_walk("a", R, GlaDirection::Forward, "b", bounds(0, 3))
-            }
-            // The table above enumerates only the walk and shortest selectors;
-            // restricted-path transcripts are pinned in restricted_path_text.rs.
-            GraphWalkSearch::Acyclic | GraphWalkSearch::Simple | GraphWalkSearch::Trail => {
-                unreachable!("selector table lists only walk and shortest searches")
-            }
-        }
+    let mut walk = builder(&["a", "b"]);
+    walk.walk("a", R, GlaDirection::Forward, "b", bounds(0, 3))
         .unwrap();
+    let mut all_shortest = builder(&["a", "b"]);
+    all_shortest
+        .shortest_walk("a", R, GlaDirection::Forward, "b", bounds(0, 3))
+        .unwrap();
+    let mut any_shortest = builder(&["a", "b"]);
+    any_shortest
+        .any_shortest_walk("a", R, GlaDirection::Forward, "b", bounds(0, 3))
+        .unwrap();
+
+    for (search, tag, b) in [
+        (GraphWalkSearch::All, 22, walk),
+        (GraphWalkSearch::AllShortest, 23, all_shortest),
+        (GraphWalkSearch::AnyShortest, 24, any_shortest),
+    ] {
         let query = b
             .prepare_bindings(&["a", "b"], 0, None)
             .unwrap()

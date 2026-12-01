@@ -567,23 +567,20 @@ impl<T: DuplexIo> Http2Io<T> {
             Some(ReceivedFrame::Reset { .. }) | Some(ReceivedFrame::PushPromise { .. }) => {
                 return Err(self.fail(ErrorKind::ConnectionAborted));
             }
+            // A server's request is peer-initiated. A client's request must
+            // be explicitly covered by the peer's last accepted stream ID.
             Some(ReceivedFrame::GoAway {
                 last_stream_id,
                 error_code,
                 ..
-            }) => {
-                // GOAWAY only excludes locally initiated streams above its
-                // last accepted ID. A server's request is peer-initiated; a
-                // client's request must be explicitly covered by that limit.
-                if error_code != ErrorCode::NoError
-                    || self.stream.is_none()
-                    || (matches!(self.endpoint, Endpoint::Client)
-                        && self.stream.is_some_and(|id| id > last_stream_id))
-                {
-                    return Err(self.fail(ErrorKind::ConnectionAborted));
-                }
+            }) if error_code != ErrorCode::NoError
+                || self.stream.is_none()
+                || (matches!(self.endpoint, Endpoint::Client)
+                    && self.stream.is_some_and(|id| id > last_stream_id)) =>
+            {
+                return Err(self.fail(ErrorKind::ConnectionAborted));
             }
-            None => {}
+            Some(ReceivedFrame::GoAway { .. }) | None => {}
         }
         self.collect_controls()
     }
@@ -722,10 +719,10 @@ impl<T: DuplexIo> AsyncRead for Http2Io<T> {
         if this.shutting_down {
             return Poll::Ready(Ok(()));
         }
-        if !this.protected_output_pending() {
-            if let Poll::Ready(Err(error)) = this.poll_control(task) {
-                return Poll::Ready(Err(error));
-            }
+        if !this.protected_output_pending()
+            && let Poll::Ready(Err(error)) = this.poll_control(task)
+        {
+            return Poll::Ready(Err(error));
         }
         let mut read_attempted = false;
         for _ in 0..FRAMES_PER_POLL {
