@@ -64,6 +64,12 @@ impl<'a> CapsuleDonors<'a> {
         Ok(Self { primary, fallbacks })
     }
 
+    /// Mounted directories in the validated operator order. History recovery
+    /// may fetch a named immutable dependency from these same archives.
+    pub fn directories(self) -> impl Iterator<Item = &'a Path> {
+        std::iter::once(self.primary).chain(self.fallbacks.iter().map(PathBuf::as_path))
+    }
+
     /// Return the first authenticated realization of the requested identity.
     /// Missing, unavailable, foreign or damaged source bytes permit another
     /// configured source. Cancellation, denied access and allocation failure

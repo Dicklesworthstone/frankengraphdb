@@ -14,6 +14,57 @@ use fgdb_strata::catalog::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Available only within the full, lease-owning replay of a configured donor recovery.
+#[derive(Clone, Copy)]
+pub(super) struct ArchiveDonors<'a> {
+    pub(super) repl: &'a fgdb_types::ReplCx,
+    pub(super) directories: &'a [&'a Path],
+}
+
+async fn recover_missing<'a, T, F: std::future::Future<Output = Result<T, StoreError>>>(
+    local: Result<T, StoreError>,
+    archives: Option<ArchiveDonors<'a>>,
+    read: impl Fn(&'a fgdb_types::ReplCx, &'a Path) -> F,
+) -> Result<(T, bool), StoreError> {
+    let local_error = match local {
+        Ok(object) => return Ok((object, false)),
+        Err(error) => error,
+    };
+    let Some(archives) = archives else {
+        return Err(local_error);
+    };
+    if !matches!(&local_error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(local_error);
+    }
+    let mut first = None;
+    for &directory in archives.directories {
+        match read(archives.repl, directory).await {
+            Ok(object) => return Ok((object, true)),
+            Err(error) if unavailable_archive_object(&error) => {
+                first.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(first.unwrap_or(local_error))
+}
+
+fn unavailable_archive_object(error: &StoreError) -> bool {
+    use fgdb_strata::store::ExtentError;
+    use std::io::ErrorKind;
+    match error {
+        StoreError::Io(e) => matches!(e.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory |
+            ErrorKind::InvalidData | ErrorKind::UnexpectedEof),
+        StoreError::IdentityMismatch { .. } | StoreError::MalformedCatalog(_)
+        | StoreError::ObjectTooLarge { .. }
+        | StoreError::Extent(ExtentError::AuthenticationFailed | ExtentError::MalformedHeader
+            | ExtentError::InsufficientSymbols { .. } | ExtentError::MerkleMismatch
+            | ExtentError::PlaintextTooLarge { .. } | ExtentError::FrameOutOfBounds { .. }) => true,
+        _ => false,
+    }
+}
+
 /// A catalog request failed before admission or during the ordinary durable
 /// transaction/publication path. Write errors retain their committed/unknown
 /// distinction; callers must not retry an unknown outcome as a fresh change.
@@ -270,6 +321,18 @@ impl SchemaState {
         coordinates: &[CoordinateEntry],
         predecessor: Option<MarkerRef>,
     ) -> Result<Self, RebuildError> {
+        self.apply_entries_with_archives(cx, store, coordinates, predecessor, None)
+            .await
+    }
+
+    pub(super) async fn apply_entries_with_archives<V: Vfs>(
+        &self,
+        cx: &CommitCx,
+        store: &BlockStore<V>,
+        coordinates: &[CoordinateEntry],
+        predecessor: Option<MarkerRef>,
+        archives: Option<ArchiveDonors<'_>>,
+    ) -> Result<Self, RebuildError> {
         let mut next = self.clone();
         let mut transitioned = false;
         for coordinate in coordinates {
@@ -321,7 +384,13 @@ impl SchemaState {
                     let read_transition: crate::SendFuture<'_, _> = Box::pin(
                         store.get_schema_transition(cx, SchemaTransitionVersion(transition_oid)),
                     );
-                    let transition = read_transition.await?;
+                    let version = SchemaTransitionVersion(transition_oid);
+                    let local = read_transition.await;
+                    let fetch: crate::SendFuture<'_, _> =
+                        Box::pin(recover_missing(local, archives, |repl, directory| {
+                            store.read_archive_transition(repl, directory, version)
+                        }));
+                    let (transition, restore_transition) = fetch.await?;
                     if (transition.graph, transition.branch) != (GRAPH, BRANCH)
                         || transition.apply_basis != predecessor
                         || transition.before != self.reference
@@ -333,7 +402,12 @@ impl SchemaState {
                     }
                     let read_catalog: crate::SendFuture<'_, _> =
                         Box::pin(store.get_catalog(cx, transition.after.root));
-                    let catalog = read_catalog.await?;
+                    let local = read_catalog.await;
+                    let fetch: crate::SendFuture<'_, _> =
+                        Box::pin(recover_missing(local, archives, |repl, directory| {
+                            store.read_archive_catalog(repl, directory, transition.after.root)
+                        }));
+                    let (catalog, restore_catalog) = fetch.await?;
                     if catalog.epoch() != transition.after.epoch {
                         return Err(invalid("catalog object and transition epochs disagree"));
                     }
@@ -343,6 +417,25 @@ impl SchemaState {
                         .map_err(|error| {
                             RebuildError::Store(StoreError::MalformedCatalog(error))
                         })?;
+                    // Only a locally authenticated schema row can reach these
+                    // writes, after its basis, epochs and full successor were
+                    // validated. Publish dependencies first through the ordinary
+                    // synced immutable-object path. A retry reopens the store
+                    // and syncs its directory before it trusts visible names.
+                    if restore_catalog {
+                        let write: crate::SendFuture<'_, _> =
+                            Box::pin(store.put_catalog(cx, &catalog));
+                        if write.await? != transition.after.root {
+                            return Err(invalid("restored catalog changed identity"));
+                        }
+                    }
+                    if restore_transition {
+                        let write: crate::SendFuture<'_, _> =
+                            Box::pin(store.put_schema_transition(cx, &transition));
+                        if write.await? != version {
+                            return Err(invalid("restored schema transition changed identity"));
+                        }
+                    }
                     let catalog = Arc::new(catalog);
                     let mut history = Arc::clone(&self.history);
                     Arc::make_mut(&mut history).insert(

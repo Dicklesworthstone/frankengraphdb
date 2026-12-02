@@ -260,7 +260,10 @@ impl Database<asupersync::fs::UnixVfs> {
     }
 
     /// Open from an ordered, bounded set of native donor replicas or archives.
-    /// Each lost local object is recovered independently, including the key
+    /// Missing schema transitions and catalogs can be restored from loose objects
+    /// in these archives when exact local history selects them during replay.
+    /// Existing damaged schema objects are refused. Each lost capsule is
+    /// recovered independently, including the key
     /// witness required by legacy roots after a complete directory loss.
     pub async fn open_with_capsule_donors(
         cx: &CommitCx,
@@ -371,6 +374,7 @@ impl Database<asupersync::fs::UnixVfs> {
                     CapsuleRecoveryError::Capsule { object_id, source }
                 }
             })?;
+        let directories: Vec<_> = donors.directories().collect();
         Self::finish_capsule_recovery(
             cx,
             vfs,
@@ -378,7 +382,10 @@ impl Database<asupersync::fs::UnixVfs> {
             keys,
             coordinator,
             verification,
-            crate::OpenReplay::Rebuild,
+            crate::OpenReplay::RecoverArchives(crate::schema_catalog::ArchiveDonors {
+                repl,
+                directories: &directories,
+            }),
         )
         .await
     }
@@ -452,7 +459,7 @@ impl<V: Vfs + Clone> Database<V> {
         path: &std::path::Path,
         keys: crate::DatabaseKeys,
         recovered: &[VerifiedObject],
-        replay: crate::OpenReplay,
+        replay: crate::OpenReplay<'_>,
     ) -> Result<Self, CapsuleRecoveryError> {
         crate::require_database_dir(cx, &vfs, path).await?;
         let mut coordinator = fgdb_chronicle::CommitCoordinator::open_with_vfs(
@@ -507,7 +514,7 @@ impl<V: Vfs + Clone> Database<V> {
         keys: crate::DatabaseKeys,
         coordinator: fgdb_chronicle::CommitCoordinator<V>,
         mut verification: Vec<crate::CryptoVerificationEvent>,
-        replay: crate::OpenReplay,
+        replay: crate::OpenReplay<'_>,
     ) -> Result<Self, CapsuleRecoveryError> {
         // Move the lease-owning coordinator into the authoritative binder.
         // Checkpoint selection could hide an unrepaired retained capsule;

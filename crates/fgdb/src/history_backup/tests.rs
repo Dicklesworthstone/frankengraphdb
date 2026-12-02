@@ -305,6 +305,58 @@ fn origin_and_catalog_complete_cuts_reopen_without_source_or_writer_release() {
 }
 
 #[test]
+fn archive_donors_restore_only_missing_committed_schema_objects() {
+    let ((), report) = run_async_under_lab(0xbac0_0022, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        let repl = contexts.repl();
+        for encoded in [false, true] {
+            let parent = scratch("schema-donor");
+            let source = parent.join("source");
+            let first = parent.join("first");
+            let second = parent.join("second");
+            let keys = if encoded { keys().with_default_strata_ecs() } else { keys() };
+            let fixture = fixture(&cx, &source, keys.clone()).await;
+            for archive in [&first, &second] {
+                Database::backup_history_through(&cx, &source, archive, keys.clone(), fixture.latest.cut)
+                    .await.unwrap();
+            }
+            let catalog = fixture.db.store.path(fixture.first_catalog);
+            let transition = fixture.db.store.path(fixture.first_transition);
+            drop(fixture.db);
+            // Neither donor covers both dependencies. Rebinding a valid file
+            // to the other family's name must fail authentication.
+            let catalog_name = catalog.strip_prefix(&source).unwrap();
+            let transition_name = transition.strip_prefix(&source).unwrap();
+            std::fs::copy(first.join(catalog_name), first.join(transition_name)).unwrap();
+            std::fs::rename(second.join(catalog_name), second.join("withheld")).unwrap();
+            let donor_images = (inventory(&first), inventory(&second));
+            let original_journal = std::fs::read(source.join("commits.log")).unwrap();
+            std::fs::rename(&transition, parent.join("lost-transition")).unwrap();
+            std::fs::write(&catalog, b"preserved damaged catalog").unwrap();
+
+            let fallbacks = [second.clone()];
+            let donors = fgdb_chronicle::commit::donor::CapsuleDonors::with_fallbacks(&first, &fallbacks).unwrap();
+            assert!(Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors).await.is_err());
+            assert_eq!(std::fs::read(&catalog).unwrap(), b"preserved damaged catalog");
+            assert!(!transition.exists(), "catalog refusal precedes transition publication");
+
+            std::fs::rename(&catalog, parent.join("lost-catalog")).unwrap();
+            let recovered = Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors)
+                .await.unwrap();
+            fixture.latest.assert_database(&recovered);
+            assert_eq!(&recovered.symbol_catalog_at(fixture.early.cut.0).unwrap(), fixture.early.catalog.symbols());
+            drop(recovered);
+            let reopened = Database::open(&cx, &source, keys.clone()).await.unwrap();
+            fixture.latest.assert_database(&reopened);
+            assert_eq!(std::fs::read(source.join("commits.log")).unwrap(), original_journal);
+            assert_eq!((inventory(&first), inventory(&second)), donor_images);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn wrong_keys_cuts_and_destinations_refuse_without_source_changes() {
     let ((), report) = run_async_under_lab(0xbac0_0012, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

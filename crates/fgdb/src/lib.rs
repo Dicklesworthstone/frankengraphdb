@@ -3536,7 +3536,7 @@ impl<V: Vfs + Clone> Database<V> {
         vfs: V,
         path: &Path,
         keys: DatabaseKeys,
-        replay: OpenReplay,
+        replay: OpenReplay<'_>,
         replay_capacity: ReplayRootCapacity,
         mut coordinator: CommitCoordinator<V>,
     ) -> Result<Self, OpenError> {
@@ -3566,7 +3566,7 @@ impl<V: Vfs + Clone> Database<V> {
             OpenReplay::Checkpoint => {
                 select_checkpoint(cx, coordinator.chain(), &store, &probe, &keys, path).await?
             }
-            OpenReplay::Rebuild => None,
+            OpenReplay::Rebuild | OpenReplay::RecoverArchives(_) => None,
             OpenReplay::RepairDerived => {
                 // Validate the selected metadata and its independent chain
                 // binding BEFORE replacing any data. This does not admit
@@ -3598,10 +3598,7 @@ impl<V: Vfs + Clone> Database<V> {
                     &keys,
                     &mut crypto_verification_events,
                     replay_capacity,
-                    match replay {
-                        OpenReplay::RepairDerived => DataPublication::RepairFromHistory,
-                        OpenReplay::Checkpoint | OpenReplay::Rebuild => DataPublication::Ordinary,
-                    },
+                    replay,
                 )
                 .await?
             }
@@ -6791,6 +6788,7 @@ async fn reopen_from_verified_checkpoint<V: Vfs>(
             versions: &mut versions,
             next_birth_ordinal: &mut next_birth_ordinal,
             crypto_verification_events,
+            archives: None,
         },
         published_at,
         replay_capacity,
@@ -7071,7 +7069,8 @@ struct SelectedCheckpoint {
 /// ordinary store or a checkpoint-selected open. Only the complete fold may
 /// authorize replacing a damaged physical realization of derived data.
 #[derive(Clone, Copy)]
-enum OpenReplay {
+enum OpenReplay<'a> {
+    RecoverArchives(schema_catalog::ArchiveDonors<'a>),
     Checkpoint,
     Rebuild,
     RepairDerived,
@@ -7377,7 +7376,7 @@ async fn rebuild<V: Vfs>(
     keys: &DatabaseKeys,
     crypto_verification_events: &mut Vec<CryptoVerificationEvent>,
     replay_capacity: ReplayRootCapacity,
-    data_publication: DataPublication,
+    replay: OpenReplay<'_>,
 ) -> Result<OpenedGeneration, RebuildError> {
     let mut writer = BlockWriter::new(GRAPH, BRANCH, PARTITION);
     let mut exact_counts = ExactCounts::new(true);
@@ -7396,6 +7395,10 @@ async fn rebuild<V: Vfs>(
             versions: &mut versions,
             next_birth_ordinal: &mut next_birth_ordinal,
             crypto_verification_events,
+            archives: match replay {
+                OpenReplay::RecoverArchives(archives) => Some(archives),
+                _ => None,
+            },
         },
         CommitSeq(0),
         replay_capacity,
@@ -7415,7 +7418,10 @@ async fn rebuild<V: Vfs>(
         PublishReceipts::default(),
         true,
         true,
-        data_publication,
+        match replay {
+            OpenReplay::RepairDerived => DataPublication::RepairFromHistory,
+            _ => DataPublication::Ordinary,
+        },
         &[],
     )
     .await?;
@@ -7818,6 +7824,7 @@ fn decode_sealed_partition(
 /// the from-scratch rebuild (`after = 0`) and the selected checkpoint's suffix
 /// replay past `published_at` (fgdb-ge6a).
 struct FoldState<'a> {
+    archives: Option<schema_catalog::ArchiveDonors<'a>>,
     writer: &'a mut BlockWriter,
     exact_counts: &'a mut ExactCounts,
     schema: &'a mut SchemaState,
@@ -7884,11 +7891,12 @@ async fn fold_stream<V: Vfs>(
 
         *state.schema = state
             .schema
-            .apply_template(
+            .apply_entries_with_archives(
                 cx,
                 store,
-                &template,
+                template.coordinate_entries(),
                 schema_catalog::marker_at(coordinator.chain(), CommitSeq(commit_seq.0 - 1)),
+                state.archives,
             )
             .await?;
         for coordinate in template.coordinate_entries() {

@@ -2035,6 +2035,17 @@ impl<V: Vfs> BlockStore<V> {
         let file = cx
             .with_restriction_async(self.vfs.open_read(&self.path(id)))
             .await?;
+        self.decode_loose_file(cx, file, kind, id, limit).await
+    }
+
+    async fn decode_loose_file(
+        &self,
+        cx: &impl StorageReadCx,
+        file: V::File,
+        kind: StoredObjectKind,
+        id: ObjectId,
+        limit: u64,
+    ) -> Result<Vec<u8>, StoreError> {
         if let (Some(cfg), Some(pool)) = (&self.ecs_coding, &self.extent_read_pool) {
             return ecs_extent::read_admitted_object(
                 cx,
@@ -3331,6 +3342,73 @@ impl<V: Vfs> BlockStore<V> {
             },
         )
         .await
+    }
+
+    /// Read one catalog from a mounted native history archive using this
+    /// store's keys and encoding profile. No donor journal, pack inventory
+    /// or graph root participates in choosing the requested identity.
+    pub async fn read_archive_catalog(
+        &self,
+        cx: &fgdb_types::ReplCx,
+        archive: &Path,
+        id: crate::catalog::CatalogVersion,
+    ) -> Result<crate::catalog::SchemaCatalog, StoreError> {
+        let bytes = self
+            .read_archive_schema_bytes(cx, archive, StoredObjectKind::SchemaCatalog, id.0)
+            .await?;
+        crate::catalog::SchemaCatalog::decode(&bytes).map_err(StoreError::MalformedCatalog)
+    }
+
+    /// Read one locally named schema transition from an archive without
+    /// opening a donor writer or discovering unrelated objects.
+    pub async fn read_archive_transition(
+        &self,
+        cx: &fgdb_types::ReplCx,
+        archive: &Path,
+        id: crate::catalog::SchemaTransitionVersion,
+    ) -> Result<crate::catalog::SchemaTransition, StoreError> {
+        let bytes = self
+            .read_archive_schema_bytes(cx, archive, StoredObjectKind::SchemaTransition, id.0)
+            .await?;
+        crate::catalog::SchemaTransition::decode(&bytes).map_err(StoreError::MalformedCatalog)
+    }
+
+    async fn read_archive_schema_bytes(
+        &self,
+        cx: &fgdb_types::ReplCx,
+        archive: &Path,
+        kind: StoredObjectKind,
+        id: ObjectId,
+    ) -> Result<Vec<u8>, StoreError> {
+        cx.with_restriction_async(async {
+            let checkpoint = || cx.checkpoint().map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, e)
+            });
+            checkpoint()?;
+            let dir = archive.join(BLOCK_DIR);
+            let invalid = || std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "invalid archive schema object path",
+            );
+            if !self.vfs.symlink_metadata(&dir).await?.file_type().is_dir() {
+                return Err(invalid().into());
+            }
+            let name = self.path(id);
+            let path = dir.join(name.file_name().expect("object IDs always have a filename"));
+            if !self.vfs.symlink_metadata(&path).await?.file_type().is_file() {
+                return Err(invalid().into());
+            }
+            let file = self.vfs.open_read(&path).await?;
+            if !file.metadata().await?.file_type().is_file() {
+                return Err(invalid().into());
+            }
+            let bytes = self.decode_loose_file(cx, file, kind, id, kind.stored_limit()).await?;
+            checkpoint()?;
+            let actual = kind.identity(self.k_oid.expose(), self.namespace, &bytes);
+            if actual != id {
+                return Err(StoreError::IdentityMismatch { expected: id, actual });
+            }
+            Ok(bytes)
+        }).await
     }
 
     /// Store a partition manifest's canonical bytes (fgdb-63w2) — the object
