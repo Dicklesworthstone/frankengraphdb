@@ -12,8 +12,8 @@ mod retained;
 mod sealed;
 
 pub(crate) use super::block_directory::Candidates as BufferedIncidenceBlocks;
-use super::block_directory::RelationBlocks;
 pub(crate) use super::block_directory::RootCandidates as BufferedRootBlocks;
+use super::block_directory::{RelationBlocks, RelationSuffix};
 
 pub(crate) type BufferedBlockImage = (Vec<AdjacencyEntry>, Option<BlockProps>);
 type BufferedBlockKeys = (Vec<AdjacencyEntry>, Option<Vec<u8>>);
@@ -88,6 +88,31 @@ impl<V: Vfs> BufferedPartition<V> {
     ) -> Result<Option<usize>, BufferedScanError<C>> {
         self.block_directory
             .next_relation(blocks, &mut || work.step(cx, observe))
+    }
+
+    pub(crate) fn edge_scan_relation_suffix<C>(
+        &self,
+        relation: RelationId,
+        after: CommitSeq,
+        cx: &QueryCx,
+        work: &mut EdgeScanWork,
+        observe: &mut impl FnMut(BufferedEdgeScanEvent) -> Result<(), C>,
+    ) -> Result<RelationSuffix, BufferedScanError<C>> {
+        self.block_directory
+            .relation_suffix(&self.blocks, relation, after, &mut || {
+                work.step(cx, observe)
+            })
+    }
+
+    pub(crate) fn edge_scan_next_relation_suffix<C>(
+        &self,
+        suffix: &mut RelationSuffix,
+        cx: &QueryCx,
+        work: &mut EdgeScanWork,
+        observe: &mut impl FnMut(BufferedEdgeScanEvent) -> Result<(), C>,
+    ) -> Result<Option<usize>, BufferedScanError<C>> {
+        self.block_directory
+            .next_suffix(&self.root.blocks, suffix, &mut || work.step(cx, observe))
     }
 
     pub(crate) fn edge_scan_incidence_blocks(

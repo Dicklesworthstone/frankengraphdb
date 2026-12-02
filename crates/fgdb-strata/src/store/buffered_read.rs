@@ -203,7 +203,7 @@ impl BufferedReadLimits {
 
     /// Validate an explicit native-run decoder profile before opening a source.
     /// This checks representable capacity only and performs no allocation or
-    /// I/O. Pool admission remains lazy, when a query selects a durable run.
+    /// I/O. Run decoder admission remains lazy, when a query selects a run.
     /// The same calculation governs `BufferedPartition::set_native_run_limits`.
     pub fn validate_native_run_limits(
         limits: crate::tiered::sealed::SealedLimits,
@@ -2159,6 +2159,11 @@ impl<V: Vfs> BufferedPartition<V> {
     /// demanded source admits a decode bound from authenticated run contents,
     /// retained suffix blocks and a compact identity locator through this
     /// reader's source pool.
+    /// Enabling the mode prepares a charged sequence directory over admitted
+    /// block metadata once. Its setup spends the source work limit; later
+    /// suffix cursors skip entire pre-seal subtrees without revisiting them.
+    /// Disabling the mode refunds that directory. A refused setup leaves the
+    /// prior mode and detached-cursor ownership unchanged.
     /// No image is loaded by this setter or by constructing an unpolled cursor.
     /// A join driver retains at most one independent incident
     /// relation beside its root source, with both charged to the same pool.
@@ -2188,12 +2193,24 @@ impl<V: Vfs> BufferedPartition<V> {
             .map_err(BufferedReadError::Interrupted)?;
         if let Some(limits) = limits {
             BufferedReadLimits::validate_native_run_limits(limits)?;
+            let pool = self.pool().clone();
+            let maximum = self.limits.max_work;
+            let mut work = 0;
+            self.block_directory
+                .prepare_sequences(&self.root.blocks, cx, &pool, &mut || {
+                    cx.buffered_checkpoint()
+                        .map_err(BufferedReadError::Interrupted)?;
+                    advance(&mut work, 1, maximum)
+                })?;
         }
         if self.native_run_limits != limits {
             // Detached positions retain decoder/pool admission from this
             // exact profile. A profile change cannot adopt their old charges.
             self.scan_owner = Arc::new(());
             self.native_run_limits = limits;
+            if limits.is_none() {
+                self.block_directory.clear_sequences();
+            }
         }
         Ok(())
     }
@@ -3560,6 +3577,148 @@ mod tests {
         BranchId, CanonicalPropertyValue, CanonicalScalar, DatabaseSecurityNamespaceId, GraphId,
         PurposeContexts,
     };
+
+    #[test]
+    fn native_mode_setup_keeps_prior_configuration_on_refusal_and_refunds_on_disable() {
+        let dir = std::env::temp_dir().join(format!("fgdb-native-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, report) = run_async_under_lab(0xb0_18, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let store = BlockStore::open(
+                &commit,
+                &dir,
+                [0x19; 32],
+                DatabaseSecurityNamespaceId([0x1a; 32]),
+            )
+            .await
+            .unwrap();
+            let rows = [AdjacencyEntry {
+                src: VId(1),
+                relation: RelationId(1),
+                dst: VId(2),
+                eid: EId(1),
+                created_at: CommitSeq(1),
+                retired_at: None,
+            }];
+            let block = store
+                .put(&commit, &crate::encode_block(0, None, &rows).unwrap())
+                .await
+                .unwrap();
+            let id = store
+                .put_root(
+                    &commit,
+                    &PartitionRoot {
+                        graph: GraphId(1),
+                        branch: BranchId(1),
+                        partition: 0,
+                        published_at: CommitSeq(1),
+                        blocks: vec![crate::root::BlockRef {
+                            block_id: block.0,
+                            first_seq: CommitSeq(1),
+                            last_seq: CommitSeq(1),
+                        }],
+                        vertex_patches: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            let pool = MemoryPool::new(4 * 1024 * 1024, 0).unwrap();
+            let limits = BufferedReadLimits {
+                max_root_bytes: 4096,
+                max_source_bytes: 4096,
+                max_blocks: 1,
+                max_vertex_patches: 0,
+                max_work: 1000,
+                buffer: BufferLimits {
+                    max_frames: 1,
+                    max_ghost_entries: 1,
+                    max_extent_bytes: 4096,
+                },
+            };
+            let mut view = store
+                .open_buffered_root(&query, id, pool.clone(), limits)
+                .await
+                .unwrap();
+            let original = Arc::clone(&view.scan_owner);
+            let baseline = pool.used();
+            let bytes = size_of::<usize>();
+            let mode = crate::tiered::sealed::SealedLimits::default();
+            let held = pool.reserve(&query, pool.available() - bytes + 1).unwrap();
+            assert!(matches!(
+                view.set_native_run_limits(&query, Some(mode)),
+                Err(BufferedReadError::Memory(
+                    MemoryError::ResourceExhausted { .. }
+                ))
+            ));
+            assert!(view.native_run_limits.is_none());
+            assert!(Arc::ptr_eq(&original, &view.scan_owner));
+            drop(held);
+            assert_eq!(pool.used(), baseline);
+
+            // One setup checkpoint, one descriptor, one completion checkpoint.
+            for work in 0..3 {
+                view.limits.max_work = work;
+                assert!(matches!(
+                    view.set_native_run_limits(&query, Some(mode)),
+                    Err(BufferedReadError::Limit {
+                        resource: "buffered source work",
+                        requested,
+                        limit,
+                    }) if requested == work + 1 && limit == work
+                ));
+                assert!(view.native_run_limits.is_none());
+                assert!(Arc::ptr_eq(&original, &view.scan_owner));
+                assert_eq!(pool.used(), baseline);
+            }
+            view.limits.max_work = 3;
+            view.set_native_run_limits(&query, Some(mode)).unwrap();
+            assert_eq!(view.native_run_limits, Some(mode));
+            assert!(!Arc::ptr_eq(&original, &view.scan_owner));
+            assert_eq!(pool.used(), baseline + bytes);
+            let enabled = Arc::clone(&view.scan_owner);
+
+            // An unchanged mode neither rebuilds metadata nor invalidates a
+            // detached cursor, even with no remaining setup work allowance.
+            view.limits.max_work = 0;
+            view.set_native_run_limits(&query, Some(mode)).unwrap();
+            assert!(Arc::ptr_eq(&enabled, &view.scan_owner));
+            assert_eq!(pool.used(), baseline + bytes);
+            let invalid = crate::tiered::sealed::SealedLimits {
+                max_incidences: usize::MAX,
+                ..mode
+            };
+            assert!(matches!(
+                view.set_native_run_limits(&query, Some(invalid)),
+                Err(BufferedReadError::SizeOverflow)
+            ));
+            assert_eq!(view.native_run_limits, Some(mode));
+            assert!(Arc::ptr_eq(&enabled, &view.scan_owner));
+            assert_eq!(pool.used(), baseline + bytes);
+
+            root.set_cancel_requested(true);
+            let cancelled = view.set_native_run_limits(&query, None);
+            root.set_cancel_requested(false);
+            assert!(matches!(cancelled, Err(BufferedReadError::Interrupted(_))));
+            assert_eq!(view.native_run_limits, Some(mode));
+            assert!(Arc::ptr_eq(&enabled, &view.scan_owner));
+            assert_eq!(pool.used(), baseline + bytes);
+            view.set_native_run_limits(&query, None).unwrap();
+            assert!(view.native_run_limits.is_none());
+            assert!(!Arc::ptr_eq(&enabled, &view.scan_owner));
+            assert_eq!(pool.used(), baseline);
+
+            view.limits.max_work = 3;
+            view.set_native_run_limits(&query, Some(mode)).unwrap();
+            assert_eq!(pool.used(), baseline + bytes);
+            view.set_native_run_limits(&query, None).unwrap();
+            assert_eq!(pool.used(), baseline);
+            drop(view);
+            assert_eq!(pool.used(), 0);
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
 
     #[test]
     fn history_ranges_cover_full_width_boundaries_without_gaps() {

@@ -952,3 +952,268 @@ fn admission_hints_match_independent_family_predecessors_and_inclusive_edge_rang
         }
     }
 }
+
+fn sequence_references(last_sequences: &[u64]) -> Vec<crate::root::BlockRef> {
+    last_sequences
+        .iter()
+        .map(|&last| crate::root::BlockRef {
+            block_id: ObjectId([7; 32]),
+            first_seq: CommitSeq(0),
+            last_seq: CommitSeq(last),
+        })
+        .collect()
+}
+
+#[test]
+fn post_seal_routes_preserve_publication_order_across_nonmonotone_spans_and_refusals() {
+    let (_, report) = run_async_under_lab(0xb0_15, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let labels = [7, 9, 7, 0, 9, 7, 7, u64::MAX, 0, 7, 9, 7, 7, 7, 9, 7, 0];
+        let mut blocks = ordered_relations(&labels).blocks;
+        // A gap retains its original root ordinal, but never enters a route.
+        blocks[5].summary = None;
+        blocks[5].rows = 0;
+        let references = sequence_references(&[
+            90,
+            2,
+            5,
+            100,
+            17,
+            99,
+            4,
+            u64::MAX,
+            1,
+            90,
+            100,
+            1,
+            18,
+            5,
+            4,
+            17,
+            90,
+        ]);
+        let pool = MemoryPool::new(1 << 20, 0).unwrap();
+        let mut directory = BlockDirectory::new(&blocks, &cx, &pool, &mut || Ok(())).unwrap();
+        directory
+            .prepare_sequences(&references, &cx, &pool, &mut || Ok(()))
+            .unwrap();
+        for relation in [0, 7, 8, 9, u64::MAX] {
+            for after in [0, 4, 5, 17, 90, 100, u64::MAX] {
+                let expected: Vec<_> = blocks
+                    .iter()
+                    .zip(&references)
+                    .enumerate()
+                    .filter_map(|(at, (descriptor, reference))| {
+                        (descriptor
+                            .summary
+                            .is_some_and(|s| s.relation == RelationId(relation))
+                            && reference.last_seq > CommitSeq(after))
+                        .then_some(at)
+                    })
+                    .collect();
+                let selected = directory
+                    .relation_suffix(&blocks, RelationId(relation), CommitSeq(after), &mut || {
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                let mut suffix = selected;
+                let mut actual = Vec::new();
+                let mut visits = 0;
+                while let Some(at) = directory
+                    .next_suffix(&references, &mut suffix, &mut || {
+                        visits += 1;
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap()
+                {
+                    actual.push(at);
+                }
+                assert_eq!(actual, expected, "relation={relation}, after={after}");
+                assert_eq!(
+                    directory.next_suffix(&references, &mut suffix, &mut || Err("unused")),
+                    Ok(None)
+                );
+
+                // Refuse every possible visited node, then resume. A failed
+                // control cannot consume the pending node or reorder winners.
+                for stop in 1..=visits {
+                    let mut suffix = selected;
+                    let mut seen = 0;
+                    let mut actual = Vec::new();
+                    loop {
+                        match directory.next_suffix(&references, &mut suffix, &mut || {
+                            seen += 1;
+                            if seen == stop { Err("pause") } else { Ok(()) }
+                        }) {
+                            Ok(Some(at)) => actual.push(at),
+                            Err("pause") => break,
+                            result => panic!("missed requested refusal: {result:?}"),
+                        }
+                    }
+                    assert_eq!(seen, stop);
+                    while let Some(at) = directory
+                        .next_suffix(&references, &mut suffix, &mut || Ok::<_, ()>(()))
+                        .unwrap()
+                    {
+                        actual.push(at);
+                    }
+                    assert_eq!(actual, expected, "refusal at node {stop}");
+                }
+            }
+        }
+        drop(directory);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn fixed_post_seal_suffix_prunes_growing_history_with_logarithmic_directory_work() {
+    let (_, report) = run_async_under_lab(0xb0_16, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let mut measurements = Vec::new();
+        for count in [64_usize, 1024, 16_384, 65_536] {
+            let f = ordered_relations(&vec![7; count]);
+            let mut last = vec![1; count];
+            let selected = [1, count / 2, count - 2];
+            for &at in &selected {
+                last[at] = 2;
+            }
+            let references = sequence_references(&last);
+            let pool = MemoryPool::new(count * size_of::<usize>(), 0).unwrap();
+            let mut setup = 0;
+            let sequences =
+                SequenceDirectory::new(&f.routes.relations, &references, &cx, &pool, &mut || {
+                    setup += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(setup, count + 2);
+            assert_eq!(pool.used(), count * size_of::<usize>());
+
+            // Keep the previous full scan live in this same invocation.
+            let mut linear_work = 0;
+            let mut linear_control = || {
+                linear_work += 1;
+                Ok::<_, ()>(())
+            };
+            let mut linear = RelationBlocks::new(
+                &f.blocks,
+                &f.routes.relations,
+                RelationId(7),
+                &mut linear_control,
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            while let Some(at) = linear
+                .next(&f.routes.relations, &mut linear_control)
+                .unwrap()
+            {
+                if references[at].last_seq > CommitSeq(1) {
+                    expected.push(at);
+                }
+            }
+
+            let mut indexed_work = 0;
+            let mut indexed_control = || {
+                indexed_work += 1;
+                Ok::<_, ()>(())
+            };
+            let range = RelationBlocks::new(
+                &f.blocks,
+                &f.routes.relations,
+                RelationId(7),
+                &mut indexed_control,
+            )
+            .unwrap();
+            let mut suffix = RelationSuffix::new(count, range, CommitSeq(1));
+            let mut actual = Vec::new();
+            while let Some(at) = suffix
+                .next(
+                    &f.routes.relations,
+                    &sequences,
+                    &references,
+                    &mut indexed_control,
+                )
+                .unwrap()
+            {
+                actual.push(at);
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(actual, selected);
+            assert!(indexed_work < linear_work);
+            assert!(indexed_work <= 16 * count.ilog2() as usize + 24);
+            measurements.push((count, linear_work, indexed_work));
+            drop(sequences);
+            assert_eq!(pool.used(), 0);
+        }
+        eprintln!("native suffix routing (blocks, full visits, indexed visits): {measurements:?}");
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn sequence_directory_setup_is_exactly_charged_atomic_and_reusable() {
+    let (_, report) = run_async_under_lab(0xb0_17, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).query();
+        let f = ordered_relations(&[7; 17]);
+        let references = sequence_references(&(1..=17).collect::<Vec<_>>());
+        let pool = MemoryPool::new(1 << 20, 0).unwrap();
+        let mut directory = BlockDirectory::new(&f.blocks, &cx, &pool, &mut || Ok(())).unwrap();
+        let baseline = pool.used();
+        let bytes = f.blocks.len() * size_of::<usize>();
+        let held = pool.reserve(&cx, pool.available() - bytes + 1).unwrap();
+        assert!(matches!(
+            directory.prepare_sequences(&references, &cx, &pool, &mut || Ok(())),
+            Err(BufferedReadError::Memory(
+                MemoryError::ResourceExhausted { .. }
+            ))
+        ));
+        assert!(directory.sequences.is_none());
+        drop(held);
+        assert_eq!(pool.used(), baseline);
+        for stop in 1..=references.len() + 2 {
+            let mut seen = 0;
+            assert!(matches!(
+                directory.prepare_sequences(&references, &cx, &pool, &mut || {
+                    seen += 1;
+                    if seen == stop {
+                        Err(BufferedReadError::Limit {
+                            resource: "sequence directory setup",
+                            requested: seen,
+                            limit: stop - 1,
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(BufferedReadError::Limit { .. })
+            ));
+            assert_eq!(seen, stop);
+            assert!(directory.sequences.is_none());
+            assert_eq!(pool.used(), baseline);
+        }
+        directory
+            .prepare_sequences(&references, &cx, &pool, &mut || Ok(()))
+            .unwrap();
+        let sequences = directory.sequences.as_ref().unwrap();
+        assert_eq!(sequences.maxima.capacity() * size_of::<usize>(), bytes);
+        assert_eq!(sequences._charge.bytes(), bytes);
+        assert_eq!(pool.used(), baseline + bytes);
+        directory
+            .prepare_sequences(&references, &cx, &pool, &mut || {
+                panic!("an existing directory needs no second setup")
+            })
+            .unwrap();
+        assert_eq!(pool.used(), baseline + bytes);
+        directory.clear_sequences();
+        assert_eq!(pool.used(), baseline);
+        directory
+            .prepare_sequences(&references, &cx, &pool, &mut || Ok(()))
+            .unwrap();
+        assert_eq!(pool.used(), baseline + bytes);
+        drop(directory);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

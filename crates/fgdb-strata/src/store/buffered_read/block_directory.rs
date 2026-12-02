@@ -13,7 +13,7 @@ use super::{
 };
 use crate::tiered::edge_scan::BufferedEdgeDirection;
 use fgdb_delta_types::RelationId;
-use fgdb_types::{EId, VId};
+use fgdb_types::{CommitSeq, EId, VId};
 
 // Subtree maxima name the descriptor owning the inclusive upper bound.
 // All full-width endpoints and relations remain in the admitted descriptors.
@@ -33,6 +33,15 @@ pub(super) struct HistoryHint {
 
 pub(super) struct BlockDirectory {
     routes: Routes,
+    sequences: Option<SequenceDirectory>,
+    _charge: MemoryCharge,
+}
+
+/// Per-subtree maximum sequence in the existing relation/publication order.
+/// Each slot names a root reference rather than copying its span. Only native
+/// run readers retain this optional directory, under their own source pool.
+struct SequenceDirectory {
+    maxima: Vec<usize>,
     _charge: MemoryCharge,
 }
 
@@ -139,8 +148,34 @@ impl BlockDirectory {
         let charge = pool.reserve(cx, bytes)?;
         Ok(Self {
             routes: Routes::build(blocks, order, control)?,
+            sequences: None,
             _charge: charge,
         })
+    }
+
+    /// Complete the charged setup before publishing any new routing state.
+    /// A refusal drops the provisional allocation and keeps the prior state.
+    pub(super) fn prepare_sequences(
+        &mut self,
+        references: &[crate::root::BlockRef],
+        cx: &impl BufferedReadCx,
+        pool: &MemoryPool,
+        control: &mut impl FnMut() -> Result<(), BufferedReadError>,
+    ) -> Result<(), BufferedReadError> {
+        if self.sequences.is_none() {
+            self.sequences = Some(SequenceDirectory::new(
+                &self.routes.relations,
+                references,
+                cx,
+                pool,
+                control,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_sequences(&mut self) {
+        self.sequences = None;
     }
 
     /// Reuse both ordered routes while proving a cold V6 root. These hints
@@ -241,6 +276,95 @@ impl BlockDirectory {
         control: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
         blocks.next(&self.routes.relations, control)
+    }
+
+    pub(super) fn relation_suffix<E>(
+        &self,
+        descriptors: &[BlockDescriptor],
+        relation: RelationId,
+        after: CommitSeq,
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<RelationSuffix, E> {
+        let selected = self.relation_blocks(descriptors, relation, control)?;
+        Ok(RelationSuffix::new(
+            self.routes.relations.len(),
+            selected,
+            after,
+        ))
+    }
+
+    pub(super) fn next_suffix<E>(
+        &self,
+        references: &[crate::root::BlockRef],
+        suffix: &mut RelationSuffix,
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        let sequences = self
+            .sequences
+            .as_ref()
+            .expect("native mode prepares its immutable sequence directory");
+        suffix.next(&self.routes.relations, sequences, references, control)
+    }
+}
+
+impl SequenceDirectory {
+    fn new(
+        blocks: &RelationOrdinals,
+        references: &[crate::root::BlockRef],
+        cx: &impl BufferedReadCx,
+        pool: &MemoryPool,
+        control: &mut impl FnMut() -> Result<(), BufferedReadError>,
+    ) -> Result<Self, BufferedReadError> {
+        control()?;
+        let count = blocks.len();
+        let bytes = count
+            .checked_mul(size_of::<usize>())
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        let charge = pool.reserve(cx, bytes)?;
+        let mut maxima = slots(count)?;
+        Self::append_maxima(&mut maxima, 0, count, blocks, references, control)?;
+        control()?;
+        Ok(Self {
+            maxima,
+            _charge: charge,
+        })
+    }
+
+    fn append_maxima<E>(
+        maxima: &mut Vec<usize>,
+        first: usize,
+        count: usize,
+        blocks: &RelationOrdinals,
+        references: &[crate::root::BlockRef],
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        if count == 0 {
+            return Ok(None);
+        }
+        control()?;
+        let middle = count / 2;
+        let left = Self::append_maxima(maxima, first, middle, blocks, references, control)?;
+        let mut maximum = blocks.block(first + middle);
+        let at = maxima.len();
+        debug_assert_eq!(at, first + middle);
+        maxima.push(maximum);
+        let right = Self::append_maxima(
+            maxima,
+            first + middle + 1,
+            count - middle - 1,
+            blocks,
+            references,
+            control,
+        )?;
+        for child in [left, right] {
+            if let Some(candidate) = child
+                && references[candidate].last_seq > references[maximum].last_seq
+            {
+                maximum = candidate;
+            }
+        }
+        maxima[at] = maximum;
+        Ok(Some(maximum))
     }
 }
 
@@ -421,6 +545,77 @@ impl RelationBlocks {
         let block = blocks.block(self.next);
         self.next += 1;
         Ok(Some(block))
+    }
+}
+
+/// An in-order walk of only the relation's post-horizon root references.
+/// Sequence spans need not be monotone: subtree maxima exclude old history,
+/// while original root ordinals decide restatement and property precedence.
+#[derive(Clone, Copy)]
+pub(crate) struct RelationSuffix {
+    selected: RelationBlocks,
+    after: CommitSeq,
+    // Each ancestor can defer its own singleton and its right subtree.
+    // Two slots per address bit bound the walk without an allocated index bag.
+    pending: [(usize, usize); 2 * usize::BITS as usize],
+    depth: usize,
+}
+
+impl RelationSuffix {
+    fn new(blocks: usize, selected: RelationBlocks, after: CommitSeq) -> Self {
+        let mut result = Self {
+            selected,
+            after,
+            pending: [(0, 0); 2 * usize::BITS as usize],
+            depth: 0,
+        };
+        if selected.len() != 0 {
+            result.push(0, blocks);
+        }
+        result
+    }
+
+    fn push(&mut self, first: usize, end: usize) {
+        if first < end {
+            self.pending[self.depth] = (first, end);
+            self.depth += 1;
+        }
+    }
+
+    fn next<E>(
+        &mut self,
+        blocks: &RelationOrdinals,
+        sequences: &SequenceDirectory,
+        references: &[crate::root::BlockRef],
+        control: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        while self.depth != 0 {
+            // Refusal leaves the next node pending. Already excluded subtrees
+            // stay excluded, and retry cannot skip or repeat a returned block.
+            control()?;
+            self.depth -= 1;
+            let (first, end) = self.pending[self.depth];
+            if end <= self.selected.next || first >= self.selected.end {
+                continue;
+            }
+            let middle = first + (end - first) / 2;
+            if references[sequences.maxima[middle]].last_seq <= self.after {
+                continue;
+            }
+            if end - first == 1 {
+                let block = blocks.block(middle);
+                // A deferred singleton uses its original subtree's maximum,
+                // so its own exact span still decides whether it is selected.
+                if references[block].last_seq > self.after {
+                    return Ok(Some(block));
+                }
+            } else {
+                self.push(middle + 1, end);
+                self.push(middle, middle + 1);
+                self.push(first, middle);
+            }
+        }
+        Ok(None)
     }
 }
 

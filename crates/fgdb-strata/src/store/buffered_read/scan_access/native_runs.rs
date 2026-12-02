@@ -314,8 +314,9 @@ impl<V: Vfs> BufferedPartition<V> {
     }
 
     /// Admit the combined base and raw suffix population before faulting any
-    /// suffix payload. RelationBlocks visits ascending root ordinals, which
-    /// preserve Strata's last-publication precedence for equal content births.
+    /// suffix payload. The sequence directory skips pre-horizon subtrees and
+    /// visits selected root ordinals in ascending order, preserving Strata's
+    /// last-publication precedence for equal content births.
     #[allow(clippy::too_many_arguments)]
     async fn native_run_suffix<C: Send>(
         &mut self,
@@ -328,13 +329,13 @@ impl<V: Vfs> BufferedPartition<V> {
         observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
     ) -> Result<NativeRunSuffix, BufferedScanError<C>> {
         let verified_through = anchor.verified_through();
-        let selected = self.edge_scan_relation_blocks(relation, cx, work, observe)?;
+        let selected =
+            self.edge_scan_relation_suffix(relation, verified_through, cx, work, observe)?;
         let mut counting = selected;
         let mut incidences = 0usize;
-        while let Some(at) = self.edge_scan_next_relation_block(&mut counting, cx, work, observe)? {
-            if self.root.blocks[at].last_seq <= verified_through {
-                continue;
-            }
+        while let Some(at) =
+            self.edge_scan_next_relation_suffix(&mut counting, cx, work, observe)?
+        {
             incidences = incidences
                 .checked_add(self.blocks[at].rows)
                 .ok_or(BufferedReadError::SizeOverflow)?;
@@ -359,10 +360,9 @@ impl<V: Vfs> BufferedPartition<V> {
             charge,
         };
         let mut selected = selected;
-        while let Some(at) = self.edge_scan_next_relation_block(&mut selected, cx, work, observe)? {
-            if self.root.blocks[at].last_seq <= verified_through {
-                continue;
-            }
+        while let Some(at) =
+            self.edge_scan_next_relation_suffix(&mut selected, cx, work, observe)?
+        {
             work.step(cx, observe)?;
             // The raw source, rather than the retained population, still
             // spends the cumulative work allowance before payload decoding.

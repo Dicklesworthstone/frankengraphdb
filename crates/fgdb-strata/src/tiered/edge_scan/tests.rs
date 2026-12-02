@@ -4473,6 +4473,7 @@ fn native_suffix_restatements_keep_raw_refusals_and_refund() {
             .open_buffered_root(&cx, root, pool.clone(), repeated_native_suffix_limits())
             .await
             .unwrap();
+        view.set_native_run_limits(&cx, Some(run_limits)).unwrap();
         drop(view.reserve_scan_bytes(&cx, pool.limit()));
         let baseline = pool.used();
         let original = std::fs::read(store.path(last.0)).unwrap();
