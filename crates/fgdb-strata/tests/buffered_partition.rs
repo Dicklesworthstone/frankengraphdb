@@ -3337,7 +3337,7 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
         let commit = contexts.commit();
         let query = contexts.query();
         let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
-        for full_width in [false, true] {
+        for (full_width, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
             let identity = |ordinal: u128| {
                 if full_width {
                     (1u128 << 127) | (ordinal << 72) | ordinal
@@ -3374,20 +3374,22 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
                     });
                 }
             }
-            let root = store
-                .put_root(
-                    &commit,
-                    &PartitionRoot {
-                        graph: GraphId(1),
-                        branch: BranchId(2),
-                        partition: 0,
-                        published_at: CommitSeq(2),
-                        blocks: Vec::new(),
-                        vertex_patches: patches,
-                    },
-                )
-                .await
-                .unwrap();
+            let partition = PartitionRoot {
+                graph: GraphId(1),
+                branch: BranchId(2),
+                partition: 0,
+                published_at: CommitSeq(2),
+                blocks: Vec::new(),
+                vertex_patches: patches,
+            };
+            let root = store.put_root(&commit, &partition).await.unwrap();
+            let root = if legacy {
+                let (id, bytes) = legacy_history_test_root(&partition);
+                std::fs::write(store.path(id.0), bytes).unwrap();
+                id
+            } else {
+                root
+            };
             let bounded = BufferedReadLimits {
                 max_root_bytes: 64 * 1024,
                 max_vertex_patches: 128,
@@ -3463,9 +3465,8 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
             assert_eq!(pool.used(), 0);
             assert_eq!(roomy.used(), 0);
 
-            // Counting and the complete descriptor-authentication walk spend
-            // two payload passes. Replays must consume the same remaining
-            // budget rather than resetting it after a failed map.
+            // Complete authentication and replays must consume the same
+            // remaining budget rather than resetting it after a failed map.
             let short = BufferedReadLimits {
                 max_source_bytes: 2 * source_bytes,
                 ..bounded
@@ -3502,6 +3503,67 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
                     .unwrap();
                 drop(retried);
                 assert_eq!(pool.used(), 0);
+            }
+            if legacy && full_width {
+                let one_short = BufferedReadLimits {
+                    max_source_bytes: source_bytes - 1,
+                    ..bounded
+                };
+                assert!(matches!(
+                    store.open_buffered_root(&query, root, pool.clone(), one_short).await,
+                    Err(BufferedReadError::Limit {
+                        resource: "buffered source bytes", requested, limit,
+                    }) if requested == source_bytes && limit == source_bytes - 1
+                ));
+                assert_eq!(pool.used(), 0);
+
+                // Every contradiction is published after the first exact map
+                // has filled. A complete authentic legacy root must retain
+                // the same content, birth and lifetime laws during replay.
+                let original = scan_vertex(identity(1), 1, Some(2), 1);
+                let mut birth = original.clone();
+                birth.birth_ordinal += 1;
+                let cases = [
+                    ("changed properties", scan_vertex(identity(1), 1, Some(2), 99), false),
+                    ("changed birth ordinal", birth, false),
+                    ("unretired predecessor", scan_vertex(identity(1), 4, None, 200_001), false),
+                    ("removed retirement", scan_vertex(identity(1), 1, None, 1), true),
+                    ("moved retirement", scan_vertex(identity(1), 1, Some(4), 1), true),
+                ];
+                for (name, row, retirement) in cases {
+                    let bytes = encode_patch(std::slice::from_ref(&row)).unwrap();
+                    let patch = store.put_patch(&commit, &bytes).await.unwrap();
+                    let mut bad = partition.clone();
+                    bad.published_at = CommitSeq(4);
+                    bad.vertex_patches.push(PatchRef {
+                        patch_id: patch.0,
+                        first_seq: row.created_at,
+                        last_seq: row.retired_at.unwrap_or(row.created_at),
+                    });
+                    assert!(store.put_root(&commit, &bad).await.is_err(), "{name}");
+                    let (id, bytes) = legacy_history_test_root(&bad);
+                    std::fs::write(store.path(id.0), bytes).unwrap();
+                    let error = store
+                        .open_buffered_root(
+                            &query,
+                            id,
+                            pool.clone(),
+                            BufferedReadLimits { max_vertex_patches: 129, ..bounded },
+                        )
+                        .await
+                        .err()
+                        .expect("late legacy contradiction must refuse");
+                    let BufferedReadError::Store(error) = error else {
+                        panic!("{name}: unexpected refusal {error:?}");
+                    };
+                    use fgdb_strata::root::RootError;
+                    assert!(matches!(
+                        (retirement, error.as_ref()),
+                        (false, StoreError::MalformedRoot(RootError::VertexIdentityMismatch { .. }))
+                            | (true, StoreError::MalformedRoot(RootError::VertexRetirementMismatch { .. }))
+                    ), "{name}: {error:?}");
+                    assert_eq!(pool.used(), 0);
+                }
             }
         }
     });
@@ -4186,16 +4248,24 @@ fn edge_history_test_root(
     )
 }
 
+fn legacy_history_test_root(root: &PartitionRoot) -> (PartitionRootVersion, Vec<u8>) {
+    let bytes = fgdb_strata::root::encode_root(root).unwrap();
+    (
+        PartitionRootVersion(fgdb_strata::root::root_id(&KEY, NS, &bytes)),
+        bytes,
+    )
+}
+
 #[test]
 fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() {
     run(|contexts, dir| async move {
         const COUNT: u128 = 12_288;
-        for spread in [false, true] {
-            let dir = dir.join(if spread {
-                "opposite-halves"
-            } else {
-                "shared-prefix"
-            });
+        for (spread, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = dir.join(format!(
+                "{}-{}",
+                if spread { "opposite-halves" } else { "shared-prefix" },
+                if legacy { "legacy" } else { "v6" },
+            ));
             std::fs::create_dir(&dir).unwrap();
             let commit = contexts.commit();
             let query = contexts.query();
@@ -4262,6 +4332,13 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
             let (rebuilt, rebuilt_bytes) = edge_history_test_root(&root, &descriptors);
             assert_eq!(rebuilt, id);
             assert_eq!(rebuilt_bytes, genuine);
+            let id = if legacy {
+                let (id, bytes) = legacy_history_test_root(&root);
+                std::fs::write(store.path(id.0), bytes).unwrap();
+                id
+            } else {
+                id
+            };
             let bounded = BufferedReadLimits {
                 max_root_bytes: 64 * 1024,
                 max_blocks: root.blocks.len(),
@@ -4400,7 +4477,7 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
             }
 
             // Each late contradiction lies beyond the exhausted first map.
-            // Publication rejects it independently; a key-valid V6 envelope
+            // Publication rejects it independently; a key-valid root envelope
             // must not allow the partitioned cold reader to miss it.
             let cases = [
                 (
@@ -4467,7 +4544,11 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
                 let mut described = descriptors.clone();
                 let at = (bad.blocks.len() - 1) * 205;
                 described[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &rows));
-                let (forged, bytes) = edge_history_test_root(&bad, &described);
+                let (forged, bytes) = if legacy {
+                    legacy_history_test_root(&bad)
+                } else {
+                    edge_history_test_root(&bad, &described)
+                };
                 std::fs::write(store.path(forged.0), bytes).unwrap();
                 let error = store
                     .open_buffered_root(&query, forged, pool.clone(), bounded)
@@ -4524,7 +4605,8 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
 
 #[test]
 fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
-    run(|contexts, dir| async move {
+    for legacy in [false, true] {
+    run(move |contexts, dir| async move {
         let commit = contexts.commit();
         let query = contexts.query();
         let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
@@ -4579,6 +4661,13 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
             vertex_patches: Vec::new(),
         };
         let id = store.put_root(&commit, &root).await.unwrap();
+        let id = if legacy {
+            let (id, bytes) = legacy_history_test_root(&root);
+            std::fs::write(store.path(id.0), bytes).unwrap();
+            id
+        } else {
+            id
+        };
         let bounded = BufferedReadLimits {
             max_source_bytes: 8 * source,
             max_work: 100_000,
@@ -4611,7 +4700,11 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
         assert!(store.put_root(&commit, &root).await.is_err());
         let at = (root.blocks.len() - 1) * 205;
         descriptors[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
-        let (forged, bytes) = edge_history_test_root(&root, &descriptors);
+        let (forged, bytes) = if legacy {
+            legacy_history_test_root(&root)
+        } else {
+            edge_history_test_root(&root, &descriptors)
+        };
         std::fs::write(store.path(forged.0), bytes).unwrap();
         assert!(matches!(
             store.open_buffered_root(&query, forged, pool.clone(), bounded).await,
@@ -4621,6 +4714,7 @@ fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
         ));
         assert_eq!(pool.used(), 0);
     });
+    }
 }
 
 #[test]

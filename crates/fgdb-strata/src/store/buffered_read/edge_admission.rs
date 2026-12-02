@@ -30,8 +30,9 @@ pub(super) fn may_exhaust_routed_history(rows: usize, pool: &MemoryPool) -> bool
             .saturating_sub(OBJECT_WORKSPACE_BYTES + INITIAL_EDGE_HISTORY_BYTES)
 }
 
-/// For V6, original descriptor ordinals identify both the birth family and
-/// the preceding publication. Complete payload agreement gates every hint.
+/// Original descriptor ordinals identify both the birth family and the
+/// preceding publication. Complete payload agreement gates every hint;
+/// legacy roots synthesize the descriptors from their authenticated payloads.
 pub(super) struct RoutedFamily<'a> {
     pub(super) descriptors: &'a [BlockDescriptor],
     pub(super) expected: Option<ObjectId>,
@@ -178,7 +179,12 @@ impl EdgeAdmission {
                 Ok(index)
             }
             Entry::Vacant(slot) => {
-                self.charge.grow(cx, HISTORY_ENTRY_BYTES)?;
+                grow_history(
+                    cx,
+                    &mut self.charge,
+                    &mut self.map_exhausted,
+                    HISTORY_ENTRY_BYTES,
+                )?;
                 let index = self.heads.len();
                 self.heads.push(FamilyHead { family, block });
                 slot.insert(index);
@@ -336,13 +342,70 @@ impl EdgeAdmission {
 }
 
 /// Only constructed after the complete initial edge walk has authenticated
-/// every descriptor, payload and predecessor. The descriptors may now exclude
-/// objects from a replay; each object that is read still authenticates again.
+/// every descriptor and payload. Before range replay can exclude an object,
+/// predecessor and isolated-block checks must also be complete. Legacy roots
+/// finish those checks with `validate_synthesized_routing` after map exhaustion.
 pub(super) struct PartitionedHistory<'a> {
     pub(super) root: &'a PartitionRoot,
     pub(super) descriptors: &'a [BlockDescriptor],
     pub(super) hints: &'a [block_directory::HistoryHint],
     pub(super) counts: Option<&'a super::edge_counts::IdentityCounts>,
+}
+
+/// Complete the checks that a legacy root's exhausted map may have deferred.
+/// Inspect every block, including isolated and empty blocks, before permitting
+/// identity-range pruning. The original source/work counters govern this pass.
+pub(super) async fn validate_synthesized_routing<V: Vfs + Clone>(
+    store: &BlockStore<V>,
+    cx: &impl BufferedReadCx,
+    source: PartitionedHistory<'_>,
+    pool: &MemoryPool,
+    observe: &mut impl FnMut(HistoryReadEvent) -> Result<(), BufferedReadError>,
+) -> Result<(), BufferedReadError> {
+    let PartitionedHistory {
+        root,
+        descriptors,
+        hints,
+        counts,
+    } = source;
+    if descriptors.len() != root.blocks.len() || hints.len() != root.blocks.len() {
+        return Err(StoreError::MalformedRoot(crate::root::RootError::InvalidDescriptor).into());
+    }
+    for (at, reference) in root.blocks.iter().enumerate() {
+        cx.buffered_checkpoint()
+            .map_err(BufferedReadError::Interrupted)?;
+        observe(HistoryReadEvent::Inspect)?;
+        let _workspace = pool.reserve(cx, OBJECT_WORKSPACE_BYTES)?;
+        observe(HistoryReadEvent::Read(RootReadEvent::ObjectStart))?;
+        let bytes = store
+            .get_bytes(cx, crate::DeltaBlockVersion(reference.block_id))
+            .await?;
+        observe(HistoryReadEvent::Read(RootReadEvent::SourceBytes(bytes.len())))?;
+        let entries = crate::read_block(
+            store.k_oid.expose(),
+            store.namespace,
+            &bytes,
+            reference.block_id,
+        )
+        .map_err(|error| StoreError::MalformedRoot(crate::root::RootError::Block { at, error }))?;
+        observe(HistoryReadEvent::Read(RootReadEvent::Incidences(entries.len())))?;
+        let hint = hints[at];
+        check_routed_block(
+            cx,
+            pool,
+            at,
+            &entries,
+            crate::header_predecessor(&bytes),
+            &RoutedFamily {
+                descriptors,
+                expected: (hint.previous != at).then(|| root.blocks[hint.previous].block_id),
+                isolated: hint.isolated,
+                counts,
+                range: None,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) async fn validate_partitioned<V: Vfs + Clone>(

@@ -59,8 +59,9 @@ const INITIAL_EDGE_HISTORY_BYTES: usize = 4096;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BufferedHistoryCounts {
     /// Use bounded singleton counting when the ordinary history may not fit.
-    /// If an exact history map still fills, authenticate the complete V6 root
+    /// If an exact history map still fills, authenticate the complete root
     /// before replaying smaller full-identity ranges in publication order.
+    /// Legacy roots synthesize routing descriptors from that complete walk.
     /// Every pass spends the original source-byte, work and memory budgets.
     /// A single identity, root metadata or required object images can still
     /// exceed the pool. In particular, birth-image refusals are not map growth.
@@ -1836,13 +1837,12 @@ impl<V: Vfs + Clone> BlockStore<V> {
                         Err(BufferedReadError::Memory(
                             error @ MemoryError::ResourceExhausted { .. },
                         )) if history_counts == BufferedHistoryCounts::Automatic
-                            && verify_published
-                            && blocks.len() == root.blocks.len()
+                            && (!verify_published || blocks.len() == root.blocks.len())
                             && history.map_exhausted() =>
                         {
                             edge_history_refusal = Some(error);
                             drop(edge_history.take());
-                            if hints.is_none() {
+                            if hints.is_none() && verify_published {
                                 // A small initial row estimate can miss a long
                                 // content-version chain. Build routing only now,
                                 // after dropping its exhausted history. These
@@ -1943,9 +1943,50 @@ impl<V: Vfs + Clone> BlockStore<V> {
                     )
                     .into());
                 }
+                if hints.is_none() {
+                    // Legacy roots acquire descriptors only after every
+                    // payload has authenticated. Never route from a prefix:
+                    // a later block can overlap an earlier identity range.
+                    let mut control = || {
+                        cx.buffered_checkpoint()
+                            .map_err(BufferedReadError::Interrupted)?;
+                        advance(&mut work, 1, limits.max_work)
+                    };
+                    let directory =
+                        block_directory::BlockDirectory::new(&blocks, cx, &pool, &mut control)?;
+                    hints = Some(directory.history_hints(&blocks, cx, &pool, &mut control)?);
+                    early_blocks = Some(directory);
+                }
                 let hints = hints.as_ref().ok_or_else(|| {
                     StoreError::MalformedRoot(crate::root::RootError::InvalidDescriptor)
                 })?;
+                if !verify_published {
+                    // The exhausted ordinary map could not finish family
+                    // predecessor or isolated-block checks. Complete them
+                    // before any range replay is allowed to omit a block.
+                    edge_admission::validate_synthesized_routing(
+                        self,
+                        cx,
+                        edge_admission::PartitionedHistory {
+                            root: &root,
+                            descriptors: &blocks,
+                            hints,
+                            counts: counts.as_ref(),
+                        },
+                        &pool,
+                        &mut |event| match event {
+                            HistoryReadEvent::Inspect => {
+                                cx.buffered_checkpoint()
+                                    .map_err(BufferedReadError::Interrupted)?;
+                                advance(&mut work, 1, limits.max_work)
+                            }
+                            HistoryReadEvent::Read(event) => {
+                                observe(&mut work, &mut source_bytes, event)
+                            }
+                        },
+                    )
+                    .await?;
+                }
                 edge_admission::validate_partitioned(
                     self,
                     cx,
@@ -2086,14 +2127,14 @@ impl<V: Vfs + Clone> BlockStore<V> {
                         .await
                 {
                     if history_counts == BufferedHistoryCounts::Automatic
-                        && verify_published
-                        && patches.len() == root.vertex_patches.len()
+                        && (!verify_published || patches.len() == root.vertex_patches.len())
                         && history.map_exhausted()
                         && history.can_partition()
                     {
                         vertex_replay = Some(error);
                         // Complete payload and descriptor checks with the failed
-                        // map released. Range validation relies on that comparison.
+                        // map released. Legacy roots synthesize descriptors here;
+                        // V6 roots must match every published descriptor.
                         drop(vertex_history.take());
                     } else {
                         return Err(error);
