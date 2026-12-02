@@ -7,7 +7,7 @@ use super::{
 use asupersync::fs::{Vfs, VfsFile};
 use asupersync::io::AsyncReadExt;
 use fgdb_crypto::Digest;
-use fgdb_types::{CommitCx, CommitSeq, ObjectId};
+use fgdb_types::{CommitCx, CommitSeq, MarkerRef, ObjectId};
 use std::num::NonZeroU64;
 use std::path::Path;
 
@@ -97,6 +97,31 @@ impl<V: Vfs> CommitCoordinator<V> {
         through: NonZeroU64,
         template_digest: fn(&[u8]) -> Digest,
     ) -> Result<Digest, HistoryVerificationError> {
+        Self::visit_verified_history_through(
+            cx,
+            vfs,
+            database_dir,
+            keys,
+            through,
+            template_digest,
+            async |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// Verify the same finite history prefix while an owner authenticates
+    /// dependencies named inside each verified plaintext. Delivery follows
+    /// commit order. A visitor refusal stops before reading the next frame;
+    /// only the final return attests to the complete requested prefix.
+    pub async fn visit_verified_history_through<E: From<HistoryVerificationError>>(
+        cx: &CommitCx,
+        vfs: &V,
+        database_dir: impl AsRef<Path>,
+        keys: &CapsuleKeys,
+        through: NonZeroU64,
+        template_digest: fn(&[u8]) -> Digest,
+        mut visit: impl AsyncFnMut(MarkerRef, Vec<u8>) -> Result<(), E>,
+    ) -> Result<Digest, E> {
         let dir = database_dir.as_ref();
         cx.with_restriction_async(async {
             let mut frames = HistoryFrames::open(cx, vfs, dir, through).await?;
@@ -113,9 +138,16 @@ impl<V: Vfs> CommitCoordinator<V> {
                     return Err(HistoryVerificationError::TemplateDigestMismatch {
                         commit_seq: frame.seq,
                         object_id: frame.capsule,
-                    });
+                    }
+                    .into());
                 }
-                scan_checkpoint(cx)?;
+                let marker = MarkerRef {
+                    commit_seq: frame.seq,
+                    marker_oid: ObjectId(frame.chain_hash.0),
+                };
+                scan_checkpoint(cx).map_err(HistoryVerificationError::from)?;
+                visit(marker, bytes).await?;
+                scan_checkpoint(cx).map_err(HistoryVerificationError::from)?;
                 if frame.seq.0 == through.get() {
                     return Ok(frame.chain_hash);
                 }

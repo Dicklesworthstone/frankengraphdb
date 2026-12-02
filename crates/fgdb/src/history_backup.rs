@@ -394,6 +394,57 @@ impl Database<UnixVfs> {
 }
 
 impl<V: Vfs + Clone> Database<V> {
+    /// Verify a nonempty history prefix and every schema dependency needed to
+    /// interpret it. Opens existing storage read-only, including beside a live
+    /// writer. The selected prefix can be older than the current graph root.
+    /// The result is its chain commitment for comparison to a trusted receipt.
+    /// This audits canonical deltas and catalog succession, without rebuilding
+    /// or certifying materialized graph blocks or testing a destination reopen.
+    pub async fn verify_history_catalogs_with_vfs(
+        cx: &CommitCx,
+        vfs: V,
+        source: impl AsRef<Path>,
+        keys: DatabaseKeys,
+        through: std::num::NonZeroU64,
+    ) -> Result<Digest, DatabaseBackupError> {
+        let source = source.as_ref();
+        let store = crate::open_block_store_for_read(cx, &vfs, source, &keys, None)
+            .await?
+            .ok_or(DatabaseBackupError::UnpublishedSource)?;
+        let mut schema = SchemaState::empty();
+        let mut predecessor = None;
+        CommitCoordinator::visit_verified_history_through(
+            cx,
+            &vfs,
+            source,
+            &keys.capsule_keys(),
+            through,
+            crate::template_digest,
+            async |marker, bytes| {
+                let template =
+                    keys.decode_template(&bytes)
+                        .map_err(|error| RebuildError::Decode {
+                            commit_seq: marker.commit_seq.0,
+                            error,
+                        })?;
+                for coordinate in template.coordinate_entries() {
+                    cx.checkpoint().map_err(DatabaseBackupError::Interrupted)?;
+                    if (coordinate.graph, coordinate.branch) != (crate::GRAPH, crate::BRANCH) {
+                        return Err(DatabaseBackupError::UnsupportedCoordinate {
+                            commit_seq: marker.commit_seq,
+                        });
+                    }
+                }
+                schema
+                    .audit_entries(cx, &store, template.coordinate_entries(), predecessor)
+                    .await?;
+                predecessor = Some(marker);
+                Ok(())
+            },
+        )
+        .await
+    }
+
     /// Archive a complete ordinary embedded history prefix into a new directory.
     ///
     /// The independently supplied cut binds every marker, capsule and template

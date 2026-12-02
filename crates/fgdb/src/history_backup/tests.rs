@@ -394,6 +394,71 @@ fn wrong_keys_cuts_and_destinations_refuse_without_source_changes() {
 }
 
 #[test]
+fn catalog_verification_authenticates_only_the_selected_prefix_without_repair() {
+    let ((), report) = run_async_under_lab(0xbac0_0021, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        for encoded in [false, true] {
+            let parent = scratch("catalog-audit");
+            let source = parent.join("source");
+            let keys = if encoded {
+                keys().with_default_strata_ecs()
+            } else {
+                keys()
+            };
+            let fixture = fixture(&cx, &source, keys.clone()).await;
+            let verify = async |cut: CommitSeq| {
+                Database::verify_history_catalogs_with_vfs(
+                    &cx,
+                    UnixVfs::new(),
+                    &source,
+                    keys.clone(),
+                    cut.0.try_into().unwrap(),
+                )
+                .await
+            };
+            let pristine = inventory(&source);
+            assert_eq!(
+                verify(fixture.latest.cut.0).await.unwrap(),
+                fixture.latest.cut.1
+            );
+            assert_eq!(inventory(&source), pristine);
+
+            // Break only the later catalog. Physical marker and capsule
+            // authentication still succeeds to the latest cut. Schema-aware
+            // verification can confirm the early cut but refuses the later one.
+            let latest_catalog = fixture.db.snapshot.schema.reference.unwrap().root;
+            let object = fixture.db.store.path(latest_catalog.0);
+            std::fs::rename(&object, object.with_extension("withheld")).unwrap();
+            let damaged = inventory(&source);
+            assert_eq!(
+                CommitCoordinator::verify_history_through(
+                    &cx,
+                    &UnixVfs::new(),
+                    &source,
+                    &keys.capsule_keys(),
+                    fixture.latest.cut.0.0.try_into().unwrap(),
+                    crate::template_digest,
+                )
+                .await
+                .unwrap(),
+                fixture.latest.cut.1,
+            );
+            assert_eq!(
+                verify(fixture.early.cut.0).await.unwrap(),
+                fixture.early.cut.1
+            );
+            assert!(matches!(
+                verify(fixture.latest.cut.0).await,
+                Err(DatabaseBackupError::Rebuild(error)) if matches!(*error, RebuildError::Store(_))
+            ));
+            assert_eq!(inventory(&source), damaged);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn historical_catalog_and_transition_damage_refuses_before_journal_publication() {
     let ((), report) = run_async_under_lab(0xbac0_0013, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

@@ -669,7 +669,11 @@ fn check_events(stdout: &str, code: i32) -> Vec<Json> {
                         exact_fields(event, &["v", "event", "kind", "seq"]);
                         assert_eq!(index, 1);
                     }
-                    "verified_history" | "history_backup" | "capsule_inventory" | "branch_head" => {
+                    "verified_history"
+                    | "verified_catalog_history"
+                    | "history_backup"
+                    | "capsule_inventory"
+                    | "branch_head" => {
                         exact_fields(event, &["v", "event", "kind", "seq", "chain_hash"]);
                         let seq = event.get("seq").unsigned();
                         assert!(seq > 0);
@@ -4356,6 +4360,12 @@ fn verify_history_proves_exact_cuts_and_checks_a_trusted_chain_commitment() {
     let first = db.command("verify-history", &["--through", "1"]);
     assert_eq!(first.sequence("verified_history"), 1);
     let anchor = first.terminal().get("chain_hash").string();
+    let audited = db.command(
+        "verify-history",
+        &["--through", "1", "--catalogs", "--expect-chain", anchor],
+    );
+    assert_eq!(audited.sequence("verified_catalog_history"), 1);
+    assert_eq!(audited.terminal().get("chain_hash").string(), anchor);
     let head = db.command("branch-head", &[]);
     assert_eq!(head.sequence("branch_head"), 1);
     assert_eq!(head.terminal().get("chain_hash").string(), anchor);

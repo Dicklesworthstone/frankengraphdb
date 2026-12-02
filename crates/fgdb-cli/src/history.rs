@@ -153,6 +153,8 @@ struct Options<'a> {
     source: Source<'a>,
     through: NonZeroU64,
     expected: Option<fgdb_crypto::Digest>,
+    catalogs: bool,
+    strata_ecs: bool,
 }
 
 fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
@@ -163,8 +165,26 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
     let mut output = None;
     let mut through = None;
     let mut expected = None;
+    let mut catalogs = false;
+    let mut strata_ecs = false;
     let mut args = args.iter();
     while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--catalogs" if command == Command::VerifyHistory && !catalogs => {
+                catalogs = true;
+                continue;
+            }
+            "--strata-ecs" if command != Command::ListCapsules && !strata_ecs => {
+                strata_ecs = true;
+                continue;
+            }
+            "--catalogs" | "--strata-ecs" => {
+                return Err(Failure::usage(format!(
+                    "unknown or repeated {name} option {flag}"
+                )));
+            }
+            _ => {}
+        }
         let value = args
             .next()
             .filter(|value| !value.is_empty())
@@ -202,7 +222,14 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
             }
         }
     }
+    if strata_ecs && command == Command::VerifyHistory && !catalogs {
+        return Err(Failure::usage(
+            "verify-history --strata-ecs requires --catalogs",
+        ));
+    }
     Ok(Options {
+        catalogs,
+        strata_ecs,
         db: db.ok_or_else(|| Failure::usage(format!("{name} requires --db")))?,
         source: match command {
             Command::VerifyHistory | Command::BackupHistory => Source::Verified {
@@ -245,7 +272,8 @@ pub(super) fn run(
                 passphrase,
                 backup,
             } => {
-                let keys = read_keys(&contexts.query(), key, passphrase, false).await?;
+                let keys =
+                    read_keys(&contexts.query(), key, passphrase, options.strata_ecs).await?;
                 let capsule_keys = keys.capsule_keys();
                 if let Some((destination, expected)) = backup {
                     fgdb::Database::backup_history_through_with_vfs(
@@ -255,6 +283,16 @@ pub(super) fn run(
                         destination,
                         keys,
                         (fgdb_types::CommitSeq(options.through.get()), expected),
+                    )
+                    .await
+                    .map_err(Failure::io)
+                } else if options.catalogs {
+                    fgdb::Database::verify_history_catalogs_with_vfs(
+                        &cx,
+                        vfs,
+                        options.db,
+                        keys,
+                        options.through,
                     )
                     .await
                     .map_err(Failure::io)
@@ -305,6 +343,10 @@ pub(super) fn run(
             "history_backup",
             "backed up and reopened database history and catalogs",
         ),
+        Command::VerifyHistory if options.catalogs => (
+            "verified_catalog_history",
+            "verified marker history, capsules and schema succession",
+        ),
         Command::VerifyHistory => ("verified_history", "verified marker history and capsules"),
         Command::ListCapsules => ("capsule_inventory", "listed marker capsule references"),
     };
@@ -341,6 +383,22 @@ mod tests {
         assert!(parse(Command::ListCapsules, &args).is_err());
         args.extend(["--output", "second"].map(str::to_owned));
         assert!(parse(Command::BackupHistory, &args).is_err());
+    }
+
+    #[test]
+    fn catalog_audit_is_an_explicit_verification_profile() {
+        let mut args = ["--db", "db", "--key-file", "keys", "--through", "3"]
+            .map(str::to_owned)
+            .to_vec();
+        args.push("--strata-ecs".into());
+        assert!(parse(Command::VerifyHistory, &args).is_err());
+        args.push("--catalogs".into());
+        let parsed = parse(Command::VerifyHistory, &args).unwrap();
+        assert!(parsed.catalogs && parsed.strata_ecs);
+        assert!(parse(Command::ListCapsules, &args).is_err());
+        assert!(parse(Command::BackupHistory, &args).is_err());
+        args.push("--catalogs".into());
+        assert!(parse(Command::VerifyHistory, &args).is_err());
     }
 
     #[test]
