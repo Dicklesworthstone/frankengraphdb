@@ -327,7 +327,7 @@ impl<V: Vfs + Clone> Database<V> {
                     );
                 }
                 let attached: crate::SendFuture<'_, _> =
-                    Box::pin(published.store.get_published_adj_run(
+                    Box::pin(published.store.get_published_adj_run_with_horizon(
                         query_cx,
                         published.root_id,
                         relation,
@@ -335,34 +335,24 @@ impl<V: Vfs + Clone> Database<V> {
                         sealing,
                         root_limits.max_root_bytes,
                     ));
-                let (partition, patches, authenticated_source_root) = if let Some(run) =
-                    attached.await?
-                {
-                    // The run's original source root is authenticated by
-                    // its membership in this selected publication. Ordinary
-                    // source admission supplies vertex history separately;
-                    // none of that adjacency is compacted or re-encoded.
-                    let source_root = run.partition().anchor().scope().source_root;
-                    let source: crate::SendFuture<'_, _> =
-                        Box::pin(published.store.reopen_vertices_bounded(
-                            query_cx,
-                            published.root_id,
-                            as_of,
-                            root_limits,
-                        ));
-                    let patches = source.await?;
-                    (run.into_partition(), patches, source_root)
-                } else {
-                    let post_seal_run: crate::SendFuture<'_, _> =
-                        Box::pin(published.store.get_published_adj_run_post_seal(
-                            query_cx,
-                            published.root_id,
-                            relation,
-                            as_of,
-                            sealing,
-                            root_limits.max_root_bytes,
-                        ));
-                    if let Some((base, verified_through)) = post_seal_run.await? {
+                let (partition, patches, authenticated_source_root) = match attached.await? {
+                    Some((run, verified_through)) if as_of <= verified_through => {
+                        // The run's original source root is authenticated by
+                        // its membership in this selected publication. Ordinary
+                        // source admission supplies vertex history separately;
+                        // none of that adjacency is compacted or re-encoded.
+                        let source_root = run.partition().anchor().scope().source_root;
+                        let source: crate::SendFuture<'_, _> =
+                            Box::pin(published.store.reopen_vertices_bounded(
+                                query_cx,
+                                published.root_id,
+                                as_of,
+                                root_limits,
+                            ));
+                        let patches = source.await?;
+                        (run.into_partition(), patches, source_root)
+                    }
+                    Some((base, verified_through)) => {
                         let source: crate::SendFuture<'_, _> = Box::pin(
                             published
                                 .store
@@ -388,7 +378,8 @@ impl<V: Vfs + Clone> Database<V> {
                         .and_then(|ov| ov.materialize_partition(query_cx, sealing))
                         .map_err(SealedReadError::Seal)?;
                         (partition, patches, published.root_id)
-                    } else {
+                    }
+                    None => {
                         // Type-erased like the commit chokepoints (fgdb-a5y6m):
                         // the sealer's deep Send proof stops at this boundary.
                         let sealing: crate::SendFuture<'_, _> =
@@ -1303,34 +1294,28 @@ impl<V: Vfs + Clone> Database<V> {
         sealing: SealedLimits,
         source_limits: RootReadLimits,
     ) -> Result<SealedPartition, SealedReadError> {
-        let attached: crate::SendFuture<'_, _> = Box::pin(self.store.get_published_adj_run(
-            cx,
-            view.partition_root(),
-            relation,
-            as_of,
-            sealing,
-            source_limits.max_root_bytes,
-        ));
-        if let Some(run) = attached.await.map_err(sealed_store_error)? {
-            let validation: crate::SendFuture<'_, _> = Box::pin(
-                self.store
-                    .validate_source_bounded(cx, view.partition_root(), as_of, source_limits),
-            );
-            validation.await.map_err(sealed_source_error)?;
-            Ok(run.into_partition())
-        } else {
-            let post_seal_run: crate::SendFuture<'_, _> =
-                Box::pin(self.store.get_published_adj_run_post_seal(
-                    cx,
-                    view.partition_root(),
-                    relation,
-                    as_of,
-                    sealing,
-                    source_limits.max_root_bytes,
-                ));
-            if let Some((base, verified_through)) =
-                post_seal_run.await.map_err(sealed_store_error)?
-            {
+        let attached: crate::SendFuture<'_, _> =
+            Box::pin(self.store.get_published_adj_run_with_horizon(
+                cx,
+                view.partition_root(),
+                relation,
+                as_of,
+                sealing,
+                source_limits.max_root_bytes,
+            ));
+        match attached.await.map_err(sealed_store_error)? {
+            Some((run, verified_through)) if as_of <= verified_through => {
+                let validation: crate::SendFuture<'_, _> =
+                    Box::pin(self.store.validate_source_bounded(
+                        cx,
+                        view.partition_root(),
+                        as_of,
+                        source_limits,
+                    ));
+                validation.await.map_err(sealed_source_error)?;
+                Ok(run.into_partition())
+            }
+            Some((base, verified_through)) => {
                 let post_seal_fut: crate::SendFuture<'_, _> =
                     Box::pin(self.store.reopen_post_seal_blocks_bounded(
                         cx,
@@ -1352,19 +1337,19 @@ impl<V: Vfs + Clone> Database<V> {
                 )
                 .and_then(|ov| ov.materialize_partition(cx, sealing))
                 .map_err(SealedReadError::Seal)
-            } else {
-                self.store
-                    .seal_relation_with_source_limits(
-                        cx,
-                        view.partition_root(),
-                        as_of,
-                        relation,
-                        sealing,
-                        source_limits,
-                    )
-                    .await
-                    .map_err(SealedReadError::Seal)
             }
+            None => self
+                .store
+                .seal_relation_with_source_limits(
+                    cx,
+                    view.partition_root(),
+                    as_of,
+                    relation,
+                    sealing,
+                    source_limits,
+                )
+                .await
+                .map_err(SealedReadError::Seal),
         }
     }
 

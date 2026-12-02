@@ -58,16 +58,15 @@ impl<V: Vfs> BufferedPartition<V> {
         }
         let root_bytes = self.root_frame_bytes;
         let _root_workspace = self.reserve_run_root_decode(cx)?;
-        if let Some(run) = self
-            .store
-            .get_published_adj_run(cx, self.root_id, relation, as_of, limits, root_bytes)
-            .await?
-        {
-            let verified_through = run.partition().anchor().verified_through();
-            return Ok(Some((run, verified_through)));
-        }
         self.store
-            .get_published_adj_run_post_seal(cx, self.root_id, relation, as_of, limits, root_bytes)
+            .get_published_adj_run_with_horizon(
+                cx,
+                self.root_id,
+                relation,
+                as_of,
+                limits,
+                root_bytes,
+            )
             .await
             .map_err(BufferedReadError::from)
     }

@@ -21,6 +21,13 @@ fn malformed(error: AdjRunError) -> StoreError {
     StoreError::MalformedAdjRun(Box::new(error))
 }
 
+#[derive(Clone, Copy)]
+enum RunSelection {
+    Covered,
+    PostSeal,
+    Either,
+}
+
 impl<V: Vfs> BlockStore<V> {
     pub(super) fn note_root_run_presence(&self, root: PartitionRootVersion, present: bool) {
         if let Ok(mut hint) = self.root_run_presence.lock() {
@@ -130,6 +137,62 @@ impl<V: Vfs> BlockStore<V> {
         limits: SealedLimits,
         max_root_bytes: usize,
     ) -> Result<Option<AdjRunSegment>, StoreError> {
+        self.select_published_adj_run(
+            cx,
+            root,
+            relation,
+            as_of,
+            limits,
+            max_root_bytes,
+            RunSelection::Covered,
+        )
+        .await
+        .map(|selected| selected.map(|(run, _)| run))
+    }
+
+    /// Authenticate a selected run and its exact verification horizon through
+    /// one root lookup. A cut at or below the returned horizon may use the run
+    /// directly. A later cut must merge the authoritative Tier-D suffix after
+    /// that horizon before using the adjacency. The run remains bound to this
+    /// selected root in both cases.
+    ///
+    /// Missing membership, legacy roots and cuts below the retained floor
+    /// return `None`. An attached relation with a cut beyond the selected
+    /// publication or damaged bytes refuses; neither may silently select a
+    /// resealing fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_published_adj_run_with_horizon(
+        &self,
+        cx: &QueryCx,
+        root: PartitionRootVersion,
+        relation: RelationId,
+        as_of: CommitSeq,
+        limits: SealedLimits,
+        max_root_bytes: usize,
+    ) -> Result<Option<(AdjRunSegment, CommitSeq)>, StoreError> {
+        self.select_published_adj_run(
+            cx,
+            root,
+            relation,
+            as_of,
+            limits,
+            max_root_bytes,
+            RunSelection::Either,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn select_published_adj_run(
+        &self,
+        cx: &QueryCx,
+        root: PartitionRootVersion,
+        relation: RelationId,
+        as_of: CommitSeq,
+        limits: SealedLimits,
+        max_root_bytes: usize,
+        selection: RunSelection,
+    ) -> Result<Option<(AdjRunSegment, CommitSeq)>, StoreError> {
         cx.checkpoint().map_err(|error| {
             malformed(crate::tiered::sealed::SealedError::Interrupted(error).into())
         })?;
@@ -175,7 +238,12 @@ impl<V: Vfs> BlockStore<V> {
         let source_root = PartitionRootVersion(reference.resolved_source_root(base_source_root.0));
         let run_publication = reference.resolved_publication(base_publication);
         let verified_through = reference.resolved_verified_through(base_publication);
-        if as_of < reference.floor || as_of > verified_through {
+        let selected = match selection {
+            RunSelection::Covered => as_of <= verified_through,
+            RunSelection::PostSeal => as_of > verified_through,
+            RunSelection::Either => true,
+        };
+        if as_of < reference.floor || !selected {
             return Ok(None);
         }
         let scope = SealedScope {
@@ -214,7 +282,7 @@ impl<V: Vfs> BlockStore<V> {
         // combine its adjacency with vertices from this selected generation.
         // The run header continues to name its original immutable source.
         run.bind_envelope(root, base_publication, verified_through);
-        Ok(Some(run))
+        Ok(Some((run, verified_through)))
     }
 
     /// Authenticate a carried durable run for `relation` when `as_of` exceeds
@@ -232,84 +300,16 @@ impl<V: Vfs> BlockStore<V> {
         limits: SealedLimits,
         max_root_bytes: usize,
     ) -> Result<Option<(AdjRunSegment, CommitSeq)>, StoreError> {
-        cx.checkpoint()
-            .map_err(|error| malformed(SealedError::Interrupted(error).into()))?;
-        let known_legacy = self
-            .root_run_presence
-            .lock()
-            .ok()
-            .is_some_and(|hint| *hint == Some((root, false)));
-        if known_legacy {
-            return Ok(None);
-        }
-        let bytes = self
-            .read_metadata_bytes(
-                cx,
-                root.0,
-                StoredObjectKind::Root,
-                max_root_bytes.min(crate::root::MAX_ENCODED_ROOT_BYTES) as u64,
-            )
-            .await?;
-        let Some((attached, membership)) =
-            decode_root_runs_with_membership(&bytes).map_err(StoreError::MalformedRoot)?
-        else {
-            crate::root::decode_root_frame(&bytes).map_err(StoreError::MalformedRoot)?;
-            self.note_root_run_presence(root, false);
-            return Ok(None);
-        };
-        self.note_root_run_presence(root, true);
-        let Some(reference) = attached.runs.iter().find(|run| run.relation == relation) else {
-            return Ok(None);
-        };
-        let (graph, branch, partition, base_publication) = membership.header();
-        drop(membership);
-        if as_of > base_publication {
-            return Err(malformed(AdjRunError::ScopeMismatch));
-        }
-        let base_source_root = PartitionRootVersion(crate::root::root_id(
-            self.k_oid.expose(),
-            self.namespace,
-            attached.base_frame,
-        ));
-        let source_root = PartitionRootVersion(reference.resolved_source_root(base_source_root.0));
-        let run_publication = reference.resolved_publication(base_publication);
-        let verified_through = reference.resolved_verified_through(base_publication);
-        if as_of < reference.floor || as_of <= verified_through {
-            return Ok(None);
-        }
-        let scope = SealedScope {
-            source_root,
-            graph,
-            branch,
-            partition,
-            floor: reference.floor,
-            publication: run_publication,
-        };
-        let id = reference.run;
-        let mut run = self
-            .read_object_proven(
-                cx,
-                StoredObjectKind::AdjRun,
-                id,
-                limits.max_image_bytes.min(MAX_ADJ_RUN_BYTES) as u64,
-                |bytes| async move {
-                    read_adj_run(
-                        cx,
-                        id,
-                        scope,
-                        relation,
-                        self.k_oid.expose(),
-                        self.namespace,
-                        &bytes,
-                        limits,
-                        self.decode_resolver(),
-                    )
-                    .map_err(malformed)
-                },
-            )
-            .await?;
-        run.bind_envelope(root, base_publication, verified_through);
-        Ok(Some((run, verified_through)))
+        self.select_published_adj_run(
+            cx,
+            root,
+            relation,
+            as_of,
+            limits,
+            max_root_bytes,
+            RunSelection::PostSeal,
+        )
+        .await
     }
 
     /// Native buffered readers retain actual encoded capacity through proof,

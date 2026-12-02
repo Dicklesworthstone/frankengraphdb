@@ -1071,6 +1071,397 @@ fn execute_sealed(
 }
 
 #[test]
+fn published_run_selection_reads_one_root_and_preserves_exact_horizons() {
+    let ((), report) = run_async_under_lab(0x7669_6631, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = RecordingVfs::new();
+        let path = vfs.memory.database_dir();
+        let mut writer = spokes(&commit, &vfs, 4).await;
+        let source_root = writer.partition_root().unwrap();
+        let run_id = writer
+            .seal_relation(
+                &commit,
+                &query,
+                RELATION,
+                CommitSeq(2),
+                SealedLimits::default(),
+                RootReadLimits::default(),
+            )
+            .await
+            .unwrap();
+        let store = fgdb_strata::store::BlockStore::open_existing_for_read_with_vfs(
+            &commit,
+            vfs.clone(),
+            &path,
+            [0xc1; 32],
+            keys().namespace,
+        )
+        .await
+        .unwrap();
+        let native_root = writer.partition_root().unwrap();
+        let run_path = object_path(&path, run_id.0);
+        vfs.take_object_paths();
+        let (native, horizon) = store
+            .get_published_adj_run_with_horizon(
+                &query,
+                native_root,
+                RELATION,
+                CommitSeq(4),
+                SealedLimits::default(),
+                RootReadLimits::default().max_root_bytes,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(horizon, CommitSeq(4));
+        assert_eq!(native.header().scope.source_root, source_root);
+        assert_eq!(
+            read_counts(vfs.take_object_paths()),
+            BTreeMap::from([
+                (object_path(&path, native_root.0), 1),
+                (run_path.clone(), 1)
+            ])
+        );
+        drop(native);
+
+        // The run's publication remains 4 while its authenticated coverage
+        // advances to 5. A later mutation needs the suffix strictly after 5.
+        let mut unrelated = WriteBatch::new(RelationId(99));
+        unrelated.set_vertex_property(VId(1), PROPERTY, Some(CanonicalScalar::Int(100)));
+        assert_eq!(
+            writer.write(&commit, unrelated).await.unwrap(),
+            CommitSeq(5)
+        );
+        assert_eq!(writer.write(&commit, spoke(5)).await.unwrap(), CommitSeq(6));
+        let selected_root = writer.partition_root().unwrap();
+        let root_path = object_path(&path, selected_root.0);
+        vfs.take_writes();
+        vfs.take_object_paths();
+        for cut in [2, 4, 5, 6] {
+            let (run, horizon) = store
+                .get_published_adj_run_with_horizon(
+                    &query,
+                    selected_root,
+                    RELATION,
+                    CommitSeq(cut),
+                    SealedLimits::default(),
+                    RootReadLimits::default().max_root_bytes,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(horizon, CommitSeq(5));
+            assert_eq!(run.header().scope.source_root, source_root);
+            assert_eq!(run.header().scope.publication, CommitSeq(4));
+            assert_eq!(run.partition().anchor().verified_through(), horizon);
+            assert_eq!(
+                run.partition().anchor().admitted_publication(),
+                CommitSeq(6)
+            );
+            assert_eq!(
+                run.partition().anchor().admitted_envelope_root(),
+                Some(selected_root)
+            );
+            assert_eq!(
+                read_counts(vfs.take_object_paths()),
+                BTreeMap::from([(root_path.clone(), 1), (run_path.clone(), 1)]),
+                "covered and post-seal cuts each authenticate the selected root once: {cut}"
+            );
+        }
+
+        // The two interval-specific APIs retain their precise filtering. The
+        // former caller sequence demonstrably costs two selected-root reads.
+        assert!(
+            store
+                .get_published_adj_run(
+                    &query,
+                    selected_root,
+                    RELATION,
+                    CommitSeq(6),
+                    SealedLimits::default(),
+                    RootReadLimits::default().max_root_bytes,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_, horizon) = store
+            .get_published_adj_run_post_seal(
+                &query,
+                selected_root,
+                RELATION,
+                CommitSeq(6),
+                SealedLimits::default(),
+                RootReadLimits::default().max_root_bytes,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(horizon, CommitSeq(5));
+        assert_eq!(
+            read_counts(vfs.take_object_paths()),
+            BTreeMap::from([(root_path.clone(), 2), (run_path.clone(), 1)])
+        );
+        assert!(
+            store
+                .get_published_adj_run_post_seal(
+                    &query,
+                    selected_root,
+                    RELATION,
+                    CommitSeq(5),
+                    SealedLimits::default(),
+                    RootReadLimits::default().max_root_bytes,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(vfs.take_object_paths(), vec![root_path.clone()]);
+        for (relation, cut) in [(RELATION, CommitSeq(1)), (RelationId(99), CommitSeq(6))] {
+            assert!(
+                store
+                    .get_published_adj_run_with_horizon(
+                        &query,
+                        selected_root,
+                        relation,
+                        cut,
+                        SealedLimits::default(),
+                        RootReadLimits::default().max_root_bytes,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(vfs.take_object_paths(), vec![root_path.clone()]);
+        }
+        assert!(
+            store
+                .get_published_adj_run_with_horizon(
+                    &query,
+                    selected_root,
+                    RELATION,
+                    CommitSeq(7),
+                    SealedLimits::default(),
+                    RootReadLimits::default().max_root_bytes,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(vfs.take_object_paths(), vec![root_path]);
+
+        vfs.memory
+            .write(&run_path, b"damaged attached run")
+            .await
+            .unwrap();
+        for cut in [5, 6] {
+            assert!(
+                store
+                    .get_published_adj_run_with_horizon(
+                        &query,
+                        selected_root,
+                        RELATION,
+                        CommitSeq(cut),
+                        SealedLimits::default(),
+                        RootReadLimits::default().max_root_bytes,
+                    )
+                    .await
+                    .is_err(),
+                "neither covered nor post-seal corruption may become absence"
+            );
+            assert!(vfs.take_object_paths().contains(&run_path));
+        }
+        assert!(vfs.take_writes().is_empty());
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn sealed_consumers_select_carried_runs_without_a_second_root_probe() {
+    let ((), report) = run_async_under_lab(0x7669_6632, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = RecordingVfs::new();
+        let path = vfs.memory.database_dir();
+        let mut writer = spokes(&commit, &vfs, 4).await;
+        let run_id = writer
+            .seal_relation(
+                &commit,
+                &query,
+                RELATION,
+                CommitSeq(2),
+                SealedLimits::default(),
+                RootReadLimits::default(),
+            )
+            .await
+            .unwrap();
+        writer.write(&commit, spoke(5)).await.unwrap();
+        let root_id = writer.partition_root().unwrap();
+        let root_path = object_path(&path, root_id.0);
+        let run_path = object_path(&path, run_id.0);
+        let call = FnxCallSpec::bind(
+            "CALL fnx.single_source_shortest_path_length(1) YIELD vertex,distance",
+            &FnxParameters::new(),
+        )
+        .unwrap();
+        let params = fgdb_gql::GqlParameters::new();
+        let prepared = fgdb::PreparedNativeRead::prepare(
+            "CALL fnx.single_source_shortest_path_length(args => [1], relation => 'R', \
+             parallel => 'collapse') YIELD vertex AS n, distance \
+             MATCH (n) RETURN n.p AS p, distance ORDER BY p",
+            &params,
+            |kind, name: &str| match (kind, name) {
+                (fgdb_gql::GraphSymbolKind::Relation, "R") => {
+                    Some(fgdb_gql::GraphSymbol::Relation(RELATION))
+                }
+                (fgdb_gql::GraphSymbolKind::Property, "p") => {
+                    Some(fgdb_gql::GraphSymbol::Property(PROPERTY))
+                }
+                _ => None,
+            },
+        )
+        .unwrap();
+        let policy = fgdb_gql::GqlQueryPolicy::new(100_000, 1000, 10_000_000, 1_000_000);
+        vfs.take_writes();
+        vfs.take_object_paths();
+        let decoded = Database::open_read_view_with_vfs(&commit, vfs.clone(), &path, keys())
+            .await
+            .unwrap();
+        let ordinary_root_reads = read_counts(vfs.take_object_paths())[&root_path];
+
+        // Both cuts use this SAME selected root. Only the second needs the
+        // post-seal suffix, so a second membership probe has no new authority.
+        for cut in [4, 5] {
+            let options = sealed_options(&call, Some(CommitSeq(cut)));
+            let expected = decoded.execute_fnx(&query, &call, options).unwrap();
+            let expected_query = fgdb::QueryResult::Rows {
+                columns: vec!["p".into(), "distance".into()],
+                rows: (1..=cut)
+                    .map(|property| {
+                        [property as i64, i64::from(property != 1)]
+                            .into_iter()
+                            .map(|value| {
+                                fgdb::QueryValue::Value(fgdb_gql::algebra::GraphValue::Scalar(
+                                    CanonicalScalar::Int(value),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            };
+            let graph = Database::open_prism_sealed_projection_with_vfs(
+                &commit,
+                &query,
+                vfs.clone(),
+                &path,
+                keys(),
+                options,
+                SealedLimits::default(),
+                RootReadLimits::default(),
+            )
+            .await
+            .unwrap();
+            let reads = read_counts(vfs.take_object_paths());
+            assert_eq!(
+                reads[&root_path],
+                ordinary_root_reads + 1,
+                "cold projection at {cut}"
+            );
+            assert_eq!(reads[&run_path], 1);
+            assert_eq!(
+                execute_sealed(&query, &graph, &call, options).rows,
+                expected.analytics.rows
+            );
+
+            let cold = Database::open_sealed_read_with_vfs(
+                &commit,
+                &query,
+                vfs.clone(),
+                &path,
+                keys(),
+                Some(CommitSeq(cut)),
+                RELATION,
+                SealedLimits::default(),
+                RootReadLimits::default(),
+            )
+            .await
+            .unwrap();
+            let reads = read_counts(vfs.take_object_paths());
+            assert_eq!(
+                reads[&root_path],
+                ordinary_root_reads + 1,
+                "cold composed read at {cut}"
+            );
+            assert_eq!(reads[&run_path], 1);
+            assert_eq!(
+                cold.execute_prepared(&query, &prepared, &params, policy, sealed_memory())
+                    .unwrap(),
+                expected_query
+            );
+
+            let resident = writer
+                .prepare_sealed_read(
+                    &query,
+                    Some(CommitSeq(cut)),
+                    RELATION,
+                    SealedLimits::default(),
+                    RootReadLimits::default(),
+                )
+                .await
+                .unwrap();
+            let reads = read_counts(vfs.take_object_paths());
+            assert_eq!(
+                reads[&root_path], 2,
+                "run membership and full source validation at {cut}"
+            );
+            assert_eq!(reads[&run_path], 1);
+            assert_eq!(
+                resident
+                    .execute_prepared(&query, &prepared, &params, policy, sealed_memory())
+                    .unwrap(),
+                expected_query
+            );
+
+            let mut buffered = Database::open_buffered_read_view_with_vfs(
+                &commit,
+                vfs.clone(),
+                &path,
+                keys(),
+                MemoryPool::new(16 * 1024 * 1024, 0).unwrap(),
+                buffered_limits(),
+            )
+            .await
+            .unwrap();
+            vfs.take_object_paths();
+            let buffered_graph = buffered
+                .prism_sealed_projection_at(
+                    &query,
+                    CommitSeq(cut),
+                    options.selection,
+                    options.projection,
+                    options.projection_limits,
+                    options.source_limits,
+                    SealedLimits::default(),
+                    1000,
+                )
+                .await
+                .unwrap();
+            let reads = read_counts(vfs.take_object_paths());
+            assert_eq!(reads[&root_path], 1, "buffered run membership at {cut}");
+            assert_eq!(reads[&run_path], 1);
+            assert_eq!(
+                execute_sealed(&query, &buffered_graph, &call, options).rows,
+                expected.analytics.rows
+            );
+            assert!(vfs.take_writes().is_empty());
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn composed_sealed_open_is_read_only_and_pins_kernel_pattern_and_property_reads() {
     let ((), report) = run_async_under_lab(0x7669_6614, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

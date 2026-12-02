@@ -12,6 +12,52 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Single-pass authenticated root and run selection — qualification pending
+
+Source review 2026-12-01: V7/V8 decoding retains the already authenticated
+embedded membership for its consumers instead of decoding it again. V6
+membership shares the segmented decoder without copying and rewriting its
+embedded frame. These paths preserve the existing durable bytes, digest and
+lineage checks; membership is released before selected-run payload I/O.
+
+`BlockStore::get_published_adj_run_with_horizon` selects a covered run or a
+post-seal base through one authenticated root lookup. Cold Prism projection,
+cold composed sealed reads, resident sealed preparation and buffered relation
+sealing now use the returned verification horizon to choose their existing
+direct-run or authoritative-suffix path. The interval-specific APIs keep their
+previous filtering. Missing membership, retained floors, future cuts for an
+attached relation, corruption, complete-source admission and source-envelope
+binding retain their existing behavior.
+
+Added root-format regressions cover V3–V6 bases inside V7/V8 envelopes and
+authenticated corruption. Physical VFS regression sources require one root
+read for the unified selector where the previous split probe requires two,
+and compare all four consumers against ordinary reads at covered and later
+cuts. Scoped pinned formatting, whitespace checks and independent source
+reviews pass; native compilation and runtime qualification remain open.
+This removes duplicated work per invocation; it does not bound root metadata
+growth with retained history or establish benchmark superiority. Keep
+`fgdb-d5vo4`, `fgdb-rc1111-persistent-tier-r-7hsan` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
+### Extent geometry admission before payload allocation — qualification pending
+
+Source review 2026-12-01: the direct FGEC encoder validates the entire encoding
+geometry before encrypting or copying payload bytes. Checked alignment,
+stripe and trailer arithmetic plus fallible buffer reservations return typed
+size or allocation refusals. Valid legacy profiles retain their exact wire
+lengths, including the complete supported nonzero u16 stripe-frame range.
+Direct extent reads now reject empty ranges beyond EOF, matching admitted
+reads while preserving empty-at-EOF success.
+
+Added regression sources cover invalid profiles, count and capacity overflow,
+independently calculated wire lengths, EOF boundaries and MAC-authenticated
+invalid geometry refused before admitted payload reads with reservation
+refunds. Scoped pinned formatting, whitespace checks and independent source
+review pass. Native regressions remain unrun; this does not add a whole-operation
+memory bound to the direct codec or close the broader ECS and buffered-memory
+work.
+
 ### Reusable prepared relationship imports — qualification pending
 
 The embedded authorized write session and FGP prepared write/batch handles now
@@ -2847,7 +2893,7 @@ delivery machinery remain unfinished.
 
 ### Authorized external terminal aggregates — qualification pending
 
-Source review 2026-11-20: `AuthorizedOrderedReadSession::execute_ordered_aggregate`
+Source review 2026-12-01: `AuthorizedOrderedReadSession::execute_ordered_aggregate`
 connects terminal COUNT/SUM/AVG/MIN/MAX/COLLECT to the existing complete scoped
 relation owner and external group reducer. FGP `ReadOrdered` and prepared
 `OrderedStream` select this typed cursor for aggregate facades, including exact
@@ -2867,10 +2913,23 @@ permit. Physical sort work is prepaid; only final delivery spends signed rows.
 Live authority and served-generation checks surround asynchronous work and
 delivery. Failure or a dropped pending pull cannot later report successful
 exhaustion. Existing anonymous scratch, memory reservations and concurrency
-leases retain their normal cleanup. Terminal output expressions that require
-additional graph-element reads remain unsupported; carried input-stage property
-reads retain their scoped reader. The source graph remains resident, and this
-adds neither durable result retention nor a whole-query memory bound.
+leases retain their normal cleanup. Reached terminal property and metadata
+expressions on collected or carried elements now reuse that same masked source
+at the original cut. These reads recheck element visibility and share the
+input's cumulative record, evaluator and signed node allowances; selected
+property copies retain the output frame's memory reservation. Lazy expression
+effects and exact aggregate values survive output evaluation before DISTINCT,
+ordering and paging. Cold asynchronous terminal element reads and hidden
+computed ordering expressions requiring such reads remain unsupported. The
+source graph remains resident, and this adds neither durable result retention
+nor a whole-query memory bound.
+
+Resident regression sources cover collected properties, masked metadata,
+hidden or missing carried identities and endpoints, exact cumulative quotas,
+historical cuts, lazy branches, LIMIT zero and property-copy memory refusal
+and refunds. The cold regression retains refusal before payload or scratch
+I/O. Scoped pinned formatting, whitespace checks and independent source review
+pass; compilation and runtime qualification of these additions remain open.
 
 New native/server/FGP regression sources cover exact values, forced partitioning,
 collection order, masked inputs, prepared old/new/old snapshots, flow credit,
