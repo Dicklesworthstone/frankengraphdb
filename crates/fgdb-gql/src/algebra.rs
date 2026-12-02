@@ -257,22 +257,21 @@ pub enum GraphWalkSearch {
     /// One deterministic shortest path with unique vertices except its closing return.
     AnyShortestSimple,
     /// The first k occurrences, or every occurrence in the first k distinct
-    /// length groups, per endpoint pair within a finite hop interval. Actual
+    /// length groups, per endpoint pair within the admitted hop interval. Actual
     /// admissible paths are selected in hop-first, edge-identity order.
     Shortest(GraphShortestSelection),
 }
 
 impl GraphWalkSearch {
     /// Select up to `count` shortest admissible occurrences per endpoint pair.
-    /// Zero is invalid; counts greater than one require an upper hop bound.
+    /// Zero is invalid. An omitted upper bound is derived from reachability.
     #[must_use]
     pub fn shortest_paths(count: u32, repetition: GraphWalkRepetition) -> Option<Self> {
         Self::shortest_selection(count, false, repetition)
     }
 
     /// Select up to `count` distinct admissible lengths per endpoint pair,
-    /// retaining all occurrences tied at each selected length. Zero is invalid;
-    /// counts greater than one require an upper hop bound.
+    /// retaining all occurrences tied at each selected length. Zero is invalid.
     #[must_use]
     pub fn shortest_groups(count: u32, repetition: GraphWalkRepetition) -> Option<Self> {
         Self::shortest_selection(count, true, repetition)
@@ -366,8 +365,9 @@ impl GraphWalkSearch {
     /// its first admissible depth, and no shortest walk revisits a vertex
     /// after its first `max(minimum, 1)` hops (cutting that cycle out would
     /// be shorter), so its breadth-first layers end once a layer reaches no
-    /// new vertex (fgdb-20foe). Counted selectors currently require an explicit
-    /// upper bound: their later lengths need a different termination proof.
+    /// new vertex (fgdb-20foe). For a counted selector, a walk with k disjoint
+    /// removable cycles above the minimum already has k shorter admissible
+    /// lengths. The identified cursor uses that finite reachability bound.
     #[must_use]
     pub fn ends_unbounded(self, mode: GraphMatchMode) -> bool {
         match self {
@@ -381,9 +381,9 @@ impl GraphWalkSearch {
             | Self::AllShortestAcyclic
             | Self::AnyShortestAcyclic
             | Self::AllShortestSimple
-            | Self::AnyShortestSimple => true,
+            | Self::AnyShortestSimple
+            | Self::Shortest(_) => true,
             Self::All => mode == GraphMatchMode::DifferentEdges,
-            Self::Shortest(_) => false,
         }
     }
 }

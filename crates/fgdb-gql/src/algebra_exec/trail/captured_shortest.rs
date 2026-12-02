@@ -15,7 +15,7 @@
 //! without collecting an output bag. A group retains every tie at its depth.
 //! This is bounded query scratch, not a storage or spill implementation.
 //!
-//! A shortest search without an upper hop bound (fgdb-20foe) still ends.
+//! A single-winner or first-group search without an upper hop bound still ends.
 //! Cutting a closed sub-walk out of an admitted walk after its first
 //! `minimum` hops leaves a shorter admitted walk to the same endpoint, and a
 //! repetition-restricted one stays valid: it uses a subset of the edges. So
@@ -32,6 +32,15 @@
 //! also needs the source settled, or, with no edge of an earlier atom
 //! forbidden, a depth past twice the source's eccentricity plus one: any
 //! closed trail implies one through a single non-tree edge of a BFS tree.
+//!
+//! For the first k occurrences or length groups, let n be the number of
+//! reachable vertices. A walk of length at least minimum + k*n contains k
+//! disjoint blocks of n edges after its minimum-length prefix. Each block
+//! visits n+1 vertex positions and contains a nonempty closed subwalk.
+//! Deleting these cycles one at a time gives k distinct shorter lengths to
+//! the same endpoint, all still at least minimum. Deletions retain a subset
+//! of the original identities and preserve TRAIL, ACYCLIC and SIMPLE.
+//! Thus neither counted selector can admit an occurrence at that depth.
 
 use super::{EId, GlaExecutionEvent, GraphPath, GraphWalkBounds, VId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +73,7 @@ pub(crate) struct CapturedPathCursor<'a> {
     started: bool,
     emitted_layer: bool,
     done: bool,
-    /// Unbounded shortest and bounded counted searches track every reachable
+    /// Unbounded shortest and all counted searches track every reachable
     /// vertex. A counted search can end once reachability is closed and every
     /// endpoint has filled its quota (after consuming all current-group ties).
     reached: BTreeSet<VId>,
@@ -222,16 +231,19 @@ impl<'a> CapturedPathCursor<'a> {
         if self.depth == self.bounds.maximum() {
             return Ok(false);
         }
-        // The implicit upper bound of an unbounded shortest search (module
-        // note): no shortest walk has more than max(minimum, 1) + |R| - 1
-        // hops. Before every layer stops adding vertices, |R| exceeds the
-        // depth, so this never cuts a search that is still spreading.
         let unbounded = Self::unbounded_shortest(self.bounds, self.mode);
-        if unbounded
-            && u64::from(self.depth) + 1
-                >= u64::from(self.bounds.minimum().max(1)) + self.reached.len() as u64
-        {
-            return Ok(false);
+        if unbounded {
+            // Before reachability closes, each depth discovers at least one
+            // new vertex. Neither ceiling cuts off that discovery frontier.
+            let vertices = self.reached.len() as u64;
+            let first_excluded = match self.mode {
+                CaptureMode::Shortest(selection) => u64::from(self.bounds.minimum())
+                    .saturating_add(vertices.saturating_mul(u64::from(selection.count()))),
+                _ => u64::from(self.bounds.minimum().max(1)).saturating_add(vertices),
+            };
+            if u64::from(self.depth) + 1 >= first_excluded {
+                return Ok(false);
+            }
         }
         let mut next = BTreeSet::new();
         for &vertex in self.layers.last().expect("an active cursor has a layer") {

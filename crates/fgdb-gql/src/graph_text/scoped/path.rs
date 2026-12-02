@@ -40,7 +40,7 @@ impl Parser<'_> {
     /// optional selector noise words. The default path mode remains WALK;
     /// the enclosing match mode independently controls relationship reuse.
     /// TRAIL, ACYCLIC and SIMPLE constrain candidate histories before
-    /// shortest selection. Counts beyond one require a finite hop interval.
+    /// shortest selection. Counted searches can derive their own hop ceiling.
     pub(super) fn path_search(&mut self) -> Result<GraphWalkSearch, GraphPatternTextError> {
         let (count, groups) = if self.take_word("ALL")? {
             if self.take_word("SHORTEST")? {

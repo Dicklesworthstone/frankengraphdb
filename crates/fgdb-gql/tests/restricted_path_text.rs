@@ -269,7 +269,7 @@ fn counted_paths_rank_valid_occurrences_and_length_groups_keep_all_ties() {
 }
 
 #[test]
-fn counted_unbounded_and_invalid_counts_refuse_before_catalog_even_under_limit_zero() {
+fn invalid_path_counts_refuse_before_catalog_even_under_limit_zero() {
     for selector in [
         "SHORTEST 0",
         "ANY 0",
@@ -287,6 +287,10 @@ fn counted_unbounded_and_invalid_counts_refuse_before_catalog_even_under_limit_z
             .is_err()
         );
     }
+}
+
+#[test]
+fn counted_unbounded_selectors_bind_to_typed_atoms() {
     for repetition in [
         GraphWalkRepetition::Walk,
         GraphWalkRepetition::Trail,
@@ -300,19 +304,14 @@ fn counted_unbounded_and_invalid_counts_refuse_before_catalog_even_under_limit_z
                 GraphWalkSearch::shortest_paths(2, repetition)
             }
             .unwrap();
-            assert!(!search.ends_unbounded(GraphMatchMode::DifferentEdges));
-            assert!(!search.ends_unbounded(GraphMatchMode::RepeatableElements));
+            assert!(search.ends_unbounded(GraphMatchMode::DifferentEdges));
+            assert!(search.ends_unbounded(GraphMatchMode::RepeatableElements));
             let suffix = if groups { " GROUPS" } else { "" };
             let query = format!(
-                "MATCH SHORTEST 2{suffix} {repetition:?} (a)-[:R*1..]->(b) RETURN b LIMIT 0"
-            );
-            assert!(
-                PreparedGraphText::prepare(&query, |_: GraphSymbolKind, _: &str| {
-                    panic!("resolved a symbol for unbounded counted selector")
-                })
-                .is_err()
+                "MATCH SHORTEST 2{suffix} {repetition:?} (a)-[:R*1..]->(b) RETURN ALL b LIMIT 0"
             );
             let mut builder = GraphPatternBuilder::new();
+            builder.match_mode(GraphMatchMode::DifferentEdges);
             builder.vertex("a").unwrap().vertex("b").unwrap();
             builder
                 .walk_with_search(
@@ -324,11 +323,97 @@ fn counted_unbounded_and_invalid_counts_refuse_before_catalog_even_under_limit_z
                     search,
                 )
                 .unwrap();
-            assert!(
-                builder
-                    .prepare_values(&[GraphColumn::vertex("b", "b")], 0, Some(0))
-                    .is_err()
-            );
+            let native = prepare(&query);
+            let typed = builder
+                .prepare_values(&[GraphColumn::vertex("b", "b")], 0, Some(0))
+                .unwrap()
+                .with_duplicates();
+            assert_eq!(native, typed, "{query}");
+        }
+    }
+}
+
+#[test]
+fn unbounded_counted_paths_keep_later_lengths_even_when_a_quota_never_fills() {
+    // Vertex 1 has no incoming edge. Its positive-length quota never fills,
+    // but 2 and 3 have infinitely many admissible walks from it. Parallel
+    // first edges distinguish counting occurrences from counting groups.
+    let vertices = [VId(1), VId(2), VId(3)];
+    let edges = [
+        (VId(1), R, VId(2)),
+        (VId(1), R, VId(2)),
+        (VId(2), R, VId(3)),
+        (VId(3), R, VId(2)),
+    ];
+    for (selector, low, lengths) in [
+        ("SHORTEST 1", 0, vec![2]),
+        ("SHORTEST 1 GROUPS", 0, vec![2, 2]),
+        ("SHORTEST 3", 1, vec![2, 2, 4]),
+        ("SHORTEST 3 GROUPS", 1, vec![2, 2, 4, 4, 6, 6]),
+    ] {
+        let query = format!(
+            "MATCH REPEATABLE ELEMENTS p = {selector} WALK (a)-[:R*{low}..]->(b) \
+             WHERE a.p=1 AND b.p=3 RETURN ALL p"
+        );
+        let mut actual: Vec<_> = run(&query, &vertices, &edges)
+            .iter()
+            .map(|row| row.get(0).unwrap().as_path().unwrap().len())
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, lengths);
+    }
+}
+
+#[test]
+fn a_full_layer_of_suppressed_trails_can_still_reach_a_later_winner() {
+    let vertices = [VId(1), VId(2), VId(3), VId(4)];
+    let edges = [
+        (VId(1), R, VId(2)),
+        (VId(1), R, VId(3)),
+        (VId(1), R, VId(4)),
+        (VId(2), R, VId(1)),
+        (VId(3), R, VId(1)),
+        (VId(4), R, VId(1)),
+    ];
+    // At depth two, three closed trails fill the source's quota. Every
+    // depth-four trail ends there and is suppressed. At depth five those
+    // prefixes can still fill each leaf's third slot.
+    let rows = run(
+        "MATCH REPEATABLE ELEMENTS p = SHORTEST 3 TRAIL (a)-[:R*2..]->(b) \
+         WHERE a.p=1 AND b.p=4 RETURN ALL p",
+        &vertices,
+        &edges,
+    );
+    let mut lengths: Vec<_> = rows
+        .iter()
+        .map(|row| row.get(0).unwrap().as_path().unwrap().len())
+        .collect();
+    lengths.sort_unstable();
+    assert_eq!(lengths, [3, 3, 5]);
+}
+
+#[test]
+fn counted_unbounded_paths_agree_with_exhaustive_finite_horizons() {
+    let vertices = [VId(1), VId(2), VId(3), VId(4)];
+    let edges = [
+        (VId(1), R, VId(2)),
+        (VId(2), R, VId(1)),
+        (VId(2), R, VId(2)),
+    ];
+    for mode in ["DIFFERENT EDGES", "REPEATABLE ELEMENTS"] {
+        for repetition in ["WALK", "TRAIL", "ACYCLIC", "SIMPLE"] {
+            for selector in ["SHORTEST 2", "SHORTEST 2 GROUPS"] {
+                for low in [0, 3] {
+                    let head = format!("MATCH {mode} p = {selector} {repetition}");
+                    let open = format!("{head} (a)-[:R*{low}..]->(b) RETURN ALL p");
+                    let finite = format!("{head} (a)-[:R*{low}..12]->(b) RETURN ALL p");
+                    assert_eq!(
+                        run(&open, &vertices, &edges),
+                        run(&finite, &vertices, &edges),
+                        "{open}"
+                    );
+                }
+            }
         }
     }
 }
