@@ -2379,7 +2379,7 @@ fn verified_head(fixture: &Fixture, seq: u64) -> String {
 fn revision_read_opens_beside_writer_and_reuses_the_historical_catalog() {
     let fixture = Fixture::new("branch-read");
     assert_eq!(
-        succeeded(&fixture.robot("create", &["--persist-bindings"]), "created"),
+        succeeded(&fixture.robot("create", &["--persist-bindings", "--relation", "LINK=1"]), "created"),
         1
     );
     assert_eq!(
@@ -2396,7 +2396,10 @@ fn revision_read_opens_beside_writer_and_reuses_the_historical_catalog() {
     );
     assert_eq!(
         succeeded(
-            &fixture.discovered("write", &["CREATE (:Person {id:20})"]),
+            &fixture.discovered(
+                "write",
+                &["MATCH (a:Person {id:10}) CREATE (b:Person {id:20}), (a)-[:LINK]->(b)"],
+            ),
             "written"
         ),
         4
@@ -2436,11 +2439,36 @@ fn revision_read_opens_beside_writer_and_reuses_the_historical_catalog() {
         3,
         "query",
     );
-    refused(
-        &fixture.discovered("query", &["--at-revision", &at, "--stream", query]),
-        2,
-        "usage",
-    );
+    let stream = |marker: &str, text: &str| {
+        fixture.discovered("query", &["--at-revision", marker, "--stream", text])
+    };
+    for statement in [
+        "MATCH (n:Person) RETURN n, n.id",
+        "MATCH (n:Person) RETURN count(*) AS total",
+        "MATCH (a)-[r:LINK]->(b) RETURN r, a, b",
+        "MATCH (a)-[r:LINK]->(b) RETURN count(*) AS total",
+    ] {
+        for (marker, seq) in [(&at, 2), (&current, 4)] {
+            let eager = read(marker, statement);
+            let pulled = stream(marker, statement);
+            assert_eq!(succeeded(&eager, "rows"), seq);
+            assert_eq!(succeeded(&pulled, "rows"), seq);
+            assert_eq!(rows(&pulled), rows(&eager));
+            assert!(terminal(&pulled).contains(r#""stream":true"#));
+        }
+    }
+    let forged = format!("2@{wrong_digest}");
+    for (marker, statement) in [
+        (forged.as_str(), "MATCH (n) RETURN n LIMIT 0"),
+        (&at, "MATCH (n:Later) RETURN n"),
+        (&at, "MATCH (n) FOR SYSTEM_TIME AS OF SEQ 4 RETURN n"),
+        (&at, "MATCH (n) FOR SYSTEM_TIME AS OF SEQ 4 RETURN count(*)"),
+        (&at, query),
+    ] {
+        let error = stream(marker, statement);
+        refused(&error, 3, "query");
+        assert!(!String::from_utf8_lossy(&error.stdout).contains(r#""event":"columns""#));
+    }
     assert_eq!(directory_bytes(&fixture.db()), before);
     drop(writer);
 }

@@ -2445,6 +2445,16 @@ pub struct BranchRevision {
     catalog: fgdb_delta_types::catalog::SymbolCatalog,
 }
 
+/// Immutable data source for native row and aggregate pull cursors.
+#[derive(Clone, Copy)]
+pub enum NativePullSource<'a> {
+    /// Use this generation and any temporal selector in the prepared query.
+    View(&'a EmbeddedReadView),
+    /// Pin every operator to the exact recorded revision. Bind statement names
+    /// using the revision's catalog before opening the cursor.
+    Revision(&'a BranchRevision),
+}
+
 /// The branch write precondition a read-only observer can obtain from the
 /// current authenticated publication. An untracked nonempty frontier needs
 /// an ordinary write to establish its next recorded head.

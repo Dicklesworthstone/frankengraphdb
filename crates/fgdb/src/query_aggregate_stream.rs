@@ -264,6 +264,20 @@ impl PreparedNativeRead {
         params: &GqlParameters,
         policy: GqlQueryPolicy,
     ) -> Result<NativeAggregateCursor<'q>, QueryError> {
+        self.stream_aggregate_from(crate::NativePullSource::View(view), cx, params, policy)
+    }
+
+    /// Open the aggregate cursor on an immutable generation or a recorded branch
+    /// revision. A revision fixes every source at its authenticated sequence;
+    /// nested time selectors and procedures refuse before cursor construction.
+    pub fn stream_aggregate_from<'q>(
+        &self,
+        source: crate::NativePullSource<'_>,
+        cx: &'q QueryCx,
+        params: &GqlParameters,
+        policy: GqlQueryPolicy,
+    ) -> Result<NativeAggregateCursor<'q>, QueryError> {
+        let (view, default_seq) = source.resolve(self)?;
         let captured = view.capture_statement_parameters(cx, self.statement(), params)?;
         let params = captured.as_ref();
         let facade = self.facade_class();
@@ -274,7 +288,7 @@ impl PreparedNativeRead {
                     .map_err(QueryError::PatternText)?;
                 (
                     compile(&query, prepared.columns(), prepared.output_slots(), facade)?,
-                    view.frontier(),
+                    default_seq,
                 )
             }
             Self::TemporalAggregate(prepared) => {
@@ -297,7 +311,7 @@ impl PreparedNativeRead {
                     .map_err(QueryError::PipelineText)?;
                 (
                     compile(&query, prepared.columns(), prepared.output_slots(), facade)?,
-                    view.frontier(),
+                    default_seq,
                 )
             }
             _ => return Err(QueryError::StreamingUnsupported { facade }),

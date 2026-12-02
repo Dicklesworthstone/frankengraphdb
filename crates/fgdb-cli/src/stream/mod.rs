@@ -14,14 +14,14 @@
 #[cfg(test)]
 use super::policy;
 use super::{Failure, Options, cell, emit, execution_failure, human_value, quoted, value_cell};
-use fgdb::{EmbeddedReadView, PreparedNativeRead, QueryValue};
+use fgdb::{NativePullSource, PreparedNativeRead, QueryValue};
 use fgdb_gql::algebra::GraphValueRow;
 use fgdb_gql::{GraphAggregateRow, GraphAggregateTextSlot};
 use fgdb_types::QueryCx;
 use std::io::Write;
 
 pub(super) fn run(
-    view: &EmbeddedReadView,
+    source: NativePullSource<'_>,
     cx: &QueryCx,
     options: &Options,
     robot: bool,
@@ -43,7 +43,7 @@ pub(super) fn run(
             | PreparedNativeRead::PipelineAggregate(_)
     ) {
         let mut cursor = prepared
-            .stream_aggregate_in_view(view, cx, params, options.budget.policy())
+            .stream_aggregate_from(source, cx, params, options.budget.policy())
             .map_err(execution_failure)?;
         let columns = cursor.columns().to_vec();
         let slots = cursor.output_slots().to_vec();
@@ -62,7 +62,7 @@ pub(super) fn run(
         return result;
     }
     let (columns, mut cursor) = prepared
-        .stream_in_view(view, cx, params, options.budget.policy())
+        .stream_from(source, cx, params, options.budget.policy())
         .map_err(execution_failure)?;
     // In particular, a temporal stream names its actual retained cut, not the
     // live writer's later frontier. No second database read supplies metadata.
@@ -283,7 +283,7 @@ mod over_database {
         out: &mut impl Write,
     ) -> Result<(), Failure> {
         let view = db.read_session().map_err(Failure::io)?;
-        super::run(&view, cx, options, robot, out)
+        super::run(fgdb::NativePullSource::View(&view), cx, options, robot, out)
     }
 }
 

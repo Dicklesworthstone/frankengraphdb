@@ -33,6 +33,21 @@ pub use spool::{
 };
 pub(crate) use spool::{SpoolInput, SpoolRow, ordered_input, ordered_stages, spool_input};
 
+impl<'a> crate::NativePullSource<'a> {
+    pub(super) fn resolve(
+        self,
+        prepared: &PreparedNativeRead,
+    ) -> Result<(&'a EmbeddedReadView, CommitSeq), QueryError> {
+        match self {
+            Self::View(view) => Ok((view, view.frontier())),
+            Self::Revision(revision) => {
+                prepared.check_branch_revision_read()?;
+                Ok((&revision.view, revision.marker().commit_seq))
+            }
+        }
+    }
+}
+
 impl EmbeddedReadView {
     /// Set an explicit host calendar authority for future statement bindings
     /// on this retained view. Its graph generation remains pinned.
@@ -363,6 +378,32 @@ impl PreparedNativeRead {
         ),
         QueryError,
     > {
+        self.stream_from(crate::NativePullSource::View(view), cx, params, policy)
+    }
+
+    /// Open the row cursor on an immutable generation or a recorded branch
+    /// revision. A revision fixes every source at its authenticated sequence;
+    /// nested time selectors and procedures refuse before cursor construction.
+    #[allow(clippy::type_complexity)]
+    pub fn stream_from<'q>(
+        &self,
+        source: crate::NativePullSource<'_>,
+        cx: &'q QueryCx,
+        params: &GqlParameters,
+        policy: GqlQueryPolicy,
+    ) -> Result<
+        (
+            Vec<String>,
+            ScanCursor<
+                impl VertexScanSource<Error = ReadError> + 'q + use<'q>,
+                impl FnMut() -> Result<(), Cancel> + 'q + use<'q>,
+                impl EdgeScanSource<Error = ReadError> + 'q + use<'q>,
+                impl FnMut() -> Result<(), Cancel> + 'q + use<'q>,
+            >,
+        ),
+        QueryError,
+    > {
+        let (view, default_seq) = source.resolve(self)?;
         let captured = view.capture_statement_parameters(cx, self.statement(), params)?;
         let params = captured.as_ref();
         let (pull, columns, as_of) = match self {
@@ -370,7 +411,7 @@ impl PreparedNativeRead {
                 let query = prepared
                     .bind_parameters(params)
                     .map_err(QueryError::PatternText)?;
-                return open_pattern_stream(view, cx, &query, view.frontier(), policy);
+                return open_pattern_stream(view, cx, &query, default_seq, policy);
             }
             Self::TemporalPattern(prepared) => {
                 let query = prepared
@@ -389,7 +430,7 @@ impl PreparedNativeRead {
                     .ok_or(QueryError::StreamingUnsupported {
                         facade: self.facade_class(),
                     })?;
-                (pull, query.columns().to_vec(), view.frontier())
+                (pull, query.columns().to_vec(), default_seq)
             }
             Self::TemporalSet(prepared) => {
                 let query = prepared

@@ -110,6 +110,15 @@ pub(super) async fn query_revision(
                 )
             })?;
     super::symbols::merge(options, revision.symbol_catalog())?;
+    if options.stream {
+        return super::stream::run(
+            fgdb::NativePullSource::Revision(&revision),
+            &contexts.query(),
+            options,
+            robot,
+            out,
+        );
+    }
     let result = revision
         .query_with_resolver(
             &contexts.query(),
