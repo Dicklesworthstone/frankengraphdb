@@ -55,7 +55,7 @@ use crate::execute::transaction::{
 use crate::execute::{ReadSession, Refusal, query_refusal};
 use crate::recovery::Generation;
 use crate::shutdown::Waiter;
-use crate::{Served, Server, convert};
+use crate::{Served, Server};
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use core::future::poll_fn;
@@ -939,7 +939,7 @@ impl<'s> Connection<'s> {
         cx: &Cx,
         mut transaction: Transaction<'s>,
         text: &str,
-        arguments: &Map,
+        wire: Vec<(String, WireValue)>,
         parameters: &GqlParameters,
         request_read_only: bool,
     ) -> Result<Map, Failure> {
@@ -960,7 +960,7 @@ impl<'s> Connection<'s> {
         Execute {
             mode: ExecuteMode::Write,
             statement: text.to_owned(),
-            parameters: wire_parameters(arguments)?,
+            parameters: wire,
         }
         .encode()
         .map_err(|error| Failure::invalid(error.to_string()))?;
@@ -1214,14 +1214,14 @@ impl<'s> Connection<'s> {
                 .map_err(|error| Failure::from_refusal(error.into()))?;
             causal::in_transaction(extra, &transaction.name, transaction.seq)?;
             transaction.cursors.check_admission()?;
-            let arguments = statement_parameters(parameters)?;
+            let (wire, arguments) = statement_parameters(transaction.db, parameters)?;
             if matches!(&transaction.session, TransactionSession::Write { .. }) {
                 return self
                     .run_transaction_statement(
                         cx,
                         transaction,
                         query,
-                        parameters,
+                        wire,
                         &arguments,
                         get(extra, "mode").and_then(Value::as_str) == Some("r"),
                     )
@@ -1231,7 +1231,7 @@ impl<'s> Connection<'s> {
                 cx,
                 transaction,
                 query,
-                parameters,
+                wire,
                 &arguments,
             );
         }
@@ -1239,9 +1239,10 @@ impl<'s> Connection<'s> {
         // Execution and authorization belong to the ordinary native CALL
         // path; this hint grants no authority.
         let schema_metadata = schema_procedure(query).is_some();
-        let arguments = statement_parameters(parameters)?;
+        let (name, db) = self.database(extra)?;
+        let (wire, arguments) = statement_parameters(db, parameters)?;
         if let Some(metadata) = self
-            .queue_autocommit_write(cx, query, parameters, &arguments, extra)
+            .queue_autocommit_write(cx, query, wire, &arguments, extra, (&name, db))
             .await?
         {
             return Ok(metadata);
@@ -1252,7 +1253,6 @@ impl<'s> Connection<'s> {
         // Ordinary sessions retain their historical selectors and fresh
         // per-statement allowance. Conversion and graph metadata belong to
         // this SAME execution, not a new query per catalog field.
-        let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
         let token = self.authentication.token().expect("authenticated");
         let (mut session, _) = causal::session(
@@ -1486,22 +1486,22 @@ fn bookmark(database: &str, seq: CommitSeq) -> String {
 
 /// RUN parameters as statement arguments, through the same conversion and
 /// domain rules as FGP's.
-fn statement_parameters(parameters: &Map) -> Result<GqlParameters, Failure> {
-    let wire = wire_parameters(parameters)?;
-    convert::parameters(&wire, None)
-        .map_err(|error| Failure::new("Neo.ClientError.Statement.ArgumentError", error.to_string()))
-}
-
-fn wire_parameters(parameters: &Map) -> Result<Vec<(String, WireValue)>, Failure> {
+fn statement_parameters(
+    db: &Served,
+    parameters: &Map,
+) -> Result<(Vec<(String, WireValue)>, GqlParameters), Failure> {
     let mut wire = Vec::with_capacity(parameters.len());
     for (name, value) in parameters {
-        wire.push((name.clone(), argument(value)?));
+        wire.push((name.clone(), argument(value, db.symbols.zones.as_ref())?));
     }
     wire.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(wire)
+    let parameters = db.parameters(&wire).map_err(|error| {
+        Failure::new("Neo.ClientError.Statement.ArgumentError", error.to_string())
+    })?;
+    Ok((wire, parameters))
 }
 
-fn argument(value: &Value) -> Result<WireValue, Failure> {
+fn argument(value: &Value, zones: Option<&fgdb_gql::GqlTimeZones>) -> Result<WireValue, Failure> {
     let unsupported = |what: &str| {
         Failure::new(
             "Neo.ClientError.Statement.TypeError",
@@ -1522,18 +1522,20 @@ fn argument(value: &Value) -> Result<WireValue, Failure> {
         Value::String(text) => WireValue::Text(text.clone()),
         Value::Bytes(bytes) => WireValue::Bytes(bytes.clone()),
         Value::List(items) => {
-            WireValue::List(items.iter().map(argument).collect::<Result<_, _>>()?)
+            WireValue::List(items.iter().map(|item| argument(item, zones)).collect::<Result<_, _>>()?)
         }
         Value::Map(entries) => {
             let mut entries = entries
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), argument(value)?)))
+                .map(|(key, value)| Ok((key.clone(), argument(value, zones)?)))
                 .collect::<Result<Vec<_>, Failure>>()?;
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             WireValue::Map(entries)
         }
         Value::Struct { tag, fields } if *tag == structure::DATE_TIME => match fields.as_slice() {
-            [Value::Int(seconds), Value::Int(nanos), Value::Int(offset)] => {
+            [Value::Int(seconds), Value::Int(nanos), Value::Int(offset)]
+                if (0..1_000_000_000).contains(nanos) =>
+            {
                 WireValue::Timestamp(WireTimestamp {
                     instant_utc_nanos: i128::from(*seconds) * 1_000_000_000 + i128::from(*nanos),
                     utc_offset_seconds: i32::try_from(*offset)
@@ -1542,6 +1544,26 @@ fn argument(value: &Value) -> Result<WireValue, Failure> {
                 })
             }
             _ => return Err(unsupported("malformed date-time")),
+        },
+        Value::Struct { tag, fields } if *tag == structure::DATE_TIME_ZONE_ID => match fields.as_slice() {
+            [Value::Int(seconds), Value::Int(nanos), Value::String(identifier)]
+                if (0..1_000_000_000).contains(nanos) =>
+            {
+                let zones = zones.ok_or_else(|| unsupported("named-zone date-time without a configured tzdb"))?;
+                let instant = i128::from(*seconds) * 1_000_000_000 + i128::from(*nanos);
+                let oid = zones.tzdb();
+                let offset = zones.resolver().canonical_utc_offset_seconds(&oid, identifier, instant)
+                    .ok_or_else(|| unsupported("unknown time zone"))?;
+                WireValue::Timestamp(WireTimestamp {
+                    instant_utc_nanos: instant,
+                    utc_offset_seconds: offset,
+                    zone: Some(fgdb_protocol::body::WireZone {
+                        identifier: identifier.clone(),
+                        tzdb_oid: oid.0,
+                    }),
+                })
+            }
+            _ => return Err(unsupported("malformed named-zone date-time")),
         },
         Value::Struct { tag, fields } if *tag == structure::DATE => match fields.as_slice() {
             [Value::Int(days)] => WireValue::Date(
@@ -1937,7 +1959,7 @@ mod tests {
                 fields: fields.into_iter().map(Value::Int).collect(),
             };
             assert_eq!(value(cell.clone(), &none).unwrap(), encoded, "{cell:?}");
-            assert_eq!(argument(&encoded).unwrap(), cell, "{cell:?}");
+            assert_eq!(argument(&encoded, None).unwrap(), cell, "{cell:?}");
         }
         for malformed in [
             Value::Struct {
@@ -1961,7 +1983,44 @@ mod tests {
                 fields: vec![Value::Int(0), Value::Int(0), Value::Int(0)],
             },
         ] {
-            assert!(argument(&malformed).is_err(), "{malformed:?}");
+            assert!(argument(&malformed, None).is_err(), "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn bolt_zone_ids_bind_the_exact_instant_through_nested_parameters() {
+        let artifact = std::sync::Arc::new(fgdb::PinnedTzdb::new(vec![fgdb::TzdbZone {
+            identifier: "Test/City".into(),
+            initial_offset_seconds: 0,
+            transitions: vec![fgdb::TzdbTransition {
+                instant_utc_seconds: 0,
+                offset_seconds: 3600,
+            }],
+        }]).unwrap());
+        let oid = artifact.object_id();
+        let zones = fgdb_gql::GqlTimeZones::new(artifact, oid).unwrap();
+        for (seconds, nanos, offset) in [(-1, 999_999_999, 0), (0, 0, 3600)] {
+            let stamp = structure::date_time_zone(seconds, nanos, "Test/City".into());
+            let nested = Value::Map(vec![("when".into(), Value::List(vec![stamp]))]);
+            let wire = argument(&nested, Some(&zones)).unwrap();
+            let expected = WireValue::Timestamp(WireTimestamp {
+                instant_utc_nanos: i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+                utc_offset_seconds: offset,
+                zone: Some(fgdb_protocol::body::WireZone {
+                    identifier: "Test/City".into(),
+                    tzdb_oid: oid.0,
+                }),
+            });
+            assert_eq!(wire, WireValue::Map(vec![("when".into(), WireValue::List(vec![expected]))]));
+            assert_eq!(value(wire, &Entities::default()).unwrap(), nested);
+            assert!(argument(&nested, None).is_err());
+        }
+        for malformed in [
+            structure::date_time_zone(0, 0, "Unknown/City".into()),
+            structure::date_time_zone(0, -1, "Test/City".into()),
+            structure::date_time(0, 1_000_000_000, 3600),
+        ] {
+            assert!(argument(&malformed, Some(&zones)).is_err());
         }
     }
 

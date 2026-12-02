@@ -415,14 +415,15 @@ impl<'s> Connection<'s> {
         &mut self,
         cx: &Cx,
         query: &str,
-        arguments: &Map,
+        wire: Vec<(String, WireValue)>,
         parameters: &GqlParameters,
         extra: &Map,
+        selected: (&str, &'s Served),
     ) -> Result<Option<Map>, Failure> {
         if self.transaction.is_some() || !looks_like_write(query) {
             return Ok(None);
         }
-        let (name, db) = self.database(extra)?;
+        let (name, db) = selected;
         self.output_database = Some(db);
         let token = self.authentication.token().expect("authenticated");
         db.authority
@@ -448,7 +449,7 @@ impl<'s> Connection<'s> {
             return Ok(None);
         }
         let program = is_native_write(db, &symbols, query, parameters, capability.predicates());
-        let minimum_seq = write_options(extra, &name)?;
+        let minimum_seq = write_options(extra, name)?;
         if !matches!(
             capability.predicates().rights(),
             Rights::Write | Rights::ReadWrite
@@ -460,7 +461,7 @@ impl<'s> Connection<'s> {
         let statement = Execute {
             mode: ExecuteMode::Write,
             statement: query.to_owned(),
-            parameters: wire_parameters(arguments)?,
+            parameters: wire,
         };
         statement
             .encode()
@@ -524,7 +525,7 @@ impl<'s> Connection<'s> {
         self.output_generation = Some(generation.clone());
         self.pending = Some(Pending {
             rows: VecDeque::new(),
-            database: name,
+            database: name.to_owned(),
             db,
             seq: None,
             generation,

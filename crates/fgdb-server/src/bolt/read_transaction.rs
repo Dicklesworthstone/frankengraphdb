@@ -66,7 +66,7 @@ impl<'s> Connection<'s> {
         cx: &Cx,
         mut transaction: Transaction<'s>,
         text: &str,
-        arguments: &Map,
+        wire: Vec<(String, WireValue)>,
         parameters: &GqlParameters,
     ) -> Result<Map, Failure> {
         let db = transaction.db;
@@ -88,7 +88,7 @@ impl<'s> Connection<'s> {
         Execute {
             mode: ExecuteMode::Read,
             statement: text.to_owned(),
-            parameters: wire_parameters(arguments)?,
+            parameters: wire,
         }
         .encode()
         .map_err(|error| Failure::invalid(error.to_string()))?;
