@@ -567,6 +567,62 @@ mod element_metadata_values {
     }
 
     #[test]
+    fn bracket_keys_follow_stored_endpoints_and_carried_vertices() {
+        let values = vec![GraphValue::Edge(R), null(), GraphValue::Edge(EId(9))];
+        for statement in [
+            "UNWIND $xs AS r WITH r, 'name' AS k RETURN startNode(r)[k] AS a, endNode(r)[k] AS b",
+            "UNWIND $xs AS r WITH startNode(r) AS a, endNode(r) AS b, 'name' AS k RETURN a[k] AS a, b[k] AS b",
+        ] {
+            assert_eq!(
+                run(&prepare(statement, values.clone())),
+                vec![
+                    vec![text("Ada"), text("Paris")],
+                    vec![null(), null()],
+                    vec![null(), null()],
+                ],
+                "{statement}"
+            );
+        }
+        let query = prepare(
+            "UNWIND $xs AS r RETURN startNode(r)['name'] AS a, endNode(r)['absent'] AS b",
+            values,
+        );
+        let reads = Cell::new(0);
+        let result = query
+            .execute_governed_from_source(
+                policy(),
+                with_element_metadata(
+                    fgdb_gql::WithElementReads {
+                        source: no_pattern,
+                        elements: |element, key| {
+                            assert_eq!((element, key), (ElementId::Vertex(A), PropertyKeyId(1)));
+                            reads.set(reads.get() + 1);
+                            Ok::<_, &'static str>(Some(
+                                CanonicalScalar::ucs_basic_text("Ada").unwrap().into(),
+                            ))
+                        },
+                    },
+                    |element,
+                     kind,
+                     names: &ReverseSymbolCatalog,
+                     control: &mut dyn FnMut(GlaExecutionEvent) -> Result<(), ()>| {
+                        assert!(matches!(
+                            kind,
+                            GraphElementMetadata::StartNode | GraphElementMetadata::EndNode
+                        ));
+                        metadata(element, kind, names, control)
+                    },
+                ),
+                || Ok::<_, usize>(()),
+            )
+            .unwrap();
+        assert_eq!(reads.get(), 1);
+        assert_eq!(result.value[0].values(), &[text("Ada"), null()]);
+        assert_eq!(result.value[1].values(), &[null(), null()]);
+        assert_eq!(result.value[2].values(), &[null(), null()]);
+    }
+
+    #[test]
     fn endpoint_null_wrong_domain_and_lazy_branches_preserve_read_boundaries() {
         let null_query = PreparedGraphSetText::prepare(
             "RETURN startNode(NULL) AS source, endNode(NULL) AS target",

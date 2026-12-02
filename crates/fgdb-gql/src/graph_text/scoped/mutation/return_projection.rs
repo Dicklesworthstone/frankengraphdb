@@ -4032,6 +4032,26 @@ impl<'a> Parser<'a> {
             value = ReadValueTemplate::Local(*offset);
         }
         loop {
+            let column_type = |at: usize| {
+                if let Some(inputs) = inputs.as_ref() {
+                    inputs.get(at).map(projection_type).filter(|kind| {
+                        matches!(kind, GraphSetColumnType::Vertex | GraphSetColumnType::Edge)
+                    })
+                } else if resolve.is_none() {
+                    schema.get(at).map(|(_, kind)| *kind)
+                } else if let Some(ValueResolver::Write(leaves)) = resolve.as_ref() {
+                    // Write leaves allocate RETURN binding slots
+                    // lazily, in expression order. Their types
+                    // belong to those slots, never incoming indices.
+                    leaves.types().get(at).copied()
+                } else {
+                    // A resolver over a known row (a write's
+                    // WITH row) states its column types.
+                    self.resolved_row
+                        .as_ref()
+                        .and_then(|row| row.get(at).map(|(_, kind)| *kind))
+                }
+            };
             // `.key` reads a map entry (fgdb-2jw3z), only on a value that can
             // statically be a map, or a temporal field of a scalar column. A
             // graph property read or a WITH-carried vertex's hidden read never
@@ -4041,34 +4061,7 @@ impl<'a> Parser<'a> {
             if self.is_punct(b'.')
                 && let TokenKind::Word(key) | TokenKind::DelimitedKeyword(key) =
                     self.lexer.clone().next()?.kind
-                && (graph_map
-                    || map_capable(
-                        &value,
-                        key,
-                        &|at| {
-                            if let Some(inputs) = inputs.as_ref() {
-                                inputs.get(at).map(projection_type).filter(|kind| {
-                                    matches!(
-                                        kind,
-                                        GraphSetColumnType::Vertex | GraphSetColumnType::Edge
-                                    )
-                                })
-                            } else if resolve.is_none() {
-                                schema.get(at).map(|(_, kind)| *kind)
-                            } else if let Some(ValueResolver::Write(leaves)) = resolve.as_ref() {
-                                // Write leaves allocate RETURN binding slots
-                                // lazily, in expression order. Their types
-                                // belong to those slots, never incoming indices.
-                                leaves.types().get(at).copied()
-                            } else {
-                                // A resolver over a known row (a write's
-                                // WITH row) states its column types.
-                                (self.resolved_row.as_ref())
-                                    .and_then(|row| row.get(at).map(|(_, kind)| *kind))
-                            }
-                        },
-                        &self.syntax.parameters,
-                    ))
+                && (graph_map || map_capable(&value, key, &column_type, &self.syntax.parameters))
             {
                 self.advance()?;
                 let key = self.schema_name()?;
@@ -4076,9 +4069,42 @@ impl<'a> Parser<'a> {
                 graph_map = false;
                 continue;
             }
-            if !self.take(b'[')? {
+            if !self.is_punct(b'[') {
                 break;
             }
+            // A boundary map belongs to the same row that supplied its identity.
+            // Adapters can furnish that map without supporting fresh graph reads.
+            let element = match &value {
+                ReadValueTemplate::Column(at) => matches!(
+                    column_type(*at),
+                    Some(GraphSetColumnType::Vertex | GraphSetColumnType::Edge)
+                ),
+                ReadValueTemplate::ElementMetadata { kind, .. } => matches!(
+                    kind,
+                    crate::GraphElementMetadata::StartNode | crate::GraphElementMetadata::EndNode
+                ),
+                _ => false,
+            };
+            let retained_map = if element
+                && inputs.is_none()
+                && resolve.is_none()
+                && let ReadValueTemplate::Column(at) = &value
+                && let Some((name, _)) = schema.get(*at)
+            {
+                self.boundary_property_map(schema, name.text)
+            } else {
+                None
+            };
+            self.advance()?;
+            let literal_key = if element
+                && let TokenKind::Quoted(raw) = self.current.kind
+                && matches!(self.lexer.clone().next()?.kind, TokenKind::Punct(b']'))
+            {
+                let body = &raw[1..raw.len() - 1];
+                (!body.contains(['\\', char::from(raw.as_bytes()[0])])).then_some(body)
+            } else {
+                None
+            };
             // `[i]` indexes; `[a..b]`, `[a..]` and `[..b]` slice (fgdb-20foe).
             let from = if self.starts_range_dots()? {
                 None
@@ -4115,6 +4141,24 @@ impl<'a> Parser<'a> {
                     kind: GraphSetTextErrorKind::Expected("a list index or slice"),
                 })?;
                 self.punct(b']', "]")?;
+                if let Some(map) = retained_map {
+                    value = ReadValueTemplate::Column(map);
+                } else if element && !known_null(&index) {
+                    // An unchanged literal body is a borrowed schema name. Bind
+                    // it like .key and read just that field, even on a host that
+                    // cannot enumerate complete maps. Escaped and computed keys
+                    // use their decoded value against the scoped property map.
+                    if let Some(key) = literal_key {
+                        value = self.map_get(value, key);
+                        graph_map = false;
+                        continue;
+                    }
+                    value = ReadValueTemplate::ElementMetadata {
+                        kind: crate::GraphElementMetadata::Properties,
+                        value: Box::new(value),
+                        catalog: self.syntax.element_catalog.request(),
+                    };
+                }
                 value = ReadValueTemplate::Index {
                     list: Box::new(value),
                     index: Box::new(index),
