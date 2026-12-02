@@ -315,11 +315,22 @@ fn archive_donors_restore_only_missing_committed_schema_objects() {
             let source = parent.join("source");
             let first = parent.join("first");
             let second = parent.join("second");
-            let keys = if encoded { keys().with_default_strata_ecs() } else { keys() };
+            let keys = if encoded {
+                keys().with_default_strata_ecs()
+            } else {
+                keys()
+            };
             let fixture = fixture(&cx, &source, keys.clone()).await;
             for archive in [&first, &second] {
-                Database::backup_history_through(&cx, &source, archive, keys.clone(), fixture.latest.cut)
-                    .await.unwrap();
+                Database::backup_history_through(
+                    &cx,
+                    &source,
+                    archive,
+                    keys.clone(),
+                    fixture.latest.cut,
+                )
+                .await
+                .unwrap();
             }
             let catalog = fixture.db.store.path(fixture.first_catalog);
             let transition = fixture.db.store.path(fixture.first_transition);
@@ -336,20 +347,40 @@ fn archive_donors_restore_only_missing_committed_schema_objects() {
             std::fs::write(&catalog, b"preserved damaged catalog").unwrap();
 
             let fallbacks = [second.clone()];
-            let donors = fgdb_chronicle::commit::donor::CapsuleDonors::with_fallbacks(&first, &fallbacks).unwrap();
-            assert!(Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors).await.is_err());
-            assert_eq!(std::fs::read(&catalog).unwrap(), b"preserved damaged catalog");
-            assert!(!transition.exists(), "catalog refusal precedes transition publication");
+            let donors =
+                fgdb_chronicle::commit::donor::CapsuleDonors::with_fallbacks(&first, &fallbacks)
+                    .unwrap();
+            assert!(
+                Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(&catalog).unwrap(),
+                b"preserved damaged catalog"
+            );
+            assert!(
+                !transition.exists(),
+                "catalog refusal precedes transition publication"
+            );
 
             std::fs::rename(&catalog, parent.join("lost-catalog")).unwrap();
-            let recovered = Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors)
-                .await.unwrap();
+            let recovered =
+                Database::open_with_capsule_donors(&cx, &repl, &source, keys.clone(), donors)
+                    .await
+                    .unwrap();
             fixture.latest.assert_database(&recovered);
-            assert_eq!(&recovered.symbol_catalog_at(fixture.early.cut.0).unwrap(), fixture.early.catalog.symbols());
+            assert_eq!(
+                &recovered.symbol_catalog_at(fixture.early.cut.0).unwrap(),
+                fixture.early.catalog.symbols()
+            );
             drop(recovered);
             let reopened = Database::open(&cx, &source, keys.clone()).await.unwrap();
             fixture.latest.assert_database(&reopened);
-            assert_eq!(std::fs::read(source.join("commits.log")).unwrap(), original_journal);
+            assert_eq!(
+                std::fs::read(source.join("commits.log")).unwrap(),
+                original_journal
+            );
             assert_eq!((inventory(&first), inventory(&second)), donor_images);
         }
     });

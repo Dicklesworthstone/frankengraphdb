@@ -223,4 +223,70 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
         assert_eq!(success(&root, "query", &query), expected_rows);
         assert_eq!(fs::read(&history_path).unwrap(), history);
     }
+
+    // Advance the local catalog beyond the donor. Only the older committed
+    // schema dependencies and one capsule need bytes from that archive.
+    success(&root, "schema", &["--label", "Later"]);
+    let audit_args = ["--catalogs", "--through", "4"];
+    let audit = success(&root, "verify-history", &audit_args);
+    let expected = success(&root, "query", &query);
+    let journal = fs::read(&history_path).unwrap();
+    let mut catalogs = 0;
+    let mut transitions = 0;
+    let displaced = root.join("displaced-schema");
+    fs::create_dir(&displaced).unwrap();
+    for entry in fs::read_dir(root.join("donor/strata-blocks")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_none_or(|ext| ext != "block") {
+            continue;
+        }
+        let bytes = fs::read(entry.path()).unwrap();
+        if bytes.starts_with(b"FGSC") {
+            catalogs += 1;
+        } else if bytes.starts_with(b"FGST") {
+            transitions += 1;
+        } else {
+            continue;
+        }
+        fs::rename(
+            root.join("graph/strata-blocks").join(entry.file_name()),
+            displaced.join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    assert!(catalogs > 0 && transitions > 0);
+    fs::rename(&live, root.join("withheld-again")).unwrap();
+    assert!(!invoke(&root, "verify-history", &audit_args).status.success());
+
+    fs::create_dir(root.join("empty-archive")).unwrap();
+    std::os::unix::fs::symlink(root.join("graph"), root.join("target-alias")).unwrap();
+    std::os::unix::fs::symlink(root.join("donor"), root.join("donor-alias")).unwrap();
+    for rejected in [
+        vec!["--archive-donor", "target-alias"],
+        vec!["--archive-donor", "donor", "--archive-donor", "donor-alias"],
+        vec!["--archive-donor", "donor", "--rebuild-derived"],
+        vec!["--archive-donor", "donor", "--restore-capsule", oid, &first_backup],
+    ] {
+        assert_eq!(invoke(&root, "scrub", &rejected).status.code(), Some(2));
+    }
+    let many: Vec<_> = (0..9).map(|n| format!("donor-{n}")).collect();
+    let too_many: Vec<_> = many.iter().flat_map(|name| ["--archive-donor", name.as_str()]).collect();
+    assert_eq!(invoke(&root, "scrub", &too_many).status.code(), Some(2));
+    assert!(!live.exists());
+    assert!(!invoke(&root, "scrub", &["--archive-donor", "empty-archive"]).status.success());
+    let donors = [
+        "--archive-donor",
+        "unmounted",
+        "--archive-donor",
+        "empty-archive",
+        "--archive-donor",
+        "donor",
+    ];
+    for _ in 0..2 {
+        let result = success(&root, "scrub", &donors);
+        assert!(String::from_utf8_lossy(&result).contains(r#""kind":"scrubbed""#));
+        assert_eq!(success(&root, "verify-history", &audit_args), audit);
+        assert_eq!(success(&root, "query", &query), expected);
+        assert_eq!(fs::read(&history_path).unwrap(), journal);
+    }
 }
