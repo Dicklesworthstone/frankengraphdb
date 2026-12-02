@@ -19,6 +19,7 @@ const INVALID: &str = "Neo.ClientError.Request.Invalid";
 fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
     Connection {
         server,
+        manifest_version: None,
         token: Some(token),
         failed: false,
         pending: None,

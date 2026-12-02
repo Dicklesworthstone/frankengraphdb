@@ -723,6 +723,64 @@ async fn login(address: SocketAddr, grant: &Grant) -> Bolt {
     client
 }
 
+#[test]
+fn manifest_only_client_can_pipeline_hello_after_selection() {
+    run(async |cx| {
+        let (_, address, shutdown, serving) = start_both(cx, "bolt-manifest").await;
+        let mut preamble = [0u8; 20];
+        preamble[..4].copy_from_slice(&MAGIC);
+        preamble[4..8].copy_from_slice(&[0, 0, 1, 0xff]);
+        for selected in [[0, 0, 0, 5, 0], [0, 0, 1, 5, 0], [0, 0, 0, 5, 1]] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(&preamble).await.unwrap();
+            let mut offer = [0u8; 10];
+            stream.read_exact(&mut offer).await.unwrap();
+            assert_eq!(offer, [0, 0, 1, 0xff, 1, 0, 0, 0, 5, 0]);
+            if selected != [0, 0, 0, 5, 0] {
+                stream.write_all(&selected).await.unwrap();
+                assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+                continue;
+            }
+            let hex: String = token(&grant(Rights::Read))
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let mut hello = Vec::new();
+            encode(
+                &Value::Struct {
+                    tag: 0x01,
+                    fields: vec![Value::Map(vec![
+                        ("scheme".into(), Value::string("bearer")),
+                        ("credentials".into(), Value::string(hex)),
+                    ])],
+                },
+                &mut hello,
+            );
+            let mut pipeline = selected.to_vec();
+            frame(&hello, &mut pipeline);
+            stream.write_all(&pipeline).await.unwrap();
+            let mut client = Bolt {
+                stream,
+                dechunker: Dechunker::new(1 << 24),
+            };
+            let (tag, fields) = client.receive().await.unwrap();
+            assert_eq!(tag, SUCCESS);
+            let [Value::Map(metadata)] = fields.as_slice() else {
+                panic!("HELLO metadata");
+            };
+            assert_eq!(
+                get(metadata, "protocol_version"),
+                Some(&Value::string("5.0"))
+            );
+            client
+                .expect(0x10, request("RETURN 1 AS n", vec![], vec![]), SUCCESS)
+                .await;
+            assert_eq!(client.pull_all().await.0, vec![vec![Value::Int(1)]]);
+        }
+        finish(cx, shutdown, serving).await;
+    });
+}
+
 fn request(
     query: &str,
     parameters: Vec<(String, Value)>,

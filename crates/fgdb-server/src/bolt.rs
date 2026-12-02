@@ -63,7 +63,8 @@ use core::pin::Pin;
 use core::task::Poll;
 use fgdb::{AuthorizedWriteTransaction, PreparedNativeRead, QueryError};
 use fgdb_bolt::message::{
-    Dechunker, MAGIC, Map, Request, Response, decode_request, negotiate, structure,
+    Dechunker, Handshake, MAGIC, ManifestSelection, Map, Request, Response, Version,
+    decode_request, structure,
 };
 use fgdb_bolt::packstream::{Value, get};
 #[cfg(test)]
@@ -109,13 +110,17 @@ struct Io {
 }
 
 impl Io {
-    async fn read_some(&mut self, cx: &Cx, waiter: &Waiter) -> Result<Vec<u8>, Closed> {
-        let mut buffer = [0_u8; 8192];
-        let read = poll_fn(|task| {
+    async fn read_into(
+        &mut self,
+        cx: &Cx,
+        waiter: &Waiter,
+        buffer: &mut [u8],
+    ) -> Result<usize, Closed> {
+        poll_fn(|task| {
             if waiter.poll_triggered(task) || cx.checkpoint().is_err() {
                 return Poll::Ready(Err(Closed));
             }
-            let mut filled = ReadBuf::new(&mut buffer);
+            let mut filled = ReadBuf::new(buffer);
             match Pin::new(&mut self.stream).poll_read(task, &mut filled) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(_)) => Poll::Ready(Err(Closed)),
@@ -123,26 +128,40 @@ impl Io {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(filled.filled().len())),
             }
         })
-        .await?;
-        Ok(buffer[..read].to_vec())
+        .await
     }
 
     async fn read_exact(
         &mut self,
         cx: &Cx,
         waiter: &Waiter,
-        len: usize,
-    ) -> Result<Vec<u8>, Closed> {
-        let mut bytes = Vec::with_capacity(len);
-        while bytes.len() < len {
-            let more = self.read_some(cx, waiter).await?;
-            bytes.extend_from_slice(&more);
+        mut bytes: &mut [u8],
+    ) -> Result<(), Closed> {
+        while !bytes.is_empty() {
+            let n = self.read_into(cx, waiter, bytes).await?;
+            bytes = &mut bytes[n..];
         }
-        // The handshake is the only exact read, and a client sends nothing
-        // more until the server answers it; any extra bytes start messages.
-        let extra = bytes.split_off(len);
-        self.dechunker.push(&extra);
-        Ok(bytes)
+        Ok(())
+    }
+
+    async fn select_manifest_version(
+        &mut self,
+        cx: &Cx,
+        waiter: &Waiter,
+    ) -> Result<Version, Closed> {
+        let mut bytes = [0; ManifestSelection::MAX_BYTES];
+        self.read_exact(cx, waiter, &mut bytes[..5]).await?;
+        let mut len = 5;
+        loop {
+            match ManifestSelection::decode(&bytes[..len]) {
+                ManifestSelection::Selected(version) => return Ok(version),
+                ManifestSelection::Incomplete if len < bytes.len() => {
+                    self.read_exact(cx, waiter, &mut bytes[len..=len]).await?;
+                    len += 1;
+                }
+                _ => return Err(Closed),
+            }
+        }
     }
 
     async fn next_message(&mut self, cx: &Cx, waiter: &Waiter) -> Result<Vec<u8>, Closed> {
@@ -152,8 +171,9 @@ impl Io {
                 Ok(None) => {}
                 Err(_) => return Err(Closed),
             }
-            let bytes = self.read_some(cx, waiter).await?;
-            self.dechunker.push(&bytes);
+            let mut buffer = [0; 8192];
+            let n = self.read_into(cx, waiter, &mut buffer).await?;
+            self.dechunker.push(&buffer[..n]);
         }
     }
 
@@ -416,24 +436,30 @@ async fn run_inner(
         out: Vec::new(),
         failed: false,
     };
-    let Ok(preamble) = io.read_exact(cx, &waiter, 20).await else {
-        return;
-    };
-    if preamble[..4] != MAGIC {
+    let mut preamble = [0; 20];
+    if io.read_exact(cx, &waiter, &mut preamble).await.is_err() || preamble[..4] != MAGIC {
         return;
     }
     let proposals: [u8; 16] = preamble[4..20].try_into().expect("sixteen bytes");
-    let Some(version) = negotiate(&proposals) else {
+    let Some(handshake) = Handshake::select(&proposals) else {
         io.out.extend_from_slice(&[0, 0, 0, 0]);
         let _ = io.flush(cx, None, None).await;
         return;
     };
-    io.out.extend_from_slice(&version.response());
+    handshake.write_offer(&mut io.out);
     if io.flush(cx, None, None).await.is_err() {
         return;
     }
+    let manifest_version = match handshake {
+        Handshake::Direct(_) => None,
+        Handshake::ManifestV1 => match io.select_manifest_version(cx, &waiter).await {
+            Ok(version) => Some(version),
+            Err(Closed) => return,
+        },
+    };
     let mut connection = Connection {
         server,
+        manifest_version,
         token: None,
         failed: false,
         pending: None,
@@ -480,6 +506,7 @@ fn failure(failure: Failure) -> Response {
 
 struct Connection<'s> {
     server: &'s Server,
+    manifest_version: Option<Version>,
     token: Option<CapabilityToken>,
     failed: bool,
     pending: Option<Pending<'s>>,
@@ -620,7 +647,7 @@ impl<'s> Connection<'s> {
             return Err(unauthorized());
         }
         self.token = Some(token);
-        Ok(vec![
+        let mut metadata = vec![
             (
                 "server".to_owned(),
                 Value::string(concat!("FrankenGraphDB/", env!("CARGO_PKG_VERSION"))),
@@ -636,7 +663,14 @@ impl<'s> Connection<'s> {
                 "fgdb_explicit_write_transactions".to_owned(),
                 Value::Bool(true),
             ),
-        ])
+        ];
+        if let Some(version) = self.manifest_version {
+            metadata.push((
+                "protocol_version".to_owned(),
+                Value::string(format!("{}.{}", version.major, version.minor)),
+            ));
+        }
+        Ok(metadata)
     }
 
     /// The database a RUN, BEGIN or ROUTE names, or the only one this

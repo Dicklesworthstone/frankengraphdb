@@ -25,29 +25,96 @@ impl Version {
 /// authentication in HELLO, UTC-based date-times, and element identities.
 pub const SUPPORTED: [Version; 1] = [Version { major: 5, minor: 0 }];
 
-/// Choose from the client's four proposals: the first proposal (in the
-/// client's preference order) whose range covers a supported version, and
-/// within it the highest such version. `None` means no common version; the
-/// server answers four zero bytes and closes.
+/// Selector for handshake manifest version 1 (independent of the Bolt message version).
+pub const MANIFEST_V1: [u8; 4] = [0, 0, 1, 0xff];
+
+/// The first negotiation method shared by the client and server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handshake {
+    Direct(Version),
+    ManifestV1,
+}
+
+fn direct_version(proposal: &[u8; 4]) -> Option<Version> {
+    let [reserved, range, minor, major] = *proposal;
+    if reserved != 0 {
+        return None;
+    }
+    let lowest = minor.checked_sub(range)?;
+    SUPPORTED
+        .iter()
+        .copied()
+        .filter(|v| v.major == major && (lowest..=minor).contains(&v.minor))
+        .max()
+}
+
+/// Select a direct protocol version for callers implementing the original handshake.
 #[must_use]
 pub fn negotiate(proposals: &[u8; 16]) -> Option<Version> {
-    for proposal in proposals.as_chunks::<4>().0 {
-        let (range, minor, major) = (proposal[1], proposal[2], proposal[3]);
-        // A manifest-style proposal (major 0xFF) asks for a negotiation this
-        // server does not offer; plain version proposals follow it.
-        if major == 0xFF {
-            continue;
-        }
-        let lowest = minor.saturating_sub(range);
-        if let Some(version) = SUPPORTED
-            .iter()
-            .filter(|v| v.major == major && (lowest..=minor).contains(&v.minor))
-            .max()
-        {
-            return Some(*version);
+    proposals.as_chunks::<4>().0.iter().find_map(direct_version)
+}
+
+impl Handshake {
+    /// Honor proposal order, including an exact manifest selector.
+    #[must_use]
+    pub fn select(proposals: &[u8; 16]) -> Option<Self> {
+        proposals.as_chunks::<4>().0.iter().find_map(|proposal| {
+            if *proposal == MANIFEST_V1 {
+                Some(Self::ManifestV1)
+            } else {
+                direct_version(proposal).map(Self::Direct)
+            }
+        })
+    }
+
+    /// Encode the entire server offer. The manifest advertises only implemented
+    /// message versions and currently offers no capability extensions.
+    pub fn write_offer(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Direct(version) => out.extend_from_slice(&version.response()),
+            Self::ManifestV1 => {
+                const { assert!(SUPPORTED.len() < 128) }
+                out.extend_from_slice(&MANIFEST_V1);
+                out.push(SUPPORTED.len() as u8);
+                for version in SUPPORTED {
+                    out.extend_from_slice(&version.response());
+                }
+                out.push(0);
+            }
         }
     }
-    None
+}
+
+/// An exact version followed by a capability VarInt of at most ten bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestSelection {
+    Incomplete,
+    Selected(Version),
+    Invalid,
+}
+
+impl ManifestSelection {
+    pub const MAX_BYTES: usize = 4 + 10;
+
+    /// Decode just the selection, excluding any following chunk-framed messages.
+    /// An unsupported bit is terminal as soon as it arrives. Accept a zero
+    /// encoded with continuation groups within the unsigned 64-bit wire bound.
+    pub fn decode(bytes: &[u8]) -> Self {
+        let Some((version_bytes, caps)) = bytes.split_first_chunk::<4>() else {
+            return Self::Incomplete;
+        };
+        let Some(version) = SUPPORTED.iter().find(|v| v.response() == *version_bytes) else {
+            return Self::Invalid;
+        };
+        for (i, byte) in caps.iter().copied().enumerate() {
+            match byte {
+                0 if i + 1 == caps.len() && i < 10 => return Self::Selected(*version),
+                0x80 if i < 9 => {}
+                _ => return Self::Invalid,
+            }
+        }
+        Self::Incomplete
+    }
 }
 
 /// Largest payload of one chunk.
@@ -943,6 +1010,58 @@ mod tests {
         assert_eq!(negotiate(&only_old), None);
         let exact = *b"\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert_eq!(negotiate(&exact), Some(Version { major: 5, minor: 0 }));
+    }
+
+    #[test]
+    fn manifest_negotiation_respects_priority_and_exact_capability_selection() {
+        let direct = Version { major: 5, minor: 0 };
+        for (first, second, expected) in [
+            (MANIFEST_V1, direct.response(), Some(Handshake::ManifestV1)),
+            (
+                direct.response(),
+                MANIFEST_V1,
+                Some(Handshake::Direct(direct)),
+            ),
+            ([0, 0, 2, 0xff], MANIFEST_V1, Some(Handshake::ManifestV1)),
+            (MANIFEST_V1, [0; 4], Some(Handshake::ManifestV1)),
+            ([1, 0, 0, 5], [0, 2, 1, 5], None),
+        ] {
+            let mut proposals = [0; 16];
+            proposals[..4].copy_from_slice(&first);
+            proposals[4..8].copy_from_slice(&second);
+            assert_eq!(Handshake::select(&proposals), expected);
+        }
+        let mut offer = Vec::new();
+        Handshake::ManifestV1.write_offer(&mut offer);
+        assert_eq!(offer, [0, 0, 1, 0xff, 1, 0, 0, 0, 5, 0]);
+        let mut selection = direct.response().to_vec();
+        for _ in 0..10 {
+            assert_eq!(
+                ManifestSelection::decode(&selection),
+                ManifestSelection::Incomplete
+            );
+            selection.push(0);
+            assert_eq!(
+                ManifestSelection::decode(&selection),
+                ManifestSelection::Selected(direct)
+            );
+            *selection.last_mut().unwrap() = 0x80;
+        }
+        assert_eq!(
+            ManifestSelection::decode(&selection),
+            ManifestSelection::Invalid
+        );
+        for invalid in [
+            [0, 0, 1, 5, 0],
+            [0, 1, 0, 5, 0],
+            [0, 0, 0, 5, 1],
+            [0, 0, 0, 0, 0],
+        ] {
+            assert_eq!(
+                ManifestSelection::decode(&invalid),
+                ManifestSelection::Invalid
+            );
+        }
     }
 
     #[test]
