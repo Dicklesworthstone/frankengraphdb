@@ -28,6 +28,42 @@ pub(crate) trait ExternalOrderHost: Send {
     fn checkpoint(&mut self) -> Result<()>;
     fn native_event(&mut self, event: GlaExecutionEvent) -> Result<()>;
 
+    /// Completed groups may dereference carried elements only when this exact
+    /// source owner supplies a reader. Input visibility never grants the
+    /// privileged resident reader to a scoped or cold host.
+    fn supports_aggregate_output_elements(&self) -> bool {
+        false
+    }
+
+    /// Evaluate reached output operands at the original cut and authority.
+    /// The caller retains its cumulative evaluator, source-record count and
+    /// per-allocation memory reservation through the encoded output frame.
+    /// Native numeric aggregate cells must remain in their exact domains.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn project_aggregate_output(
+        &mut self,
+        _definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+        _row: fgdb_gql::GraphAggregateRow,
+        _policy: GqlQueryPolicy,
+        _records: &mut u64,
+        _control: &mut dyn FnMut(
+            GlaExecutionEvent,
+        ) -> core::result::Result<(), NativeAggregateSpoolError>,
+    ) -> core::result::Result<
+        (
+            fgdb_gql::GraphAggregateRow,
+            Option<fgdb_gql::GraphAggregateRow>,
+        ),
+        GqlQueryError<
+            fgdb_gql::GraphAggregateError<ScanError<ReadError>>,
+            NativeAggregateSpoolError,
+        >,
+    > {
+        Err(GqlQueryError::Interrupted(
+            NativeAggregateSpoolError::Unsupported,
+        ))
+    }
+
     /// Only owners with governed exact-cut point candidates may narrow a
     /// compiler-proved vertex-rooted leaf. Signed/resident hosts retain their own
     /// ordinary admission until they explicitly implement this capability.

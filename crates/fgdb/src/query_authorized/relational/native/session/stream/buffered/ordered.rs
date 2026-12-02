@@ -391,6 +391,12 @@ fn bind_aggregate(
     default: CommitSeq,
 ) -> Result<(BoundAggregateOrder, CommitSeq)> {
     let bound = bind_aggregate_definition(prepared, params, default, true).map_err(authorized)?;
+    // The synchronous resident output reader is not a cold-source capability.
+    // Preserve pre-I/O refusal until exact aggregate expressions can await
+    // reached cold element reads under this host's own source reservations.
+    if bound.definition.output_may_read_elements() {
+        return Err(unsupported(prepared.facade_class()));
+    }
     admit(&bound.input, prepared.facade_class())?;
     let at = bound.at;
     Ok((bound, at))

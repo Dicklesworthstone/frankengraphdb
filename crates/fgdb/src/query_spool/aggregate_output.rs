@@ -104,6 +104,9 @@ fn project_computed(
     charge: &mut MemoryCharge,
     cx: &QueryCx,
 ) -> Result<(GraphAggregateRow, Option<GraphAggregateRow>)> {
+    if definition.output_may_read_elements() && input.has_host_output() {
+        return input.project_host_output(definition, row, charge, cx);
+    }
     if definition.output_may_read_elements()
         && let Some(view) = input.output_view()
     {

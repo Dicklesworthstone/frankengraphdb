@@ -1225,6 +1225,20 @@ fn cold_effect_and_cut_admission_precedes_payloads_and_scratch_even_under_empty_
                 "MATCH (n:L) RETURN collect(n)[0].score AS score LIMIT 0",
                 true,
             ),
+            (
+                "MATCH (n:L) RETURN properties(collect(n)[0]) AS fields LIMIT 0",
+                true,
+            ),
+            (
+                "MATCH (n:L) RETURN labels(collect(n)[0]) AS labels LIMIT 0",
+                true,
+            ),
+            (
+                // Resident output reads do not grant the synchronous reader
+                // to a cold source, including an unchosen output expression.
+                "MATCH (n:L) RETURN CASE WHEN true THEN 7 ELSE collect(n)[0].score END AS score LIMIT 0",
+                true,
+            ),
         ] {
             let prepared = ordered.prepare(&cx, text, &args).unwrap();
             let before = observations(&files);

@@ -4,9 +4,147 @@
 
 use super::*;
 use crate::query::view::spool_terminal_aggregate_with_host;
-use crate::{NativeAggregateSpoolCursor, NativeAggregateSpoolRow};
-use fgdb_gql::GraphAggregateTextSlot;
+use crate::{NativeAggregateSpoolCursor, NativeAggregateSpoolError, NativeAggregateSpoolRow};
 use fgdb_gql::spill_aggregate::{AsyncSpillAggregatePlan, SpillAggregateDefinition};
+use fgdb_gql::{
+    GraphAggregateRow, GraphAggregateTextSlot, GraphElementMetadataError, GraphElementReader,
+};
+use std::cell::RefCell;
+
+pub(super) type OutputError = GqlQueryError<
+    fgdb_gql::GraphAggregateError<fgdb_gql::scan_stream::ScanError<crate::ReadError>>,
+    NativeAggregateSpoolError,
+>;
+
+fn output_source_error(error: NativeSpoolError) -> OutputError {
+    // The scoped reader's existing error channel also carries its callback's
+    // exact native refusal. Unwrap that transport rather than fabricating a
+    // cancellation or changing a memory/budget error into a source failure.
+    GqlQueryError::Interrupted(match error {
+        NativeSpoolError::Aggregate(error) => *error,
+        error => NativeAggregateSpoolError::Spool(error),
+    })
+}
+
+struct OutputElements<'a, 's, 'q, C, F> {
+    source: &'a RefCell<ScopedElements<'s, 'q, C>>,
+    control: &'a RefCell<F>,
+}
+
+impl<C, F> GraphElementReader<OutputError> for OutputElements<'_, '_, '_, C, F>
+where
+    C: FnMut() -> u64,
+    F: FnMut(GlaExecutionEvent) -> core::result::Result<(), NativeAggregateSpoolError>,
+{
+    fn element_property(
+        &mut self,
+        element: ElementId,
+        key: PropertyKeyId,
+    ) -> core::result::Result<Option<CanonicalPropertyValue>, OutputError> {
+        let mut control =
+            |event| (self.control.borrow_mut())(event).map_err(NativeSpoolError::from);
+        let value = self
+            .source
+            .borrow_mut()
+            .read(element, key, &mut control)
+            .map_err(output_source_error)?;
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let heap = value
+            .owned_heap_bytes_controlled(&mut || control(GlaExecutionEvent::Work))
+            .map_err(output_source_error)?
+            .ok_or_else(|| output_source_error(SpillError::SizeOverflow.into()))?;
+        let bytes = std::mem::size_of::<CanonicalPropertyValue>()
+            .checked_add(heap)
+            .ok_or_else(|| output_source_error(SpillError::SizeOverflow.into()))?;
+        // The original output frame's reservation owns this selected-property
+        // copy until encoding completes. Unrelated properties stay borrowed.
+        for _ in 0..bytes.div_ceil(fgdb_gql::algebra::GRAPH_VALUE_PAYLOAD_UNIT_BYTES) {
+            control(GlaExecutionEvent::ScratchEntry).map_err(output_source_error)?;
+        }
+        Ok(Some(value.clone()))
+    }
+
+    fn element_metadata(
+        &mut self,
+        element: ElementId,
+        kind: fgdb_gql::GraphElementMetadata,
+        catalog: &fgdb_gql::ReverseSymbolCatalog,
+        control: &mut dyn FnMut(GlaExecutionEvent) -> core::result::Result<(), ()>,
+    ) -> Option<core::result::Result<Option<GraphValue>, GraphElementMetadataError<OutputError>>>
+    {
+        let mut interrupted = false;
+        let result = self
+            .source
+            .borrow_mut()
+            .metadata(element, kind, catalog, &mut |event| {
+                control(event).map_err(|()| {
+                    // The evaluator owns the original control refusal. This
+                    // private sentinel only unwinds the synchronous reader;
+                    // it must never escape as a storage or cursor error.
+                    interrupted = true;
+                    NativeSpoolError::IncompleteCursor
+                })
+            });
+        Some(match result {
+            Ok(value) => Ok(value),
+            Err(_) if interrupted => Err(GraphElementMetadataError::Interrupted),
+            Err(error) => Err(GraphElementMetadataError::Source(output_source_error(
+                error,
+            ))),
+        })
+    }
+}
+
+/// Reuse the input owner's exact-cut masked reads after the relation is
+/// complete. Every effect remains lazy and every group is evaluated before
+/// DISTINCT, ranking and the final page, including LIMIT zero.
+pub(super) fn project_output<C: FnMut() -> u64 + Send>(
+    host: &mut ScopedOrderHost<'_, C>,
+    definition: &SpillAggregateDefinition,
+    row: GraphAggregateRow,
+    policy: GqlQueryPolicy,
+    records: &mut u64,
+    control: &mut dyn FnMut(
+        GlaExecutionEvent,
+    ) -> core::result::Result<(), NativeAggregateSpoolError>,
+) -> core::result::Result<(GraphAggregateRow, Option<GraphAggregateRow>), OutputError> {
+    host.check_snapshot(host.at).map_err(output_source_error)?;
+    host.checkpoint().map_err(output_source_error)?;
+    let source = RefCell::new(ScopedElements {
+        view: &host.view,
+        cx: host.cx,
+        at: host.at,
+        execution: host.execution.clone(),
+        budget: policy.rows,
+        records: *records,
+    });
+    let execution = host.execution.clone();
+    let control = RefCell::new(|event| {
+        execution
+            .borrow_mut()
+            .checkpoint()
+            .map_err(authorized)
+            .map_err(NativeAggregateSpoolError::from)?;
+        control(event)
+    });
+    let result = {
+        let mut elements = OutputElements {
+            source: &source,
+            control: &control,
+        };
+        definition.project_output_with_rank_with_elements(row, &mut elements, &mut |event| {
+            let event = match event {
+                fgdb_gql::stream::VertexScanEvent::Work => GlaExecutionEvent::Work,
+                fgdb_gql::stream::VertexScanEvent::ScratchEntry => GlaExecutionEvent::ScratchEntry,
+            };
+            (control.borrow_mut())(event).map_err(GqlQueryError::Interrupted)
+        })
+    };
+    *records = source.into_inner().records;
+    result
+}
 
 pub(in super::super) struct BoundAggregateOrder {
     pub(in super::super) input: AsyncSpillSetPlan,
@@ -111,17 +249,12 @@ pub(in super::super) fn bind_aggregate_definition(
     else {
         return Err(unsupported());
     };
-    // Completed aggregate expressions have no graph-reader capability. Input
-    // stages already use ScopedElements, but a late property/metadata lookup
-    // must not receive the privileged resident output reader by accident.
-    if definition.output_may_read_elements()
-        || !crate::query::aggregate_stream::valid_layout(
-            columns,
-            slots,
-            definition.key_columns(),
-            definition.aggregate_columns(),
-        )
-    {
+    if !crate::query::aggregate_stream::valid_layout(
+        columns,
+        slots,
+        definition.key_columns(),
+        definition.aggregate_columns(),
+    ) {
         return Err(unsupported());
     }
     Ok(BoundAggregateOrder {
@@ -247,8 +380,9 @@ where
     /// scratch access. The unpolled future reads no graph candidates or files.
     /// Every poll and final delivery retains the ordinary live authority and
     /// cancellation checks. A refused selected path never falls back to an
-    /// eager query. Terminal output expressions requiring element-property or
-    /// metadata lookups refuse; supported input-stage lookups remain scoped.
+    /// eager query. Reached terminal element-property and metadata lookups
+    /// retain the same masked source, cut and cumulative allowances as input
+    /// stages; hidden fields and labels never gain a privileged reader.
     /// The underlying immutable graph remains resident, as for ordered rows.
     pub fn execute_ordered_aggregate<'q>(
         &'q mut self,

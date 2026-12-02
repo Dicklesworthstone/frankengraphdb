@@ -1268,6 +1268,33 @@ impl<C: FnMut() -> u64 + Send> ExternalOrderHost for ScopedOrderHost<'_, C> {
         self.execution.borrow_mut().checkpoint().map_err(authorized)
     }
 
+    fn supports_aggregate_output_elements(&self) -> bool {
+        true
+    }
+
+    fn project_aggregate_output(
+        &mut self,
+        definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+        row: fgdb_gql::GraphAggregateRow,
+        policy: GqlQueryPolicy,
+        records: &mut u64,
+        control: &mut dyn FnMut(
+            GlaExecutionEvent,
+        )
+            -> core::result::Result<(), crate::NativeAggregateSpoolError>,
+    ) -> core::result::Result<
+        (
+            fgdb_gql::GraphAggregateRow,
+            Option<fgdb_gql::GraphAggregateRow>,
+        ),
+        terminal_aggregate::OutputError,
+    > {
+        let cx = self.cx;
+        cx.with_restriction(|| {
+            terminal_aggregate::project_output(self, definition, row, policy, records, control)
+        })
+    }
+
     fn leaf<'q, A, B>(
         &'q mut self,
         plan: &'q AsyncSpillSetPlan,

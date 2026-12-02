@@ -231,6 +231,85 @@ impl GroupInput for CompletedRelation<'_> {
     }
 }
 
+/// Keep the source owner attached after its relation completes. Output reads
+/// use that owner's authority while all reduction and projection work keeps
+/// the original native counters; no new allowance begins at the group stage.
+struct HostedRelation<'q, 'h, H> {
+    meter: CompletedRelation<'q>,
+    host: &'h mut H,
+}
+
+impl<H: ExternalOrderHost> GroupInput for HostedRelation<'_, '_, H> {
+    fn next_input(&mut self) -> crate::SendFuture<'_, Result<Option<SpoolRow>>> {
+        self.meter.next_input()
+    }
+    fn charge(&mut self, event: VertexScanEvent) -> core::result::Result<(), ExecutionError> {
+        self.meter.charge(event)
+    }
+    fn finish_result(&mut self) -> core::result::Result<(), ExecutionError> {
+        self.meter.finish_result()
+    }
+    fn native_control(&mut self, event: VertexScanEvent) -> Result<()> {
+        self.host.native_event(match event {
+            VertexScanEvent::Work => GlaExecutionEvent::Work,
+            VertexScanEvent::ScratchEntry => GlaExecutionEvent::ScratchEntry,
+        })?;
+        Ok(())
+    }
+    fn has_host_output(&self) -> bool {
+        self.host.supports_aggregate_output_elements()
+    }
+    fn project_host_output(
+        &mut self,
+        definition: &SpillAggregateDefinition,
+        row: GraphAggregateRow,
+        charge: &mut MemoryCharge,
+        cx: &QueryCx,
+    ) -> Result<(GraphAggregateRow, Option<GraphAggregateRow>)> {
+        let policy = self.meter.policy;
+        let mut records = self.meter.rows.snapshot_records;
+        let result = self.host.project_aggregate_output(
+            definition,
+            row,
+            policy,
+            &mut records,
+            &mut |event| {
+                let event = match event {
+                    GlaExecutionEvent::Work => VertexScanEvent::Work,
+                    GlaExecutionEvent::ScratchEntry => VertexScanEvent::ScratchEntry,
+                    GlaExecutionEvent::ResultRow => {
+                        return Err(NativeSpoolError::IncompleteCursor.into());
+                    }
+                };
+                self.meter.charge(event).map_err(execute_error)?;
+                if event == VertexScanEvent::ScratchEntry {
+                    let bytes = 8 * size_of::<GraphValue>()
+                        .max(fgdb_gql::algebra::GRAPH_VALUE_PAYLOAD_UNIT_BYTES);
+                    charge.grow(cx, bytes).map_err(SpillError::Memory)?;
+                }
+                Ok(())
+            },
+        );
+        self.meter.rows.snapshot_records = records;
+        result.map_err(controlled_error)
+    }
+    fn exhausted(&self) -> bool {
+        self.meter.exhausted()
+    }
+    fn snapshot_seq(&self) -> CommitSeq {
+        self.meter.snapshot_seq()
+    }
+    fn kind(&self) -> ScanKind {
+        self.meter.kind()
+    }
+    fn row_stats(&self) -> GqlExecutionStats {
+        self.meter.row_stats()
+    }
+    fn evaluator_stats(&self) -> GlaExecutionStats {
+        self.meter.evaluator_stats()
+    }
+}
+
 fn conversion_error(error: SpillSetAggregateRowError<NativeSpoolError>) -> NativeSpoolError {
     match error {
         SpillSetAggregateRowError::Control(error) => error,
@@ -277,7 +356,7 @@ where
         limits.page_bytes,
         limits.max_row_bytes,
     )?;
-    if definition.output_may_read_elements()
+    if (definition.output_may_read_elements() && !host.supports_aggregate_output_elements())
         || !crate::query::aggregate_stream::valid_layout(
             columns,
             slots,
@@ -311,9 +390,11 @@ where
         resolver,
     )
     .await?;
-    let mut control = |event| host.native_event(event);
     let opened = Opened {
-        input: Box::new(CompletedRelation::new(cx, policy, &initial).with_control(&mut control)),
+        input: Box::new(HostedRelation {
+            meter: CompletedRelation::new(cx, policy, &initial),
+            host,
+        }),
         definition: definition.clone(),
         columns: columns.to_vec(),
         slots: slots.to_vec(),

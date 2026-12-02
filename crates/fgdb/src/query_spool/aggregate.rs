@@ -390,6 +390,18 @@ trait GroupInput: Send {
     fn output_view(&self) -> Option<EmbeddedReadView> {
         None
     }
+    fn has_host_output(&self) -> bool {
+        false
+    }
+    fn project_host_output(
+        &mut self,
+        _definition: &SpillAggregateDefinition,
+        _row: GraphAggregateRow,
+        _charge: &mut MemoryCharge,
+        _cx: &QueryCx,
+    ) -> Result<(GraphAggregateRow, Option<GraphAggregateRow>)> {
+        Err(NativeAggregateSpoolError::Unsupported)
+    }
     fn admit_output_record(&mut self) -> core::result::Result<(), ExecutionError> {
         Err(GqlQueryError::Source(
             fgdb_gql::GraphAggregateError::InvalidReductionInput,

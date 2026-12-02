@@ -61,6 +61,413 @@ fn list(values: &[i64]) -> GraphAggregateValue {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct OutputCatalog;
+
+impl fgdb_gql::GraphSymbolResolver for OutputCatalog {
+    fn resolve_symbol(&mut self, kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
+        symbols(kind, name)
+    }
+
+    fn reverse_catalog(&self) -> Option<fgdb_gql::ReverseSymbolCatalog> {
+        let mut catalog = fgdb_gql::ReverseSymbolCatalog::new();
+        catalog.insert_label(LabelId(1), "L");
+        catalog.insert_relation(RelationId(1), "R");
+        catalog.insert_property(PropertyKeyId(1), "p");
+        catalog.insert_property(PropertyKeyId(2), "hidden");
+        Some(catalog)
+    }
+}
+
+async fn output_session<'a>(
+    db: &Database<MemVfs>,
+    cx: &QueryCx,
+    issuer: &'a Authority,
+    token: &CapabilityToken,
+    pool: &MemoryPool,
+    policy: GqlQueryPolicy,
+) -> AuthorizedOrderedReadSession<'a, OutputCatalog, fn() -> u64, File, File, File> {
+    db.authorized_ordered_read_session(
+        cx,
+        issuer,
+        token,
+        "main",
+        OutputCatalog,
+        policy,
+        (|| 100) as fn() -> u64,
+        file(cx, pool).await.0,
+        file(cx, pool).await.0,
+        file(cx, pool).await.0,
+        limits(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn completed_groups_read_scoped_elements_before_distinct_order_and_paging() {
+    let ((), report) = run_async_under_lab(0x860a_0010, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = database(&contexts.commit()).await;
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), 100).unwrap();
+        let pool = MemoryPool::new(262_144, 0).unwrap();
+        let params = GqlParameters::new();
+        let (mut ordered, _, _) = session(&db, &cx, &issuer, &token, &pool, || 100, limits()).await;
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN [v IN COLLECT(n) | v.p] AS values,COLLECT(n)[0].hidden AS hidden,COUNT(*) AS rows,SUM(n.p) AS total,AVG(n.p) AS mean",
+                vec![vec![
+                    list(&[3, 1, 3, -1, 2]),
+                    Value(null()),
+                    Count(5),
+                    Integer(8),
+                    Average(GraphExactAverage::new(8, 5).unwrap()),
+                ]],
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN [e IN COLLECT(r) | e.p] AS values,COLLECT(r)[0].hidden AS hidden",
+                vec![vec![list(&[7, 9, 5]), Value(null())]],
+            ),
+            (
+                // Five complete groups exceed group_capacity=2. The selected
+                // element must remain readable after partitioning and output
+                // projection must precede duplicate elimination and ranking.
+                "MATCH (n:L) RETURN DISTINCT COLLECT(n)[0].p AS p GROUP BY n ORDER BY p SKIP 1 LIMIT 2",
+                vec![vec![Value(scalar(1))], vec![Value(scalar(2))]],
+            ),
+        ] {
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            let mut cursor = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(aggregate_values(&mut cursor).await, expected, "{text}");
+            drop(cursor);
+            assert_eq!(pool.used(), 0, "{text}");
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn completed_group_metadata_matches_the_physically_projected_graph() {
+    let ((), report) = run_async_under_lab(0x860a_0011, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), 100).unwrap();
+        let pool = MemoryPool::new(262_144, 0).unwrap();
+        let params = GqlParameters::new();
+        let text =
+            |value: &str| GraphValue::Scalar(CanonicalScalar::ucs_basic_text(value).unwrap());
+        for hidden in [false, true] {
+            let db = projected_collection_database(&contexts.commit(), hidden).await;
+            let mut ordered = output_session(&db, &cx, &issuer, &token, &pool, policy()).await;
+            for (query, expected) in [
+                (
+                    "MATCH (n:L) RETURN properties(COLLECT(n)[0]) AS props,keys(COLLECT(n)[0]) AS keys,labels(COLLECT(n)[0]) AS labels",
+                    vec![
+                        Value(GraphValue::map(vec![("p".into(), scalar(3))]).unwrap()),
+                        Value(GraphValue::List(vec![text("p")].into_boxed_slice())),
+                        Value(GraphValue::List(vec![text("L")].into_boxed_slice())),
+                    ],
+                ),
+                (
+                    "MATCH (a)-[r:R]->(b) RETURN properties(COLLECT(r)[0]) AS props,keys(COLLECT(r)[0]) AS keys,type(COLLECT(r)[0]) AS relation",
+                    vec![
+                        Value(GraphValue::map(vec![("p".into(), scalar(7))]).unwrap()),
+                        Value(GraphValue::List(vec![text("p")].into_boxed_slice())),
+                        Value(text("R")),
+                    ],
+                ),
+            ] {
+                let prepared = ordered.prepare(&cx, query, &params).unwrap();
+                let mut cursor = ordered
+                    .execute_ordered_aggregate(&cx, &prepared, &params)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    aggregate_values(&mut cursor).await,
+                    vec![expected],
+                    "hidden={hidden}: {query}"
+                );
+                drop(cursor);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn completed_group_reads_keep_cumulative_record_and_node_limits_and_lazy_effects() {
+    let ((), report) = run_async_under_lab(0x860a_0012, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = database(&contexts.commit()).await;
+        let issuer = authority();
+        let pool = MemoryPool::new(262_144, 0).unwrap();
+        let params = GqlParameters::new();
+        let mut scoped = grant();
+        scoped.limits.max_nodes = 5;
+        let limited = issuer.issue_at(&scoped, 100).unwrap();
+        // Input alone consumes all five records/nodes. Masked properties and
+        // unchosen scalar/metadata branches cannot ask the retained reader for
+        // a fresh allowance or spend another visible record.
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN COLLECT(n)[0].hidden AS hidden",
+                Value(null()),
+            ),
+            (
+                "MATCH (n:L) RETURN CASE WHEN COUNT(*)=5 THEN 7 ELSE COLLECT(n)[0].p END AS p",
+                Value(scalar(7)),
+            ),
+            (
+                "MATCH (n:L) RETURN COALESCE(7,COLLECT(n)[0].p) AS p",
+                Value(scalar(7)),
+            ),
+            (
+                "MATCH (n:L) RETURN CASE WHEN COUNT(*)=5 THEN 7 ELSE properties(COLLECT(n)[0]) END AS props",
+                Value(scalar(7)),
+            ),
+        ] {
+            let mut ordered = output_session(
+                &db,
+                &cx,
+                &issuer,
+                &limited,
+                &pool,
+                GqlQueryPolicy::new(5, 100, 1_000_000, 1_000_000),
+            )
+            .await;
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            let mut cursor = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(
+                aggregate_values(&mut cursor).await,
+                vec![vec![expected]],
+                "{text}"
+            );
+            drop(cursor);
+            assert_eq!(pool.used(), 0);
+        }
+        for text in [
+            "MATCH (n:L) RETURN COLLECT(n)[0].p AS p LIMIT 0",
+            "MATCH (n:L) RETURN labels(COLLECT(n)[0]) AS labels LIMIT 0",
+        ] {
+            let mut ordered = output_session(&db, &cx, &issuer, &limited, &pool, policy()).await;
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            refusal(
+                ordered
+                    .execute_ordered_aggregate(&cx, &prepared, &params)
+                    .unwrap()
+                    .await,
+                AuthorizationError::LimitExceeded(LimitDimension::Nodes),
+            );
+            assert!(!ordered.is_closed());
+            assert_eq!(pool.used(), 0);
+        }
+
+        let token = issuer.issue_at(&grant(), 100).unwrap();
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN [v IN COLLECT(n) | v.p] AS items",
+                vec![vec![list(&[3, 1, 3, -1, 2])]],
+            ),
+            (
+                "MATCH (n:L) RETURN COLLECT(n)[0].p AS p GROUP BY n ORDER BY p",
+                [-1, 1, 2, 3, 3]
+                    .into_iter()
+                    .map(|p| vec![Value(scalar(p))])
+                    .collect(),
+            ),
+        ] {
+            for allowance in [9, 10] {
+                let mut ordered = output_session(
+                    &db,
+                    &cx,
+                    &issuer,
+                    &token,
+                    &pool,
+                    GqlQueryPolicy::new(allowance, 100, 1_000_000, 1_000_000),
+                )
+                .await;
+                let prepared = ordered.prepare(&cx, text, &params).unwrap();
+                let result = ordered
+                    .execute_ordered_aggregate(&cx, &prepared, &params)
+                    .unwrap()
+                    .await;
+                if allowance == 9 {
+                    assert!(matches!(result, Err(NativeSpoolError::Authorized(error))
+                    if matches!(*error, QueryError::Set(GqlQueryError::Rows(error))
+                        if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
+                            && error.limit == 9 && error.observed == 10)));
+                } else {
+                    let mut cursor = result.unwrap();
+                    assert_eq!(aggregate_values(&mut cursor).await, expected, "{text}");
+                }
+                assert!(!ordered.is_closed());
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn completed_group_carried_ids_recheck_visibility_without_hidden_charges() {
+    let ((), report) = run_async_under_lab(0x860a_0013, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let db = projected_collection_database(&contexts.commit(), true).await;
+        let issuer = authority();
+        let mut scoped = grant();
+        scoped.limits.max_nodes = 3;
+        let token = issuer.issue_at(&scoped, 100).unwrap();
+        let pool = MemoryPool::new(262_144, 0).unwrap();
+        let params = GqlParameters::new()
+            .with_list(
+                "refs",
+                vec![
+                    GraphValue::Vertex(VId(99)),
+                    GraphValue::Vertex(VId(1)),
+                    GraphValue::Vertex(VId(777)),
+                    GraphValue::Edge(EId(10)),
+                    GraphValue::Edge(EId(13)),
+                    GraphValue::Edge(EId(14)),
+                    GraphValue::Edge(EId(888)),
+                ],
+            )
+            .unwrap();
+        for (text, visible_vertex, visible_edge) in [
+            (
+                "UNWIND $refs AS x RETURN [item IN COLLECT(x) | item.p] AS items",
+                scalar(3),
+                scalar(7),
+            ),
+            (
+                "UNWIND $refs AS x RETURN [item IN COLLECT(x) | properties(item)] AS items",
+                GraphValue::map(vec![("p".into(), scalar(3))]).unwrap(),
+                GraphValue::map(vec![("p".into(), scalar(7))]).unwrap(),
+            ),
+        ] {
+            // Only the visible vertex and edge may consume records. The edge
+            // additionally admits both endpoints; hidden/missing identities,
+            // an invisible endpoint and a forbidden relation consume none.
+            let mut ordered = output_session(
+                &db,
+                &cx,
+                &issuer,
+                &token,
+                &pool,
+                GqlQueryPolicy::new(2, 100, 1_000_000, 1_000_000),
+            )
+            .await;
+            let prepared = ordered.prepare(&cx, text, &params).unwrap();
+            let mut cursor = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &params)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(
+                aggregate_values(&mut cursor).await,
+                vec![vec![Value(GraphValue::List(
+                    vec![
+                        null(),
+                        visible_vertex,
+                        null(),
+                        visible_edge,
+                        null(),
+                        null(),
+                        null()
+                    ]
+                    .into_boxed_slice()
+                ))]],
+                "{text}"
+            );
+            drop(cursor);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn completed_group_property_copy_obeys_the_output_memory_owner() {
+    let ((), report) = run_async_under_lab(0x860a_0014, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.query();
+        let mut db = Database::open_memory(
+            &contexts.commit(),
+            DatabaseKeys::new([0x16; 32], NS, [0x26; 32]),
+        )
+        .await
+        .unwrap();
+        let mut batch = WriteBatch::new(RelationId(1));
+        batch.create_vertex(
+            VId(1),
+            vec![LabelId(1)],
+            vec![(
+                PropertyKeyId(1),
+                CanonicalScalar::ucs_basic_text(&"x".repeat(65_536)).unwrap(),
+            )],
+        );
+        db.write(&contexts.commit(), batch).await.unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), 100).unwrap();
+        let pool = MemoryPool::new(65_536, 0).unwrap();
+        let params = GqlParameters::new();
+        // Collecting the identity and skipping its payload is bounded even
+        // though the selected property's eventual copy exceeds this owner.
+        let mut ordered = output_session(&db, &cx, &issuer, &token, &pool, policy()).await;
+        let lazy = ordered
+            .prepare(
+                &cx,
+                "MATCH (n:L) RETURN CASE WHEN COUNT(*)=1 THEN 7 ELSE COLLECT(n)[0].p END AS p",
+                &params,
+            )
+            .unwrap();
+        let mut cursor = ordered
+            .execute_ordered_aggregate(&cx, &lazy, &params)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            aggregate_values(&mut cursor).await,
+            vec![vec![Value(scalar(7))]]
+        );
+        drop(cursor);
+        assert_eq!(pool.used(), 0);
+        drop(ordered);
+        for text in [
+            "MATCH (n:L) RETURN COLLECT(n)[0].p AS p LIMIT 0",
+            "MATCH (n:L) RETURN properties(COLLECT(n)[0]) AS props LIMIT 0",
+        ] {
+            let mut ordered = output_session(&db, &cx, &issuer, &token, &pool, policy()).await;
+            let reached = ordered.prepare(&cx, text, &params).unwrap();
+            let error = ordered
+                .execute_ordered_aggregate(&cx, &reached, &params)
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, NativeSpoolError::Spill(SpillError::Memory(_))),
+                "{text}"
+            );
+            assert!(!ordered.is_closed());
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 #[test]
 fn terminal_groups_keep_exact_numeric_cells_scoped_inputs_and_collection_order() {
     let ((), report) = run_async_under_lab(0x860a_0001, |root| async move {
@@ -182,7 +589,7 @@ fn terminal_groups_pin_history_and_scope_carried_element_properties() {
         let pool = MemoryPool::new(262_144, 0).unwrap();
         let old_params = GqlParameters::new().with_uint64("cut", 1).unwrap();
         let new_params = GqlParameters::new().with_uint64("cut", 2).unwrap();
-        let text = "MATCH (n:L) FOR SYSTEM_TIME AS OF SEQ $cut WITH n AS item RETURN COUNT(*) AS rows,SUM(item.p) AS total,COUNT(item.hidden) AS hidden";
+        let text = "MATCH (n:L) FOR SYSTEM_TIME AS OF SEQ $cut WITH n AS item RETURN COUNT(*) AS rows,SUM(item.p) AS total,COUNT(item.hidden) AS hidden,COLLECT(item)[0].p AS first";
         let (mut ordered, _, _) = session(&db, &cx, &issuer, &token, &pool, || 100, limits()).await;
         let prepared = ordered.prepare(&cx, text, &old_params).unwrap();
         let mut cursor = ordered
@@ -196,7 +603,7 @@ fn terminal_groups_pin_history_and_scope_carried_element_properties() {
         assert_eq!(cursor.snapshot_seq(), CommitSeq(1));
         assert_eq!(
             aggregate_values(&mut cursor).await,
-            vec![vec![Count(5), Integer(8), Count(0)]]
+            vec![vec![Count(5), Integer(8), Count(0), Value(scalar(3))]]
         );
         drop(cursor);
         assert!(
@@ -207,7 +614,7 @@ fn terminal_groups_pin_history_and_scope_carried_element_properties() {
         assert!(!ordered.is_closed());
         let (mut fresh, _, _) = session(&db, &cx, &issuer, &token, &pool, || 100, limits()).await;
         let fresh_prepared = fresh.prepare(&cx, text, &old_params).unwrap();
-        for (params, cut, total) in [(&new_params, 2, 35), (&old_params, 1, 8)] {
+        for (params, cut, total, first) in [(&new_params, 2, 35, 30), (&old_params, 1, 8, 3)] {
             let mut cursor = fresh
                 .execute_ordered_aggregate(&cx, &fresh_prepared, params)
                 .unwrap()
@@ -216,7 +623,12 @@ fn terminal_groups_pin_history_and_scope_carried_element_properties() {
             assert_eq!(cursor.snapshot_seq(), CommitSeq(cut));
             assert_eq!(
                 aggregate_values(&mut cursor).await,
-                vec![vec![Count(5), Integer(total), Count(0)]]
+                vec![vec![
+                    Count(5),
+                    Integer(total),
+                    Count(0),
+                    Value(scalar(first))
+                ]]
             );
             drop(cursor);
             assert_eq!(pool.used(), 0);
@@ -247,8 +659,8 @@ fn aggregate_admission_and_unpolled_drop_do_not_touch_scratch_or_reserve_memory(
             ordered.execute_ordered_aggregate(&cx, &other, &params),
             AuthorizationError::WrongAuthority,
         );
-        // Completed output groups have no privileged graph reader. This must
-        // refuse before I/O even when a final empty window hides every output.
+        // Retaining the scoped output reader does not start it at admission.
+        // Dropping an unpolled projection still leaves every scratch owner empty.
         let lookup = ordered
             .prepare(
                 &cx,
@@ -256,9 +668,10 @@ fn aggregate_admission_and_unpolled_drop_do_not_touch_scratch_or_reserve_memory(
                 &params,
             )
             .unwrap();
-        assert!(
-            matches!(ordered.execute_ordered_aggregate(&cx, &lookup, &params),
-            Err(NativeSpoolError::Authorized(error)) if matches!(*error, QueryError::StreamingUnsupported { .. }))
+        drop(
+            ordered
+                .execute_ordered_aggregate(&cx, &lookup, &params)
+                .unwrap(),
         );
         let prepared = ordered
             .prepare(&cx, "MATCH (n:L) RETURN COUNT(*) AS rows", &params)
@@ -316,6 +729,7 @@ fn limit_zero_evaluates_reached_inputs_and_complete_group_outputs() {
         for text in [
             "UNWIND [1,2] AS x RETURN 1/(COUNT(*)-2) AS value LIMIT 0",
             "MATCH (n:L) RETURN 1/(SUM(n.p)-8) AS value LIMIT 0",
+            "MATCH (n:L) RETURN 1/(COLLECT(n)[0].p-3) AS value LIMIT 0",
         ] {
             // A failed private write may poison its scratch owner while the
             // capability session remains valid. Each failure gets fresh files.
