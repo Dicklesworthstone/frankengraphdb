@@ -1892,7 +1892,7 @@ impl<'a> Parser<'a> {
             at: self.current.at,
         })
     }
-    fn node(&mut self) -> Result<Name<'a>, GraphPatternTextError> {
+    fn node_head(&mut self) -> Result<Name<'a>, GraphPatternTextError> {
         use crate::algebra::PatternLimitDimension;
         self.punct(b'(', "(")?;
         // `()`, `(:L)` and openCypher `({k: v})` are anonymous.
@@ -1962,9 +1962,12 @@ impl<'a> Parser<'a> {
             self.syntax.labels.push((name, label));
             self.predicates += 1;
         }
-        self.property_map(name, false)?;
-        self.punct(b')', ")")?;
         Ok(name)
+    }
+
+    fn finish_node(&mut self, name: Name<'a>) -> Result<(), GraphPatternTextError> {
+        self.property_map(name, false)?;
+        self.punct(b')', ")")
     }
 
     /// Inline maps are conjunctions in this positive pattern, not assignments

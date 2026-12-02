@@ -323,6 +323,54 @@ fn inline_maps_compare_properties_of_already_bound_elements() {
 }
 
 #[test]
+fn destination_map_can_read_its_incoming_pattern_binding() {
+    let v = |id| GraphValue::Vertex(VId(id));
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    for (inline, filtered, expected) in [
+        (
+            "MATCH (a)-[r:R]->(b {p:r.p}) RETURN a,b",
+            "MATCH (a)-[r:R]->(b) WHERE b.p = r.p RETURN a,b",
+            vec![vec![v(3), v(1)]],
+        ),
+        (
+            "MATCH (a)<-[r:R]-(b {p:r.p}) RETURN a,b",
+            "MATCH (a)<-[r:R]-(b) WHERE b.p = r.p RETURN a,b",
+            vec![vec![v(2), v(1)]],
+        ),
+        (
+            "MATCH (a)-[r:R]-(b {p:r.p}) RETURN a,b",
+            "MATCH (a)-[r:R]-(b) WHERE b.p = r.p RETURN a,b",
+            vec![vec![v(2), v(1)], vec![v(3), v(1)]],
+        ),
+        (
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b {p:r.p}) RETURN a,b",
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) WHERE b.p = r.p RETURN a,b",
+            vec![vec![v(1), null.clone()], vec![v(2), null], vec![v(3), v(1)]],
+        ),
+    ] {
+        assert_eq!(inline_rows(inline), expected, "{inline}");
+        assert_eq!(inline_rows(filtered), expected, "{filtered}");
+    }
+
+    for (query, reference, expected) in [
+        (
+            "MATCH (a)-[:R]->(b {p:later.p})-[later:R]->(c) RETURN b",
+            "later.p",
+            GraphPatternTextErrorKind::UnknownVariable,
+        ),
+        (
+            "MATCH (a)-[r:R*1..2]->(b {p:r.p}) RETURN b",
+            "r.p",
+            GraphPatternTextErrorKind::Expected("single fixed-length relationship or vertex"),
+        ),
+    ] {
+        let error = PreparedGraphText::prepare(query, symbols).unwrap_err();
+        assert_eq!(error.kind, expected);
+        assert_eq!(error.offset, query.find(reference).unwrap());
+    }
+}
+
+#[test]
 fn quantified_relationship_maps_constrain_each_hop_and_each_atom() {
     let vertex = |id| GraphValue::Vertex(VId(id));
     let expected = vec![

@@ -1313,7 +1313,8 @@ impl<'a> Parser<'a> {
         };
         let first_edge = self.syntax.edges.len();
         loop {
-            let mut left = self.node()?;
+            let mut left = self.node_head()?;
+            self.finish_node(left)?;
             while self.is_punct(b'-') || self.is_punct(b'<') {
                 // No per-atom substitution for a whole-pattern restriction or
                 // shortest-total-length selection across a compound pattern.
@@ -1469,7 +1470,7 @@ impl<'a> Parser<'a> {
                         }),
                     ));
                 }
-                let right = self.node()?;
+                let right = self.node_head()?;
                 self.syntax.edges.push(Edge {
                     variable,
                     source: left,
@@ -1487,6 +1488,9 @@ impl<'a> Parser<'a> {
                     walk_properties,
                 });
                 self.edge_count += 1;
+                // The destination map can read this relationship now that its
+                // identity domain and both endpoint bindings are known.
+                self.finish_node(right)?;
                 left = right;
             }
             if selected && self.is_punct(b',') {
