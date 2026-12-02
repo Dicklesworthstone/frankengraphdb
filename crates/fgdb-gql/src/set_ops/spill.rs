@@ -11,8 +11,8 @@ use super::{
     projection,
 };
 use crate::algebra::{
-    GlaOperator, GraphValue, GraphValueOrder, GraphValueRow, MAX_PATTERN_VERTICES,
-    PreparedGraphPattern,
+    GlaOperator, GlaPlan, GraphPathFunction, GraphValue, GraphValueOrder, GraphValueRow,
+    MAX_PATTERN_VERTICES, PreparedGraphPattern, ValueProjection,
 };
 use crate::edge_stream::{
     AsyncEdgeJoinPlan, AsyncEdgeScanPlan, AsyncGraphWalkPlan, EdgeScanBuildError,
@@ -462,6 +462,7 @@ struct SourceAdmission {
     count: usize,
     bounded_walks: bool,
     repeated_procedures: bool,
+    complete_metadata: bool,
 }
 
 impl AsyncSpillSetPlan {
@@ -473,7 +474,7 @@ impl AsyncSpillSetPlan {
     pub fn compile_pattern(
         pattern: PreparedGraphPattern<GraphValueRow>,
     ) -> Result<Self, SpillSetBuildError> {
-        Self::compile_standalone(pattern, false)
+        Self::compile_standalone(pattern, false, false)
     }
 
     /// Preserve a standalone RETURN's order and page on a host that supplies
@@ -481,12 +482,23 @@ impl AsyncSpillSetPlan {
     pub fn compile_pattern_with_bounded_walks(
         pattern: PreparedGraphPattern<GraphValueRow>,
     ) -> Result<Self, SpillSetBuildError> {
-        Self::compile_standalone(pattern, true)
+        Self::compile_standalone(pattern, true, false)
+    }
+
+    /// Compile a standalone graph RETURN for a cold host with same-cut,
+    /// governed element metadata reads. Metadata columns carry identities
+    /// out of the selected source and are completed before their original
+    /// ordering, DISTINCT and page. Other physical profiles are unchanged.
+    pub fn compile_pattern_with_cold_element_metadata(
+        pattern: PreparedGraphPattern<GraphValueRow>,
+    ) -> Result<Self, SpillSetBuildError> {
+        Self::compile_standalone(pattern, true, true)
     }
 
     fn compile_standalone(
         pattern: PreparedGraphPattern<GraphValueRow>,
         bounded_walks: bool,
+        complete_metadata: bool,
     ) -> Result<Self, SpillSetBuildError> {
         let types: Vec<_> = pattern
             .value_columns()
@@ -503,7 +515,7 @@ impl AsyncSpillSetPlan {
             offset: 0,
             count: None,
         };
-        Self::compile_graph_source(pattern, vec![output], bounded_walks)
+        Self::compile_graph_source(pattern, vec![output], bounded_walks, complete_metadata)
     }
 
     /// Admit native variable-length graph leaves for a host with a vertex
@@ -522,6 +534,28 @@ impl AsyncSpillSetPlan {
             0,
             &mut SourceAdmission {
                 bounded_walks: true,
+                ..SourceAdmission::default()
+            },
+            false,
+        )
+    }
+
+    /// The cold ordered host supplies bounded graph leaves, governed metadata
+    /// point reads and repeated procedures at one pinned cut. It must inspect
+    /// every procedure definition before I/O and charge all sources and row
+    /// stages against the original cumulative policy. This explicit profile
+    /// does not widen ordinary resident or selected-scan admission.
+    pub fn compile_with_cold_element_metadata(
+        query: &PreparedGraphSet,
+    ) -> Result<Self, SpillSetBuildError> {
+        Self::compile_at(
+            query,
+            0,
+            &mut SourceAdmission {
+                max_count: usize::MAX,
+                bounded_walks: true,
+                repeated_procedures: true,
+                complete_metadata: true,
                 ..SourceAdmission::default()
             },
             false,
@@ -606,6 +640,7 @@ impl AsyncSpillSetPlan {
             count: 0,
             bounded_walks,
             repeated_procedures,
+            complete_metadata: false,
         };
         let plan = Self::compile_at(query, 0, &mut admission, false)?;
         if admission.count == 0 {
@@ -680,14 +715,25 @@ impl AsyncSpillSetPlan {
             }
             CompiledSource::Pattern(pattern) => pattern,
         };
-        Self::compile_graph_source(pattern.clone(), stages, admission.bounded_walks)
+        Self::compile_graph_source(
+            pattern.clone(),
+            stages,
+            admission.bounded_walks,
+            admission.complete_metadata,
+        )
     }
 
     fn compile_graph_source(
         pattern: PreparedGraphPattern<GraphValueRow>,
-        stages: Vec<SpillSetStage>,
+        mut stages: Vec<SpillSetStage>,
         bounded_walks: bool,
+        complete_metadata: bool,
     ) -> Result<Self, SpillSetBuildError> {
+        let pattern = if complete_metadata {
+            lower_cold_metadata(pattern, &mut stages)?
+        } else {
+            pattern
+        };
         let (source, source_tail) = if bounded_walks
             && matches!(
                 pattern.plan().operators().first(),
@@ -982,6 +1028,160 @@ impl core::fmt::Debug for AsyncSpillSetPlan {
             .field("definition", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Keep the selected scan's finite record demand while completing native leaf
+/// metadata through the host's governed point reader. The original full-width
+/// tail belongs to the completed values: sorting identities or trimming hidden
+/// cells first would change DISTINCT, ordering and page membership.
+fn lower_cold_metadata(
+    pattern: PreparedGraphPattern<GraphValueRow>,
+    stages: &mut Vec<SpillSetStage>,
+) -> Result<PreparedGraphPattern<GraphValueRow>, SpillSetBuildError> {
+    use projection::GraphElementMetadata;
+
+    let Some((projection_at, columns)) = pattern
+        .plan()
+        .operators()
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, operator)| match operator {
+            GlaOperator::ProjectValues { columns } => Some((at, columns)),
+            _ => None,
+        })
+    else {
+        return Ok(pattern);
+    };
+    if !columns.iter().any(|column| {
+        matches!(
+            column,
+            ValueProjection::Properties { .. }
+                | ValueProjection::EdgeProperties { .. }
+                | ValueProjection::Labels { .. }
+                | ValueProjection::Type { .. }
+        )
+    }) {
+        return Ok(pattern);
+    }
+    let unsupported = || SpillSetBuildError::Unsupported { depth: 0 };
+    let tail = ScanSortTail::compile(pattern.plan()).map_err(|_| unsupported())?;
+    let catalog = pattern
+        .plan()
+        .reverse_catalog
+        .as_ref()
+        .ok_or_else(unsupported)?
+        .clone();
+    if pattern.columns().len() != tail.visible_width() {
+        return Err(unsupported());
+    }
+
+    let types: Vec<_> = columns.iter().map(GraphSetColumnType::from).collect();
+    let mut names = pattern.columns().to_vec();
+    for index in names.len()..columns.len() {
+        let mut name = format!("__fgdb_spill_hidden_{index}");
+        while names.contains(&name) {
+            name.push('_');
+        }
+        names.push(name);
+    }
+    let mut raw_columns = Vec::with_capacity(columns.len());
+    let mut projection = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        let (raw, metadata) = match *column {
+            ValueProjection::Properties { slot } => (
+                ValueProjection::Vertex { slot },
+                Some(GraphElementMetadata::Properties),
+            ),
+            ValueProjection::EdgeProperties { capture } => (
+                ValueProjection::Path {
+                    capture,
+                    function: GraphPathFunction::Edge,
+                },
+                Some(GraphElementMetadata::Properties),
+            ),
+            ValueProjection::Labels { slot } => (
+                ValueProjection::Vertex { slot },
+                Some(GraphElementMetadata::Labels),
+            ),
+            ValueProjection::Type { capture } => (
+                ValueProjection::Path {
+                    capture,
+                    function: GraphPathFunction::Edge,
+                },
+                Some(GraphElementMetadata::Type),
+            ),
+            _ => (*column, None),
+        };
+        raw_columns.push(raw);
+        let value = GraphSetValue::Column(index);
+        projection.push(GraphSetProjection::new(
+            names[index].clone(),
+            match metadata {
+                Some(kind) => GraphSetValue::ElementMetadata {
+                    kind,
+                    value: Box::new(value),
+                    catalog: Some(catalog.clone()),
+                },
+                None => value,
+            },
+        ));
+    }
+    let raw_types = raw_columns.iter().map(GraphSetColumnType::from).collect();
+    let mut operators = pattern.plan().operators()[..projection_at].to_vec();
+    operators.push(GlaOperator::ProjectValues {
+        columns: raw_columns,
+    });
+    operators.push(GlaOperator::OrderByValues);
+    operators.push(GlaOperator::Limit {
+        offset: 0,
+        count: None,
+    });
+    let mut logical = GlaPlan::from_operators(operators);
+    logical.reverse_catalog = Some(catalog);
+
+    let mut lowered = vec![SpillSetStage {
+        input: raw_types,
+        columns: names.clone(),
+        types: types.clone(),
+        operation: Operation::Project {
+            projection,
+            element_effect: projection::ElementReadEffect::Metadata,
+        },
+        order: Some(if tail.has_explicit_order() {
+            tail.order().to_vec()
+        } else {
+            Vec::new()
+        }),
+        distinct: tail.distinct(),
+        offset: tail.offset(),
+        count: tail.count(),
+    }];
+    if tail.visible_width() != tail.evaluation_width() {
+        lowered.push(SpillSetStage {
+            input: types.clone(),
+            columns: pattern.columns().to_vec(),
+            types: types[..tail.visible_width()].to_vec(),
+            operation: Operation::Project {
+                projection: pattern
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        GraphSetProjection::new(name.clone(), GraphSetValue::Column(index))
+                    })
+                    .collect(),
+                element_effect: projection::ElementReadEffect::None,
+            },
+            order: None,
+            distinct: false,
+            offset: 0,
+            count: None,
+        });
+    }
+    lowered.append(stages);
+    *stages = lowered;
+    Ok(pattern.with_physical_projection(logical, names))
 }
 
 #[derive(Clone)]

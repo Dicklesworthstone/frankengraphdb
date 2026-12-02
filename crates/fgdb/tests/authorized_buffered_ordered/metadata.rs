@@ -29,6 +29,91 @@ fn score_keys(present: bool) -> GraphValue {
 }
 
 #[test]
+fn cold_leaf_metadata_distinct_and_hidden_order_use_completed_values() {
+    let ((), report) = run_async_under_lab(0xa8_0233, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200, 8), 100).unwrap();
+        let args = GqlParameters::new();
+        for hidden in [false, true] {
+            let (vfs, _db, old, _) = fixture(&commit, hidden).await;
+            let pool = memory();
+            let (mut ordered, _) = session(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                old,
+                || 100,
+                policy(8),
+            )
+            .await;
+            for (text, expected) in [
+                (
+                    "MATCH (n:L) RETURN DISTINCT properties(n) AS fields",
+                    vec![
+                        vec![score_map(Some(-1))],
+                        vec![score_map(Some(1))],
+                        vec![score_map(Some(2))],
+                        vec![score_map(Some(3))],
+                    ],
+                ),
+                (
+                    "MATCH (n:L) RETURN DISTINCT keys(n) AS names",
+                    vec![vec![score_keys(true)]],
+                ),
+                (
+                    "MATCH (n:L) RETURN properties(n) AS fields \
+                     ORDER BY n.score DESC,n DESC SKIP 1 LIMIT 2",
+                    vec![vec![score_map(Some(3))], vec![score_map(Some(2))]],
+                ),
+                (
+                    "MATCH (n:L) RETURN labels(n) AS labels,properties(n) AS fields \
+                     ORDER BY n LIMIT 1",
+                    vec![vec![
+                        GraphValue::List(vec![metadata_text("L")].into_boxed_slice()),
+                        score_map(Some(3)),
+                    ]],
+                ),
+                (
+                    "MATCH (a)-[r:R]->(b) RETURN type(r) AS relation,properties(r) AS fields \
+                     ORDER BY r LIMIT 1",
+                    vec![vec![metadata_text("R"), score_map(Some(7))]],
+                ),
+                (
+                    "MATCH (a:L)-[:R*1..2]->(b) RETURN a,properties(b) AS fields \
+                     ORDER BY a LIMIT 2",
+                    vec![
+                        vec![GraphValue::Vertex(VId(1)), score_map(Some(1))],
+                        vec![GraphValue::Vertex(VId(1)), score_map(Some(1))],
+                    ],
+                ),
+                (
+                    "MATCH (n:L) RETURN properties(n) AS fields ORDER BY n LIMIT 0",
+                    Vec::new(),
+                ),
+            ] {
+                let prepared = ordered.prepare(&cx, text, &args).unwrap();
+                let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+                assert_send(&execution);
+                let mut cursor = execution.await.unwrap();
+                assert_eq!(cursor.snapshot_seq(), old);
+                assert_eq!(values(&mut cursor).await, expected, "{text}; hidden={hidden}");
+                drop(cursor);
+                assert!(!ordered.is_closed());
+            }
+            drop(ordered);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() {
     use GraphAggregateValue::{Count, Value};
 
@@ -71,6 +156,75 @@ fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() 
                 )
                 .await;
                 for (text, expected) in [
+                    (
+                        "MATCH (n:L) RETURN n,properties(n) AS fields,keys(n) AS names \
+                         ORDER BY n LIMIT 2",
+                        vec![
+                            vec![
+                                GraphValue::Vertex(VId(1)),
+                                score_map(vertex),
+                                score_keys(vertex.is_some()),
+                            ],
+                            vec![
+                                GraphValue::Vertex(VId(2)),
+                                score_map(Some(1)),
+                                score_keys(true),
+                            ],
+                        ],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b) RETURN r,properties(r) AS fields, \
+                         keys(r) AS names ORDER BY r LIMIT 2",
+                        vec![
+                            vec![
+                                GraphValue::Edge(EId(101)),
+                                score_map(edge),
+                                score_keys(edge.is_some()),
+                            ],
+                            vec![
+                                GraphValue::Edge(EId(102)),
+                                score_map(Some(9)),
+                                score_keys(true),
+                            ],
+                        ],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b) RETURN r,properties(a) AS source, \
+                         keys(b) AS target_keys ORDER BY r LIMIT 2",
+                        vec![
+                            vec![
+                                GraphValue::Edge(EId(101)),
+                                score_map(vertex),
+                                score_keys(true),
+                            ],
+                            vec![
+                                GraphValue::Edge(EId(102)),
+                                score_map(vertex),
+                                score_keys(true),
+                            ],
+                        ],
+                    ),
+                    (
+                        "MATCH (n:L) RETURN properties(n) AS fields \
+                         ORDER BY n DESC SKIP 1 LIMIT 2",
+                        vec![vec![score_map(Some(-1))], vec![score_map(Some(3))]],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b)-[s:R]->(c) \
+                         RETURN r,s,properties(c) AS fields ORDER BY r,s",
+                        vec![
+                            vec![
+                                GraphValue::Edge(EId(101)),
+                                GraphValue::Edge(EId(103)),
+                                score_map(Some(3)),
+                            ],
+                            vec![
+                                GraphValue::Edge(EId(102)),
+                                GraphValue::Edge(EId(103)),
+                                score_map(Some(3)),
+                            ],
+                        ],
+                    ),
                     (
                         "MATCH (n:L) WITH n,[n] AS items RETURN n, \
                          properties(items[0]) AS fields,keys(items[0]) AS names \

@@ -227,6 +227,18 @@ impl<Row> PreparedGraphPattern<Row> {
     pub fn plan(&self) -> &GlaPlan<Row> {
         &self.logical
     }
+    /// Replace only a physical projection while retaining the bound graph's
+    /// variable and capture topology. The physical compiler must still admit
+    /// every instruction in the replacement program before opening a source.
+    pub(crate) fn with_physical_projection(
+        mut self,
+        logical: GlaPlan<Row>,
+        columns: Vec<String>,
+    ) -> Self {
+        self.logical = logical;
+        self.columns = columns;
+        self
+    }
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.logical.canonical_bytes()

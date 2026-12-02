@@ -1952,10 +1952,8 @@ fn cold_effect_and_cut_admission_precedes_payloads_and_scratch_even_under_empty_
         )
         .await;
         let args = GqlParameters::new();
-        // Complete metadata in carried row stages and completed aggregate
-        // outputs is covered by metadata.rs. These direct native leaf profiles
-        // still lack a complete scan-record projection and must refuse before
-        // I/O; point-reader support alone cannot grant that separate owner.
+        // Direct metadata leaves retain source admission before their
+        // governed point reads, even when the original page is empty.
         for text in [
             "MATCH (n:L) RETURN n,properties(n) AS fields LIMIT 0",
             "MATCH (n:L) RETURN n,keys(n) AS names LIMIT 0",
@@ -1967,15 +1965,19 @@ fn cold_effect_and_cut_admission_precedes_payloads_and_scratch_even_under_empty_
             let before = observations(&files);
             let bytes = pool.used();
             vfs.reset();
-            let refused = ordered.execute_ordered(&cx, &prepared, &args).map(|_| ());
-            assert!(
-                matches!(refused, Err(NativeSpoolError::Authorized(error))
-                if matches!(*error, QueryError::StreamingUnsupported { .. })),
-                "{text}"
-            );
+            let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+            drop(execution);
             assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
             assert_eq!(observations(&files), before, "{text}");
             assert_eq!(pool.used(), bytes, "{text}");
+            assert!(
+                matches!(ordered.execute_ordered(&cx, &prepared, &args).unwrap().await,
+                    Err(NativeSpoolError::Authorized(error))
+                        if matches!(*error, QueryError::Authorization(
+                            Error::LimitExceeded(LimitDimension::Nodes)
+                        ))),
+                "{text}"
+            );
             assert!(!ordered.is_closed());
         }
         // The selected endpoint leaf is supported before execution, even

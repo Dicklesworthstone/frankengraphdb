@@ -64,8 +64,12 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// Selected IDs/weights and projection scratch retain their own finite
     /// source/projection limits; the extent pool owns cold payloads and output
     /// rows. This is not an external-memory kernel or a combined RSS bound.
-    /// Complete element metadata and unproved nested scopes refuse recursively
-    /// before candidate or scratch access, including procedure arguments.
+    /// Direct metadata leaves carry identities into governed same-cut point
+    /// stages before their original ordering, DISTINCT and page. Unproved
+    /// nested scopes still refuse recursively before candidate or scratch access.
+    /// A direct keys() expression currently lowered through properties() keeps
+    /// that complete intermediate map and its row bound; composed keys() over
+    /// a carried element uses the names-only point reader.
     /// Selected leaf properties, including both endpoints of a single edge,
     /// retain the same staged visibility admission before value decoding.
     /// This is an explicit cold execution capability, not a server default or
@@ -251,7 +255,8 @@ fn unsupported(facade: crate::NativeReadClass) -> NativeSpoolError {
 // Every branch and correlated body is inspected, including one hidden by an
 // empty input or LIMIT zero. Row-stage metadata uses the scoped point reader,
 // whose complete property/key owners filter stored fields before decoding.
-// Native graph-leaf profiles still require their own admitted projection.
+// Direct metadata leaves are lowered to those same row stages; the underlying
+// graph source must still prove a bounded selected-property record demand.
 fn admit(plan: &AsyncSpillSetPlan, facade: crate::NativeReadClass) -> Result<()> {
     match plan.source() {
         AsyncSpillSetSourcePlan::Values(_) | AsyncSpillSetSourcePlan::Arguments(_) => Ok(()),
@@ -334,7 +339,7 @@ fn bind_relation(
                 .map_err(QueryError::PatternText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_pattern_with_bounded_walks(pattern),
+                AsyncSpillSetPlan::compile_pattern_with_cold_element_metadata(pattern),
                 default,
             )
         }
@@ -344,7 +349,9 @@ fn bind_relation(
                 .map_err(QueryError::TemporalText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_pattern_with_bounded_walks(bound.pattern().clone()),
+                AsyncSpillSetPlan::compile_pattern_with_cold_element_metadata(
+                    bound.pattern().clone(),
+                ),
                 bound.as_of(),
             )
         }
@@ -354,9 +361,7 @@ fn bind_relation(
                 .map_err(QueryError::SetText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_with_bounded_walks(&query).or_else(|_| {
-                    AsyncSpillSetPlan::compile_with_repeated_procedures_and_bounded_walks(&query)
-                }),
+                AsyncSpillSetPlan::compile_with_cold_element_metadata(&query),
                 default,
             )
         }
@@ -366,11 +371,7 @@ fn bind_relation(
                 .map_err(QueryError::TemporalSetText)
                 .map_err(authorized)?;
             (
-                AsyncSpillSetPlan::compile_with_bounded_walks(bound.query()).or_else(|_| {
-                    AsyncSpillSetPlan::compile_with_repeated_procedures_and_bounded_walks(
-                        bound.query(),
-                    )
-                }),
+                AsyncSpillSetPlan::compile_with_cold_element_metadata(bound.query()),
                 bound.as_of(),
             )
         }

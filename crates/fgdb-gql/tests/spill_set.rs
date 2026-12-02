@@ -3675,6 +3675,64 @@ mod async_elements {
     }
 
     #[test]
+    fn cold_leaf_metadata_uses_governed_stages_before_its_hidden_page() {
+        let pattern = PreparedGraphText::prepare_with_resolver(
+            "MATCH (n) RETURN properties(n) AS fields ORDER BY n DESC SKIP 1 LIMIT 1",
+            MetadataCatalog,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+        let plan = AsyncSpillSetPlan::compile_pattern_with_cold_element_metadata(pattern).unwrap();
+        let source = plan.source_pattern().unwrap();
+        let mut rows = source
+            .plan()
+            .execute_governed_with_element_properties(
+                2,
+                [VId(1), VId(u128::MAX)],
+                std::iter::empty::<(EId, VId, RelationId, VId)>(),
+                |_, _| Ok::<_, Infallible>(true),
+                |_, _| Ok::<_, Infallible>(None),
+                |_, _| Ok::<_, Infallible>(None),
+                policy(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        let mut reader = MetadataReader::default();
+        let frames = Frames::new(usize::MAX, None);
+        for stage in plan.stages() {
+            let mut next = Vec::new();
+            for row in rows {
+                next.extend(
+                    run_source(stage, row, &mut reader, &frames, &mut |_| Ok(())).unwrap(),
+                );
+            }
+            if let Some(order) = stage.order() {
+                next.sort_by(|left, right| compare(left, right, order));
+            }
+            if stage.distinct() {
+                next.dedup();
+            }
+            rows = next
+                .into_iter()
+                .skip(stage.offset() as usize)
+                .take(stage.count().map_or(usize::MAX, |count| count as usize))
+                .collect();
+        }
+        assert_eq!(
+            rows,
+            vec![row(vec![
+                GraphValue::map(vec![("p".into(), scalar(2))]).unwrap()
+            ])]
+        );
+        assert_eq!(reader.calls.len(), 2);
+        assert_eq!(plan.columns(), &["fields"]);
+        assert_eq!(reader.live.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(frames.state.current.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
     fn metadata_admission_separates_topology_from_complete_element_enumeration() {
         for expression in [
             "items[0].p",
