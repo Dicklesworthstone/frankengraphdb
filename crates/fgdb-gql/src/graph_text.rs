@@ -2015,18 +2015,9 @@ impl<'a> Parser<'a> {
                 let predicate = self.constant_property_operand(variable, key)?;
                 self.syntax.filters.push(predicate);
             } else {
-                let at = self.current.at;
+                // A visible element's property is a row-dependent equality,
+                // lowered by the same scope and identity rules as WHERE.
                 let predicate = self.property_operand(variable, key, IntegerComparison::Equal)?;
-                if matches!(predicate, Filter::Properties { .. }) {
-                    return Err(error(
-                        at,
-                        GraphPatternTextErrorKind::Expected(if edge {
-                            "literal or typed parameter in relationship map"
-                        } else {
-                            "literal or typed parameter in node map"
-                        }),
-                    ));
-                }
                 self.syntax.filters.push(predicate);
             }
             keys.push(key.text);

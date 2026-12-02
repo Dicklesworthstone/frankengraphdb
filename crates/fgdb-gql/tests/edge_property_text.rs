@@ -273,10 +273,6 @@ fn inline_relationship_and_anonymous_node_maps_filter_like_where() {
             "MATCH (a)-[r:R {p: 5, p: 6}]->(b) RETURN a",
             "distinct property name in relationship map",
         ),
-        (
-            "MATCH (a)-[r:R {p: a.p}]->(b) RETURN a",
-            "literal or typed parameter in relationship map",
-        ),
     ] {
         assert_eq!(
             PreparedGraphText::prepare(text, symbols).unwrap_err().kind,
@@ -284,6 +280,46 @@ fn inline_relationship_and_anonymous_node_maps_filter_like_where() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn inline_maps_compare_properties_of_already_bound_elements() {
+    let v = |id| GraphValue::Vertex(VId(id));
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    for (inline, filtered, expected) in [
+        (
+            "MATCH (a)-[:R {p:a.p}]->(b) RETURN a,b",
+            "MATCH (a)-[r:R]->(b) WHERE r.p = a.p RETURN a,b",
+            vec![vec![v(1), v(2)]],
+        ),
+        (
+            "MATCH (a)-[:R]->(b {p:a.p}) RETURN a,b",
+            "MATCH (a)-[:R]->(b) WHERE b.p = a.p RETURN a,b",
+            vec![],
+        ),
+        (
+            "MATCH (a)-[:R]->()-[:R]->(c {p:a.p}) RETURN a,c",
+            "MATCH (a)-[:R]->()-[:R]->(c) WHERE c.p = a.p RETURN a,c",
+            vec![vec![v(1), v(1)], vec![v(3), v(3)]],
+        ),
+        (
+            "MATCH (a)-[r:R]->(b)-[:R {p:r.p}]->(c) RETURN a,c",
+            "MATCH (a)-[r:R]->(b)-[s:R]->(c) WHERE s.p = r.p RETURN a,c",
+            vec![vec![v(3), v(2)]],
+        ),
+        (
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R {p:a.p}]->(b) RETURN a,b",
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) WHERE r.p = a.p RETURN a,b",
+            vec![vec![v(1), v(2)], vec![v(2), null.clone()], vec![v(3), null]],
+        ),
+    ] {
+        assert_eq!(inline_rows(inline), expected, "{inline}");
+        assert_eq!(inline_rows(filtered), expected, "{filtered}");
+    }
+    let unknown = "MATCH (a)-[:R {p:missing.p}]->(b) RETURN b";
+    let refusal = PreparedGraphText::prepare(unknown, symbols).unwrap_err();
+    assert_eq!(refusal.kind, GraphPatternTextErrorKind::UnknownVariable);
+    assert_eq!(refusal.offset, unknown.find("missing").unwrap());
 }
 
 #[test]
