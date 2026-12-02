@@ -289,20 +289,19 @@ fn native_vertex_guards_preserve_optional_rows_and_filter_aggregate_inputs() {
                 ],
             }
         );
-        assert_eq!(
-            db.query(
-                &cx,
-                "MATCH (a:Person WHERE a.p <= $ceiling)-[:R]->(b WHERE b.p=2) RETURN count(*) AS n",
-                &args,
-                symbols,
-                policy(),
-            )
-            .unwrap(),
-            QueryResult::Rows {
-                columns: vec!["n".to_owned()],
-                rows: vec![vec![GraphAggregateValue::Count(1)]],
-            }
-        );
+        for text in [
+            "MATCH (a:Person WHERE a.p <= $ceiling)-[:R]->(b WHERE b.p=2) RETURN count(*) AS n",
+            "MATCH (:Person WHERE true)-[r:R]->(WHERE r.q >= $ceiling) RETURN count(*) AS n",
+        ] {
+            assert_eq!(
+                db.query(&cx, text, &args, symbols, policy()).unwrap(),
+                QueryResult::Rows {
+                    columns: vec!["n".to_owned()],
+                    rows: vec![vec![GraphAggregateValue::Count(1)]],
+                },
+                "{text}",
+            );
+        }
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }

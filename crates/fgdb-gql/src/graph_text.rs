@@ -1895,8 +1895,10 @@ impl<'a> Parser<'a> {
     fn node_head(&mut self) -> Result<Name<'a>, GraphPatternTextError> {
         use crate::algebra::PatternLimitDimension;
         self.punct(b'(', "(")?;
-        // `()`, `(:L)` and openCypher `({k: v})` are anonymous.
-        let name = if matches!(self.current.kind, TokenKind::Punct(b')' | b':' | b'{')) {
+        // A node with only labels, a property map or a predicate is anonymous.
+        let name = if matches!(self.current.kind, TokenKind::Punct(b')' | b':' | b'{'))
+            || self.is_word("WHERE")
+        {
             self.capacity(
                 self.syntax.variables.len(),
                 MAX_PATTERN_VERTICES,

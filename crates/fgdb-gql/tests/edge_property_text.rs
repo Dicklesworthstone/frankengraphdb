@@ -343,6 +343,10 @@ fn vertex_guards_apply_to_their_match_before_optional_and_exists() {
             "MATCH (a) WHERE (a WHERE (a.p = 5 OR a.p IS NULL))-[:R]->() RETURN a",
             vec![vec![v(1)]],
         ),
+        (
+            "MATCH (a)-[r:R]->(WHERE r.p = a.p) RETURN a",
+            vec![vec![v(1)]],
+        ),
     ] {
         assert_eq!(inline_rows(text), expected, "{text}");
     }
@@ -359,6 +363,8 @@ fn vertex_guards_apply_to_their_match_before_optional_and_exists() {
 
     for text in [
         "MATCH (a WHERE later.p = a.p)-[:R]->(later) RETURN a LIMIT 0",
+        "MATCH (WHERE) RETURN *",
+        "MATCH (`WHERE`) RETURN *",
         "MATCH (a WHERE a.p >) RETURN a LIMIT 0",
         "MATCH (a WHERE a.p = 5 OR) RETURN a",
     ] {
