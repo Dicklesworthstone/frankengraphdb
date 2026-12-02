@@ -106,6 +106,13 @@ pub enum TextMatch {
     /// Empty analyzed queries match nothing. Matching documents retain the
     /// ordinary distinct-term BM25 score: no phrase bonus or new scorer.
     Phrase,
+    /// Match stored tokens beginning with a normalized query token. In all
+    /// mode every distinct input prefix needs a match in the same document.
+    /// Overlapping prefixes share the expansion cap and score each term once.
+    Prefix {
+        require_all: bool,
+        max_expansions: usize,
+    },
     /// Match any normalized query term, or every DISTINCT query term when
     /// require_all is true, within the selected edit distance. One vocabulary
     /// term may satisfy several query terms but contributes BM25 only once.
@@ -131,7 +138,7 @@ pub(crate) struct PreparedTextQuery<'a> {
 enum PreparedMatch<'a> {
     Any,
     Conjunction(TextMatch),
-    Fuzzy {
+    Expanded {
         expansion: fuzzy::Expansion<'a>,
         require_all: bool,
     },
@@ -152,11 +159,15 @@ impl<'a> PreparedTextQuery<'a> {
             }
             TextMatch::Any => PreparedMatch::Any,
             TextMatch::All | TextMatch::Phrase => PreparedMatch::Conjunction(mode),
+            TextMatch::Prefix { require_all, max_expansions } => PreparedMatch::Expanded {
+                expansion: fuzzy::Expansion::from_prefixes(&terms, corpus, max_expansions, work)?,
+                require_all,
+            },
             TextMatch::Fuzzy {
                 distance,
                 require_all,
                 max_expansions,
-            } => PreparedMatch::Fuzzy {
+            } => PreparedMatch::Expanded {
                 expansion: fuzzy::Expansion::build(&terms, corpus, distance, max_expansions, work)?,
                 require_all,
             },
@@ -415,11 +426,11 @@ impl TextSegment {
     ) -> Result<(), BeaconError> {
         match &query.matcher {
             PreparedMatch::Empty => return Ok(()),
-            PreparedMatch::Fuzzy {
+            PreparedMatch::Expanded {
                 expansion,
                 require_all,
             } => {
-                return self.search_fuzzy_into(
+                return self.search_expanded_into(
                     expansion,
                     *require_all,
                     config,

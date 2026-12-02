@@ -5,7 +5,7 @@
 //!
 //! The corpus is the EXPLICIT projection the arguments name, exactly as the
 //! CLI's `search` flags do: `text` over `text_property` (BM25, `text_match`
-//! any/all/phrase/fuzzy1/fuzzy2/fuzzy1-all/fuzzy2-all, `max_expansions`),
+//! any/all/phrase/prefix/prefix-all/fuzzy1/fuzzy2/fuzzy1-all/fuzzy2-all, `max_expansions`),
 //! or exact-token Boolean `text_required`/`text_optional`/`text_excluded`
 //! clauses with `text_minimum_optional`. Boolean clauses share the ordinary
 //! analyzer and query limits and replace `text`/`text_match`/`max_expansions`.
@@ -128,7 +128,7 @@ pub const HYBRID_SEARCH_OUTPUTS: [&str; 8] = [
     "graph_hops",
 ];
 
-/// Vocabulary terms a fuzzy match may expand to unless `max_expansions`
+/// Vocabulary terms a prefix or fuzzy match may expand to unless `max_expansions`
 /// says otherwise, as for the CLI. Exceeding it refuses, never truncates.
 const DEFAULT_MAX_EXPANSIONS: usize = 64;
 
@@ -385,6 +385,10 @@ impl<'a> HybridSearch<'a> {
                         "any" => TextMatch::Any,
                         "all" => TextMatch::All,
                         "phrase" => TextMatch::Phrase,
+                        name @ ("prefix" | "prefix-all") => TextMatch::Prefix {
+                            require_all: name == "prefix-all",
+                            max_expansions: DEFAULT_MAX_EXPANSIONS,
+                        },
                         "fuzzy1" => fuzzy(EditDistance::One, false),
                         "fuzzy2" => fuzzy(EditDistance::Two, false),
                         "fuzzy1-all" => fuzzy(EditDistance::One, true),
@@ -392,7 +396,7 @@ impl<'a> HybridSearch<'a> {
                         _ => {
                             return Err(domain(
                                 "text_match",
-                                "any, all, phrase, fuzzy1, fuzzy2, fuzzy1-all or fuzzy2-all",
+                                "any, all, phrase, prefix, prefix-all, fuzzy1, fuzzy2, fuzzy1-all or fuzzy2-all",
                             ));
                         }
                     });
@@ -601,26 +605,19 @@ impl<'a> HybridSearch<'a> {
                 "metric, ann and vector_weight need vector",
             ));
         }
-        let text_mode = match (text_match.unwrap_or(TextMatch::Any), max_expansions) {
-            (
-                TextMatch::Fuzzy {
-                    distance,
-                    require_all,
-                    ..
-                },
-                Some(max_expansions),
-            ) => TextMatch::Fuzzy {
-                distance,
-                require_all,
-                max_expansions,
-            },
-            (mode, None) => mode,
-            (_, Some(_)) => {
-                return Err(HybridCallError::Combination(
-                    "max_expansions applies only to a fuzzy text_match",
-                ));
+        let mut text_mode = text_match.unwrap_or(TextMatch::Any);
+        if let Some(bound) = max_expansions {
+            match &mut text_mode {
+                TextMatch::Prefix { max_expansions, .. } | TextMatch::Fuzzy { max_expansions, .. } => {
+                    *max_expansions = bound;
+                }
+                _ => {
+                    return Err(HybridCallError::Combination(
+                        "max_expansions applies only to a prefix or fuzzy text_match",
+                    ));
+                }
             }
-        };
+        }
         let graph = seeds.is_some();
         if graph_access.is_some() && !graph {
             return Err(HybridCallError::Combination("graph_access requires seeds"));

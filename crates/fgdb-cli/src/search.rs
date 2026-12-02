@@ -5,9 +5,9 @@
 //! The corpus is an EXPLICIT projection chosen by flags, never inferred:
 //! - `--text <query>` with `--text-property <property>` runs BM25 over that
 //!   text property (`--text-match any|all|phrase`, default any, or the
-//!   typo-tolerant `fuzzy1|fuzzy2` / `fuzzy1-all|fuzzy2-all` within that edit
-//!   distance, bounded by `--max-expansions <n>` vocabulary terms, default
-//!   64; exceeding the bound refuses rather than truncating);
+//!   token-prefix modes `prefix|prefix-all`, or the typo-tolerant modes
+//!   `fuzzy1|fuzzy2|fuzzy1-all|fuzzy2-all`). Prefix and fuzzy expansion use
+//!   `--max-expansions <n>` vocabulary terms (default 64).
 //! - `--text-required`, `--text-optional` and `--text-excluded` instead supply
 //!   exact-token Boolean clauses over `--text-property`. All required terms,
 //!   at least `--text-minimum-optional` optional terms (default 0), and no
@@ -108,7 +108,7 @@ pub(super) struct SearchFlags {
     index_checkpoint: Option<String>,
 }
 
-/// Vocabulary terms a fuzzy text match may expand to unless
+/// Vocabulary terms a prefix or fuzzy text match may expand to unless
 /// `--max-expansions` says otherwise. Beacon refuses a query that exceeds it.
 const DEFAULT_MAX_EXPANSIONS: usize = 64;
 
@@ -197,13 +197,17 @@ impl SearchFlags {
                     "any" => TextMatch::Any,
                     "all" => TextMatch::All,
                     "phrase" => TextMatch::Phrase,
+                    name @ ("prefix" | "prefix-all") => TextMatch::Prefix {
+                        require_all: name == "prefix-all",
+                        max_expansions: DEFAULT_MAX_EXPANSIONS,
+                    },
                     "fuzzy1" => fuzzy(EditDistance::One, false),
                     "fuzzy2" => fuzzy(EditDistance::Two, false),
                     "fuzzy1-all" => fuzzy(EditDistance::One, true),
                     "fuzzy2-all" => fuzzy(EditDistance::Two, true),
                     _ => {
                         return Err(Failure::usage(
-                            "--text-match is any, all, phrase, fuzzy1, fuzzy2, fuzzy1-all or fuzzy2-all",
+                            "--text-match is any, all, phrase, prefix, prefix-all, fuzzy1, fuzzy2, fuzzy1-all or fuzzy2-all",
                         ));
                     }
                 };
@@ -597,29 +601,19 @@ pub(super) fn prepare(options: &Options) -> Result<Prepared, Failure> {
                 .ok_or_else(|| Failure::usage(format!("unbound label {name:?}")))
         })
         .transpose()?;
-    let text_mode = match (
-        flags.text_match.unwrap_or(TextMatch::Any),
-        flags.max_expansions,
-    ) {
-        (
-            TextMatch::Fuzzy {
-                distance,
-                require_all,
-                ..
-            },
-            Some(max_expansions),
-        ) => TextMatch::Fuzzy {
-            distance,
-            require_all,
-            max_expansions,
-        },
-        (mode, None) => mode,
-        (_, Some(_)) => {
-            return Err(Failure::usage(
-                "--max-expansions applies only to a fuzzy --text-match",
-            ));
+    let mut text_mode = flags.text_match.unwrap_or(TextMatch::Any);
+    if let Some(bound) = flags.max_expansions {
+        match &mut text_mode {
+            TextMatch::Prefix { max_expansions, .. } | TextMatch::Fuzzy { max_expansions, .. } => {
+                *max_expansions = bound;
+            }
+            _ => {
+                return Err(Failure::usage(
+                    "--max-expansions applies only to a prefix or fuzzy --text-match",
+                ));
+            }
         }
-    };
+    }
     let vector_mode =
         flags
             .ann

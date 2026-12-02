@@ -58,7 +58,7 @@ fn reference(
             TextMatch::Phrase => tape(&text)
                 .windows(query_tape.len())
                 .any(|window| window == query_tape.as_slice()),
-            TextMatch::Fuzzy { .. } => unreachable!("reference is exact-token only"),
+            TextMatch::Fuzzy { .. } | TextMatch::Prefix { .. } => unreachable!("reference is exact-token only"),
         };
         if !admitted {
             continue;

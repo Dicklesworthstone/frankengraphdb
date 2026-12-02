@@ -5308,6 +5308,18 @@ fn search_lanes_equal_the_library_and_pin_history() {
             text("red apple", 10, TextMatch::Phrase),
         ),
         (
+            vec!["--text", "re ap", "--text-property", "team", "--text-match", "prefix"],
+            &["vertex", "score"],
+            options(true, None, false, None),
+            text("re ap", 10, TextMatch::Prefix { require_all: false, max_expansions: 64 }),
+        ),
+        (
+            vec!["--text", "re ap", "--text-property", "team", "--text-match", "prefix-all", "--max-expansions", "4"],
+            &["vertex", "score"],
+            options(true, None, false, None),
+            text("re ap", 10, TextMatch::Prefix { require_all: true, max_expansions: 4 }),
+        ),
+        (
             // One typo: "rex" matches "red" at edit distance one.
             vec![
                 "--text",

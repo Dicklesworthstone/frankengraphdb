@@ -314,9 +314,11 @@ sequence, through the same `Database::beacon_search` the library exposes. The
 corpus is an explicit projection chosen by flags:
 
 - Text lane: `--text <query> --text-property <property>`, BM25 over that text
-  property. `--text-match any|all|phrase` defaults to `any`. The typo-tolerant
+  property. `--text-match any|all|phrase` defaults to `any`. Use `prefix` to
+  match any query token as a vocabulary prefix, or `prefix-all` to require
+  a match for every prefix. The typo-tolerant
   modes `fuzzy1`, `fuzzy2`, `fuzzy1-all` and `fuzzy2-all` match within that
-  edit distance, any term or every term. They expand to at most
+  edit distance, any term or every term. Prefix and fuzzy modes expand to at most
   `--max-expansions` vocabulary terms (default 64), and a query beyond the
   bound is refused rather than truncated.
 - Vector lane: `--vector <x,y,...>` with one `--vector-property <property>` per
@@ -373,7 +375,7 @@ A lane that did not rank a hit leaves its fields `null`. These are usage errors
   or packed/list-rounded encoding without exactly one vector property;
 - a non-finite coordinate;
 - `--candidates` without a fused search (both lanes, or the graph lane);
-- `--max-expansions` without a fuzzy mode;
+- `--max-expansions` without a prefix or fuzzy mode;
 - a graph lane flag without `--expand-from`, or `--expand-from` without
   `--max-hops` or without a text or vector lane;
 - an unbound symbol.

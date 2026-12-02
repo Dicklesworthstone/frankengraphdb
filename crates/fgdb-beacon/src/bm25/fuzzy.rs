@@ -127,6 +127,62 @@ pub(super) struct Expansion<'a> {
 }
 
 impl<'a> Expansion<'a> {
+    fn record(
+        &mut self,
+        candidate: &'a str,
+        group: usize,
+        maximum: usize,
+        resource: &'static str,
+        work: &mut dyn WorkControl,
+    ) -> Result<(), BeaconError> {
+        work.charge(1)?;
+        let count = self.terms.len();
+        let groups = match self.terms.entry(candidate) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if count == maximum {
+                    return Err(BeaconError::ResourceLimit { resource, limit: maximum });
+                }
+                work.reserve_scratch(1)?;
+                entry.insert(Vec::new())
+            }
+        };
+        work.charge(1)?;
+        work.reserve_scratch(1)?;
+        groups.try_reserve(1).map_err(|_| BeaconError::ResourceLimit {
+            resource: "expanded term groups",
+            limit: self.groups,
+        })?;
+        groups.push(group);
+        Ok(())
+    }
+
+    /// One ordered range seek per distinct prefix, then only its contiguous
+    /// live vocabulary range. No per-segment expansion or corpus-wide scan.
+    pub(super) fn from_prefixes(
+        query: &AnalyzedText,
+        corpus: &'a CorpusStats,
+        maximum: usize,
+        work: &mut dyn WorkControl,
+    ) -> Result<Self, BeaconError> {
+        let mut result = Self { terms: BTreeMap::new(), groups: query.frequencies.len() };
+        for (group, prefix) in query.frequencies.keys().enumerate() {
+            let seek_steps = 1 + corpus.frequencies.len().checked_ilog2().unwrap_or(0) as usize;
+            work.charge(seek_steps.saturating_mul(prefix.len()))?;
+            for (term, &df) in corpus.frequencies.range::<str, _>((Included(prefix.as_str()), Unbounded)) {
+                work.charge(prefix.len())?;
+                if !term.starts_with(prefix) {
+                    break;
+                }
+                if df == 0 || df > corpus.documents {
+                    return Err(BeaconError::Invariant("invalid prefix live document frequency"));
+                }
+                result.record(term, group, maximum, "prefix expanded terms", work)?;
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn build(
         query: &AnalyzedText,
         corpus: &'a CorpusStats,
@@ -189,30 +245,7 @@ impl<'a> Expansion<'a> {
                             break;
                         }
                     }
-                    Match::Yes => {
-                        work.charge(1)?;
-                        let count = result.terms.len();
-                        let groups = match result.terms.entry(candidate.as_str()) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => {
-                                if count == maximum {
-                                    return Err(BeaconError::ResourceLimit {
-                                        resource: "fuzzy expanded terms",
-                                        limit: maximum,
-                                    });
-                                }
-                                entry.insert(Vec::new())
-                            }
-                        };
-                        work.charge(1)?;
-                        groups
-                            .try_reserve(1)
-                            .map_err(|_| BeaconError::ResourceLimit {
-                                resource: "fuzzy term groups",
-                                limit: result.groups,
-                            })?;
-                        groups.push(group);
-                    }
+                    Match::Yes => result.record(candidate, group, maximum, "fuzzy expanded terms", work)?,
                 }
             }
         }
@@ -225,7 +258,7 @@ impl TextSegment {
     /// their ordinary live-corpus BM25 score ONCE in lexical order; no score
     /// bonus, edit penalty, or duplicated contribution from overlapping groups.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn search_fuzzy_into(
+    pub(super) fn search_expanded_into(
         &self,
         expansion: &Expansion<'_>,
         require_all: bool,
@@ -427,6 +460,45 @@ mod tests {
             Some("y")
         );
         assert_eq!(after_prefix("\u{10ffff}", &mut work).unwrap(), None);
+    }
+
+
+    #[test]
+    fn prefix_ranges_score_overlaps_once_and_require_all_groups_before_top_k() {
+        let mut work = WorkBudget::new(usize::MAX);
+        let index = Bm25::build(
+            Bm25Config::default(),
+            [
+                (VId(1), "cat cattle dog".into()),
+                (VId(2), "cattle catalog".into()),
+                (VId(3), "dog".into()),
+                (VId(4), "école ÉLU".into()),
+            ],
+            &mut work,
+        ).unwrap();
+        let mode = |require_all, max_expansions| TextMatch::Prefix { require_all, max_expansions };
+        let run = |query, mode, work: &mut WorkBudget| index.search(query, 4, mode, |_| true, work);
+        assert_eq!(run("C ca d", mode(false, 4), &mut work).unwrap(),
+                   run("cat cattle catalog dog", TextMatch::Any, &mut work).unwrap());
+        let expected = index.search("cat cattle catalog dog", 1, TextMatch::Any, |id| id == VId(1), &mut work).unwrap();
+        assert_eq!(index.search("C ca d", 1, mode(true, 4), |_| true, &mut work).unwrap(), expected);
+        assert_eq!(run("É é", mode(true, 2), &mut work).unwrap(), run("école élu", TextMatch::Any, &mut work).unwrap());
+        assert!(run("e", mode(false, 0), &mut work).unwrap().is_empty());
+        assert!(matches!(run("c ca", mode(true, 2), &mut work), Err(BeaconError::ResourceLimit { resource: "prefix expanded terms", limit: 2 })));
+        assert!(index.search("c", 1, mode(false, 3), |_| true, &mut WorkBudget::new(1)).is_err());
+    }
+
+    #[test]
+    fn prefix_expansion_uses_the_live_vocabulary_of_each_snapshot() {
+        let mut work = WorkBudget::new(usize::MAX);
+        let mut index = BeaconIndex::build(IndexConfig::default(), [document(1, "cat"), document(2, "cattle")], &mut work).unwrap();
+        let old = index.snapshot();
+        let mode = TextMatch::Prefix { require_all: false, max_expansions: 1 };
+        assert!(matches!(old.text_search("ca", 1, mode, |_| true, &mut work), Err(BeaconError::ResourceLimit { .. })));
+        index.apply_batch([IndexMutation::Upsert(document(1, "dog"))], &mut work).unwrap();
+        let live = index.snapshot().text_search("ca", 3, mode, |_| true, &mut work).unwrap();
+        assert_eq!(live.iter().map(|hit| hit.id).collect::<Vec<_>>(), [VId(2)]);
+        assert!(matches!(old.text_search("ca", 1, mode, |_| true, &mut work), Err(BeaconError::ResourceLimit { .. })));
     }
 
     fn corpus() -> Bm25 {

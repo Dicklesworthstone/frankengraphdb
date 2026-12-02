@@ -1532,6 +1532,30 @@ fn registered_privileged_search_indexes_do_not_change_authorized_retrieval() {
     });
 }
 
+#[test]
+fn token_prefix_modes_bind_all_or_any_prefix_and_enforce_the_expansion_bound() {
+    run(async |commit, cx| {
+        let db = open(commit, false).await;
+        let statement = "CALL hybrid.search(text => 'eng comp', text_property => 'body', \
+            text_match => $mode, max_expansions => $cap, k => 10) YIELD node \
+            MATCH (node:Doc) RETURN node ORDER BY node";
+        let parameters = |mode: &str, cap| {
+            GqlParameters::new()
+                .with_text("mode", mode).unwrap()
+                .with_int64("cap", cap).unwrap()
+        };
+        for (mode, expected) in [("prefix", vec![1, 2, 3, 4, 5]), ("prefix-all", vec![5])] {
+            let (_, result) = rows(db.query(cx, statement, &parameters(mode, 8), symbols, policy()).unwrap());
+            assert_eq!(
+                result,
+                expected.into_iter().map(|id| vec![GraphValue::Vertex(VId(id))]).collect::<Vec<_>>(),
+            );
+            let refused = db.query(cx, statement, &parameters(mode, 1), symbols, policy()).unwrap_err();
+            assert!(matches!(search_error(refused), Ok(HybridCallError::Index(_))));
+        }
+    });
+}
+
 const BOOLEAN_CALL: &str = "CALL hybrid.search(text_required => $required, \
     text_optional => $optional, text_excluded => $excluded, \
     text_minimum_optional => $minimum, text_property => 'body', \
