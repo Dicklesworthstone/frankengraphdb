@@ -424,7 +424,7 @@ impl<'s> Connection<'s> {
         }
         let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
-        let token = self.token.as_ref().expect("authenticated");
+        let token = self.authentication.token().expect("authenticated");
         db.authority
             .verify_at(token, crate::TRUNK, crate::unix_millis())
             .map_err(|error| Failure::from_refusal(crate::execute::write_refusal(&error)))?;
@@ -557,7 +557,7 @@ impl<'s> Connection<'s> {
                 let answer = crate::execute::write_no_return_at(
                     cx,
                     pending.db,
-                    self.token.as_ref().expect("authenticated"),
+                    self.authentication.token().expect("authenticated"),
                     &statement,
                     &pending.generation,
                     deferred.minimum_seq,

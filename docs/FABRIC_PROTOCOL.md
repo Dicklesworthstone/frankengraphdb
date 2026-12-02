@@ -1699,11 +1699,13 @@ application output is admitted.
   `fgdb_protocol::json` holds the one strict JSON grammar and the cell
   encoding the CLI and the adapter share.
 - **The Bolt-compat subset** (`fgdbd serve --bolt-listen`, crate
-  `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 read sessions,
+  `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 and 5.1 read sessions,
   bounded autocommit writes, and native explicit read and write transactions.
   These implemented extensions do not qualify the complete planned
-  `BoltCompatProfileV2`. HELLO carries the hex capability token as a
-  `bearer` credential or a `basic` password; a token no served database
+  `BoltCompatProfileV2`. Bolt 5.0 authenticates in HELLO. Bolt 5.1 splits
+  HELLO from LOGON and permits LOGOFF followed by a new LOGON on an idle
+  connection. Both accept the hex capability token as a `bearer` credential
+  or a `basic` password. A token no served database
   accepts is refused (`Neo.ClientError.Security.Unauthorized`) and the
   connection closes. RUN/PULL/DISCARD, BEGIN/COMMIT/ROLLBACK, RESET, GOODBYE
   and ROUTE (a single-server table, so `neo4j://` works) are served.

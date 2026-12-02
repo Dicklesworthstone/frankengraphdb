@@ -13,8 +13,9 @@ use std::task::{Context, Waker};
 fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
     Connection {
         server,
-        manifest_version: None,
-        token: Some(token),
+        version: Version::V5_0,
+        manifest: false,
+        authentication: Authentication::Authorized(token),
         failed: false,
         pending: None,
         transaction: None,
@@ -397,11 +398,11 @@ fn rollback_reset_and_goodbye_drop_every_outstanding_result() {
             }
         }
         let mut unauthenticated = connection(&server, token);
-        unauthenticated.token = None;
+        unauthenticated.authentication = Authentication::AwaitingHello;
         let mut io = io();
         assert!(unauthenticated.handle(&root, &mut io, Request::Reset).await);
         summary(&replies(&mut io), 0x7f);
-        assert!(unauthenticated.token.is_none());
+        assert!(unauthenticated.authentication.token().is_none());
         server.join_database_workers(&root).await;
     });
     assert!(report.lab_test_passed(), "{report:?}");

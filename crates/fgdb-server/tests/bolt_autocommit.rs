@@ -106,9 +106,14 @@ struct Bolt {
 
 impl Bolt {
     async fn connect(address: SocketAddr) -> (Self, [u8; 4]) {
+        Self::connect_version(address, [0, 0, 0, 5]).await
+    }
+
+    async fn connect_version(address: SocketAddr, proposal: [u8; 4]) -> (Self, [u8; 4]) {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let mut hello = MAGIC.to_vec();
-        hello.extend_from_slice(&[0, 0, 0, 5, 0, 2, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        hello.extend_from_slice(&proposal);
+        hello.extend_from_slice(&[0; 12]);
         stream.write_all(&hello).await.unwrap();
         let mut version = [0; 4];
         stream.read_exact(&mut version).await.unwrap();
@@ -730,13 +735,18 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
         let mut preamble = [0u8; 20];
         preamble[..4].copy_from_slice(&MAGIC);
         preamble[4..8].copy_from_slice(&[0, 0, 1, 0xff]);
-        for selected in [[0, 0, 0, 5, 0], [0, 0, 1, 5, 0], [0, 0, 0, 5, 1]] {
+        for selected in [
+            [0, 0, 0, 5, 0],
+            [0, 0, 1, 5, 0],
+            [0, 0, 2, 5, 0],
+            [0, 0, 0, 5, 1],
+        ] {
             let mut stream = TcpStream::connect(address).await.unwrap();
             stream.write_all(&preamble).await.unwrap();
-            let mut offer = [0u8; 10];
+            let mut offer = [0u8; 14];
             stream.read_exact(&mut offer).await.unwrap();
-            assert_eq!(offer, [0, 0, 1, 0xff, 1, 0, 0, 0, 5, 0]);
-            if selected != [0, 0, 0, 5, 0] {
+            assert_eq!(offer, [0, 0, 1, 0xff, 2, 0, 0, 1, 5, 0, 0, 0, 5, 0]);
+            if selected[2] > 1 || selected[4] != 0 {
                 stream.write_all(&selected).await.unwrap();
                 assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
                 continue;
@@ -745,19 +755,31 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            let mut hello = Vec::new();
-            encode(
-                &Value::Struct {
-                    tag: 0x01,
-                    fields: vec![Value::Map(vec![
-                        ("scheme".into(), Value::string("bearer")),
-                        ("credentials".into(), Value::string(hex)),
-                    ])],
-                },
-                &mut hello,
-            );
+            let credentials = Value::Map(vec![
+                ("scheme".into(), Value::string("bearer")),
+                ("credentials".into(), Value::string(hex)),
+            ]);
             let mut pipeline = selected.to_vec();
-            frame(&hello, &mut pipeline);
+            let mut append = |tag, field| {
+                let mut message = Vec::new();
+                encode(
+                    &Value::Struct {
+                        tag,
+                        fields: vec![field],
+                    },
+                    &mut message,
+                );
+                frame(&message, &mut pipeline);
+            };
+            if selected[2] == 0 {
+                append(0x01, credentials);
+            } else {
+                append(
+                    0x01,
+                    Value::Map(vec![("user_agent".into(), Value::string("fgdb-test/1"))]),
+                );
+                append(0x6A, credentials);
+            }
             stream.write_all(&pipeline).await.unwrap();
             let mut client = Bolt {
                 stream,
@@ -770,12 +792,97 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             };
             assert_eq!(
                 get(metadata, "protocol_version"),
-                Some(&Value::string("5.0"))
+                Some(&Value::string(format!("5.{}", selected[2])))
             );
+            if selected[2] == 1 {
+                assert_eq!(
+                    client.receive().await.unwrap(),
+                    (SUCCESS, vec![Value::Map(vec![])])
+                );
+            }
             client
                 .expect(0x10, request("RETURN 1 AS n", vec![], vec![]), SUCCESS)
                 .await;
             assert_eq!(client.pull_all().await.0, vec![vec![Value::Int(1)]]);
+        }
+        finish(cx, shutdown, serving).await;
+    });
+}
+
+#[test]
+fn bolt_5_1_reauthenticates_an_idle_connection_and_drops_the_previous_grant() {
+    run(async |cx| {
+        let (_, address, shutdown, serving) = start_both(cx, "bolt-logon").await;
+        let version = [0, 0, 1, 5];
+        let auth = |rights| {
+            let hex: String = token(&grant(rights))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            vec![Value::Map(vec![
+                ("scheme".into(), Value::string("bearer")),
+                ("credentials".into(), Value::string(hex)),
+            ])]
+        };
+        let hello = || {
+            vec![Value::Map(vec![(
+                "user_agent".into(),
+                Value::string("fgdb-test/1"),
+            )])]
+        };
+        let (mut client, selected) = Bolt::connect_version(address, version).await;
+        assert_eq!(selected, version);
+        client.expect(0x01, hello(), SUCCESS).await;
+        client.expect(0x6A, auth(Rights::ReadWrite), SUCCESS).await;
+        client
+            .expect(
+                0x10,
+                request("CREATE (:Person {name: 'Before'})", vec![], vec![]),
+                SUCCESS,
+            )
+            .await;
+        client.pull_all().await;
+        client.expect(0x6B, vec![], SUCCESS).await;
+        client.expect(0x6A, auth(Rights::Read), SUCCESS).await;
+        client
+            .expect(
+                0x10,
+                request("MATCH (n:Person) RETURN n.name", vec![], vec![]),
+                SUCCESS,
+            )
+            .await;
+        assert_eq!(
+            client.pull_all().await.0,
+            vec![vec![Value::string("Before")]]
+        );
+        client
+            .expect(
+                0x10,
+                request("CREATE (:Person {name: 'After'})", vec![], vec![]),
+                FAILURE,
+            )
+            .await;
+        client.expect(0x0F, vec![], SUCCESS).await;
+        client.expect(0x11, vec![Value::Map(vec![])], SUCCESS).await;
+        client.expect(0x6B, vec![], FAILURE).await;
+        assert!(client.receive().await.is_none());
+
+        for (greet, tag, fields) in [
+            (false, 0x6A, auth(Rights::Read)),
+            (false, 0x01, auth(Rights::Read)),
+            (true, 0x10, request("RETURN 1", vec![], vec![])),
+            (
+                true,
+                0x6A,
+                vec![Value::Map(vec![("scheme".into(), Value::string("none"))])],
+            ),
+        ] {
+            let (mut refused, _) = Bolt::connect_version(address, version).await;
+            if greet {
+                refused.expect(0x01, hello(), SUCCESS).await;
+            }
+            refused.expect(tag, fields, FAILURE).await;
+            assert!(refused.receive().await.is_none());
         }
         finish(cx, shutdown, serving).await;
     });

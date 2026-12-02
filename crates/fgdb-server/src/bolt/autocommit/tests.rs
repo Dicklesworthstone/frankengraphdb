@@ -12,8 +12,9 @@ use std::task::{Context, Waker};
 fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
     Connection {
         server,
-        manifest_version: None,
-        token: Some(token),
+        version: Version::V5_0,
+        manifest: false,
+        authentication: Authentication::Authorized(token),
         failed: false,
         pending: None,
         transaction: None,

@@ -5,9 +5,9 @@
 //! autocommit and explicit native write transactions. The
 //! profile is a negotiated downgrade, never a drop-in-Neo4j claim:
 //!
-//! - Authentication is a Warden capability token in HELLO: the hex token as
-//!   the `bearer` credential, or as the password of `basic` auth. A HELLO
-//!   whose token no served database accepts is refused.
+//! - Authenticate a Warden capability in HELLO (Bolt 5.0) or LOGON (5.1).
+//!   Supply the hex token as the bearer credential or the basic-auth password.
+//!   LOGOFF releases the token on an idle 5.1 connection before reauthentication.
 //! - Reads use the same capability-authorized READ session as FGP and HTTP.
 //!   Outside BEGIN and without read mode, a write-capable token may queue a
 //!   native write. PULL or DISCARD consumes it as one atomic program
@@ -64,7 +64,7 @@ use core::task::Poll;
 use fgdb::{AuthorizedWriteTransaction, PreparedNativeRead, QueryError};
 use fgdb_bolt::message::{
     Dechunker, Handshake, MAGIC, ManifestSelection, Map, Request, Response, Version,
-    decode_request, structure,
+    decode_request_for, structure,
 };
 use fgdb_bolt::packstream::{Value, get};
 #[cfg(test)]
@@ -450,17 +450,18 @@ async fn run_inner(
     if io.flush(cx, None, None).await.is_err() {
         return;
     }
-    let manifest_version = match handshake {
-        Handshake::Direct(_) => None,
+    let version = match handshake {
+        Handshake::Direct(version) => version,
         Handshake::ManifestV1 => match io.select_manifest_version(cx, &waiter).await {
-            Ok(version) => Some(version),
+            Ok(version) => version,
             Err(Closed) => return,
         },
     };
     let mut connection = Connection {
         server,
-        manifest_version,
-        token: None,
+        version,
+        manifest: handshake == Handshake::ManifestV1,
+        authentication: Authentication::AwaitingHello,
         failed: false,
         pending: None,
         transaction: None,
@@ -469,7 +470,7 @@ async fn run_inner(
         id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
     };
     while let Ok(message) = io.next_message(cx, &waiter).await {
-        let request = match decode_request(&message) {
+        let request = match decode_request_for(version, &message) {
             Ok(request) => request,
             Err(error) => {
                 // An undecodable message leaves the stream state unknown.
@@ -491,7 +492,7 @@ async fn run_inner(
         {
             return;
         }
-        if connection.token.is_some() {
+        if connection.authentication.token().is_some() {
             establishment.complete();
         }
     }
@@ -504,10 +505,26 @@ fn failure(failure: Failure) -> Response {
     }
 }
 
+enum Authentication {
+    AwaitingHello,
+    AwaitingLogon,
+    Authorized(CapabilityToken),
+}
+
+impl Authentication {
+    fn token(&self) -> Option<&CapabilityToken> {
+        match self {
+            Self::Authorized(token) => Some(token),
+            Self::AwaitingHello | Self::AwaitingLogon => None,
+        }
+    }
+}
+
 struct Connection<'s> {
     server: &'s Server,
-    manifest_version: Option<Version>,
-    token: Option<CapabilityToken>,
+    version: Version,
+    manifest: bool,
+    authentication: Authentication,
     failed: bool,
     pending: Option<Pending<'s>>,
     transaction: Option<Transaction<'s>>,
@@ -521,7 +538,7 @@ struct Connection<'s> {
 impl<'s> Connection<'s> {
     fn output_authority(&self) -> Option<(&Authority, &CapabilityToken)> {
         self.output_database
-            .zip(self.token.as_ref())
+            .zip(self.authentication.token())
             .map(|(database, token)| (&database.authority, token))
     }
 
@@ -535,10 +552,10 @@ impl<'s> Connection<'s> {
                 self.transaction = None;
                 return true;
             }
-            Request::Reset if self.token.is_none() => {
+            Request::Reset if self.authentication.token().is_none() => {
                 io.respond(&failure(Failure::new(
                     "Neo.ClientError.Security.Unauthorized",
-                    "HELLO must authenticate before RESET",
+                    "authentication required before RESET",
                 )));
                 return true;
             }
@@ -553,24 +570,65 @@ impl<'s> Connection<'s> {
                 io.respond(&Response::Ignored);
                 return false;
             }
-            Request::Hello { .. } if self.token.is_some() => {
-                io.respond(&failure(Failure::invalid("HELLO was already sent")));
-                return true;
+            Request::Hello { extra }
+                if matches!(self.authentication, Authentication::AwaitingHello) =>
+            {
+                if self.version == Version::V5_0 {
+                    match self.authenticate(&extra) {
+                        Ok(token) => self.authentication = Authentication::Authorized(token),
+                        Err(refusal) => {
+                            io.respond(&failure(refusal));
+                            return true;
+                        }
+                    }
+                } else {
+                    if ["scheme", "credentials", "principal", "realm", "parameters"]
+                        .iter()
+                        .any(|key| get(&extra, key).is_some())
+                    {
+                        io.respond(&failure(Failure::invalid(
+                            "send authentication fields in LOGON",
+                        )));
+                        return true;
+                    }
+                    self.authentication = Authentication::AwaitingLogon;
+                }
+                io.respond(&Response::Success(self.hello_metadata()));
+                return false;
             }
-            Request::Hello { extra } => {
-                match self.hello(&extra) {
-                    Ok(metadata) => io.respond(&Response::Success(metadata)),
+            Request::Logon { auth }
+                if matches!(self.authentication, Authentication::AwaitingLogon) =>
+            {
+                match self.authenticate(&auth) {
+                    Ok(token) => self.authentication = Authentication::Authorized(token),
                     Err(refusal) => {
                         io.respond(&failure(refusal));
                         return true;
                     }
                 }
+                io.respond(&Response::Success(Vec::new()));
                 return false;
             }
-            _ if self.token.is_none() => {
+            Request::Logoff
+                if self.version == Version::V5_1
+                    && self.authentication.token().is_some()
+                    && self.pending.is_none()
+                    && self.transaction.is_none() =>
+            {
+                self.authentication = Authentication::AwaitingLogon;
+                io.respond(&Response::Success(Vec::new()));
+                return false;
+            }
+            Request::Hello { .. } | Request::Logon { .. } | Request::Logoff => {
+                io.respond(&failure(Failure::invalid(
+                    "unexpected authentication message in this connection state",
+                )));
+                return true;
+            }
+            _ if self.authentication.token().is_none() => {
                 io.respond(&failure(Failure::new(
                     "Neo.ClientError.Security.Unauthorized",
-                    "HELLO must authenticate first",
+                    "authentication required",
                 )));
                 return true;
             }
@@ -608,7 +666,11 @@ impl<'s> Connection<'s> {
                 None => Err(Failure::invalid("ROLLBACK outside a transaction")),
             },
             Request::Route { routing, extra, .. } => self.route(io, &routing, &extra),
-            Request::Hello { .. } | Request::Goodbye | Request::Reset => {
+            Request::Hello { .. }
+            | Request::Logon { .. }
+            | Request::Logoff
+            | Request::Goodbye
+            | Request::Reset => {
                 unreachable!("handled above")
             }
         };
@@ -628,7 +690,7 @@ impl<'s> Connection<'s> {
         false
     }
 
-    fn hello(&mut self, extra: &Map) -> Result<Map, Failure> {
+    fn authenticate(&self, extra: &Map) -> Result<CapabilityToken, Failure> {
         let unauthorized = || {
             Failure::new(
                 "Neo.ClientError.Security.Unauthorized",
@@ -646,7 +708,10 @@ impl<'s> Connection<'s> {
         if !self.server.databases.values().any(|db| db.admits(&token)) {
             return Err(unauthorized());
         }
-        self.token = Some(token);
+        Ok(token)
+    }
+
+    fn hello_metadata(&self) -> Map {
         let mut metadata = vec![
             (
                 "server".to_owned(),
@@ -664,13 +729,13 @@ impl<'s> Connection<'s> {
                 Value::Bool(true),
             ),
         ];
-        if let Some(version) = self.manifest_version {
+        if self.manifest {
             metadata.push((
                 "protocol_version".to_owned(),
-                Value::string(format!("{}.{}", version.major, version.minor)),
+                Value::string(format!("{}.{}", self.version.major, self.version.minor)),
             ));
         }
-        Ok(metadata)
+        metadata
     }
 
     /// The database a RUN, BEGIN or ROUTE names, or the only one this
@@ -684,7 +749,7 @@ impl<'s> Connection<'s> {
                 "database not found or not authorized",
             )
         };
-        let token = self.token.as_ref().ok_or_else(not_found)?;
+        let token = self.authentication.token().ok_or_else(not_found)?;
         let name = match get(extra, "db") {
             Some(Value::String(name)) if !name.is_empty() => name.clone(),
             None | Some(Value::Null) | Some(Value::String(_)) => {
@@ -718,7 +783,7 @@ impl<'s> Connection<'s> {
         }
         let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
-        let token = self.token.as_ref().expect("authenticated");
+        let token = self.authentication.token().expect("authenticated");
         let options = causal::options(extra, &name)?;
         let verified = db
             .authority
@@ -879,7 +944,7 @@ impl<'s> Connection<'s> {
         request_read_only: bool,
     ) -> Result<Map, Failure> {
         let db = transaction.db;
-        let token = self.token.as_ref().expect("authenticated");
+        let token = self.authentication.token().expect("authenticated");
         crate::execute::authorize_write(db, token).map_err(Failure::from_refusal)?;
         crate::execute::refuse_element_identity(text).map_err(Failure::from_refusal)?;
         let generation = transaction.session.generation();
@@ -1189,7 +1254,7 @@ impl<'s> Connection<'s> {
         // this SAME execution, not a new query per catalog field.
         let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
-        let token = self.token.as_ref().expect("authenticated");
+        let token = self.authentication.token().expect("authenticated");
         let (mut session, _) = causal::session(
             cx,
             db,
@@ -1276,7 +1341,7 @@ impl<'s> Connection<'s> {
             .check()
             .map_err(|error| Failure::from_refusal(error.into()))?;
         self.output_generation = Some(pending.generation.clone());
-        let token = self.token.as_ref().expect("authenticated");
+        let token = self.authentication.token().expect("authenticated");
         let count = if n < 0 {
             pending.rows.len()
         } else {

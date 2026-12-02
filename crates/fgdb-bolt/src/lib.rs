@@ -8,7 +8,7 @@
 //! explicit write transactions remain unsupported by the server.
 //!
 //! This crate is the pure protocol: PackStream values, chunk framing,
-//! version negotiation and the typed messages of Bolt 5.0. It performs no
+//! version negotiation and the typed messages of Bolt 5.0 and 5.1. It performs no
 //! I/O and owns no database state; `fgdb-server` hosts the listener and maps
 //! each message onto the same execution path as every other surface.
 

@@ -1,5 +1,5 @@
 //! Bolt connection framing: version negotiation, chunked message transport,
-//! and the typed request and response messages of protocol version 5.0.
+//! and the typed request and response messages of Bolt 5.0 and 5.1.
 
 use crate::packstream::{self, DecodeError, Value, get};
 
@@ -14,6 +14,9 @@ pub struct Version {
 }
 
 impl Version {
+    pub const V5_0: Self = Self { major: 5, minor: 0 };
+    pub const V5_1: Self = Self { major: 5, minor: 1 };
+
     /// The four response bytes that accept this version.
     #[must_use]
     pub fn response(self) -> [u8; 4] {
@@ -21,9 +24,8 @@ impl Version {
     }
 }
 
-/// The versions this crate implements: 5.0 only. Bolt 5.0 carries
-/// authentication in HELLO, UTC-based date-times, and element identities.
-pub const SUPPORTED: [Version; 1] = [Version { major: 5, minor: 0 }];
+/// Advertise the preferred version first in a manifest offer.
+pub const SUPPORTED: [Version; 2] = [Version::V5_1, Version::V5_0];
 
 /// Selector for handshake manifest version 1 (independent of the Bolt message version).
 pub const MANIFEST_V1: [u8; 4] = [0, 0, 1, 0xff];
@@ -226,12 +228,16 @@ impl Dechunker {
 
 pub type Map = Vec<(String, Value)>;
 
-/// A client request of protocol 5.0.
+/// A client request of the negotiated Bolt version.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Hello {
         extra: Map,
     },
+    Logon {
+        auth: Map,
+    },
+    Logoff,
     Goodbye,
     Reset,
     Run {
@@ -265,6 +271,8 @@ impl Request {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Hello { .. } => "HELLO",
+            Self::Logon { .. } => "LOGON",
+            Self::Logoff => "LOGOFF",
             Self::Goodbye => "GOODBYE",
             Self::Reset => "RESET",
             Self::Run { .. } => "RUN",
@@ -327,18 +335,25 @@ fn stream_window(extra: &Map, what: &'static str) -> Result<(i64, i64), RequestE
     Ok((n, qid))
 }
 
-/// Decode one dechunked message.
+/// Decode one dechunked Bolt 5.0 message.
 pub fn decode_request(message: &[u8]) -> Result<Request, RequestError> {
+    decode_request_for(Version::V5_0, message)
+}
+
+/// Decode one dechunked message using the negotiated protocol grammar.
+pub fn decode_request_for(version: Version, message: &[u8]) -> Result<Request, RequestError> {
     let Value::Struct { tag, fields } =
         packstream::decode(message).map_err(RequestError::Decode)?
     else {
         return Err(RequestError::NotAMessage);
     };
-    // The negotiated protocol is 5.0, not the older zero-field PULL_ALL
+    // Bolt 5 requires explicit stream windows, unlike the older PULL_ALL
     // dialect. Check complete structure arity before interpreting effects;
     // in particular COMMIT/ROLLBACK/RESET may not hide ignored extra fields.
     let (name, arity) = match tag {
         0x01 => ("HELLO", 1),
+        0x6A if version == Version::V5_1 => ("LOGON", 1),
+        0x6B if version == Version::V5_1 => ("LOGOFF", 0),
         0x02 => ("GOODBYE", 0),
         0x0F => ("RESET", 0),
         0x10 => ("RUN", 3),
@@ -359,6 +374,10 @@ pub fn decode_request(message: &[u8]) -> Result<Request, RequestError> {
         0x01 => Request::Hello {
             extra: map(next().ok_or(RequestError::Malformed("HELLO"))?, "HELLO")?,
         },
+        0x6A => Request::Logon {
+            auth: map(next().ok_or(RequestError::Malformed("LOGON"))?, "LOGON")?,
+        },
+        0x6B => Request::Logoff,
         0x02 => Request::Goodbye,
         0x0F => Request::Reset,
         0x10 => {
@@ -1001,15 +1020,45 @@ mod tests {
     }
 
     #[test]
-    fn negotiation_picks_5_0_from_a_range_and_skips_manifest_proposals() {
+    fn negotiation_picks_highest_version_from_a_range_and_skips_manifest_proposals() {
         // The Python driver 6.x proposal set.
         let proposals = *b"\x00\x00\x01\xff\x00\x08\x08\x05\x00\x02\x04\x04\x00\x00\x00\x03";
-        assert_eq!(negotiate(&proposals), Some(Version { major: 5, minor: 0 }));
+        assert_eq!(negotiate(&proposals), Some(Version::V5_1));
         assert_eq!(Version { major: 5, minor: 0 }.response(), [0, 0, 0, 5]);
         let only_old = *b"\x00\x00\x04\x04\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00";
         assert_eq!(negotiate(&only_old), None);
         let exact = *b"\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert_eq!(negotiate(&exact), Some(Version { major: 5, minor: 0 }));
+    }
+
+    #[test]
+    fn split_auth_requests_are_versioned_and_require_exact_fields() {
+        let auth = vec![("scheme".to_owned(), Value::string("bearer"))];
+        for (tag, fields, request) in [
+            (
+                0x6A,
+                vec![Value::Map(auth.clone())],
+                Request::Logon { auth },
+            ),
+            (0x6B, Vec::new(), Request::Logoff),
+        ] {
+            let mut wire = Vec::new();
+            packstream::encode(&Value::Struct { tag, fields }, &mut wire);
+            assert_eq!(decode_request_for(Version::V5_1, &wire), Ok(request));
+            assert_eq!(decode_request(&wire), Err(RequestError::UnknownTag(tag)));
+        }
+        for (tag, fields) in [
+            (0x6A, vec![]),
+            (0x6A, vec![Value::Null]),
+            (0x6B, vec![Value::Null]),
+        ] {
+            let mut wire = Vec::new();
+            packstream::encode(&Value::Struct { tag, fields }, &mut wire);
+            assert!(matches!(
+                decode_request_for(Version::V5_1, &wire),
+                Err(RequestError::Malformed(_))
+            ));
+        }
     }
 
     #[test]
@@ -1033,7 +1082,7 @@ mod tests {
         }
         let mut offer = Vec::new();
         Handshake::ManifestV1.write_offer(&mut offer);
-        assert_eq!(offer, [0, 0, 1, 0xff, 1, 0, 0, 0, 5, 0]);
+        assert_eq!(offer, [0, 0, 1, 0xff, 2, 0, 0, 1, 5, 0, 0, 0, 5, 0]);
         let mut selection = direct.response().to_vec();
         for _ in 0..10 {
             assert_eq!(
@@ -1051,8 +1100,12 @@ mod tests {
             ManifestSelection::decode(&selection),
             ManifestSelection::Invalid
         );
+        assert_eq!(
+            ManifestSelection::decode(&[0, 0, 1, 5, 0]),
+            ManifestSelection::Selected(Version::V5_1)
+        );
         for invalid in [
-            [0, 0, 1, 5, 0],
+            [0, 0, 2, 5, 0],
             [0, 1, 0, 5, 0],
             [0, 0, 0, 5, 1],
             [0, 0, 0, 0, 0],
