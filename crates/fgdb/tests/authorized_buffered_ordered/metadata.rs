@@ -1,5 +1,5 @@
 //! Complete cold element metadata keeps its original cut, visibility, budgets
-//! and affine source through relational stages and completed aggregate output.
+//! and affine source through relational stages, aggregate inputs and outputs.
 
 use super::*;
 use fgdb_types::{CanonicalList, CanonicalPropertyValue};
@@ -302,6 +302,32 @@ fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() 
                     drop(cursor);
                     assert!(!ordered.is_closed());
                 }
+                let vertex_fields: Vec<_> = [vertex, Some(1), Some(3), Some(-1), Some(2)]
+                    .into_iter()
+                    .map(score_map)
+                    .collect();
+                let mut property_groups = std::collections::BTreeMap::new();
+                for fields in &vertex_fields {
+                    *property_groups.entry(fields.clone()).or_insert(0_u64) += 1;
+                }
+                let property_groups: Vec<_> = property_groups
+                    .into_iter()
+                    .map(|(fields, count)| vec![Value(fields), Count(count)])
+                    .collect();
+                // Complete map inputs use the native materialized source's
+                // canonical whole-row order, unlike selected scalar properties.
+                let mut collected_fields = vertex_fields.clone();
+                collected_fields.sort();
+                let mut distinct_fields = collected_fields.clone();
+                distinct_fields.dedup();
+                // A computed keys() argument retains the complete source row
+                // as its leading key: properties first, then the identity.
+                let mut computed_source: Vec<_> = vertex_fields
+                    .iter()
+                    .cloned()
+                    .zip(1_u128..=5)
+                    .collect();
+                computed_source.sort();
                 for (text, expected) in [
                     (
                         "MATCH (n:L) RETURN properties(collect(n)[0]) AS fields, \
@@ -320,6 +346,75 @@ fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() 
                             Value(score_keys(edge.is_some())),
                             Count(3),
                         ]],
+                    ),
+                    (
+                        "MATCH (n:L) RETURN properties(n) AS fields,count(*) AS copies \
+                         ORDER BY fields",
+                        property_groups,
+                    ),
+                    (
+                        "MATCH (n:L) RETURN keys(n) AS names,count(*) AS copies \
+                         ORDER BY names",
+                        if vertex.is_some() {
+                            vec![vec![Value(score_keys(true)), Count(5)]]
+                        } else {
+                            vec![
+                                vec![Value(score_keys(false)), Count(1)],
+                                vec![Value(score_keys(true)), Count(4)],
+                            ]
+                        },
+                    ),
+                    (
+                        "MATCH (n:L) RETURN collect(properties(n)) AS fields, \
+                         collect(DISTINCT properties(n)) AS distinct_fields,count(*) AS rows",
+                        vec![vec![
+                            Value(GraphValue::List(collected_fields.into_boxed_slice())),
+                            Value(GraphValue::List(distinct_fields.into_boxed_slice())),
+                            Count(5),
+                        ]],
+                    ),
+                    (
+                        "MATCH (n:L) RETURN collect(n) AS owners, \
+                         collect(properties(n)) AS fields",
+                        vec![vec![
+                            Value(GraphValue::List(
+                                (1_u128..=5).map(|id| GraphValue::Vertex(VId(id))).collect(),
+                            )),
+                            Value(GraphValue::List(vertex_fields.into_boxed_slice())),
+                        ]],
+                    ),
+                    (
+                        "MATCH (n:L) RETURN collect(keys(n)) AS names,collect(n) AS owners",
+                        vec![vec![
+                            Value(GraphValue::List(
+                                computed_source
+                                    .iter()
+                                    .map(|(_, id)| score_keys(*id != 1 || vertex.is_some()))
+                                    .collect(),
+                            )),
+                            Value(GraphValue::List(
+                                computed_source
+                                    .iter()
+                                    .map(|(_, id)| GraphValue::Vertex(VId(*id)))
+                                    .collect(),
+                            )),
+                        ]],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b) WITH r,properties(r) AS fields \
+                         ORDER BY r DESC SKIP 1 LIMIT 2 \
+                         RETURN collect(fields) AS fields,count(*) AS rows",
+                        vec![vec![
+                            Value(GraphValue::List(
+                                vec![score_map(Some(9)), score_map(edge)].into_boxed_slice(),
+                            )),
+                            Count(2),
+                        ]],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b)-[s:R]->(c) \
+                         RETURN properties(c) AS fields,count(*) AS copies",
+                        vec![vec![Value(score_map(Some(3))), Count(2)]],
                     ),
                     (
                         "MATCH (n:L) WITH [n] AS items UNWIND keys(items[0]) AS name \
@@ -350,6 +445,135 @@ fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() 
                 assert_eq!(pool.used(), 0);
             }
         }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_metadata_aggregate_inputs_keep_cumulative_allowances_and_empty_page_effects() {
+    use GraphAggregateValue::{Count, Value};
+
+    let ((), report) = run_async_under_lab(0xa8_0234, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, old, current) = fixture(&commit, true).await;
+        let authority = issuer();
+        let args = GqlParameters::new();
+        // Five visible source records and their five reached metadata reads
+        // share one allowance before grouping, even for a final empty page.
+        // Hidden vertices and property names must add neither rows nor reads.
+        for (operand, expected) in [
+            (
+                "properties(n)",
+                vec![
+                    vec![Value(score_map(Some(-1))), Count(1)],
+                    vec![Value(score_map(Some(1))), Count(1)],
+                    vec![Value(score_map(Some(2))), Count(1)],
+                    vec![Value(score_map(Some(3))), Count(2)],
+                ],
+            ),
+            ("keys(n)", vec![vec![Value(score_keys(true)), Count(5)]]),
+        ] {
+            for empty_page in [false, true] {
+                let page = if empty_page { " LIMIT 0" } else { "" };
+                let text = format!(
+                    "MATCH (n:L) RETURN {operand} AS metadata,count(*) AS copies \
+                     ORDER BY metadata{page}"
+                );
+                for (nodes, records) in [(10, 10), (9, 10), (10, 9)] {
+                    let token = authority.issue_at(&grant(nodes, 5), 100).unwrap();
+                    let pool = memory();
+                    let (mut ordered, files) = session(
+                        &commit,
+                        &cx,
+                        &vfs,
+                        &pool,
+                        &authority,
+                        &token,
+                        old,
+                        || 100,
+                        GqlQueryPolicy::new(records, 5, 1_000_000, 1_000_000),
+                    )
+                    .await;
+                    let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+                    let before = observations(&files);
+                    let bytes = pool.used();
+                    vfs.reset();
+                    let execution = ordered
+                        .execute_ordered_aggregate(&cx, &prepared, &args)
+                        .unwrap();
+                    assert_send(&execution);
+                    drop(execution);
+                    assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
+                    assert_eq!(observations(&files), before, "{text}");
+                    assert_eq!(pool.used(), bytes, "{text}");
+                    assert!(!ordered.is_closed());
+
+                    let result = ordered
+                        .execute_ordered_aggregate(&cx, &prepared, &args)
+                        .unwrap()
+                        .await;
+                    if nodes == 10 && records == 10 {
+                        let mut cursor = result.unwrap();
+                        assert_eq!(cursor.snapshot_seq(), old);
+                        let actual = aggregates(&mut cursor).await;
+                        if empty_page {
+                            assert!(actual.is_empty(), "{text}");
+                        } else {
+                            assert_eq!(actual, expected, "{text}");
+                        }
+                    } else if nodes == 9 {
+                        assert!(matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
+                            if matches!(*error, QueryError::Authorization(
+                                Error::LimitExceeded(LimitDimension::Nodes)))), "{text}");
+                    } else {
+                        assert!(matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
+                            if matches!(*error, QueryError::Set(fgdb_gql::GqlQueryError::Rows(error))
+                                if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
+                                    && error.limit == 9 && error.observed == 10)), "{text}");
+                    }
+                    assert!(!ordered.is_closed());
+                    drop(ordered);
+                    assert_eq!(pool.used(), 0);
+                }
+            }
+        }
+
+        let token = authority.issue_at(&grant(10, 5), 100).unwrap();
+        let pool = memory();
+        let (mut ordered, files) = session(
+            &commit,
+            &cx,
+            &vfs,
+            &pool,
+            &authority,
+            &token,
+            old,
+            || 100,
+            policy(5),
+        )
+        .await;
+        let selected = GqlParameters::new().with_uint64("cut", current.0).unwrap();
+        for text in [
+            "MATCH (n:L) FOR SYSTEM_TIME AS OF SEQ $cut \
+             RETURN properties(n) AS fields,count(*) AS copies LIMIT 0",
+            "MATCH (n:L) FOR SYSTEM_TIME AS OF SEQ $cut \
+             WITH properties(n) AS fields RETURN collect(fields) AS fields LIMIT 0",
+        ] {
+            let prepared = ordered.prepare(&cx, text, &selected).unwrap();
+            let before = observations(&files);
+            vfs.reset();
+            assert!(matches!(ordered.execute_ordered_aggregate(&cx, &prepared, &selected),
+                Err(NativeSpoolError::BufferedSession(error))
+                    if matches!(*error, AuthorizedBufferedError::DifferentCut { requested, bound }
+                        if requested == current && bound == old)), "{text}");
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
+            assert_eq!(observations(&files), before, "{text}");
+            assert!(!ordered.is_closed());
+        }
+        drop(ordered);
+        assert_eq!(pool.used(), 0);
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
@@ -678,7 +902,7 @@ fn cold_keys_keep_large_property_values_out_of_the_bounded_output_row() {
         edit.set_edge_property_value(EId(101), P, Some(value));
         let at = db.write(&commit, edit).await.unwrap();
         let authority = issuer();
-        let token = authority.issue_at(&grant(2, 1), 100).unwrap();
+        let token = authority.issue_at(&grant(10, 1), 100).unwrap();
         let pool = memory();
         let (scratch, _) = file(&cx, &pool).await;
         let (destination, _) = file(&cx, &pool).await;
@@ -734,6 +958,23 @@ fn cold_keys_keep_large_property_values_out_of_the_bounded_output_row() {
                 }
                 assert!(!ordered.is_closed());
             }
+        }
+        // Final scalar counts and LIMIT zero cannot bypass the original
+        // bounded metadata row before the aggregate consumes its input.
+        let args = GqlParameters::new();
+        for text in [
+            "MATCH (n:L) RETURN count(properties(n)) AS rows LIMIT 0",
+            "MATCH (n:L) WITH properties(n) AS fields RETURN count(fields) AS rows LIMIT 0",
+        ] {
+            let prepared = ordered.prepare(&cx, text, &args).unwrap();
+            let error = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &args)
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert!(matches!(error,
+                NativeSpoolError::RowTooLarge { bytes, limit: 512 } if bytes > 512), "{text}");
+            assert!(!ordered.is_closed());
         }
         drop(ordered);
         assert_eq!(pool.used(), 0);

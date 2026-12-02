@@ -54,6 +54,20 @@ impl PreparedGraphAggregate {
     /// occurrence order. Direct captured-edge collections consume complete
     /// canonical graph rows. Other collections keep their visitation-order proof.
     pub(crate) fn complete_group_relation(&self) -> Option<PreparedGraphSetAggregate> {
+        self.complete_group_relation_for_source(false)
+    }
+
+    /// Complete metadata uses the ordinary materialized element-map executor's
+    /// canonical whole-row order. Only the cold point-reader owner admits those
+    /// collections here; ordinary source profiles retain their existing proof.
+    pub(crate) fn complete_cold_group_relation(&self) -> Option<PreparedGraphSetAggregate> {
+        self.complete_group_relation_for_source(true)
+    }
+
+    fn complete_group_relation_for_source(
+        &self,
+        complete_metadata: bool,
+    ) -> Option<PreparedGraphSetAggregate> {
         if self.relational_input.is_some() {
             return None;
         }
@@ -84,7 +98,17 @@ impl PreparedGraphAggregate {
                     GlaOperator::ScanEdges { .. },
                     GlaOperator::CapturePath { start, segments, .. }
                 ] if start.ordinal() == 0 && matches!(segments.as_slice(), [end] if end.ordinal() == 1));
-            if !captured_edge {
+            // The element-map executor also materializes labels, types and
+            // complete properties before grouping, even for a vertex-only
+            // match. Their COLLECT order is the original canonical whole row,
+            // not identity order or the value of one aggregate argument.
+            // Computed inputs keep their separate leading-source-row proof.
+            let materialized_metadata = complete_metadata
+                && self.computed_input.is_none()
+                && (source.plan().projects_labels()
+                    || source.plan().projects_types()
+                    || source.plan().projects_property_maps());
+            if !captured_edge && !materialized_metadata {
                 return self.incremental_collection_relation();
             }
         }

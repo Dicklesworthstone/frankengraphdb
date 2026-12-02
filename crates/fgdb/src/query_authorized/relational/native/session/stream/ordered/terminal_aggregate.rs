@@ -156,21 +156,17 @@ pub(in super::super) struct BoundAggregateOrder {
 
 fn compile_graph_input(
     definition: &fgdb_gql::PreparedGraphAggregate,
-    allow_vertex_probes: bool,
+    cold_source: bool,
 ) -> core::result::Result<
     AsyncSpillAggregatePlan,
     fgdb_gql::spill_aggregate::SpillAggregateBuildError,
 > {
+    if cold_source {
+        return AsyncSpillAggregatePlan::compile_with_cold_element_metadata(definition);
+    }
     let input = definition.input_pattern();
-    let operators = input.plan().operators();
-    let vertex_probe = allow_vertex_probes
-        && matches!(operators.first(), Some(GlaOperator::ScanVertices))
-        && operators
-            .iter()
-            .any(|op| matches!(op, GlaOperator::Probe { .. }));
     // The complete relation preserves source occurrences before reduction.
-    // The cold host supplies independent incidence reads for vertex probes.
-    if definition.input_relation().is_some() || has_walk(input) || vertex_probe {
+    if definition.input_relation().is_some() || has_walk(input) {
         AsyncSpillAggregatePlan::compile_with_bounded_walks(definition).or_else(|_| {
             AsyncSpillAggregatePlan::compile_with_repeated_procedures_and_bounded_walks(definition)
         })
@@ -179,11 +175,29 @@ fn compile_graph_input(
     }
 }
 
+fn compile_relation_input(
+    definition: &fgdb_gql::PreparedGraphSetAggregate,
+    cold_source: bool,
+) -> core::result::Result<
+    AsyncSpillAggregatePlan,
+    fgdb_gql::spill_aggregate::SpillAggregateBuildError,
+> {
+    if cold_source {
+        AsyncSpillAggregatePlan::compile_relation_with_cold_element_metadata(definition)
+    } else {
+        AsyncSpillAggregatePlan::compile_relation_with_bounded_walks(definition).or_else(|_| {
+            AsyncSpillAggregatePlan::compile_relation_with_repeated_procedures_and_bounded_walks(
+                definition,
+            )
+        })
+    }
+}
+
 pub(in super::super) fn bind_aggregate_definition(
     prepared: &PreparedNativeRead,
     params: &GqlParameters,
     default: CommitSeq,
-    allow_vertex_probes: bool,
+    cold_source: bool,
 ) -> core::result::Result<BoundAggregateOrder, QueryError> {
     let unsupported = || QueryError::StreamingUnsupported {
         facade: prepared.facade_class(),
@@ -194,7 +208,7 @@ pub(in super::super) fn bind_aggregate_definition(
                 .bind_parameters(params)
                 .map_err(QueryError::PatternText)?;
             (
-                compile_graph_input(&definition, allow_vertex_probes),
+                compile_graph_input(&definition, cold_source),
                 template.columns(),
                 template.output_slots(),
                 default,
@@ -205,13 +219,7 @@ pub(in super::super) fn bind_aggregate_definition(
                 .bind_relation_parameters(params)
                 .map_err(QueryError::PipelineText)?;
             (
-                AsyncSpillAggregatePlan::compile_relation_with_bounded_walks(&definition).or_else(
-                    |_| {
-                        AsyncSpillAggregatePlan::compile_relation_with_repeated_procedures_and_bounded_walks(
-                            &definition,
-                        )
-                    },
-                ),
+                compile_relation_input(&definition, cold_source),
                 template.columns(),
                 template.output_slots(),
                 default,
@@ -223,16 +231,10 @@ pub(in super::super) fn bind_aggregate_definition(
                 .map_err(QueryError::TemporalText)?;
             let plan = match selected.aggregate() {
                 fgdb_gql::TemporalAggregatePlan::Graph(definition) => {
-                    compile_graph_input(definition, allow_vertex_probes)
+                    compile_graph_input(definition, cold_source)
                 }
                 fgdb_gql::TemporalAggregatePlan::Relation(definition) => {
-                    AsyncSpillAggregatePlan::compile_relation_with_bounded_walks(definition).or_else(
-                        |_| {
-                            AsyncSpillAggregatePlan::compile_relation_with_repeated_procedures_and_bounded_walks(
-                                definition,
-                            )
-                        },
-                    )
+                    compile_relation_input(definition, cold_source)
                 }
             };
             (

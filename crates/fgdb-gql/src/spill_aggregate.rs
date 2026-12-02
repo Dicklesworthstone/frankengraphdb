@@ -162,6 +162,51 @@ impl AsyncSpillAggregatePlan {
         Self::compile_relation(&relation)
     }
 
+    /// Compile complete aggregate input for the cold host's governed element
+    /// reader. Direct metadata leaves finish before grouping, argument DISTINCT
+    /// or collection. Preserve the complete native relation and its occurrence
+    /// order, including every inner order, page and computed expression.
+    ///
+    /// The host supplies the same snapshot, capability and cumulative controls
+    /// to every graph leaf, metadata read and reducer. It must admit all
+    /// procedure definitions before I/O. Ordinary aggregate profiles retain
+    /// their existing source requirements and refusal boundaries.
+    pub fn compile_with_cold_element_metadata(
+        aggregate: &PreparedGraphAggregate,
+    ) -> Result<Self, SpillAggregateBuildError> {
+        if let Some(relation) = aggregate.input_relation() {
+            let input = AsyncSpillSetPlan::compile_with_cold_element_metadata(relation)
+                .map_err(SpillAggregateBuildError::Relation)?;
+            let physical = aggregate
+                .prepare_complete_group_output()
+                .ok_or(SpillAggregateBuildError::Unsupported)?;
+            let definition = SpillAggregateDefinition::from_physical(physical)?;
+            return Ok(Self::Relation {
+                input: Box::new(input),
+                definition,
+            });
+        }
+        let relation = aggregate
+            .complete_cold_group_relation()
+            .ok_or(SpillAggregateBuildError::Unsupported)?;
+        Self::compile_relation_with_cold_element_metadata(&relation)
+    }
+
+    /// Source-aware counterpart for terminal aggregates over complete cold
+    /// relations. The selected source and point-reader stages share one cut;
+    /// completed groups keep their exact numeric and collection cells.
+    pub fn compile_relation_with_cold_element_metadata(
+        aggregate: &PreparedGraphSetAggregate,
+    ) -> Result<Self, SpillAggregateBuildError> {
+        let input = AsyncSpillSetPlan::compile_with_cold_element_metadata(aggregate.input())
+            .map_err(SpillAggregateBuildError::Relation)?;
+        let definition = SpillAggregateDefinition::from_relation(aggregate)?;
+        Ok(Self::Relation {
+            input: Box::new(input),
+            definition,
+        })
+    }
+
     /// Compile for the buffered host's additional bounded path source. Walk
     /// occurrences complete through the ordinary external relation before
     /// exact reduction; the physical traversal order never becomes COLLECT's
