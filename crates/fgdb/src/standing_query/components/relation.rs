@@ -207,11 +207,12 @@ impl State {
         &mut self,
         cx: &CommitCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
         sources: &[StandingQuery],
         meter: &mut Meter<'_>,
     ) -> Result<(), StandingQueryFailure> {
         let Some(definition) = self.relation.selected() else {
-            return self.maintain(cx, batch, meter);
+            return self.maintain(cx, batch, topology, meter);
         };
         meter.charge(ZSetEvent::Work)?;
         let at = batch.commit_seq();

@@ -1396,13 +1396,13 @@ pub(crate) fn publish(
                 query.maintain(cx, effective_batch, topology, &mut meter)
             }
             StandingQuery::TriangleCounts(query) => {
-                query.maintain_with_sources(cx, effective_batch, prior, &mut meter)
+                query.maintain_with_sources(cx, effective_batch, topology, prior, &mut meter)
             }
             StandingQuery::Components(query) => {
-                query.maintain_with_sources(cx, effective_batch, prior, &mut meter)
+                query.maintain_with_sources(cx, effective_batch, topology, prior, &mut meter)
             }
             StandingQuery::CoreNumbers(query) => {
-                query.maintain_with_sources(cx, effective_batch, prior, &mut meter)
+                query.maintain_with_sources(cx, effective_batch, topology, prior, &mut meter)
             }
             StandingQuery::ShortestPaths(query) => {
                 query.maintain(effective_batch, prior, &mut meter)

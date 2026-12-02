@@ -67,6 +67,7 @@ impl State {
         &mut self,
         cx: &CommitCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
         meter: &mut Meter<'_>,
     ) -> Result<(), StandingQueryFailure> {
         let Input::Committed(input) = &mut self.input else {
@@ -76,9 +77,7 @@ impl State {
             return Err(StandingQueryFailure::InvalidDelta);
         }
         recursive::observe_batch(batch, meter)?;
-        let input = input
-            .prepare_committed_successor(cx, batch, LIMBS, &mut |event| meter.charge(event))
-            .map_err(components::input_error)?;
+        let input = components::prepare_topology_successor(input, cx, batch, topology, meter)?;
         // Global vertex membership is projected only after full batch admission.
         let vertices = components::vertex_delta(batch, meter)?;
         let edges = components::project(input.delta(), self.relation, meter)?;
@@ -100,11 +99,12 @@ impl State {
         &mut self,
         cx: &CommitCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
         sources: &[StandingQuery],
         meter: &mut Meter<'_>,
     ) -> Result<(), StandingQueryFailure> {
         let Some(definition) = self.selected else {
-            return self.maintain(cx, batch, meter);
+            return self.maintain(cx, batch, topology, meter);
         };
         meter.charge(ZSetEvent::Work)?;
         let at = batch.commit_seq();

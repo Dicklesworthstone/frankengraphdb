@@ -223,7 +223,7 @@ impl State {
                 stats: self.stats,
                 checkpoint: &mut checkpoint,
             };
-            match self.maintain(commit, batch, &mut meter) {
+            match self.maintain(commit, batch, None, &mut meter) {
                 Ok(()) => {
                     self.frontier = batch.commit_seq();
                     self.stats = meter.stats;

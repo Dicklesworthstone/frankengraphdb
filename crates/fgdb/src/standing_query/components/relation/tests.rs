@@ -587,7 +587,13 @@ fn schema_quota_and_parent_failure_are_explicit_and_rebuild_keeps_the_selected_m
                 checkpoint: &mut checkpoint,
             };
             assert_eq!(
-                lagging.maintain_with_sources(&commit, batch, &db.standing_queries, &mut meter),
+                lagging.maintain_with_sources(
+                    &commit,
+                    batch,
+                    None,
+                    &db.standing_queries,
+                    &mut meter
+                ),
                 Err(StandingQueryFailure::DependencyUnavailable)
             );
         }

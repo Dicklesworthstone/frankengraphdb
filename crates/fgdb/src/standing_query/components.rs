@@ -8,7 +8,9 @@ mod rows;
 
 use super::*;
 use crate::gql_exec::source::{self, SourceEvent};
-use fgdb_delta_types::zset::committed::{CommittedEdgeInput, EdgeInputError, EdgeTuple};
+use fgdb_delta_types::zset::committed::{
+    CommittedEdgeInput, EdgeInputError, EdgeInputUpdate, EdgeTuple,
+};
 use fgdb_delta_types::zset::components::strong::{
     IncrementalStrongComponents, StrongComponentUpdate,
 };
@@ -203,6 +205,29 @@ pub(super) fn input_error(error: EdgeInputError<StandingQueryFailure>) -> Standi
         _ => StandingQueryFailure::InvalidDelta,
     }
 }
+
+/// Admit one complete topology tick before deriving vertices or selected
+/// edges from it. Catalog evidence authorizes only its exact borrowed batch:
+/// pairing one batch's edge update with another's vertex delta would violate
+/// the shared publication boundary even if their sequence numbers match.
+pub(super) fn prepare_topology_successor<'a>(
+    input: &'a mut CommittedEdgeInput,
+    cx: &CommitCx,
+    batch: &LogicalDeltaBatch,
+    topology: Option<&CommittedSchemaCompatibility<'_>>,
+    meter: &mut Meter<'_>,
+) -> Result<EdgeInputUpdate<'a>, StandingQueryFailure> {
+    let mut control = |event| meter.charge(event);
+    match topology {
+        Some(proof) if proof.matches_batch(batch) => {
+            input.prepare_catalog_successor(cx, proof, LIMBS, &mut control)
+        }
+        Some(_) => return Err(StandingQueryFailure::InvalidDelta),
+        None => input.prepare_committed_successor(cx, batch, LIMBS, &mut control),
+    }
+    .map_err(input_error)
+}
+
 pub(super) fn component_error(error: ComponentError<StandingQueryFailure>) -> StandingQueryFailure {
     match error {
         ComponentError::Delta(error) => zset_error(error),
@@ -284,6 +309,7 @@ impl State {
         &mut self,
         cx: &CommitCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
         meter: &mut Meter<'_>,
     ) -> Result<(), StandingQueryFailure> {
         let Input::Graph(source) = &mut self.input else {
@@ -295,9 +321,7 @@ impl State {
         }
         recursive::observe_batch(batch, meter)?;
         // Validate the whole batch BEFORE filtering its topology or vertices.
-        let input = source
-            .prepare_committed_successor(cx, batch, LIMBS, &mut |event| meter.charge(event))
-            .map_err(input_error)?;
+        let input = prepare_topology_successor(source, cx, batch, topology, meter)?;
         let vertices = vertex_delta(batch, meter)?;
         let edges = project(input.delta(), relation, meter)?;
         let _ = self.components.apply(

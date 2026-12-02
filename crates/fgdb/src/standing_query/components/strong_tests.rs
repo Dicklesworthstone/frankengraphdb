@@ -338,7 +338,7 @@ fn every_composed_interruption_and_exact_budget_preserves_input_kernel_and_sink(
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            success.maintain(&commit, batch, &mut meter).unwrap();
+            success.maintain(&commit, batch, None, &mut meter).unwrap();
             meter.stats
         };
         assert_eq!(success.components, expected.components);
@@ -363,7 +363,7 @@ fn every_composed_interruption_and_exact_budget_preserves_input_kernel_and_sink(
                     checkpoint: &mut checkpoint,
                 };
                 assert_eq!(
-                    state.maintain(&commit, batch, &mut meter),
+                    state.maintain(&commit, batch, None, &mut meter),
                     Err(StandingQueryFailure::Interrupted)
                 );
             }
@@ -398,7 +398,7 @@ fn every_composed_interruption_and_exact_budget_preserves_input_kernel_and_sink(
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            let result = state.maintain(&commit, batch, &mut meter);
+            let result = state.maintain(&commit, batch, None, &mut meter);
             if let Some(reason) = refusal {
                 assert_eq!(result, Err(reason));
                 unchanged(&state, &before);

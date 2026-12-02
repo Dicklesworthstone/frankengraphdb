@@ -131,7 +131,7 @@ fn composed_refusals(native_rows: bool) {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            state.maintain(&commit, batch, &mut meter).unwrap();
+            state.maintain(&commit, batch, None, &mut meter).unwrap();
             meter.stats
         };
         assert_eq!(state.rows, expected.rows);
@@ -157,7 +157,7 @@ fn composed_refusals(native_rows: bool) {
                     checkpoint: &mut checkpoint,
                 };
                 assert_eq!(
-                    state.maintain(&commit, batch, &mut meter),
+                    state.maintain(&commit, batch, None, &mut meter),
                     Err(StandingQueryFailure::Interrupted)
                 );
             }
@@ -192,7 +192,7 @@ fn composed_refusals(native_rows: bool) {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            let outcome = state.maintain(&commit, batch, &mut meter);
+            let outcome = state.maintain(&commit, batch, None, &mut meter);
             if let Some(error) = expected_error {
                 assert_eq!(outcome, Err(error));
                 unchanged(&state, &before);

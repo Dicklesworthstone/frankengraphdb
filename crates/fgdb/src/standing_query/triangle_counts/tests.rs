@@ -82,7 +82,7 @@ fn every_input_kernel_counter_sink_and_final_refusal_preserves_the_accepted_gene
                     stats: StandingQueryStats::default(),
                     checkpoint: &mut checkpoint,
                 };
-                accepted.maintain(&commit, batch, &mut meter).unwrap();
+                accepted.maintain(&commit, batch, None, &mut meter).unwrap();
                 meter.stats
             };
             assert!(calls > 0 && stats.work_units > 0 && stats.scratch_entries > 0);
@@ -108,7 +108,7 @@ fn every_input_kernel_counter_sink_and_final_refusal_preserves_the_accepted_gene
                     checkpoint: &mut checkpoint,
                 };
                 assert_eq!(
-                    state.maintain(&commit, batch, &mut meter),
+                    state.maintain(&commit, batch, None, &mut meter),
                     Err(StandingQueryFailure::Interrupted)
                 );
                 assert_eq!(seen, stop);
@@ -142,7 +142,7 @@ fn every_input_kernel_counter_sink_and_final_refusal_preserves_the_accepted_gene
                     stats: StandingQueryStats::default(),
                     checkpoint: &mut checkpoint,
                 };
-                let result = state.maintain(&commit, batch, &mut meter);
+                let result = state.maintain(&commit, batch, None, &mut meter);
                 if let Some(error) = error {
                     assert_eq!(result, Err(error));
                     unchanged(&state, &before);
@@ -456,7 +456,7 @@ fn clustering_degree_only_tick_work_is_independent_of_unrelated_isolates() {
                 stats: StandingQueryStats::default(),
                 checkpoint: &mut checkpoint,
             };
-            state.maintain(&commit, batch, &mut meter).unwrap();
+            state.maintain(&commit, batch, None, &mut meter).unwrap();
             assert_eq!(state.delta().unwrap().len(), 2);
             assert_eq!(state.triangles.total(), &ZWeight::ONE);
             assert_eq!(
@@ -588,7 +588,7 @@ fn malformed_selected_endpoints_cascades_and_unselected_edge_ids_never_publish()
                 checkpoint: &mut checkpoint,
             };
             assert_eq!(
-                state.maintain(&commit, &malformed_batch, &mut meter),
+                state.maintain(&commit, &malformed_batch, None, &mut meter),
                 Err(StandingQueryFailure::InvalidDelta),
                 "case {malformed}"
             );
@@ -1070,7 +1070,13 @@ fn selected_admission_and_dependency_failures_preserve_the_accepted_generation()
                     checkpoint: &mut checkpoint,
                 };
                 assert_eq!(
-                    state.maintain_with_sources(&commit, batch, &db.standing_queries, &mut meter,),
+                    state.maintain_with_sources(
+                        &commit,
+                        batch,
+                        None,
+                        &db.standing_queries,
+                        &mut meter,
+                    ),
                     Err(StandingQueryFailure::DependencyUnavailable)
                 );
                 unchanged(&state, &before);
@@ -1090,7 +1096,7 @@ fn selected_admission_and_dependency_failures_preserve_the_accepted_generation()
                 checkpoint: &mut checkpoint,
             };
             assert_eq!(
-                state.maintain_with_sources(&commit, batch, &db.standing_queries, &mut meter),
+                state.maintain_with_sources(&commit, batch, None, &db.standing_queries, &mut meter),
                 Err(StandingQueryFailure::DependencyUnavailable),
                 "a rebaseline must never stand in for a missing derivative"
             );

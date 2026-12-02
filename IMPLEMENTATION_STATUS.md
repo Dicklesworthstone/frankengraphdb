@@ -1,6 +1,6 @@
 # FrankenGraphDB Implementation Status
 
-Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-11-30 (qualification is stated separately).
+Capability baseline: unreleased `main`. Each section carries the date it was last re-derived from the code; the latest source review is 2026-12-01 (qualification is stated separately).
 
 This document is the compact, agent-facing map of **what executes now**, **where each live behavior is owned**, **what its evidence proves**, and **what remains target architecture**. The comprehensive plan remains normative for the finished system; this file records the present inhabitable subset.
 
@@ -11,6 +11,34 @@ FrankenGraphDB is not yet a released graph-database product. There are no tagged
 The repository contains real durable mechanisms and executable cross-layer paths. It does **not** yet contain the complete W10 surface, full ISO GQL, GLA/Loom physical execution, full SSI, or the distributed and incremental system described by the plan.
 
 ## Live product verticals
+
+### Live topology analytics across additive catalog changes — qualification pending
+
+Direct weak and strong components, directed and undirected core numbers,
+per-vertex triangle counts and clustering now consume the same exact-batch
+catalog compatibility evidence as reachability and triangle triples. Adding an
+immutable name or raising an allocation floor no longer invalidates those
+numeric-ID arrangements. Writes prepared under an earlier compatible catalog
+epoch and subsequent current-epoch writes retain their ordinary semantics.
+
+The shared input admission checks that the proof borrows the exact batch before
+combining its edge derivative with vertex lifetime changes. Missing evidence
+keeps strict schema admission; mismatched batches and malformed schema changes
+refuse. Capability-projected batches do not inherit a proof for the unfiltered
+batch. Existing input, kernel and output guards still publish atomically.
+Detached checkpoint replay retains its conservative rebuild fallback.
+
+The public regression covers every affected family, selected shortest
+distances, downstream aggregates and replay rows through name and floor
+changes, older prepared writes and cross-relation cascades. Negative controls
+cover missing or substituted evidence, malformed schema transitions, each
+cancellation callback, and exact versus one-short work and scratch allowances.
+Pinned scoped formatting, whitespace checks and independent source review
+completed; the static Rust scan ran with its Cargo phases unavailable.
+Native compilation, Clippy, runtime tests and full exact-tree qualification
+remain unrun after dependency-fetch interruptions and executor loss. Keep
+`fgdb-live-topology-catalog-cu13u` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
 
 ### Native FGP over HTTP/2 — qualification pending
 

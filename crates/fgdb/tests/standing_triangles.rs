@@ -687,8 +687,13 @@ fn typed_access_and_foreign_handles_refuse_without_disrupting_healthy_views() {
 
 #[test]
 fn live_numeric_topology_follows_catalog_ticks_and_older_prepared_writes() {
+    use fgdb::{QueryResult, QueryValue};
     use fgdb_delta_types::LabelId;
     use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::zset::components::kcore::CoreProjection;
+    use fgdb_gql::algebra::GraphValue;
+    use fgdb_gql::{GqlParameters, GraphSymbol, GraphSymbolKind};
+    use fgdb_types::CanonicalF64;
 
     let ((), report) = run_async_under_lab(0x7472_6906, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
@@ -708,7 +713,58 @@ fn live_numeric_topology_follows_catalog_ticks_and_older_prepared_writes() {
             .register_standing_triangles(&cx, R, quantifier, policy())
             .unwrap();
         let reachability = db.register_standing_reachability(&cx, R, policy()).unwrap();
-        let verify = |db: &Database<MemVfs>, at, pairs: &[(u128, u128)], total| {
+        let weak = [Some(R), None].map(|relation| {
+            db.register_standing_components(&cx, relation, policy())
+                .unwrap()
+        });
+        let strong = [Some(R), None].map(|relation| {
+            db.register_standing_strong_components(&cx, relation, policy())
+                .unwrap()
+        });
+        let cores = [CoreProjection::Undirected, CoreProjection::Directed].map(|projection| {
+            db.register_standing_projected_core_numbers(&cx, R, projection, policy())
+                .unwrap()
+        });
+        let mut counted = Vec::new();
+        for relation in [Some(R), None] {
+            counted.push((
+                false,
+                db.register_standing_triangle_counts(&cx, relation, policy())
+                    .unwrap(),
+            ));
+            counted.push((
+                true,
+                db.register_standing_clustering_coefficients(&cx, relation, policy())
+                    .unwrap(),
+            ));
+        }
+        let replays: Vec<_> = counted
+            .iter()
+            .map(|(_, handle)| {
+                db.register_standing_replay(&cx, handle, 8, 100, 10_000, policy())
+                    .unwrap()
+            })
+            .collect();
+        let params = GqlParameters::new();
+        let symbols = |kind, name: &str| match (kind, name) {
+            (GraphSymbolKind::Relation, "R") => Some(GraphSymbol::Relation(R)),
+            _ => None,
+        };
+        // Distances already consume a selected row parent. Exercise that
+        // source and downstream aggregation through the same catalog ticks.
+        let distance_text = "CALL fnx.single_source_shortest_path_length(\
+            source => 1, relation => 'R', parallel => 'collapse') \
+            YIELD vertex,distance RETURN distance,COUNT(*) AS members \
+            GROUP BY distance ORDER BY distance LIMIT 8";
+        let distances = db
+            .register_standing_native(&cx, distance_text, &params, symbols, policy())
+            .unwrap();
+        let verify = |db: &Database<MemVfs>,
+                      at,
+                      pairs: &[(u128, u128)],
+                      total,
+                      fourth_root,
+                      expected: &[(u128, u64, i64, f64)]| {
             check(db, &cx, &triangles, R, quantifier);
             assert_eq!(
                 db.standing_triangle_total(&cx, &triangles)
@@ -727,10 +783,101 @@ fn live_numeric_topology_follows_catalog_ticks_and_older_prepared_writes() {
                 })
                 .collect();
             assert_eq!(actual, pairs);
+            for handle in &weak {
+                let view = db.standing_components(&cx, handle).unwrap();
+                assert_eq!(view.frontier(), at);
+                assert_eq!(view.rows().len(), expected.len());
+                for &(vertex, _, _, _) in expected {
+                    let representative = if vertex == 4 { fourth_root } else { 1 };
+                    assert_eq!(
+                        db.standing_component(&cx, handle, VId(vertex)).unwrap(),
+                        Some(VId(representative))
+                    );
+                }
+            }
+            for handle in &strong {
+                let view = db.standing_components(&cx, handle).unwrap();
+                assert_eq!(view.frontier(), at);
+                assert_eq!(view.rows().len(), expected.len());
+                // Every revision of this fixture remains a directed DAG.
+                for &(vertex, _, _, _) in expected {
+                    assert_eq!(
+                        db.standing_component(&cx, handle, VId(vertex)).unwrap(),
+                        Some(VId(vertex))
+                    );
+                }
+            }
+            for handle in &cores {
+                let view = db.standing_core_numbers(&cx, handle).unwrap();
+                assert_eq!(view.frontier(), at);
+                assert_eq!(view.rows().len(), expected.len());
+                for &(vertex, core, _, _) in expected {
+                    assert_eq!(
+                        db.standing_core_number(&cx, handle, VId(vertex)).unwrap(),
+                        Some(core)
+                    );
+                }
+            }
+            for (clustering, handle) in &counted {
+                let (frontier, rows) = db.standing_native_bag(&cx, handle, policy()).unwrap();
+                assert_eq!(frontier, at);
+                let actual: BTreeMap<_, _> = rows
+                    .iter()
+                    .map(|(row, weight)| {
+                        assert_eq!(weight.to_i128(), Some(1));
+                        let [
+                            QueryValue::Value(GraphValue::Vertex(vertex)),
+                            QueryValue::Value(GraphValue::Scalar(value)),
+                        ] = row.as_slice()
+                        else {
+                            panic!("numeric topology row: {row:?}");
+                        };
+                        (*vertex, value.clone())
+                    })
+                    .collect();
+                let expected: BTreeMap<_, _> = expected
+                    .iter()
+                    .map(|&(vertex, _, count, score)| {
+                        let value = if *clustering {
+                            CanonicalScalar::Float(CanonicalF64::new(score))
+                        } else {
+                            CanonicalScalar::Int(count)
+                        };
+                        (VId(vertex), value)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+            let QueryResult::Rows { mut rows, .. } = db
+                .query(&cx, distance_text, &params, symbols, policy())
+                .unwrap()
+            else {
+                panic!("distance aggregate rows");
+            };
+            rows.sort();
+            let (frontier, maintained) = db.standing_native_bag(&cx, &distances, policy()).unwrap();
+            assert_eq!(frontier, at);
+            let actual: Vec<_> = maintained
+                .iter()
+                .map(|(row, weight)| {
+                    assert_eq!(weight.to_i128(), Some(1));
+                    row.clone()
+                })
+                .collect();
+            assert_eq!(actual, rows);
+            for replay in &replays {
+                assert_eq!(db.standing_replay_window(&cx, replay).unwrap().frontier, at);
+            }
         };
         let initial = [(1, 2), (1, 3), (2, 3)];
         let expanded = [(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)];
-        verify(&db, CommitSeq(1), &initial, 1);
+        let initial_values = [
+            (1, 2, 1, 1.0),
+            (2, 2, 1, 1.0),
+            (3, 2, 1, 1.0),
+            (4, 0, 0, 0.0),
+        ];
+        verify(&db, CommitSeq(1), &initial, 1, 4, &initial_values);
 
         let mut old = WriteBatch::new(R);
         old.add_edge(EId(4), VId(3), VId(4), vec![]);
@@ -740,17 +887,72 @@ fn live_numeric_topology_follows_catalog_ticks_and_older_prepared_writes() {
             .bind_all([("Added", CatalogSymbol::Label(LabelId(1)))])
             .unwrap();
         db.register_symbols(&commit, &catalog).await.unwrap();
-        verify(&db, CommitSeq(2), &initial, 1);
+        verify(&db, CommitSeq(2), &initial, 1, 4, &initial_values);
+        for replay in &replays {
+            let tick = db
+                .standing_replay_next(&cx, replay, CommitSeq(1), policy())
+                .unwrap()
+                .unwrap();
+            assert_eq!(tick.frontier(), CommitSeq(2));
+            assert!(tick.rows().is_empty());
+        }
 
         assert_eq!(
             db.commit_prepared(&commit, old).await.unwrap(),
             CommitSeq(3)
         );
-        verify(&db, CommitSeq(3), &expanded, 1);
+        verify(
+            &db,
+            CommitSeq(3),
+            &expanded,
+            1,
+            1,
+            &[
+                (1, 2, 1, 1.0),
+                (2, 2, 1, 1.0),
+                (3, 2, 1, 1.0 / 3.0),
+                (4, 1, 0, 0.0),
+            ],
+        );
         let mut current = WriteBatch::new(R);
         current.add_edge(EId(5), VId(1), VId(4), vec![]);
         assert_eq!(db.write(&commit, current).await.unwrap(), CommitSeq(4));
-        verify(&db, CommitSeq(4), &expanded, 2);
+        let current_values = [
+            (1, 2, 2, 2.0 / 3.0),
+            (2, 2, 1, 1.0),
+            (3, 2, 2, 2.0 / 3.0),
+            (4, 2, 1, 1.0),
+        ];
+        verify(&db, CommitSeq(4), &expanded, 2, 1, &current_values);
+
+        let mut floors = SymbolCatalog::default();
+        floors.reserve_through(CatalogSymbol::Property(PropertyKeyId(99)));
+        assert_eq!(
+            db.register_symbols(&commit, &floors).await.unwrap(),
+            CommitSeq(5)
+        );
+        verify(&db, CommitSeq(5), &expanded, 2, 1, &current_values);
+        for replay in &replays {
+            let tick = db
+                .standing_replay_next(&cx, replay, CommitSeq(4), policy())
+                .unwrap()
+                .unwrap();
+            assert_eq!(tick.frontier(), CommitSeq(5));
+            assert!(tick.rows().is_empty());
+        }
+        // A later cross-relation cascade proves the source's retained edge
+        // identities and vertex lifetimes still agree after both epoch shifts.
+        let mut delete = WriteBatch::new(S);
+        delete.delete_vertex(VId(3));
+        assert_eq!(db.write(&commit, delete).await.unwrap(), CommitSeq(6));
+        verify(
+            &db,
+            CommitSeq(6),
+            &[(1, 2), (1, 4)],
+            0,
+            1,
+            &[(1, 1, 0, 0.0), (2, 1, 0, 0.0), (4, 1, 0, 0.0)],
+        );
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }

@@ -489,7 +489,9 @@ fn every_composed_checkpoint_and_exact_budget_preserves_both_membership_outputs(
                     stats: StandingQueryStats::default(),
                     checkpoint: &mut checkpoint,
                 };
-                successful.maintain(&commit, batch, &mut meter).unwrap();
+                successful
+                    .maintain(&commit, batch, None, &mut meter)
+                    .unwrap();
                 meter.stats
             };
             assert_eq!(successful.rows, expected.rows);
@@ -514,7 +516,7 @@ fn every_composed_checkpoint_and_exact_budget_preserves_both_membership_outputs(
                         checkpoint: &mut checkpoint,
                     };
                     assert_eq!(
-                        state.maintain(&commit, batch, &mut meter),
+                        state.maintain(&commit, batch, None, &mut meter),
                         Err(StandingQueryFailure::Interrupted)
                     );
                 }
@@ -549,7 +551,7 @@ fn every_composed_checkpoint_and_exact_budget_preserves_both_membership_outputs(
                     stats: StandingQueryStats::default(),
                     checkpoint: &mut checkpoint,
                 };
-                let result = state.maintain(&commit, batch, &mut meter);
+                let result = state.maintain(&commit, batch, None, &mut meter);
                 assert_eq!(result, failure.map_or(Ok(()), Err));
                 if failure.is_some() {
                     unchanged(&state, &before);
@@ -572,7 +574,7 @@ fn every_composed_checkpoint_and_exact_budget_preserves_both_membership_outputs(
                         stats: StandingQueryStats::default(),
                         checkpoint: &mut checkpoint,
                     };
-                    state.maintain(&commit, batch, &mut meter)
+                    state.maintain(&commit, batch, None, &mut meter)
                 }));
                 assert!(panicked.is_err());
                 unchanged(&state, &before);
