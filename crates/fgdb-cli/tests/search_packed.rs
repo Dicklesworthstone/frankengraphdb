@@ -339,6 +339,64 @@ fn checkpointed_search_reopens_catches_up_and_matches_fresh_retrieval() {
 }
 
 #[test]
+fn graph_fusion_reuses_the_checkpoint_and_tracks_edge_only_commits() {
+    let db = Fixture::new();
+    db.seed();
+    db.okay("write", &["CREATE (:Document {name:'destination'})"]);
+    let destination = db.okay("query", &["MATCH (v:Document {name:'destination'}) RETURN v"]);
+    let endpoint = first_vertex(&destination);
+    let vector = db.search(true, &["--k", "1"]);
+    let seed = first_vertex(&vector);
+    let retrieval = ["--text", "graph", "--text-property", "bio", "--k", "3"];
+    // Populate the same durable search lanes using an ordinary two-lane request.
+    let cached = [&retrieval[..], &["--index-checkpoint", "documents"]].concat();
+    assert_eq!(db.search(true, &cached), db.search(true, &retrieval));
+
+    let graph = [
+        &retrieval[..],
+        &[
+            "--expand-from",
+            seed,
+            "--max-hops",
+            "2",
+            "--expand-relation",
+            "LINK",
+            "--eligible",
+            endpoint,
+        ],
+    ]
+    .concat();
+    let cached_graph = [&graph[..], &["--index-checkpoint", "documents"]].concat();
+    let before = db.search(true, &cached_graph);
+    assert_eq!(before, db.search(true, &graph));
+    assert!(rows(&before).is_empty());
+
+    // Only topology changes. The seed and the intermediate vertex are both
+    // ineligible, and the selected endpoint has no text or vector property.
+    let write = db.okay(
+        "write",
+        &[
+            "MATCH (m:Document {name:'middle'}), (d:Document {name:'destination'}) CREATE (m)-[:LINK]->(d)",
+        ],
+    );
+    let expected = db.search(true, &graph);
+    assert_eq!(
+        terminal_number(&expected, "seq"),
+        terminal_number(&write, "seq")
+    );
+    assert_eq!(first_vertex(&expected), endpoint);
+    assert_eq!(rows(&expected).len(), 1);
+    assert!(rows(&expected)[0].ends_with(r#"{"type":"int","value":"2"}]}"#));
+    let root = std::fs::read(db.root.join("db/manifest.root")).unwrap();
+    assert_eq!(db.search(true, &cached_graph), expected);
+    assert_eq!(db.search(true, &cached_graph), expected);
+    assert_eq!(
+        std::fs::read(db.root.join("db/manifest.root")).unwrap(),
+        root
+    );
+}
+
+#[test]
 fn checkpointed_search_recovers_corruption_and_does_not_rewrite_a_current_cache() {
     let db = Fixture::new();
     db.seed();
@@ -393,11 +451,16 @@ fn checkpointed_search_recovers_corruption_and_does_not_rewrite_a_current_cache(
 
 #[test]
 fn checkpointed_search_rejects_incompatible_modes_before_opening_graph_storage() {
-    for extra in [
-        vec!["--index-checkpoint", ""],
-        vec!["--index-checkpoint", "../outside"],
-        vec!["--index-checkpoint", "cache", "--index-checkpoint", "other"],
-        vec!["--index-checkpoint", "cache", "--as-of", "0"],
+    let text = ["--text", "graph", "--text-property", "bio"];
+    for args in [
+        [&text[..], &["--index-checkpoint", ""]].concat(),
+        [&text[..], &["--index-checkpoint", "../outside"]].concat(),
+        [
+            &text[..],
+            &["--index-checkpoint", "cache", "--index-checkpoint", "other"],
+        ]
+        .concat(),
+        [&text[..], &["--index-checkpoint", "cache", "--as-of", "0"]].concat(),
         vec![
             "--index-checkpoint",
             "cache",
@@ -408,8 +471,6 @@ fn checkpointed_search_rejects_incompatible_modes_before_opening_graph_storage()
         ],
     ] {
         let db = Fixture::new();
-        let mut args = vec!["--text", "graph", "--text-property", "bio"];
-        args.extend(extra);
         let result = db.command("search", &args);
         assert_eq!(result.status.code(), Some(2), "{result:?}");
         assert!(!db.root.join("db").exists());

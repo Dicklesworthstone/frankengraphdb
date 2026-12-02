@@ -723,7 +723,8 @@ fgdb search --db mydb.fgdbdir --key-file fgdb.keys --property title=1 --property
   --index-checkpoint documents --k 5
 # Explicitly takes the writer lease, but does not append a graph commit.
 # Missing, corrupt or incompatible caches rebuild; current healthy caches are
-# reused without rewriting. Cannot combine with --as-of or graph expansion.
+# reused without rewriting. Add --expand-from <vid> --max-hops <n> to fuse
+# current graph neighbors with these cached lanes at the same commit sequence.
 
 # Restrict result endpoints before candidate limits (use IDs from your database)
 fgdb search --db mydb.fgdbdir --key-file fgdb.keys --property title=1 --property x=2 \

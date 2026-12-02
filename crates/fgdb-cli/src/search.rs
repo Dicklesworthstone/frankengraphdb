@@ -54,7 +54,8 @@
 //! Requested text/vector indexes are built for this one call unless
 //! `--index-checkpoint <name>` explicitly opens a writer to restore/catch up
 //! and persist a named current-generation index. This option does not advance
-//! the graph sequence and does not support historical or graph-fused searches.
+//! the graph sequence. Graph fusion pairs the restored lanes with the current
+//! topology at the same sequence.
 //! Ordinary searches retain their read-only open. Graph-only
 //! retrieval uses topology at the same cut; every result describes the reported
 //! `seq`. All modes retain native work, staging and output limits.
@@ -64,7 +65,7 @@ use fgdb_beacon::expansion::{ExpansionDirection, ExpansionLimits, ExpansionSpec}
 use fgdb_beacon::read::{Projection, ReadOptions, ReadPolicy, Rows, Search, VectorEncoding};
 use fgdb_beacon::{
     BooleanTextQuery, DistanceMetric, EditDistance, ExactHybridQuery, ExactRrfProfile,
-    GraphHybridQuery, HnswConfig, IndexConfig, TextMatch, VectorSearch,
+    GraphHybridHit, GraphHybridQuery, HnswConfig, IndexConfig, TextMatch, VectorSearch,
 };
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
 use fgdb_types::{CommitCx, CommitSeq, QueryCx, VId};
@@ -397,6 +398,27 @@ struct GraphLane {
     weight: u16,
 }
 
+impl GraphLane {
+    fn query<'a>(&self, prepared: &'a Prepared) -> Result<GraphHybridQuery<'a>, Failure> {
+        Ok(GraphHybridQuery {
+            retrieval: prepared.retrieval()?,
+            graph_candidates: self.candidates,
+            graph_weight: self.weight,
+        })
+    }
+
+    fn expansion(&self) -> ExpansionSpec<'_, RelationId> {
+        ExpansionSpec {
+            seeds: &self.seeds,
+            relation: self.relation,
+            direction: self.direction,
+            max_hops: self.max_hops,
+            include_seeds: self.include_seeds,
+            limits: ExpansionLimits::default(),
+        }
+    }
+}
+
 /// A validated search, resolved before the database opens so a refused input
 /// never touches storage.
 pub(super) struct Prepared {
@@ -419,9 +441,9 @@ fn property(name: &str, bindings: &BTreeMap<String, u64>) -> Result<PropertyKeyI
 
 pub(super) fn prepare(options: &Options) -> Result<Prepared, Failure> {
     let flags = &options.search;
-    if flags.index_checkpoint.is_some() && (flags.as_of.is_some() || flags.expand_from.is_some()) {
+    if flags.index_checkpoint.is_some() && flags.as_of.is_some() {
         return Err(Failure::usage(
-            "--index-checkpoint requires current text/vector retrieval without --as-of or graph expansion",
+            "--index-checkpoint requires current retrieval without --as-of",
         ));
     }
     let k = flags.k.unwrap_or(10);
@@ -665,6 +687,11 @@ pub(super) fn prepare(options: &Options) -> Result<Prepared, Failure> {
             (Some((text, _)), None) => Lanes::Text(text, text_mode),
             (None, Some((vector, _))) => Lanes::Vector(vector, vector_mode),
             (None, None) => {
+                if flags.index_checkpoint.is_some() {
+                    return Err(Failure::usage(
+                        "--index-checkpoint requires a text or vector lane",
+                    ));
+                }
                 let graph = graph.as_ref().ok_or_else(|| {
                 Failure::usage(
                     "search needs --text with --text-property, --vector with --vector-property, \
@@ -690,6 +717,12 @@ pub(super) fn prepare(options: &Options) -> Result<Prepared, Failure> {
 }
 
 impl Prepared {
+    fn eligible(&self, id: VId) -> bool {
+        self.eligible
+            .as_ref()
+            .is_none_or(|ids| ids.binary_search(&id).is_ok())
+    }
+
     pub(super) fn uses_checkpoint(&self) -> bool {
         self.index_checkpoint.is_some()
     }
@@ -810,66 +843,25 @@ pub(super) fn run(
     let mut read = prepared.read.clone();
     let seq = read.as_of.unwrap_or(view.frontier());
     read.as_of = Some(seq);
-    let eligible = |id| {
-        prepared
-            .eligible
-            .as_ref()
-            .is_none_or(|ids| ids.binary_search(&id).is_ok())
-    };
     if let Some(graph) = &prepared.graph {
-        let query = GraphHybridQuery {
-            retrieval: prepared.retrieval()?,
-            graph_candidates: graph.candidates,
-            graph_weight: graph.weight,
-        };
-        let expansion = ExpansionSpec {
-            seeds: &graph.seeds,
-            relation: graph.relation,
-            direction: graph.direction,
-            max_hops: graph.max_hops,
-            include_seeds: graph.include_seeds,
-            limits: ExpansionLimits::default(),
-        };
         // The indexed sibling expands through snapshot incidence of the
         // reached vertices only; semantics are the whole-graph API's, which
         // tests/cli_robot.rs keeps as its oracle.
         let hits = view
-            .beacon_search_graph_indexed_filtered(cx, &read, query, expansion, eligible)
+            .beacon_search_graph_indexed_filtered(
+                cx,
+                &read,
+                graph.query(prepared)?,
+                graph.expansion(),
+                |id| prepared.eligible(id),
+            )
             .map_err(Failure::query)?;
-        let columns: Vec<String> = [
-            "vertex",
-            "score",
-            "vector_rank",
-            "text_rank",
-            "graph_rank",
-            "vector_distance",
-            "text_score",
-            "graph_hops",
-        ]
-        .iter()
-        .map(|c| (*c).to_owned())
-        .collect();
-        let cells = hits
-            .iter()
-            .map(|hit| {
-                vec![
-                    vertex(hit.id, robot),
-                    decimal(&hit.decimal_score.to_string(), robot),
-                    rank(hit.vector_rank.map(|r| r.get()), robot),
-                    rank(hit.text_rank.map(|r| r.get()), robot),
-                    rank(hit.graph_rank.map(|r| r.get()), robot),
-                    float(hit.vector_distance, robot),
-                    float(hit.text_score, robot),
-                    rank(hit.graph_hops, robot),
-                ]
-            })
-            .collect();
-        return render_rows(&columns, cells, seq.0, "searched", robot, out);
+        return render_search_rows(SearchRows::Graph(hits), seq, robot, out);
     }
     let rows = view
-        .beacon_search_filtered(cx, &read, prepared.search()?, eligible)
+        .beacon_search_filtered(cx, &read, prepared.search()?, |id| prepared.eligible(id))
         .map_err(Failure::query)?;
-    render_search_rows(rows, seq, robot, out)
+    render_search_rows(SearchRows::Index(rows), seq, robot, out)
 }
 
 /// Explicit local-owner index maintenance. One writer pins the source,
@@ -887,25 +879,37 @@ pub(super) async fn run_checkpointed(
         .index_checkpoint
         .as_deref()
         .ok_or_else(|| Failure::usage("checkpointed search needs --index-checkpoint"))?;
-    let search = prepared.search()?;
-    let (handle, outcome) = database
-        .load_or_rebuild_beacon_checkpoint(
-            commit,
-            query,
-            name,
-            &prepared.read,
-            prepared.read.policy,
-        )
-        .await
-        .map_err(Failure::query)?;
-    let rows = database
-        .search_beacon_index_filtered(query, &handle, search, prepared.read.policy, |id| {
-            prepared
-                .eligible
-                .as_ref()
-                .is_none_or(|ids| ids.binary_search(&id).is_ok())
-        })
-        .map_err(Failure::query)?;
+    let policy = prepared.read.policy;
+    let (handle, outcome, rows) = if let Some(graph) = &prepared.graph {
+        let retrieval = graph.query(prepared)?;
+        let (handle, outcome) = database
+            .load_or_rebuild_beacon_graph_checkpoint(commit, query, name, &prepared.read, policy)
+            .await
+            .map_err(Failure::query)?;
+        let hits = database
+            .search_beacon_graph_index_filtered(
+                query,
+                &handle,
+                retrieval,
+                graph.expansion(),
+                policy,
+                |id| prepared.eligible(id),
+            )
+            .map_err(Failure::query)?;
+        (handle, outcome, SearchRows::Graph(hits))
+    } else {
+        let search = prepared.search()?;
+        let (handle, outcome) = database
+            .load_or_rebuild_beacon_checkpoint(commit, query, name, &prepared.read, policy)
+            .await
+            .map_err(Failure::query)?;
+        let rows = database
+            .search_beacon_index_filtered(query, &handle, search, policy, |id| {
+                prepared.eligible(id)
+            })
+            .map_err(Failure::query)?;
+        (handle, outcome, SearchRows::Index(rows))
+    };
     if !matches!(
         outcome,
         DerivedCheckpointOutcome::CatchUp {
@@ -929,26 +933,57 @@ pub(super) async fn run_checkpointed(
     render_search_rows(rows, seq, robot, out)
 }
 
+enum SearchRows {
+    Index(Rows),
+    Graph(Vec<GraphHybridHit>),
+}
+
 fn render_search_rows(
-    rows: Rows,
+    rows: SearchRows,
     seq: CommitSeq,
     robot: bool,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     let (columns, cells): (&[&str], Vec<Vec<String>>) = match &rows {
-        Rows::Text(hits) => (
+        SearchRows::Graph(hits) => (
+            &[
+                "vertex",
+                "score",
+                "vector_rank",
+                "text_rank",
+                "graph_rank",
+                "vector_distance",
+                "text_score",
+                "graph_hops",
+            ],
+            hits.iter()
+                .map(|hit| {
+                    vec![
+                        vertex(hit.id, robot),
+                        decimal(&hit.decimal_score.to_string(), robot),
+                        rank(hit.vector_rank.map(|r| r.get()), robot),
+                        rank(hit.text_rank.map(|r| r.get()), robot),
+                        rank(hit.graph_rank.map(|r| r.get()), robot),
+                        float(hit.vector_distance, robot),
+                        float(hit.text_score, robot),
+                        rank(hit.graph_hops, robot),
+                    ]
+                })
+                .collect(),
+        ),
+        SearchRows::Index(Rows::Text(hits)) => (
             &["vertex", "score"],
             hits.iter()
                 .map(|hit| vec![vertex(hit.id, robot), float(Some(hit.score), robot)])
                 .collect(),
         ),
-        Rows::Vector(hits) => (
+        SearchRows::Index(Rows::Vector(hits)) => (
             &["vertex", "distance"],
             hits.iter()
                 .map(|hit| vec![vertex(hit.id, robot), float(Some(hit.distance), robot)])
                 .collect(),
         ),
-        Rows::Hybrid(hits) => (
+        SearchRows::Index(Rows::Hybrid(hits)) => (
             &[
                 "vertex",
                 "score",
