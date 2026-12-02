@@ -296,6 +296,196 @@ fn http_conditional_writes_parse_exact_sequences_and_authorize_before_body() {
 }
 
 #[test]
+fn http_branch_heads_match_fgp_and_guard_exact_durable_revisions() {
+    use fgdb_protocol::body::BranchHead;
+
+    run(async |cx| {
+        let name = "conditional-head-http";
+        let server = Arc::new(served(cx, name).await);
+        let shutdown = server.shutdown();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let http_server = Arc::clone(&server);
+        let mut http_task = cx
+            .spawn(move |child| async move {
+                http_server
+                    .serve_http(&child, listener, vec!["127.0.0.1".into()])
+                    .await
+                    .unwrap();
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fgp_address = listener.local_addr().unwrap();
+        let fgp_server = Arc::clone(&server);
+        let mut fgp_task = cx
+            .spawn(move |child| async move {
+                fgp_server.serve(&child, listener).await.unwrap();
+            })
+            .unwrap();
+        let mut native = connected(cx, fgp_address, &grant(Rights::ReadWrite)).await;
+        let owner = token(&grant(Rights::ReadWrite));
+        let reader = token(&grant(Rights::Read));
+        let host = "127.0.0.1";
+        let head_path = "/v1/databases/social/branch-head";
+        let write_path = "/v1/databases/social/write-if-head";
+
+        let (status, body) = http(address, "GET", head_path, host, Some(&owner), "").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"v":1,"head":null}"#);
+        assert_eq!(native.current_branch_head(cx).await.unwrap(), BranchHead::Empty);
+        let (status, body) = http(
+            address,
+            "POST",
+            write_path,
+            host,
+            Some(&owner),
+            r#"{"expected_head":null,"statement":"CREATE (n:Person {age:$age}) RETURN n.age AS age","parameters":{"age":1}}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""rows":[[{"type":"int","value":"1"}]]"#), "{body}");
+        let BranchHead::Recorded { seq, chain_hash } =
+            native.current_branch_head(cx).await.unwrap()
+        else {
+            panic!("successful write must publish a recorded head");
+        };
+        assert_eq!(seq.get(), 1);
+        let head = format!(
+            r#"{{"seq":"{seq}","chain_hash":"{}"}}"#,
+            fgdb_protocol::json::hex(&chain_hash),
+        );
+        let (status, body) = http(address, "GET", head_path, host, Some(&owner), "").await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, format!(r#"{{"v":1,"head":{head}}}"#));
+
+        // A matching sequence alone must not admit a different chain. The
+        // comparison precedes query binding and exposes no current marker.
+        let mut wrong_hash = chain_hash;
+        wrong_hash[31] ^= 1;
+        for expected in [
+            "null".to_owned(),
+            format!(
+                r#"{{"seq":1,"chain_hash":"{}"}}"#,
+                fgdb_protocol::json::hex(&wrong_hash),
+            ),
+        ] {
+            let request = format!(
+                r#"{{"expected_head":{expected},"statement":"invalid query syntax"}}"#,
+            );
+            let (status, body) =
+                http(address, "POST", write_path, host, Some(&owner), &request).await;
+            assert_eq!(status, 409, "{body}");
+            assert!(body.contains(r#""code":"conflict""#), "{body}");
+            assert!(!body.contains("chain_hash"), "{body}");
+        }
+        let request = format!(
+            r#"{{"expected_head":{head},"statement":"MATCH (n:Person) SET n.age=$age RETURN n.age AS age","parameters":{{"age":2}}}}"#,
+        );
+        let (status, body) =
+            http(address, "POST", write_path, host, Some(&owner), &request).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""seq":2"#), "{body}");
+        assert!(body.contains(r#""rows":[[{"type":"int","value":"2"}]]"#), "{body}");
+        let (status, body) =
+            http(address, "POST", write_path, host, Some(&owner), &request).await;
+        assert_eq!(status, 409, "{body}");
+        let final_head = native.current_branch_head(cx).await.unwrap();
+        let BranchHead::Recorded { seq, chain_hash } = final_head else {
+            panic!("recorded history became empty");
+        };
+        assert_eq!(seq.get(), 2);
+        let final_json = format!(
+            r#"{{"seq":"{seq}","chain_hash":"{}"}}"#,
+            fgdb_protocol::json::hex(&chain_hash),
+        );
+        let request = format!(
+            r#"{{"expected_head":{final_json},"statement":"MATCH (n:Person) WHERE n.age=99 SET n.age=3"}}"#,
+        );
+        let (status, body) =
+            http(address, "POST", write_path, host, Some(&owner), &request).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""committed":false"#), "{body}");
+        assert_eq!(native.current_branch_head(cx).await.unwrap(), final_head);
+
+        // Whole-branch hashes cannot be exposed through a restricted view.
+        let mut scoped = grant(Rights::ReadWrite);
+        scoped.properties = Scope::only([PropertyKeyId(2)]);
+        let restricted = token(&scoped);
+        for credential in [&reader, &restricted] {
+            let (status, body) =
+                http(address, "GET", head_path, host, Some(credential), "").await;
+            assert_eq!(status, 403, "{body}");
+            assert!(!body.contains("chain_hash"), "{body}");
+        }
+        let (status, body) =
+            http(address, "POST", write_path, host, Some(&reader), "invalid json").await;
+        assert_eq!(status, 403, "{body}");
+        for expected in [
+            "{}",
+            r#"{"seq":"0","chain_hash":"00"}"#,
+            r#"{"seq":-1,"chain_hash":"00"}"#,
+            r#"{"seq":1.0,"chain_hash":"00"}"#,
+            r#"{"seq":"18446744073709551616","chain_hash":"00"}"#,
+            r#"{"seq":"2","chain_hash":"00"}"#,
+            r#"{"seq":"2"}"#,
+            "false",
+        ] {
+            let request = format!(
+                r#"{{"expected_head":{expected},"statement":"CREATE (:Person)"}}"#,
+            );
+            let (status, body) =
+                http(address, "POST", write_path, host, Some(&owner), &request).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        for request in [
+            r#"{"statement":"CREATE (:Person)"}"#.to_owned(),
+            format!(r#"{{"expected_head":{final_json},"expected_seq":2,"statement":"CREATE (:Person)"}}"#),
+            format!(
+                r#"{{"expected_head":{{"seq":"2","chain_hash":"{}","extra":true}},"statement":"CREATE (:Person)"}}"#,
+                fgdb_protocol::json::hex(&chain_hash),
+            ),
+            format!(
+                r#"{{"expected_head":{{"seq":"2","chain_hash":"{}"}},"statement":"CREATE (:Person)"}}"#,
+                "z".repeat(64),
+            ),
+        ] {
+            let (status, body) =
+                http(address, "POST", write_path, host, Some(&owner), &request).await;
+            assert_eq!(status, 400, "{body}");
+        }
+        for sequence in ["18446744073709551615", "\"18446744073709551615\""] {
+            let request = format!(
+                r#"{{"expected_head":{{"seq":{sequence},"chain_hash":"{}"}},"statement":"CREATE (:Person)"}}"#,
+                fgdb_protocol::json::hex(&chain_hash),
+            );
+            let (status, body) =
+                http(address, "POST", write_path, host, Some(&owner), &request).await;
+            assert_eq!(status, 409, "full-width sequence must parse exactly: {body}");
+        }
+        for (method, path) in [("POST", head_path), ("GET", write_path)] {
+            let (status, body) = http(address, method, path, host, Some(&owner), "").await;
+            assert_eq!(status, 405, "{body}");
+        }
+        let observed = native
+            .execute(cx, ExecuteMode::Read, "MATCH (n:Person) RETURN n.age AS age", vec![])
+            .await
+            .unwrap();
+        assert_eq!(observed.rows, [vec![WireValue::Int(2)]]);
+        assert_eq!(observed.outcome, Outcome::Rows { seq: 2 });
+        native.close(cx).await.unwrap();
+        shutdown.trigger();
+        http_task.join(cx).await.unwrap();
+        fgp_task.join(cx).await.unwrap();
+        drop(server);
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let reopened = Database::open(&contexts.commit(), scratch(name), keys()).await.unwrap();
+        let marker = reopened.branch_head().unwrap().unwrap();
+        assert_eq!(marker.commit_seq.0, seq.get());
+        assert_eq!(marker.marker_oid.0, chain_hash);
+    });
+}
+
+#[test]
 fn fgp_conditional_hybrid_writes_search_staged_values_and_roll_back_as_one_statement() {
     run(async |cx| {
         let (address, shutdown, mut task) = start(cx, "conditional-staged-hybrid").await;

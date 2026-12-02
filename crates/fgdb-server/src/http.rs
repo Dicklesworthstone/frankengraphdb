@@ -14,11 +14,13 @@
 //! ```text
 //! GET  /v1/health                          -> {"v":1,"status":"ok"}
 //! GET  /v1/databases/<name>/schema         (the names the token may see)
+//! GET  /v1/databases/<name>/branch-head    (whole-branch write authority)
 //! POST /v1/databases/<name>/query          (read)
 //! POST /v1/databases/<name>/query-diff     (finite historical result changes)
 //! POST /v1/databases/<name>/query-batch    (up to 32 reads, one pinned generation)
 //! POST /v1/databases/<name>/write          (write)
 //! POST /v1/databases/<name>/write-if-current (exact-frontier conditional write)
+//! POST /v1/databases/<name>/write-if-head  (sequence and chain-hash precondition)
 //! POST /v1/databases/<name>/write-batch    (one atomic ingestion program)
 //! POST /v1/databases/<name>/transaction    (up to 32 mixed statements, one commit)
 //! POST /v1/databases/<name>/read-transaction (up to 32 reads, one native read owner)
@@ -58,6 +60,13 @@
 //! share one 404, as they share one FGP refusal. The health route reveals
 //! nothing about databases.
 //!
+//! A branch-head response is `{"v":1,"head":null}` at origin, otherwise
+//! `{"v":1,"head":{"seq":"N","chain_hash":"<64 hex digits>"}}`.
+//! Copy `head` to `expected_head` beside the ordinary statement and parameters
+//! for `/write-if-head`. A sequence string preserves all u64 values in JSON
+//! clients; exact positive decimal numbers are also accepted. The head is a
+//! write precondition, not read authority, a lower bound, or an idempotency key.
+//!
 //! `GET /studio/` serves the embedded, local-first browser workspace. The
 //! static shell has no database authority; it uses the same authenticated
 //! schema/read routes below. See `docs/STUDIO.md` for the loopback launch.
@@ -69,8 +78,9 @@ mod transaction;
 use crate::Server;
 use crate::commits::CommitWatcher;
 use crate::execute::{
-    Answer, DifferenceAnswer, ReadBatchAnswer, Refusal, authorize_write, read, read_batch,
-    read_difference, read_statement_batch, write, write_batch, write_if_current,
+    Answer, DifferenceAnswer, ReadBatchAnswer, Refusal, authorize_write, current_write_head,
+    read, read_batch, read_difference, read_statement_batch, write, write_batch,
+    write_if_current, write_if_head,
 };
 use crate::recovery::Generation;
 use asupersync::Cx;
@@ -80,8 +90,8 @@ use asupersync::sync::Mutex;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use fgdb_protocol::body::{
-    Body, DiffMode, ErrorCode, Execute, ExecuteBatch, ExecuteConditionalWrite, ExecuteDiff,
-    ExecuteMode, Outcome,
+    Body, BranchHead, DiffMode, ErrorCode, Execute, ExecuteBatch, ExecuteConditionalWrite,
+    ExecuteDiff, ExecuteHeadWrite, ExecuteMode, Outcome,
 };
 use fgdb_protocol::json::{Json, argument, cell, parse_json, quote};
 use fgdb_warden::{Authority, CapabilityToken, VerifiedCapability};
@@ -494,6 +504,60 @@ fn conditional_statement(request: &Request) -> Result<ExecuteConditionalWrite, R
     conditional
         .encode()
         .map_err(|error| malformed(&format!("invalid conditional write: {error}")))?;
+    Ok(conditional)
+}
+
+/// Keep an explicit empty head distinct from a missing precondition.
+fn branch_head(value: Option<Json>) -> Result<BranchHead, Response> {
+    let malformed = |detail: &str| refusal_response(ErrorCode::Protocol, detail);
+    let mut fields = match value {
+        Some(Json::Null) => return Ok(BranchHead::Empty),
+        Some(Json::Object(fields)) => fields,
+        _ => {
+            return Err(malformed(
+                "\"expected_head\" must be null or an object with seq and chain_hash",
+            ));
+        }
+    };
+    let seq = match fields.remove("seq") {
+        Some(Json::String(text) | Json::Number(text))
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse::<u64>()
+                .ok()
+                .and_then(core::num::NonZeroU64::new)
+        }
+        _ => None,
+    }
+    .ok_or_else(|| malformed("head seq must be a positive decimal u64"))?;
+    let Some(Json::String(hash)) = fields.remove("chain_hash") else {
+        return Err(malformed("head chain_hash must contain exactly 64 hex digits"));
+    };
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(malformed("head chain_hash must contain exactly 64 hex digits"));
+    }
+    let chain_hash = fgdb_protocol::json::bytes_from_hex(&hash)
+        .map_err(|_| malformed("invalid head chain_hash"))?
+        .try_into()
+        .map_err(|_| malformed("invalid head chain_hash length"))?;
+    if let Some(unknown) = fields.keys().next() {
+        return Err(malformed(&format!("unknown head field {unknown:?}")));
+    }
+    Ok(BranchHead::Recorded { seq, chain_hash })
+}
+
+fn head_statement(request: &Request) -> Result<ExecuteHeadWrite, Response> {
+    let mut fields = body_fields(request)?;
+    let expected = branch_head(fields.remove("expected_head"))?;
+    let statement = statement_fields(fields, ExecuteMode::Write)?;
+    let conditional = ExecuteHeadWrite {
+        expected,
+        statement: statement.statement,
+        parameters: statement.parameters,
+    };
+    conditional.encode().map_err(|error| {
+        refusal_response(ErrorCode::Protocol, &format!("invalid head write: {error}"))
+    })?;
     Ok(conditional)
 }
 
@@ -1113,8 +1177,8 @@ pub(crate) async fn respond<'s>(
     let mode = match verb {
         "query" => Some(ExecuteMode::Read),
         "write" => Some(ExecuteMode::Write),
-        "write-batch" | "query-batch" | "query-diff" | "write-if-current" | "transaction"
-        | "read-transaction" => None,
+        "write-batch" | "query-batch" | "query-diff" | "write-if-current" | "write-if-head"
+        | "branch-head" | "transaction" | "read-transaction" => None,
         _ => {
             return json_response(
                 404,
@@ -1122,10 +1186,20 @@ pub(crate) async fn respond<'s>(
             );
         }
     };
-    if request.method != Method::Post {
+    let expected_method = if verb == "branch-head" {
+        Method::Get
+    } else {
+        Method::Post
+    };
+    if request.method != expected_method {
         return json_response(
             405,
-            r#"{"v":1,"error":{"code":"protocol","message":"use POST"}}"#.to_owned(),
+            if verb == "branch-head" {
+                r#"{"v":1,"error":{"code":"protocol","message":"use GET"}}"#
+            } else {
+                r#"{"v":1,"error":{"code":"protocol","message":"use POST"}}"#
+            }
+            .to_owned(),
         );
     }
     let token = match bearer(&request) {
@@ -1147,6 +1221,27 @@ pub(crate) async fn respond<'s>(
     };
     if !output.protected(cx, &db.authority, verified) {
         return refusal_response(ErrorCode::Execution, "connection unavailable");
+    }
+    if verb == "branch-head" {
+        // The marker commits all branch changes, including hidden subgraphs.
+        let (head, generation) = match current_write_head(cx, db, &token).await {
+            Ok(head) => head,
+            Err(Refusal { code, message }) => return refusal_response(code, &message),
+        };
+        if let Err(error) = generation.check() {
+            return refusal_response(error.code(), error.message());
+        }
+        if !output.pin_generation(generation) {
+            return refusal_response(ErrorCode::Execution, "connection unavailable");
+        }
+        let head = match head {
+            BranchHead::Empty => "null".to_owned(),
+            BranchHead::Recorded { seq, chain_hash } => format!(
+                r#"{{"seq":"{seq}","chain_hash":"{}"}}"#,
+                fgdb_protocol::json::hex(&chain_hash),
+            ),
+        };
+        return json_response(200, format!(r#"{{"v":1,"head":{head}}}"#));
     }
     if matches!(verb, "transaction" | "read-transaction") {
         return transaction::respond(
@@ -1242,17 +1337,25 @@ pub(crate) async fn respond<'s>(
             Err(Refusal { code, message }) => refusal_response(code, &message),
         };
     }
-    let answer = if verb == "write-if-current" {
+    let answer = if matches!(verb, "write-if-current" | "write-if-head") {
         // Reject missing write rights before parsing any body fields. The
         // native owner authenticates again after waiting for its writer guard.
         if let Err(Refusal { code, message }) = authorize_write(db, &token) {
             return refusal_response(code, &message);
         }
-        let statement = match conditional_statement(&request) {
-            Ok(statement) => statement,
-            Err(response) => return response,
-        };
-        write_if_current(cx, db, &token, &statement).await
+        if verb == "write-if-head" {
+            let statement = match head_statement(&request) {
+                Ok(statement) => statement,
+                Err(response) => return response,
+            };
+            write_if_head(cx, db, &token, &statement).await
+        } else {
+            let statement = match conditional_statement(&request) {
+                Ok(statement) => statement,
+                Err(response) => return response,
+            };
+            write_if_current(cx, db, &token, &statement).await
+        }
     } else if let Some(mode) = mode {
         let statement = match statement(&request, mode) {
             Ok(statement) => statement,

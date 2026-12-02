@@ -162,6 +162,24 @@ pub(crate) fn write_if_head_framed<'a>(
     ))
 }
 
+/// The HTTP adapter uses the same exact marker comparison and native completion.
+pub(crate) fn write_if_head<'a>(
+    cx: &'a Cx,
+    db: &'a Served,
+    token: &'a CapabilityToken,
+    statement: &'a ExecuteHeadWrite,
+) -> Execution<'a> {
+    Box::pin(write_if_current_inner(
+        cx,
+        db,
+        token,
+        Precondition::Head(statement.expected),
+        &statement.statement,
+        &statement.parameters,
+        None,
+    ))
+}
+
 async fn write_if_current_inner(
     cx: &Cx,
     db: &Served,

@@ -989,6 +989,26 @@ success retains the ordinary HTTP write result and physical output guards. The
 existing unconditional routes, prepared writes and atomic batches retain their
 own contracts; this request does not silently select those paths.
 
+HTTP clients can also bind the complete recorded revision with
+`GET /v1/databases/<name>/branch-head` and
+`POST /v1/databases/<name>/write-if-head`. Head discovery requires whole-branch
+write authority: a hash of the whole branch cannot be exposed through a restricted
+graph projection. The GET response is `{"v":1,"head":null}` at origin, or
+`{"v":1,"head":{"seq":"12","chain_hash":"<64 hexadecimal digits>"}}` after a write.
+The sequence is returned as decimal text to preserve every u64 in JSON clients.
+
+Copy that `head` value to the required `expected_head` field beside the ordinary
+`statement` and optional `parameters`. Explicit null requires an empty recorded
+history; omitting the field refuses. A recorded head requires a positive exact
+decimal sequence and exactly 32 hash bytes. Unknown head/body fields, fractional
+or overflowing sequences and malformed hashes refuse. Both the sequence and
+hash are compared under the same native writer guard before query binding.
+A reused sequence with a different chain therefore conflicts, including after
+history replacement. No-effect writes preserve the head, and successful RETURN
+writes retain the usual result shape. Stale guards return HTTP 409 without
+disclosing the current head. This is a write precondition, not an idempotency
+key; clients must still handle uncertain write completion without blind replay.
+
 ### Authority refresh
 
 FGP connections may narrow their authority between statements with
