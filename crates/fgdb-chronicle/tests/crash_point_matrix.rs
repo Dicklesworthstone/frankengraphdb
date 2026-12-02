@@ -2212,6 +2212,7 @@ mod incomplete_capsule_tests {
         capsule_opens: usize,
         replacement: Option<Vec<u8>>,
         replacement_on_open: Option<usize>,
+        journal_replacement_after_open: Option<PathBuf>,
     }
 
     #[derive(Clone, Default)]
@@ -2259,8 +2260,21 @@ mod incomplete_capsule_tests {
                 std::fs::rename(path, path.with_extension("preserved-prefix"))?;
                 std::fs::write(path, bytes)?;
             }
+            let inner = self.inner.open(path, options).await?;
+            if path.file_name().is_some_and(|name| name == COMMIT_LOG_NAME) {
+                let replacement = self
+                    .injection
+                    .lock()
+                    .expect("injection lock")
+                    .journal_replacement_after_open
+                    .take();
+                if let Some(replacement) = replacement {
+                    // Keep the acquired descriptor on its original file.
+                    std::fs::rename(replacement, path)?;
+                }
+            }
             Ok(InjectedFile {
-                inner: self.inner.open(path, options).await?,
+                inner,
                 capsule,
                 injection: Arc::clone(&self.injection),
             })
@@ -2368,6 +2382,53 @@ mod incomplete_capsule_tests {
         coordinator
             .commit(cx, plaintext, |seq, oid| marker_for(seq, oid, &previous))
             .await
+    }
+
+    #[test]
+    fn scrub_reopens_name_after_same_length_same_mtime_fork_replaces_the_journal() {
+        let dir = scratch_dir("scrub-replaced-journal");
+        let fork_dir = scratch_dir("scrub-replaced-fork");
+        under_lab(0x51_6080, move |cx| async move {
+            let vfs = InjectedVfs::default();
+            let mut writer = CommitCoordinator::open_with_vfs(&cx, vfs.clone(), &dir, keys())
+                .await
+                .unwrap();
+            let mut fork = CommitCoordinator::open(&cx, &fork_dir, keys())
+                .await
+                .unwrap();
+            commit_payload(&mut writer, &cx, b"common").await.unwrap();
+            commit_payload(&mut fork, &cx, b"common").await.unwrap();
+            commit_payload(&mut writer, &cx, b"left").await.unwrap();
+            commit_payload(&mut fork, &cx, b"right").await.unwrap();
+            assert_ne!(writer.chain().chain_value(), fork.chain().chain_value());
+            drop(fork);
+
+            let path = dir.join(COMMIT_LOG_NAME);
+            let replacement = fork_dir.join(COMMIT_LOG_NAME);
+            let original = std::fs::metadata(&path).unwrap();
+            let fork_bytes = std::fs::read(&replacement).unwrap();
+            assert_eq!(fork_bytes.len() as u64, original.len());
+            let mtime = original.modified().unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&replacement).unwrap().modified().unwrap(),
+                mtime
+            );
+            vfs.injection.lock().unwrap().journal_replacement_after_open = Some(replacement);
+
+            let result = writer.scrub_journal(&cx).await;
+            assert!(
+                matches!(result, Err(CommitError::ChainDiverged { commit_seq: 2 })),
+                "{result:?}"
+            );
+            assert!(writer.is_poisoned());
+            assert_eq!(std::fs::read(&path).unwrap(), fork_bytes);
+        });
     }
 
     #[test]

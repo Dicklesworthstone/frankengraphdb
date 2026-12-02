@@ -4,8 +4,9 @@ use super::{
     COMMIT_LOG_NAME, CapsuleKeys, CommitCoordinator, CommitError, EffectSource, EntryDefect,
     MarkerPrefix, recovered_marker_error, scan_checkpoint,
 };
-use asupersync::fs::{Vfs, VfsFile};
-use asupersync::io::AsyncReadExt;
+use crate::marker::ChainedMarker;
+use asupersync::fs::{Metadata, Vfs, VfsFile};
+use asupersync::io::{AsyncReadExt, AsyncSeekExt};
 use fgdb_crypto::Digest;
 use fgdb_types::{CommitCx, CommitSeq, MarkerRef, ObjectId};
 use std::num::NonZeroU64;
@@ -79,12 +80,38 @@ impl From<CommitError> for HistoryVerificationError {
     }
 }
 
+fn journal_file_state(
+    metadata: Metadata,
+) -> Result<(u64, Option<std::time::SystemTime>), CommitError> {
+    if !metadata.file_type().is_file() {
+        return Err(CommitError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "history journal is not a regular file",
+        )));
+    }
+    // A VFS may not supply modification times. Its name is then fully
+    // reverified by content on a second descriptor.
+    Ok((metadata.len(), metadata.modified().ok()))
+}
+
+fn changed_journal() -> CommitError {
+    CommitError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "journal changed during scrub",
+    ))
+}
+
 impl<V: Vfs> CommitCoordinator<V> {
     /// Re-read the live writer's complete journal before a maintenance sweep.
     /// Every physical frame must match the canonical bytes already admitted by
     /// this writer. Under its exclusive lease even a partial trailing frame is
     /// unexpected. Leave the journal untouched and fence further commits on
     /// error, cancellation or a dropped in-flight verification.
+    /// A fresh open of the name rechecks the terminal frame and chain commitment,
+    /// or the whole journal when the VFS cannot provide modification times.
+    /// The single-pass interior check assumes exclusive ownership: a concurrent
+    /// noncanonical rewrite preserving both timestamps and the terminal frame
+    /// can evade this final binding.
     pub async fn scrub_journal(&mut self, cx: &CommitCx) -> Result<(), CommitError> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
@@ -102,56 +129,80 @@ impl<V: Vfs> CommitCoordinator<V> {
                 }
                 Err(error) => return Err(CommitError::Io(error)),
             };
-            let invalid_file = || {
-                CommitError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "history journal is not a regular file",
-                ))
-            };
-            if !metadata.file_type().is_file() {
-                return Err(invalid_file());
-            }
+            let admitted = journal_file_state(metadata)?;
             let mut file = self.vfs.open_read(&path).await?;
-            let opened = file.metadata().await?;
-            if !opened.file_type().is_file() {
-                return Err(invalid_file());
+            if journal_file_state(file.metadata().await?)? != admitted {
+                return Err(changed_journal());
             }
-            let mut observed = Vec::new();
-            for admitted in self.chain.entries() {
-                scan_checkpoint(cx)?;
-                let expected = Self::encode_entry(&admitted.marker, admitted.chain_hash)?;
-                observed.clear();
-                if !Self::read_until_len(&mut file, &mut observed, expected.len()).await?
-                    || observed != expected
-                {
-                    return Err(CommitError::ChainDiverged {
-                        commit_seq: admitted.marker.commit_seq,
-                    });
-                }
-            }
-            observed.clear();
-            if Self::read_until_len(&mut file, &mut observed, 1).await? {
-                return Err(CommitError::CorruptLogEntry {
-                    commit_seq: self.chain.next_commit_seq()?.0,
-                });
-            }
-            // A truncate after the final expected read can also look like EOF.
-            // Check the captured extent on both the open file and its name.
-            let named = self.vfs.symlink_metadata(&path).await?;
-            if !named.file_type().is_file()
-                || named.len() != opened.len()
-                || file.metadata().await?.len() != opened.len()
+            let entries = self.chain.entries();
+            let last_frame_bytes = self.compare_journal_frames(cx, &mut file, entries).await?;
+            if journal_file_state(file.metadata().await?)? != admitted
+                || journal_file_state(self.vfs.symlink_metadata(&path).await?)? != admitted
             {
-                return Err(CommitError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "journal changed during scrub",
-                )));
+                return Err(changed_journal());
+            }
+
+            // A rename can leave the first descriptor reading a detached inode.
+            // Bind the name again through the same VFS. Every distinct valid
+            // history has a different terminal chain commitment, even if the
+            // replacement preserves the length and modification time.
+            let mut named = self.vfs.open_read(&path).await?;
+            if journal_file_state(named.metadata().await?)? != admitted {
+                return Err(changed_journal());
+            }
+            let verify = if admitted.1.is_some()
+                && let Some(last) = entries.last()
+            {
+                let start = admitted
+                    .0
+                    .checked_sub(last_frame_bytes as u64)
+                    .ok_or_else(changed_journal)?;
+                named.seek(std::io::SeekFrom::Start(start)).await?;
+                std::slice::from_ref(last)
+            } else {
+                entries
+            };
+            self.compare_journal_frames(cx, &mut named, verify).await?;
+            if journal_file_state(named.metadata().await?)? != admitted
+                || journal_file_state(self.vfs.symlink_metadata(&path).await?)? != admitted
+            {
+                return Err(changed_journal());
             }
             scan_checkpoint(cx)
         })
         .await?;
         self.poisoned = false;
         Ok(())
+    }
+
+    async fn compare_journal_frames(
+        &self,
+        cx: &CommitCx,
+        file: &mut V::File,
+        entries: &[ChainedMarker],
+    ) -> Result<usize, CommitError> {
+        let mut observed = Vec::new();
+        let mut last_frame_bytes = 0;
+        for admitted in entries {
+            scan_checkpoint(cx)?;
+            let expected = Self::encode_entry(&admitted.marker, admitted.chain_hash)?;
+            observed.clear();
+            if !Self::read_until_len(file, &mut observed, expected.len()).await?
+                || observed != expected
+            {
+                return Err(CommitError::ChainDiverged {
+                    commit_seq: admitted.marker.commit_seq,
+                });
+            }
+            last_frame_bytes = expected.len();
+        }
+        observed.clear();
+        if Self::read_until_len(file, &mut observed, 1).await? {
+            return Err(CommitError::CorruptLogEntry {
+                commit_seq: self.chain.next_commit_seq()?.0,
+            });
+        }
+        Ok(last_frame_bytes)
     }
 
     /// Verify the complete marker ancestry, recover each referenced capsule
