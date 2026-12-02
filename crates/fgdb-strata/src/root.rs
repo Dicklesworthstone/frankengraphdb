@@ -2096,9 +2096,10 @@ pub fn merge_edge_with_props(
 /// history in publication order, which a keyed EId permutation makes random
 /// key order: on a packed web-google (5.1M edges) that was about a quarter of
 /// a writable open (fgdb-e8gr4).
-/// With no hosted columns there is no property winner to locate. Keep no
-/// per-statement positions in that case; callers still validate and collapse
-/// the complete edge history before asking for any row.
+/// Property-free histories need no positions. In sparsely propertied histories
+/// keep only positions that still supply a row, so a single property does not
+/// force writer rebuild and compaction to index every entry in the graph.
+/// Both paths consume the same publication order after history admission.
 pub(crate) struct WinningEdgeRows<'a, P> {
     /// Ascending by statement, one position per statement.
     positions: Vec<((EId, CommitSeq), usize, usize)>,
@@ -2114,6 +2115,42 @@ impl<'a, P: Borrow<crate::edge_props::BlockProps>> WinningEdgeRows<'a, P> {
         if block_props.iter().all(Option::is_none) {
             return Self {
                 positions: Vec::new(),
+                next: 0,
+                block_props,
+            };
+        }
+        // In an admitted patch each hosted row has exactly one locator. Use
+        // the header counts only to choose an allocation strategy; the row
+        // at the actual locator always decides the answer. Dense histories
+        // keep the bulk sort instead of building a tree per property.
+        let entries: usize = blocks.iter().map(|block| block.as_ref().len()).sum();
+        let hosted: usize = block_props
+            .iter()
+            .flatten()
+            .map(|props| props.borrow().rows.len())
+            .sum();
+        if hosted <= entries / 8 {
+            let mut winners = std::collections::BTreeMap::new();
+            for (block_at, (block, props)) in blocks.iter().zip(block_props).enumerate() {
+                if props.is_none() && winners.is_empty() {
+                    continue;
+                }
+                let props = props.as_ref().map(Borrow::borrow);
+                for (index, entry) in block.as_ref().iter().enumerate() {
+                    let key = (entry.eid, entry.created_at);
+                    if props.is_some_and(|props| !props.props_ref(index).is_empty()) {
+                        winners.insert(key, (block_at, index));
+                    } else {
+                        // A later propertyless copy also wins.
+                        winners.remove(&key);
+                    }
+                }
+            }
+            return Self {
+                positions: winners
+                    .into_iter()
+                    .map(|(key, (block_at, index))| (key, block_at, index))
+                    .collect(),
                 next: 0,
                 block_props,
             };

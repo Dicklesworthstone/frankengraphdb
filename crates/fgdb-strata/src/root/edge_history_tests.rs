@@ -491,7 +491,7 @@ fn absent_property_columns_need_no_statement_positions() {
     let mut absent_rows = super::WinningEdgeRows::new(&blocks, &absent);
     let mut empty_rows = super::WinningEdgeRows::new(&blocks, &empty);
     assert_eq!(absent_rows.positions.capacity(), 0);
-    assert!(!empty_rows.positions.is_empty());
+    assert_eq!(empty_rows.positions.capacity(), 0);
     for block in blocks.iter().rev() {
         for entry in block {
             let key = (entry.eid, entry.created_at);
@@ -502,6 +502,49 @@ fn absent_property_columns_need_no_statement_positions() {
     assert_eq!(absent_rows.positions.capacity(), 0);
     let mut no_blocks = super::WinningEdgeRows::new(&[] as &[Vec<AdjacencyEntry>], &absent[..0]);
     assert!(no_blocks.row((EId(1), CommitSeq(1))).is_empty());
+}
+
+#[test]
+fn sparse_property_positions_follow_overrides_without_indexing_the_graph() {
+    use crate::edge_props::BlockProps;
+    use fgdb_delta_types::PropertyKeyId;
+    use fgdb_types::CanonicalScalar;
+
+    let base = |id: u64| {
+        let mut edge = entry(0, 1, id + 1, 1, None);
+        edge.eid = EId((1 << 115) + u128::from(id));
+        edge
+    };
+    let row = |value| vec![(PropertyKeyId(1), CanonicalScalar::Int(value).into())];
+    let patch = |locators, rows| Some(BlockProps { locators, rows });
+
+    let blocks = vec![
+        (0..128).map(base).collect(),
+        vec![base(4), base(5), base(6)],
+        vec![base(4)],
+        vec![base(5), base(6)],
+        vec![base(4)],
+    ];
+    let props = vec![
+        None,
+        patch(vec![1, 2, 3], vec![row(1), row(2), row(3)]),
+        None,
+        patch(vec![0, 1], vec![row(66)]),
+        patch(vec![1], vec![row(44)]),
+    ];
+    for prefix in 1..=blocks.len() {
+        let blocks = &blocks[..prefix];
+        let props = &props[..prefix];
+        let expected = winning_rows_by_map(blocks, props);
+        let mut index = super::WinningEdgeRows::new(blocks, props);
+        assert_eq!(
+            index.positions.len(),
+            expected.values().filter(|row| !row.is_empty()).count()
+        );
+        for (key, row) in expected.iter().rev() {
+            assert_eq!(&index.row(*key), row);
+        }
+    }
 }
 
 #[test]
