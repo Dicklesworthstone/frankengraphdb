@@ -1,4 +1,4 @@
-//! Selected-property reads for carried identities at the cold session's cut.
+//! Property and metadata reads for carried identities at the cold session's cut.
 //! Topology is reauthorized on every reached operand. A prior graph root or
 //! captured row never supplies authority for a later property lookup.
 
@@ -7,7 +7,7 @@ use fgdb_delta_types::LabelId;
 use fgdb_gql::{GlaExecutionEvent, GqlBudgetDimension, GqlExecutionBudget};
 use fgdb_strata::store::{BufferedScanError, BufferedVertexProperties};
 use fgdb_strata::tiered::edge_scan::{
-    BufferedEdgeProperties, BufferedEdgeScan, BufferedEdgeScanState,
+    BufferedEdgeProperties, BufferedEdgeScan, BufferedEdgeScanState, BufferedPropertyMetadata,
 };
 
 // The lexical borrower drops before this owner parks the backend. No mutex
@@ -260,6 +260,126 @@ impl<'v, 'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Elements<'v, 'q, V, C> {
         Ok(property)
     }
 
+    async fn property_metadata(
+        &mut self,
+        element: ElementId,
+        keys_only: bool,
+        catalog: &fgdb_gql::ReverseSymbolCatalog,
+        control: &mut (impl FnMut(GlaExecutionEvent) -> Result<()> + Send),
+    ) -> Result<Option<fgdb_gql::algebra::GraphValue>> {
+        use crate::gql_exec::{property_maps, source::SourceEvent};
+
+        self.execution
+            .borrow_mut()
+            .poll_fresh()
+            .map_err(authorized)?;
+        let execution = &self.execution;
+        let records = &mut self.records;
+        let budget = self.budget;
+        let mut observe = |_| execution.borrow_mut().poll_fresh().map_err(authorized);
+        let mut visible = |key| execution.borrow().permit.predicates().allows_property(key);
+        let row = match element {
+            ElementId::Vertex(vid) => {
+                let mut admit = |_, labels: &[LabelId]| {
+                    {
+                        let mut live = execution.borrow_mut();
+                        live.poll_fresh().map_err(authorized)?;
+                        if !live.permit.predicates().allows_vertex(labels) {
+                            return Ok(false);
+                        }
+                    }
+                    admit_vertex(execution, labels, control)?;
+                    admit_record(records, budget)?;
+                    Ok(true)
+                };
+                self.scan
+                    .vertex_admitted_metadata_candidate_with(
+                        self.cx,
+                        vid,
+                        keys_only,
+                        &mut admit,
+                        &mut visible,
+                        &mut observe,
+                    )
+                    .await
+                    .map_err(scan_error)?
+                    .ok_or(NativeSpoolError::IncompleteCursor)?
+                    .row
+            }
+            ElementId::Edge(eid) => {
+                let mut admit =
+                    |row: &fgdb_strata::tiered::edge_scan::BufferedEdgeTopologyEndpoints| {
+                        let edge = row.edge().entry();
+                        {
+                            let mut live = execution.borrow_mut();
+                            live.poll_fresh().map_err(authorized)?;
+                            let scope = live.permit.predicates();
+                            if !scope.allows_relation(edge.relation)
+                                || !scope.allows_vertex(row.source_vertex().labels())
+                                || !scope.allows_vertex(row.target_vertex().labels())
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        control(GlaExecutionEvent::Work)?;
+                        admit_vertex(execution, row.source_vertex().labels(), control)?;
+                        if edge.src != edge.dst {
+                            admit_vertex(execution, row.target_vertex().labels(), control)?;
+                        }
+                        admit_record(records, budget)?;
+                        Ok(true)
+                    };
+                self.scan
+                    .edge_admitted_metadata_candidate_with(
+                        self.cx,
+                        eid,
+                        keys_only,
+                        &mut admit,
+                        &mut visible,
+                        &mut observe,
+                    )
+                    .await
+                    .map_err(scan_error)?
+                    .ok_or(NativeSpoolError::IncompleteCursor)?
+                    .row
+            }
+        };
+        execution.borrow_mut().poll_fresh().map_err(authorized)?;
+        let failure = |error| {
+            authorized(QueryError::Set(GqlQueryError::Source(
+                fgdb_gql::GraphSetExecutionError::Source(GqlError::Read(error)),
+            )))
+        };
+        let mut events = |event| {
+            control(match event {
+                SourceEvent::Work | SourceEvent::SnapshotRecord => GlaExecutionEvent::Work,
+                SourceEvent::ScratchEntry => GlaExecutionEvent::ScratchEntry,
+            })
+        };
+        // The source grant stays with the complete visible value/key owner
+        // throughout catalog naming, output admission and payload copying.
+        let result = match row {
+            Some(BufferedPropertyMetadata::Values(properties)) => Some(property_maps::collect(
+                properties.iter().map(|(key, value)| (*key, value)),
+                Some(catalog),
+                |key| execution.borrow().permit.predicates().allows_property(key),
+                &mut events,
+                &failure,
+            )?),
+            Some(BufferedPropertyMetadata::Keys(keys)) => {
+                Some(property_maps::collect_present_keys(
+                    keys.iter().copied(),
+                    catalog,
+                    &mut events,
+                    &failure,
+                )?)
+            }
+            None => None,
+        };
+        execution.borrow_mut().poll_fresh().map_err(authorized)?;
+        Ok(result)
+    }
+
     async fn metadata(
         &mut self,
         element: ElementId,
@@ -441,7 +561,10 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AsyncSpillElementSource for Eleme
         use fgdb_gql::GraphElementMetadata;
         if !matches!(
             (element, kind),
-            (ElementId::Vertex(_), GraphElementMetadata::Labels)
+            (
+                ElementId::Vertex(_) | ElementId::Edge(_),
+                GraphElementMetadata::Properties | GraphElementMetadata::Keys
+            ) | (ElementId::Vertex(_), GraphElementMetadata::Labels)
                 | (
                     ElementId::Edge(_),
                     GraphElementMetadata::Type
@@ -452,6 +575,20 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AsyncSpillElementSource for Eleme
             return None;
         }
         let cx = self.cx;
+        if matches!(
+            kind,
+            GraphElementMetadata::Properties | GraphElementMetadata::Keys
+        ) {
+            return Some(
+                cx.with_restriction_async(self.property_metadata(
+                    element,
+                    kind == GraphElementMetadata::Keys,
+                    catalog,
+                    control,
+                ))
+                .await,
+            );
+        }
         Some(
             cx.with_restriction_async(self.metadata(element, kind, catalog, control))
                 .await,

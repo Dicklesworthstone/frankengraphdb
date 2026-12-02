@@ -386,6 +386,30 @@ fn decode_property_patch_selection(
     selected_row: Option<usize>,
     selected_keys: Option<PropertySelection>,
 ) -> Result<Vec<EdgePropertyRow>, EdgePropertyPatchError> {
+    decode_property_patch_projection(
+        bytes,
+        resolver,
+        selected_row,
+        PropertyProjection::Selected(selected_keys),
+    )
+}
+
+enum PropertyProjection<'a> {
+    Selected(Option<PropertySelection>),
+    Filtered(&'a mut dyn FnMut(PropertyKeyId) -> bool),
+    Keys {
+        visible: &'a mut dyn FnMut(PropertyKeyId) -> bool,
+        keys: &'a mut Vec<PropertyKeyId>,
+    },
+}
+
+fn decode_property_patch_projection(
+    bytes: &[u8],
+    resolver: Option<&dyn CanonicalScalarResolver>,
+    selected_row: Option<usize>,
+    mut projection: PropertyProjection<'_>,
+) -> Result<Vec<EdgePropertyRow>, EdgePropertyPatchError> {
+    let selective = !matches!(&projection, PropertyProjection::Selected(None));
     let mut at = 0usize;
     let take = |at: &mut usize, n: usize| -> Result<usize, EdgePropertyPatchError> {
         let end = at
@@ -423,10 +447,13 @@ fn decode_property_patch_selection(
         let decode = selected_row.is_none_or(|selected| selected == row_at);
         let mut row: EdgePropertyRow = Vec::with_capacity(if !decode {
             0
-        } else if let Some(keys) = selected_keys {
-            keys.len().min(props as usize)
         } else {
-            props.min(MAX_PROPERTY_PATCH_ROWS) as usize
+            match &projection {
+                PropertyProjection::Selected(Some(keys)) => keys.len().min(props as usize),
+                PropertyProjection::Selected(None) => props.min(MAX_PROPERTY_PATCH_ROWS) as usize,
+                // Denied fields never determine retained vector capacity.
+                PropertyProjection::Filtered(_) | PropertyProjection::Keys { .. } => 0,
+            }
         });
         let mut previous_key = None;
         for _ in 0..props {
@@ -438,16 +465,29 @@ fn decode_property_patch_selection(
             let len = u32::from_le_bytes(bytes[start..start + 4].try_into().expect("four bytes"))
                 as usize;
             let start = take(&mut at, len)?;
-            if !decode || selected_keys.is_some() {
+            if !decode || selective {
                 if previous_key.is_some_and(|previous| previous >= key.0) {
                     return Err(EdgePropertyPatchError::NonCanonicalRow { at: row_at });
                 }
                 previous_key = Some(key.0);
-                if !decode || selected_keys.is_some_and(|keys| !keys.contains(key)) {
+                if !decode {
                     continue;
                 }
             }
             let encoded = &bytes[start..start + len];
+            match &mut projection {
+                PropertyProjection::Selected(Some(keys)) if !keys.contains(key) => continue,
+                PropertyProjection::Filtered(visible) if !visible(key) => continue,
+                PropertyProjection::Keys { visible, keys } => {
+                    if visible(key) && !crate::vertex::admitted_property_is_null(encoded) {
+                        keys.push(key);
+                    }
+                    // No value decoder, resolver or nested allocation is
+                    // involved in complete present-key metadata.
+                    continue;
+                }
+                _ => {}
+            }
             let value = if CanonicalPropertyValue::is_collection_encoding(encoded) {
                 match resolver {
                     Some(resolver) => {
@@ -469,7 +509,7 @@ fn decode_property_patch_selection(
             row.push((key, value));
         }
         if decode {
-            if selected_keys.is_none() || !row.is_empty() {
+            if !selective || !row.is_empty() {
                 validate_row(row_at, &row)?;
             } else if props == 0 {
                 // An absent requested key is legal in a nonempty stored row.
@@ -491,7 +531,7 @@ fn decode_property_patch_selection(
     // An admitted selection cannot infer the complete patch's required format
     // from one row. Initial admission already proved that exact format, and the
     // keyed identity plus current extent checksum bind all skipped payloads.
-    if selected_row.is_none() && selected_keys.is_none() {
+    if selected_row.is_none() && !selective {
         let required = property_patch_format_for(&rows);
         if format != required {
             return Err(EdgePropertyPatchError::FormatMismatch { format, required });
@@ -581,6 +621,65 @@ pub(crate) fn read_admitted_property_row(
         });
     }
     Ok(decode_property_patch_fields(bytes, resolver, Some((row, keys)))?.pop())
+}
+
+/// Read every permitted value of one admitted winning row. The predicate
+/// sees actual stored keys before decoding any value; denied fields reserve
+/// no output slots and cannot require scalar artifacts.
+pub(crate) fn read_admitted_filtered_property_row(
+    k_oid: &[u8; 32],
+    namespace: DatabaseSecurityNamespaceId,
+    bytes: &[u8],
+    expected: EdgePropertyPatchVersion,
+    resolver: Option<&dyn CanonicalScalarResolver>,
+    row: usize,
+    visible: &mut impl FnMut(PropertyKeyId) -> bool,
+) -> Result<Option<EdgePropertyRow>, EdgePropertyPatchError> {
+    let actual = property_patch_id(k_oid, namespace, bytes);
+    if actual != expected.0 {
+        return Err(EdgePropertyPatchError::IdentityMismatch {
+            expected: expected.0,
+            actual,
+        });
+    }
+    Ok(decode_property_patch_projection(
+        bytes,
+        resolver,
+        Some(row),
+        PropertyProjection::Filtered(visible),
+    )?
+    .pop())
+}
+
+/// Read only the permitted, non-NULL key identities of one admitted row.
+/// Complete framing, key order and nonempty stored rows are still checked;
+/// the immutable admission supplies value and format-profile validation.
+pub(crate) fn read_admitted_property_keys(
+    k_oid: &[u8; 32],
+    namespace: DatabaseSecurityNamespaceId,
+    bytes: &[u8],
+    expected: EdgePropertyPatchVersion,
+    row: usize,
+    visible: &mut impl FnMut(PropertyKeyId) -> bool,
+) -> Result<Option<Vec<PropertyKeyId>>, EdgePropertyPatchError> {
+    let actual = property_patch_id(k_oid, namespace, bytes);
+    if actual != expected.0 {
+        return Err(EdgePropertyPatchError::IdentityMismatch {
+            expected: expected.0,
+            actual,
+        });
+    }
+    let mut keys = Vec::new();
+    let rows = decode_property_patch_projection(
+        bytes,
+        None,
+        Some(row),
+        PropertyProjection::Keys {
+            visible,
+            keys: &mut keys,
+        },
+    )?;
+    Ok(rows.into_iter().next().map(|_| keys))
 }
 
 /// Read one value of a positional row from a completely admitted sidecar.
@@ -732,6 +831,140 @@ mod selected_row_tests {
             row,
             key,
         )
+    }
+
+    #[test]
+    fn filtered_rows_and_present_keys_match_full_rows_without_a_key_count_ceiling() {
+        for value in values() {
+            let mut wide = vec![(PropertyKeyId(1), CanonicalScalar::Null.into())];
+            for at in 0..PropertySelection::CAPACITY + 5 {
+                wide.push((
+                    PropertyKeyId(10 + at as u64),
+                    CanonicalScalar::Int(at as i64).into(),
+                ));
+            }
+            let rows = vec![
+                vec![(PropertyKeyId(3), value)],
+                wide,
+                vec![(PropertyKeyId(7), CanonicalScalar::Int(-3).into())],
+            ];
+            let bytes = encode_property_patch(&rows).unwrap();
+            let id = EdgePropertyPatchVersion(property_patch_id(&KEY, NS, &bytes));
+            let admitted = read_property_patch(&KEY, NS, &bytes, id).unwrap();
+            for row in 0..=rows.len() {
+                for mode in 0..3 {
+                    let visible = |key: PropertyKeyId| match mode {
+                        0 => true,
+                        1 => key.0 % 2 == 0,
+                        _ => false,
+                    };
+                    let expected_values = admitted.get(row).map(|row| {
+                        row.iter()
+                            .filter(|(key, _)| visible(*key))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
+                    let expected_keys = expected_values.as_ref().map(|row| {
+                        row.iter()
+                            .filter(|(_, value)| {
+                                !matches!(value.as_scalar(), Some(CanonicalScalar::Null))
+                            })
+                            .map(|(key, _)| *key)
+                            .collect::<Vec<_>>()
+                    });
+                    let properties = read_admitted_filtered_property_row(
+                        &KEY,
+                        NS,
+                        &bytes,
+                        id,
+                        None,
+                        row,
+                        &mut |key| visible(key),
+                    )
+                    .unwrap();
+                    let keys = read_admitted_property_keys(&KEY, NS, &bytes, id, row, &mut |key| {
+                        visible(key)
+                    })
+                    .unwrap();
+                    assert_eq!(properties, expected_values);
+                    assert_eq!(keys, expected_keys);
+                    if row < rows.len() && mode == 2 {
+                        assert_eq!(properties.unwrap().capacity(), 0);
+                        assert_eq!(keys.unwrap().capacity(), 0);
+                    } else if row == 1 && mode == 0 {
+                        assert!(keys.unwrap().len() > PropertySelection::CAPACITY);
+                    }
+                }
+            }
+            for end in 0..bytes.len() {
+                let truncated = &bytes[..end];
+                let id = EdgePropertyPatchVersion(property_patch_id(&KEY, NS, truncated));
+                assert!(
+                    read_admitted_property_keys(&KEY, NS, truncated, id, 0, &mut |_| false)
+                        .is_err()
+                );
+            }
+            let mut called = false;
+            assert!(matches!(
+                read_admitted_property_keys(
+                    &KEY,
+                    NS,
+                    &bytes,
+                    EdgePropertyPatchVersion(ObjectId([0; 32])),
+                    0,
+                    &mut |_| {
+                        called = true;
+                        true
+                    },
+                ),
+                Err(EdgePropertyPatchError::IdentityMismatch { .. })
+            ));
+            assert!(!called);
+        }
+    }
+
+    #[test]
+    fn denied_keys_and_key_only_rows_keep_all_sidecar_shape_checks() {
+        let rows = vec![vec![
+            (PropertyKeyId(3), CanonicalScalar::Null.into()),
+            (PropertyKeyId(7), CanonicalScalar::Int(5).into()),
+        ]];
+        let bytes = encode_property_patch(&rows).unwrap();
+        let mut empty = bytes[..PROPERTY_PATCH_HEADER_BYTES as usize].to_vec();
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        let mut duplicate = bytes.clone();
+        // Header, property count, and one NULL field precede the next key.
+        duplicate[27..35].copy_from_slice(&3u64.to_le_bytes());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        for malformed in [empty, duplicate, trailing] {
+            let id = EdgePropertyPatchVersion(property_patch_id(&KEY, NS, &malformed));
+            for selected in [0, 1] {
+                assert!(
+                    read_admitted_property_keys(
+                        &KEY,
+                        NS,
+                        &malformed,
+                        id,
+                        selected,
+                        &mut |_| false,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    read_admitted_filtered_property_row(
+                        &KEY,
+                        NS,
+                        &malformed,
+                        id,
+                        None,
+                        selected,
+                        &mut |_| false,
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1200,6 +1433,37 @@ mod selected_row_tests {
             );
         }
         assert_eq!(resolver.calls.get(), 0);
+        assert_eq!(
+            read_admitted_property_keys(&KEY, NS, &bytes, id, 0, &mut |_| true).unwrap(),
+            Some(vec![PropertyKeyId(3), PropertyKeyId(7), PropertyKeyId(11)]),
+        );
+        assert_eq!(
+            read_admitted_filtered_property_row(
+                &KEY,
+                NS,
+                &bytes,
+                id,
+                Some(&resolver),
+                0,
+                &mut |key| key == PropertyKeyId(7),
+            )
+            .unwrap(),
+            Some(vec![(PropertyKeyId(7), CanonicalScalar::Int(101).into())]),
+        );
+        assert_eq!(resolver.calls.get(), 0);
+        assert!(
+            read_admitted_filtered_property_row(
+                &KEY,
+                NS,
+                &bytes,
+                id,
+                Some(&resolver),
+                0,
+                &mut |_| true,
+            )
+            .is_err(),
+            "complete values retain their resolver requirement",
+        );
         for key in [PropertyKeyId(3), PropertyKeyId(11)] {
             resolver.reject.set(true);
             assert!(

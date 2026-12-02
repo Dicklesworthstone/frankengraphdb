@@ -514,6 +514,151 @@ impl<V: Vfs> BufferedPartition<V> {
             .retain_scan_edge(&mut || work.step(cx, observe))
     }
 
+    /// Complete visible fields of an already authorized winning edge. The
+    /// original stored ordinal selects its sidecar; filtering precedes decode.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn edge_scan_filtered_properties<C: Send>(
+        &mut self,
+        cx: &QueryCx,
+        at: usize,
+        original: usize,
+        expected: AdjacencyEntry,
+        visible: &mut (impl FnMut(PropertyKeyId) -> bool + Send),
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+    ) -> Result<BufferedValue<EdgePropertyRow>, BufferedScanError<C>> {
+        self.edge_scan_property_projection(
+            cx,
+            at,
+            original,
+            expected,
+            work,
+            observe,
+            |partition, bytes, row, id| {
+                crate::edge_props::read_admitted_filtered_property_row(
+                    partition.store.k_oid.expose(),
+                    partition.store.namespace,
+                    bytes,
+                    id,
+                    partition.store.decode_resolver(),
+                    row,
+                    visible,
+                )
+            },
+        )
+        .await?
+        .retain_property_values(&mut || work.step(cx, observe))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn edge_scan_property_keys<C: Send>(
+        &mut self,
+        cx: &QueryCx,
+        at: usize,
+        original: usize,
+        expected: AdjacencyEntry,
+        visible: &mut (impl FnMut(PropertyKeyId) -> bool + Send),
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+    ) -> Result<BufferedValue<Vec<PropertyKeyId>>, BufferedScanError<C>> {
+        let result = self
+            .edge_scan_property_projection(
+                cx,
+                at,
+                original,
+                expected,
+                work,
+                observe,
+                |partition, bytes, row, id| {
+                    crate::edge_props::read_admitted_property_keys(
+                        partition.store.k_oid.expose(),
+                        partition.store.namespace,
+                        bytes,
+                        id,
+                        row,
+                        visible,
+                    )
+                },
+            )
+            .await?;
+        work.step(cx, observe)?;
+        Ok(result.retain_property_keys()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edge_scan_property_projection<C: Send, T: Default + Send>(
+        &mut self,
+        cx: &QueryCx,
+        at: usize,
+        original: usize,
+        expected: AdjacencyEntry,
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+        decode: impl FnOnce(
+            &Self,
+            &[u8],
+            usize,
+            crate::edge_props::EdgePropertyPatchVersion,
+        ) -> Result<Option<T>, crate::edge_props::EdgePropertyPatchError>
+        + Send,
+    ) -> Result<BufferedValue<T>, BufferedScanError<C>> {
+        work.step(cx, observe)?;
+        let descriptor = self
+            .blocks
+            .get(at)
+            .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+        if original >= descriptor.rows {
+            return Err(BufferedReadError::from(BufferError::InvalidLoad).into());
+        }
+        for _ in 0..descriptor.rows {
+            work.step(cx, observe)?;
+        }
+        let charge = self.reserve_scan_workspace(cx)?;
+        let (entries, locators) = self.block_keys(cx, at, Admission::ScanBypass).await?;
+        if entries.get(original) != Some(&expected) {
+            return Err(BufferedReadError::from(BufferError::InvalidLoad).into());
+        }
+        let locator = locators
+            .as_ref()
+            .map(|locators| {
+                locators
+                    .get(original)
+                    .copied()
+                    .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        drop(entries);
+        drop(locators);
+        let value = if locator == 0 {
+            T::default()
+        } else {
+            work.step(cx, observe)?;
+            let key = self.blocks[at]
+                .properties
+                .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+            let bytes = self
+                .pin(
+                    cx,
+                    crate::store::StoredObjectKind::EdgePropertyPatch,
+                    key,
+                    Admission::ScanBypass,
+                )
+                .await?;
+            decode(
+                self,
+                bytes.as_ref(),
+                usize::from(locator) - 1,
+                crate::edge_props::EdgePropertyPatchVersion(key.object()),
+            )
+            .map_err(StoreError::MalformedEdgePropertyPatch)
+            .map_err(BufferedReadError::from)?
+            .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?
+        };
+        cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
+        Ok(BufferedValue::from_reserved(value, charge))
+    }
+
     // Endpoint resolution shares the edge cursor's allowance. Its immutable
     // interval directory prunes unrelated metadata and payloads, while every
     // possibly matching history still enters the ordinary same-cut resolver.
@@ -579,6 +724,158 @@ impl<V: Vfs> BufferedPartition<V> {
             .map(|row| row.map(BufferedVertexProperties))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn edge_scan_vertex_filtered_properties<C: Send>(
+        &mut self,
+        cx: &QueryCx,
+        vid: VId,
+        as_of: CommitSeq,
+        visible: &mut (impl FnMut(PropertyKeyId) -> bool + Send),
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+    ) -> Result<Option<BufferedValue<EdgePropertyRow>>, BufferedScanError<C>> {
+        let Some(result) = self
+            .edge_scan_vertex_property_projection(
+                cx,
+                vid,
+                as_of,
+                work,
+                observe,
+                |partition, bytes, row| {
+                    crate::vertex::decode_admitted_row_filtered_properties(
+                        bytes,
+                        row,
+                        visible,
+                        partition.store.decode_resolver(),
+                    )
+                },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        result
+            .retain_property_values(&mut || work.step(cx, observe))
+            .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn edge_scan_vertex_property_keys<C: Send>(
+        &mut self,
+        cx: &QueryCx,
+        vid: VId,
+        as_of: CommitSeq,
+        visible: &mut (impl FnMut(PropertyKeyId) -> bool + Send),
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+    ) -> Result<Option<BufferedValue<Vec<PropertyKeyId>>>, BufferedScanError<C>> {
+        let Some(result) = self
+            .edge_scan_vertex_property_projection(cx, vid, as_of, work, observe, |_, bytes, row| {
+                crate::vertex::decode_admitted_row_property_keys(bytes, row, visible)
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        work.step(cx, observe)?;
+        Ok(Some(result.retain_property_keys()?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn edge_scan_vertex_property_projection<C: Send, T: Send>(
+        &mut self,
+        cx: &QueryCx,
+        vid: VId,
+        as_of: CommitSeq,
+        work: &mut EdgeScanWork,
+        observe: &mut (impl FnMut(BufferedEdgeScanEvent) -> Result<(), C> + Send),
+        decode: impl FnOnce(&Self, &[u8], usize) -> Result<T, crate::vertex::VertexPatchError> + Send,
+    ) -> Result<Option<BufferedValue<T>>, BufferedScanError<C>> {
+        let mut output_charge = None;
+        let winner = self
+            .vertex_point_winner_with(
+                cx,
+                VertexPointRead {
+                    vid,
+                    as_of,
+                    access: VertexPointAccess::Properties(None),
+                    admission: Admission::ScanBypass,
+                    defer_values: true,
+                },
+                Some(&mut output_charge),
+                &mut |event| {
+                    work.step(cx, observe)?;
+                    if let PointReadEvent::Decode(rows) = event {
+                        for _ in 0..rows {
+                            work.step(cx, observe)?;
+                        }
+                    }
+                    Ok::<_, BufferedScanError<C>>(())
+                },
+            )
+            .await?;
+        let Some(winner) = winner else {
+            return Ok(None);
+        };
+        let VertexPointWinner::Deferred(winner, retained) = winner else {
+            return Err(BufferedReadError::from(BufferError::InvalidLoad).into());
+        };
+        let descriptor = self.patches[winner.patch];
+        work.step(cx, observe)?;
+        for _ in 0..descriptor.rows {
+            work.step(cx, observe)?;
+        }
+        let _workspace = self.reserve_scan_workspace(cx)?;
+        let bytes = match retained {
+            Some(bytes) if bytes.key() == descriptor.extent => bytes,
+            Some(_) => return Err(BufferedReadError::from(BufferError::InvalidLoad).into()),
+            None => {
+                self.pin(
+                    cx,
+                    crate::store::StoredObjectKind::VertexPatch,
+                    descriptor.extent,
+                    Admission::ScanBypass,
+                )
+                .await?
+            }
+        };
+        let malformed = |error| {
+            BufferedReadError::from(StoreError::MalformedRoot(crate::root::RootError::Patch {
+                at: winner.patch,
+                error,
+            }))
+        };
+        let (rows, ranges) = crate::vertex::read_admitted_patch_topology_with_ranges(
+            self.store.k_oid.expose(),
+            self.store.namespace,
+            bytes.as_ref(),
+            crate::vertex::VertexPatchVersion(self.root.vertex_patches[winner.patch].patch_id),
+        )
+        .map_err(malformed)?;
+        let rows = self.validate_vertex_point_patch(winner.patch, rows)?;
+        if rows.get(winner.row).is_none_or(|row| !winner.matches(row)) {
+            return Err(BufferedReadError::from(BufferError::InvalidLoad).into());
+        }
+        let range = ranges
+            .get(winner.row)
+            .cloned()
+            .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+        drop(rows);
+        drop(ranges);
+        let property_bytes = bytes
+            .get(range)
+            .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+        let count =
+            crate::vertex::admitted_row_property_entries(property_bytes).map_err(malformed)?;
+        for _ in 0..count {
+            work.step(cx, observe)?;
+        }
+        let value = decode(self, property_bytes, winner.row).map_err(malformed)?;
+        cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
+        let charge = output_charge.ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+        Ok(Some(BufferedValue::from_reserved(value, charge)))
+    }
+
     async fn edge_scan_vertex_with_access<C: Send>(
         &mut self,
         cx: &QueryCx,
@@ -610,6 +907,7 @@ impl<V: Vfs> BufferedPartition<V> {
                         as_of,
                         access,
                         admission: Admission::ScanBypass,
+                        defer_values: false,
                     },
                     Some(&mut output_charge),
                     &mut control,

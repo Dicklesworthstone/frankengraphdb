@@ -418,6 +418,55 @@ impl<T> core::ops::Deref for BufferedValue<T> {
     }
 }
 
+impl BufferedValue<Vec<PropertyKeyId>> {
+    /// Transfer the bounded decode grant to the actual key-vector owner.
+    /// The vector remains charged while a caller names or copies its keys.
+    pub(crate) fn retain_property_keys(mut self) -> Result<Self, BufferedReadError> {
+        let bytes = self
+            .value
+            .capacity()
+            .checked_mul(size_of::<PropertyKeyId>())
+            .and_then(|bytes| bytes.checked_add(size_of::<Vec<PropertyKeyId>>()))
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        let retained = self
+            ._charge
+            .split_off(bytes)
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        self._charge = retained;
+        Ok(self)
+    }
+}
+
+impl BufferedValue<EdgePropertyRow> {
+    pub(crate) fn retain_property_values<C>(
+        mut self,
+        control: &mut impl FnMut() -> Result<(), BufferedScanError<C>>,
+    ) -> Result<Self, BufferedScanError<C>> {
+        control()?;
+        let mut bytes = self
+            .value
+            .capacity()
+            .checked_mul(size_of::<(PropertyKeyId, CanonicalPropertyValue)>())
+            .and_then(|bytes| bytes.checked_add(size_of::<EdgePropertyRow>()))
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        for (_, value) in &self.value {
+            let heap = value
+                .owned_heap_bytes_controlled(control)?
+                .ok_or(BufferedReadError::SizeOverflow)?;
+            bytes = bytes
+                .checked_add(heap)
+                .ok_or(BufferedReadError::SizeOverflow)?;
+        }
+        control()?;
+        let retained = self
+            ._charge
+            .split_off(bytes)
+            .ok_or(BufferedReadError::SizeOverflow)?;
+        self._charge = retained;
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BufferedEdge {
     pub entry: AdjacencyEntry,
@@ -578,6 +627,9 @@ struct VertexPointRead {
     as_of: CommitSeq,
     access: VertexPointAccess,
     admission: Admission,
+    // Complete metadata first selects the exact historical row, then applies
+    // the caller's property mask. Even a unique row must not decode eagerly.
+    defer_values: bool,
 }
 
 // Point and governed sources retain their own admission/work policies while
@@ -2557,6 +2609,7 @@ impl<V: Vfs> BufferedPartition<V> {
                 as_of,
                 access: VertexPointAccess::Properties(key.map(PropertySelection::one)),
                 admission: Admission::Normal,
+                defer_values: false,
             },
             None,
             &mut |event| event.point(cx, work, maximum),
@@ -2576,6 +2629,7 @@ impl<V: Vfs> BufferedPartition<V> {
             as_of,
             access,
             admission,
+            defer_values,
         } = request;
         let mut result: Option<VertexPointLocator> = None;
         let mut ready = None;
@@ -2597,7 +2651,8 @@ impl<V: Vfs> BufferedPartition<V> {
             // A flat validated span contains only creations at one sequence;
             // strict (VId, created_at) order permits at most one row per VId.
             // One-row patches provide the same uniqueness directly.
-            let unique = last.is_none()
+            let unique = !defer_values
+                && last.is_none()
                 && candidates.is_exhausted()
                 && (descriptor.rows == 1 || reference.first_seq == reference.last_seq);
             control(PointReadEvent::Decode(descriptor.rows))?;

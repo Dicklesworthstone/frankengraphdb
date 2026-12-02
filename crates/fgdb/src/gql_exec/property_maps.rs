@@ -110,13 +110,32 @@ pub(crate) fn collect_keys<'a, E>(
     control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
     failure: &impl Fn(ReadError) -> E,
 ) -> Result<GraphValue, E> {
+    collect_present_keys(
+        core::iter::once(properties)
+            .flatten()
+            .filter_map(|(key, value)| {
+                (visible(key) && !crate::is_null_property(value)).then_some(key)
+            }),
+        catalog,
+        control,
+        failure,
+    )
+}
+
+/// Name actual stored keys whose visibility and non-NULL membership have
+/// already been established. Cold readers can supply this projection without
+/// allocating or resolving the property values. Keep the same name ordering,
+/// duplicate detection and cumulative reservations as ordinary keys().
+pub(crate) fn collect_present_keys<E>(
+    keys: impl IntoIterator<Item = PropertyKeyId>,
+    catalog: &ReverseSymbolCatalog,
+    control: &mut impl FnMut(SourceEvent) -> Result<(), E>,
+    failure: &impl Fn(ReadError) -> E,
+) -> Result<GraphValue, E> {
     control(SourceEvent::Work)?;
     control(SourceEvent::ScratchEntry)?;
     let mut names = BTreeMap::new();
-    for (key, value) in properties {
-        if !visible(key) || crate::is_null_property(value) {
-            continue;
-        }
+    for key in keys {
         control(SourceEvent::Work)?;
         if names.len() >= GraphValue::MAX_LIST_NODES - 1 {
             return Err(failure(ReadError::InvalidPropertyMap));
@@ -312,6 +331,45 @@ fn payload<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_collector_admits_before_entering_the_property_iterator() {
+        struct Rows<'a> {
+            value: &'a CanonicalPropertyValue,
+            entered: &'a std::cell::Cell<bool>,
+        }
+        impl<'a> IntoIterator for Rows<'a> {
+            type Item = (PropertyKeyId, &'a CanonicalPropertyValue);
+            type IntoIter = core::iter::Once<Self::Item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.entered.set(true);
+                core::iter::once((PropertyKeyId(1), self.value))
+            }
+        }
+        let value = CanonicalScalar::Int(1).into();
+        let catalog = ReverseSymbolCatalog::new();
+        for stop in [1, 2] {
+            let entered = std::cell::Cell::new(false);
+            let mut seen = 0;
+            let result = collect_keys(
+                Rows {
+                    value: &value,
+                    entered: &entered,
+                },
+                &catalog,
+                |_| true,
+                &mut |_| {
+                    seen += 1;
+                    if seen == stop { Err("stop") } else { Ok(()) }
+                },
+                &|_| "invalid",
+            );
+            assert!(matches!(result, Err("stop")));
+            assert_eq!(seen, stop);
+            assert!(!entered.get());
+        }
+    }
 
     #[test]
     fn metadata_masks_unknown_fields_before_errors_and_every_allocation() {

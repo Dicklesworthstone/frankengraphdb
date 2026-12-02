@@ -30,6 +30,7 @@ pub use incidence::{
     BufferedEdgeJoinScanState,
 };
 mod point;
+pub use point::BufferedPropertyMetadata;
 mod published;
 
 /// Controls precede work and candidate history resolution. Identity is emitted

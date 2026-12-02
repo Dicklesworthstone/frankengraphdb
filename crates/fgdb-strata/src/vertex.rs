@@ -774,6 +774,76 @@ pub(crate) fn decode_admitted_row_properties(
     Ok(properties)
 }
 
+/// Visit the actual fields in one already authenticated, winning row. The
+/// caller's mask runs before a value is decoded or retained. Unlike selected
+/// query keys, a complete visible map has no schema-cardinality ceiling.
+pub(crate) fn decode_admitted_row_filtered_properties(
+    bytes: &[u8],
+    row: usize,
+    visible: &mut impl FnMut(PropertyKeyId) -> bool,
+    resolver: Option<&dyn CanonicalScalarResolver>,
+) -> Result<Vec<(PropertyKeyId, CanonicalPropertyValue)>, VertexPatchError> {
+    let mut properties = Vec::new();
+    visit_admitted_row_properties(bytes, row, &mut |key, encoded| {
+        if visible(key) {
+            properties.push((key, decode_property_value(row, encoded, resolver)?));
+        }
+        Ok(())
+    })?;
+    Ok(properties)
+}
+
+/// Enumerate only visible, present keys from the same winning-row range.
+/// Initial immutable admission already validated every value. The canonical
+/// NULL byte string denotes absence; other payload bytes need no decoding,
+/// scalar artifacts, nested traversal or value allocation to answer keys().
+pub(crate) fn decode_admitted_row_property_keys(
+    bytes: &[u8],
+    row: usize,
+    visible: &mut impl FnMut(PropertyKeyId) -> bool,
+) -> Result<Vec<PropertyKeyId>, VertexPatchError> {
+    let mut keys = Vec::new();
+    visit_admitted_row_properties(bytes, row, &mut |key, encoded| {
+        if visible(key) && !admitted_property_is_null(encoded) {
+            keys.push(key);
+        }
+        Ok(())
+    })?;
+    Ok(keys)
+}
+
+/// Only for completely admitted canonical property bytes: scalar NULL is the
+/// one-byte tag 0 in every readable scalar/collection patch profile.
+pub(crate) fn admitted_property_is_null(encoded: &[u8]) -> bool {
+    encoded == [0]
+}
+
+fn visit_admitted_row_properties(
+    bytes: &[u8],
+    row: usize,
+    visit: &mut impl FnMut(PropertyKeyId, &[u8]) -> Result<(), VertexPatchError>,
+) -> Result<(), VertexPatchError> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    let count = cursor.u32()?;
+    let mut previous = None;
+    for _ in 0..count {
+        let key = PropertyKeyId(cursor.u64()?);
+        let len = cursor.u32()? as usize;
+        let encoded = cursor.take_slice(len)?;
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(VertexPatchError::NonCanonicalProps { at: row });
+        }
+        previous = Some(key);
+        visit(key, encoded)?;
+    }
+    if cursor.at != bytes.len() {
+        return Err(VertexPatchError::TrailingBytes {
+            extra: bytes.len() - cursor.at,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PatchPropertyAccess {
     Decode,
@@ -1133,6 +1203,24 @@ pub(crate) fn read_admitted_patch_for_row(
         resolver,
         PatchPropertyAccess::DecodeRow(row, keys),
     )
+}
+
+/// Reauthenticate an admitted patch and retain its validated property ranges.
+/// The owner selects one exact historical row before visiting that range.
+pub(crate) fn read_admitted_patch_topology_with_ranges(
+    k_oid: &[u8; 32],
+    namespace: DatabaseSecurityNamespaceId,
+    bytes: &[u8],
+    expected: VertexPatchVersion,
+) -> Result<(VertexPatchRows, Vec<core::ops::Range<usize>>), VertexPatchError> {
+    let actual = vertex_patch_id(k_oid, namespace, bytes);
+    if actual != expected.0 {
+        return Err(VertexPatchError::IdentityMismatch {
+            expected: expected.0,
+            actual,
+        });
+    }
+    decode_admitted_patch_topology_with_ranges(bytes)
 }
 
 fn read_patch_fields(
@@ -1852,6 +1940,161 @@ mod admitted_topology_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filtered_maps_and_present_keys_match_complete_rows_beyond_selected_key_capacity() {
+        let key = [0x53; 32];
+        let namespace = DatabaseSecurityNamespaceId([0x71; 32]);
+        for (_, value) in format_values() {
+            let mut expected = rows(value);
+            expected[0]
+                .props
+                .insert(0, (PropertyKeyId(13), CanonicalScalar::Null.into()));
+            for at in 0..PropertySelection::CAPACITY + 5 {
+                expected[0].props.push((
+                    PropertyKeyId(100 + at as u64),
+                    CanonicalScalar::Int(at as i64).into(),
+                ));
+            }
+            let bytes = encode_patch(&expected).unwrap();
+            let id = VertexPatchVersion(vertex_patch_id(&key, namespace, &bytes));
+            let admitted = read_patch(&key, namespace, &bytes, id).unwrap();
+            let (topology, ranges) =
+                read_admitted_patch_topology_with_ranges(&key, namespace, &bytes, id).unwrap();
+            assert_eq!(span_of_rows(&topology), span_of_rows(&admitted));
+            for (row, span) in ranges.iter().enumerate() {
+                for mode in 0..3 {
+                    let visible = |key: PropertyKeyId| match mode {
+                        0 => true,
+                        1 => key.0 % 2 == 0,
+                        _ => false,
+                    };
+                    let expected_values: Vec<_> = admitted[row]
+                        .props
+                        .iter()
+                        .filter(|(key, _)| visible(*key))
+                        .cloned()
+                        .collect();
+                    let expected_keys: Vec<_> = expected_values
+                        .iter()
+                        .filter(|(_, value)| {
+                            !matches!(value.as_scalar(), Some(CanonicalScalar::Null))
+                        })
+                        .map(|(key, _)| *key)
+                        .collect();
+                    let properties = decode_admitted_row_filtered_properties(
+                        &bytes[span.clone()],
+                        row,
+                        &mut |key| visible(key),
+                        None,
+                    )
+                    .unwrap();
+                    let keys =
+                        decode_admitted_row_property_keys(&bytes[span.clone()], row, &mut |key| {
+                            visible(key)
+                        })
+                        .unwrap();
+                    assert_eq!(properties, expected_values);
+                    assert_eq!(keys, expected_keys);
+                    if mode == 2 {
+                        assert_eq!(properties.capacity(), 0);
+                        assert_eq!(keys.capacity(), 0);
+                    }
+                    if row == 0 && mode == 0 {
+                        assert!(keys.len() > PropertySelection::CAPACITY);
+                    }
+                }
+                let selected = &bytes[span.clone()];
+                for end in 0..selected.len() {
+                    assert!(
+                        decode_admitted_row_property_keys(&selected[..end], row, &mut |_| false)
+                            .is_err()
+                    );
+                }
+                let mut trailing = selected.to_vec();
+                trailing.push(0);
+                assert!(matches!(
+                    decode_admitted_row_property_keys(&trailing, row, &mut |_| false),
+                    Err(VertexPatchError::TrailingBytes { .. })
+                ));
+            }
+            assert!(matches!(
+                read_admitted_patch_topology_with_ranges(
+                    &key,
+                    namespace,
+                    &bytes,
+                    VertexPatchVersion(ObjectId([0; 32])),
+                ),
+                Err(VertexPatchError::IdentityMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn complete_keys_skip_nested_artifacts_and_filtered_maps_never_decode_denied_values() {
+        let resolver = Resolver::default();
+        let bound = CanonicalScalar::Text(
+            CanonicalText::new_non_binary(
+                "unrequested property value",
+                NonBinaryTextBinding::new(
+                    ObjectId([1; 32]),
+                    ObjectId([2; 32]),
+                    ObjectId([3; 32]),
+                    ObjectId([4; 32]),
+                ),
+                &resolver,
+            )
+            .unwrap(),
+        );
+        let nested = CanonicalPropertyValue::List(
+            CanonicalList::try_new(vec![
+                bound.into(),
+                CanonicalScalar::bytes(vec![0x71; 4096]).unwrap().into(),
+            ])
+            .unwrap(),
+        );
+        let mut expected = rows(nested);
+        expected[0]
+            .props
+            .insert(0, (PropertyKeyId(13), CanonicalScalar::Null.into()));
+        let bytes = encode_patch(&expected).unwrap();
+        let admitted = decode_patch_with_resolver(&bytes, &resolver).unwrap();
+        let (_, ranges) = decode_admitted_patch_topology_with_ranges(&bytes).unwrap();
+        let before = resolver.calls.get();
+        let properties = decode_admitted_row_filtered_properties(
+            &bytes[ranges[0].clone()],
+            0,
+            &mut |key| key == PropertyKeyId(59),
+            Some(&resolver),
+        )
+        .unwrap();
+        assert_eq!(properties, admitted[0].props[2..]);
+        assert_eq!(resolver.calls.get(), before);
+        assert_eq!(
+            decode_admitted_row_property_keys(&bytes[ranges[0].clone()], 0, &mut |_| true,)
+                .unwrap(),
+            vec![PropertyKeyId(41), PropertyKeyId(59)],
+        );
+        assert_eq!(resolver.calls.get(), before);
+        assert!(
+            decode_admitted_row_filtered_properties(
+                &bytes[ranges[0].clone()],
+                0,
+                &mut |_| true,
+                None,
+            )
+            .is_err(),
+            "actually requested artifact-bound values still need their resolver",
+        );
+        let mut malformed = bytes[ranges[0].clone()].to_vec();
+        // The first property has one-byte NULL; restate its key in the next
+        // header. Even a deny-all projection must reject stored duplicates.
+        malformed[17..25].copy_from_slice(&13u64.to_le_bytes());
+        assert!(matches!(
+            decode_admitted_row_property_keys(&malformed, 0, &mut |_| false),
+            Err(VertexPatchError::NonCanonicalProps { at: 0 })
+        ));
     }
 
     #[test]
