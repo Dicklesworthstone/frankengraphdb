@@ -11,7 +11,7 @@
 mod checkpoint;
 mod input;
 use super::{Failure, Options, emit, hex, parameter_controlled};
-use crate::binding_control::{BindingControl, ControlledError};
+use crate::binding_control::{BINDING_RUN_BYTES, BindingControl, ControlledError};
 use asupersync::fs::Vfs;
 use fgdb::{
     BulkEdge, BulkEndpoint, BulkLoadCheckpoint, BulkLoadErrorKind, BulkLoadPolicy, BulkRow,
@@ -19,6 +19,7 @@ use fgdb::{
 };
 use fgdb_delta_types::{DeltaRow, LabelId, PropertyKeyId, RelationId};
 use fgdb_gql::GqlParameterValue;
+use fgdb_gql::algebra::GraphValue;
 /// The strict, dependency-free JSON grammar now lives with the wire codecs.
 pub(crate) use fgdb_protocol::json::{Json, parse_json};
 use fgdb_protocol::json::{JsonParseError, parse_json_controlled};
@@ -1160,7 +1161,8 @@ impl Saved {
     }
 }
 
-/// One typed property value (`int:1`, `text:Ada`, ...) as a storable scalar.
+/// Scalar endpoint lookups retain their existing admission. A List property
+/// does not enlarge the equality lookup's scalar domain.
 fn storable<C>(
     value: &Json,
     resolver: Option<&fgdb::PinnedTzdb>,
@@ -1168,6 +1170,13 @@ fn storable<C>(
 ) -> Result<CanonicalScalar, ControlledError<String, C>> {
     let value = parameter_controlled(string(value)?, resolver, control)
         .map_err(|error| error.map_invalid(|e| format!("InvalidProperty: {}", e.message)))?;
+    storable_scalar(value, control)
+}
+
+fn storable_scalar<C>(
+    value: GqlParameterValue,
+    control: &mut BindingControl<'_, C>,
+) -> Result<CanonicalScalar, ControlledError<String, C>> {
     match value {
         GqlParameterValue::Int64(value) => Ok(CanonicalScalar::Int(value)),
         GqlParameterValue::Scalar(value) => {
@@ -1184,6 +1193,46 @@ fn storable<C>(
             ))
         }
     }
+}
+
+/// The same typed parameter grammar used by native writes, with the native
+/// written-property rule: scalars and recursive Lists, never Maps or graph
+/// elements. Checked parameter storage already bounds depth, nodes and bytes.
+fn stored_property<C>(
+    value: &Json,
+    resolver: Option<&fgdb::PinnedTzdb>,
+    control: &mut BindingControl<'_, C>,
+) -> Result<CanonicalPropertyValue, ControlledError<String, C>> {
+    let value = parameter_controlled(string(value)?, resolver, control)
+        .map_err(|error| error.map_invalid(|e| format!("InvalidProperty: {}", e.message)))?;
+    let GqlParameterValue::List(value) = value else {
+        return storable_scalar(value, control).map(Into::into);
+    };
+
+    // Admit the complete copy from its already checked immutable transcript,
+    // without encoding or cloning a value merely to learn its size. Large Lists
+    // span several grants; BindingControl::bytes accepts one bounded run only.
+    for bytes in value.canonical_bytes().chunks(BINDING_RUN_BYTES) {
+        control
+            .bytes(bytes.len())
+            .map_err(ControlledError::Interrupted)?;
+    }
+    fn admit_nodes<C>(value: &GraphValue, control: &mut BindingControl<'_, C>) -> Result<(), C> {
+        control.item()?;
+        if let GraphValue::List(values) = value {
+            for value in values {
+                admit_nodes(value, control)?;
+            }
+        }
+        Ok(())
+    }
+    admit_nodes(value.value(), control).map_err(ControlledError::Interrupted)?;
+    // This shared converter owns the canonical collection bounds and the
+    // explicit refusal of Maps at ANY depth. Its constructors are indivisible;
+    // the byte/node grants above are work admission, not a wall-clock bound.
+    value.value().to_written_property().ok_or_else(|| {
+        ControlledError::Invalid("InvalidProperty: value is not a storable canonical list".into())
+    })
 }
 
 /// An edge endpoint: a caller key of this input, a robot vertex cell, or
@@ -1323,7 +1372,7 @@ fn bind_row_controlled<C>(
                 .ok_or_else(|| format!("UnknownBinding: property {name}"))?;
             props.push((
                 PropertyKeyId(*id),
-                storable(value, resolver, control)?.into(),
+                stored_property(value, resolver, control)?,
             ));
         }
     }
@@ -2106,8 +2155,12 @@ mod binding_tests {
                 "InvalidProperty: value is not a storable canonical scalar",
             ),
             (
-                "json:[]",
+                "json:{}",
                 "InvalidProperty: value is not a storable canonical scalar",
+            ),
+            (
+                "json:[{}]",
+                "InvalidProperty: value is not a storable canonical list",
             ),
             (
                 "json:1",
@@ -2144,6 +2197,142 @@ mod binding_tests {
         );
         assert_eq!(parse_row(r#"{"kind":"edge","key":"e","relation":"R","source":{"property":"p","value":"null"},"destination":0}"#,
             &options, None).unwrap_err(), "InvalidEndpoint: a null value matches no vertex");
+    }
+
+    #[test]
+    fn stored_lists_bind_for_vertices_and_edges_without_enlarging_endpoints() {
+        let options = options();
+        let list = |values| {
+            CanonicalPropertyValue::List(fgdb_types::CanonicalList::try_new(values).unwrap())
+        };
+        let expected = list(vec![
+            CanonicalScalar::Int(1).into(),
+            CanonicalScalar::Null.into(),
+            list(vec![
+                CanonicalScalar::Bool(true).into(),
+                CanonicalScalar::ucs_basic_text("λ").unwrap().into(),
+                list(vec![]),
+            ]),
+        ]);
+        for text in [
+            r#"{"kind":"vertex","key":"v","labels":["N"],"props":{"p":"json:[1,null,[true,\"λ\",[]]]"}}"#,
+            r#"{"kind":"edge","key":"e","source":"v","destination":"v","relation":"R","props":{"p":"json:[1,null,[true,\"λ\",[]]]"}}"#,
+        ] {
+            let props = match parse_row(text, &options, None).unwrap() {
+                BulkRow::Vertex(row) => row.props,
+                BulkRow::Edge(row) => row.props,
+            };
+            assert_eq!(props, [(PropertyKeyId(7), expected.clone())]);
+        }
+        let row = parse_row(
+            r#"{"kind":"vertex","key":"empty","labels":[],"props":{"p":"json:[]"}}"#,
+            &options,
+            None,
+        )
+        .unwrap();
+        let BulkRow::Vertex(row) = row else {
+            panic!("wrong row kind")
+        };
+        assert_eq!(row.props, [(PropertyKeyId(7), list(vec![]))]);
+
+        for value in ["json:[]", "json:[1]", "json:{}", "uint:1"] {
+            let text = format!(
+                r#"{{"kind":"edge","key":"e","source":{{"property":"p","value":"{value}"}},"destination":"v","relation":"R"}}"#
+            );
+            assert_eq!(
+                parse_row(&text, &options, None).unwrap_err(),
+                "InvalidProperty: value is not a storable canonical scalar"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_lists_keep_native_map_depth_node_and_signed_integer_refusals() {
+        let options = options();
+        let too_deep = format!("json:{}0{}", "[".repeat(65), "]".repeat(65));
+        let too_many = format!("json:[{}0]", "0,".repeat(65_535));
+        for value in [
+            "json:{}",
+            "json:[{}]",
+            "json:[1,[null,[{}]]]",
+            "json:[9223372036854775808]",
+            "json:[-9223372036854775809]",
+            &too_deep,
+            &too_many,
+        ] {
+            let text = format!(r#"{{"kind":"vertex","key":"v","props":{{"p":"{value}"}}}}"#);
+            let error = parse_row(&text, &options, None).unwrap_err();
+            assert!(error.starts_with("InvalidProperty:"), "{error}");
+        }
+    }
+
+    #[test]
+    fn large_stored_lists_admit_copy_runs_and_preserve_every_cancellation() {
+        // The raw JSON is small, but the canonical framed list exceeds one
+        // byte grant. This catches passing its entire length to bytes().
+        let count = 4097;
+        let text = format!("json:[{}1]", "1,".repeat(count - 1));
+        let mut parameter_polls = 0;
+        let value = parameter_controlled(
+            &text,
+            None,
+            &mut BindingControl::new(&mut || {
+                parameter_polls += 1;
+                Ok::<(), Infallible>(())
+            }),
+        )
+        .unwrap();
+        let GqlParameterValue::List(value) = value else {
+            panic!("expected list parameter")
+        };
+        assert!(value.canonical_bytes().len() > BINDING_RUN_BYTES);
+        let json = Json::String(text);
+        let mut polls = 0;
+        let actual = stored_property(
+            &json,
+            None,
+            &mut BindingControl::new(&mut || {
+                polls += 1;
+                Ok::<(), Infallible>(())
+            }),
+        )
+        .unwrap();
+        let CanonicalPropertyValue::List(values) = actual else {
+            panic!("expected stored list")
+        };
+        assert_eq!(values.values().len(), count);
+        assert!(
+            values
+                .values()
+                .iter()
+                .all(|value| *value == CanonicalPropertyValue::from(CanonicalScalar::Int(1)))
+        );
+        assert!(
+            polls > parameter_polls,
+            "the stored copy needs its own byte and node admission"
+        );
+        for cancel in 1..=polls {
+            let token = Rc::new(cancel);
+            let mut seen = 0;
+            let error = stored_property(
+                &json,
+                None,
+                &mut BindingControl::new(&mut || {
+                    seen += 1;
+                    if seen == cancel {
+                        Err(Rc::clone(&token))
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )
+            .unwrap_err();
+            let ControlledError::Interrupted(error) = error else {
+                panic!("lost cancellation")
+            };
+            assert!(Rc::ptr_eq(&error, &token));
+            assert_eq!(seen, cancel);
+        }
     }
 
     #[test]

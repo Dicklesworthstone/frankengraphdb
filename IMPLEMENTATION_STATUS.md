@@ -12,6 +12,37 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Resumable loading of stored List properties — qualification pending
+
+Source review 2026-12-01: `fgdb load` accepts the existing typed `json:[...]`
+syntax for vertex and edge List properties. This connects resumable NDJSON
+ingestion to ordinary stored collections and numeric-list Beacon embeddings.
+Empty and nested Lists and internal NULL cells use the shared native written
+property conversion. Maps at every depth remain refused, and endpoint lookups
+retain their scalar-only domain.
+
+The existing typed decoder bounds depth, nodes and bytes before conversion.
+Additional copy admission spends canonical bytes in bounded runs and walks the
+bounded List nodes before constructing the stored value. Cancellation retains
+the original refusal. Full-source validation still precedes chunk publication,
+and resume still binds the exact raw source, catalog bindings and saved chunk
+size. No durable format, checkpoint version or default changes are introduced.
+
+Regression sources cover vertex and edge collections, wide canonical Lists,
+every observed admission cancellation, nested Map and integer refusals, and
+scalar-only endpoints. Process regressions interrupt before capsule publication
+and after an unacknowledged durable chunk, reject equivalent-value source
+respelling, resume against an independent canonical graph oracle, and search
+the loaded embeddings through a saved index in fresh processes.
+
+Independent production and regression source reviews, pinned scoped formatting
+and whitespace checks completed. The static scan is partial: its command
+executable detector cannot analyze a callable in the CLI load test target
+(exit 2; no critical finding in the partial result). Native compilation, Clippy,
+runtime regressions and integrated qualification remain UNRUN after the pinned
+`asupersync` dependency compiler was killed. Keep `fgdb-k3nub` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Cold topology metadata in composed query stages — qualification pending
 
 Source review 2026-12-01: cold authorized row projections and UNWIND stages

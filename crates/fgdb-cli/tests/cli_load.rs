@@ -1794,3 +1794,255 @@ fn compact_receipts_resume_every_durability_boundary_with_original_sequence_prog
         }
     }
 }
+
+mod stored_lists {
+    use super::*;
+    use fgdb_types::{CanonicalF64, CanonicalList};
+
+    const SOURCE: &str = concat!(
+        r#"{"kind":"vertex","key":"near","labels":["Person"],"props":{"p":"json:[0.1,0.2]","k":"int:0","text":"json:[true,[null,7],[]]","nullable":"null"}}"#,
+        "\n",
+        r#"{"kind":"vertex","key":"far","labels":["Person"],"props":{"p":"json:[6,1]","k":"int:1","nullable":"json:[null]"}}"#,
+        "\n",
+        r#"{"kind":"vertex","key":"middle","labels":["Person"],"props":{"p":"json:[3,2]","k":"int:2","text":"json:[]"}}"#,
+        "\n",
+        r#"{"kind":"edge","key":"e0","source":"near","destination":"far","relation":"R","props":{"p":"json:[1,null,[true,2]]","k":"int:3"}}"#,
+        "\n",
+        r#"{"kind":"edge","key":"e1","source":"far","destination":"middle","relation":"S","props":{"p":"json:[]","k":"int:4"}}"#,
+        "\n",
+    );
+
+    fn list(values: Vec<CanonicalPropertyValue>) -> CanonicalPropertyValue {
+        CanonicalPropertyValue::List(CanonicalList::try_new(values).unwrap())
+    }
+
+    fn rows() -> Vec<BulkRow> {
+        // Construct the expected canonical graph independently of the CLI's
+        // typed-parameter decoder and native written-value conversion.
+        vec![
+            BulkRow::Vertex(BulkVertex {
+                key: "near".into(),
+                labels: vec![LabelId(1)],
+                props: vec![
+                    (
+                        P,
+                        list(vec![
+                            CanonicalScalar::Float(CanonicalF64::new(0.1)).into(),
+                            CanonicalScalar::Float(CanonicalF64::new(0.2)).into(),
+                        ]),
+                    ),
+                    (K, CanonicalScalar::Int(0).into()),
+                    (
+                        PropertyKeyId(3),
+                        list(vec![
+                            CanonicalScalar::Bool(true).into(),
+                            list(vec![
+                                CanonicalScalar::Null.into(),
+                                CanonicalScalar::Int(7).into(),
+                            ]),
+                            list(vec![]),
+                        ]),
+                    ),
+                    (PropertyKeyId(5), CanonicalScalar::Null.into()),
+                ],
+            }),
+            BulkRow::Vertex(BulkVertex {
+                key: "far".into(),
+                labels: vec![LabelId(1)],
+                props: vec![
+                    (
+                        P,
+                        list(vec![
+                            CanonicalScalar::Int(6).into(),
+                            CanonicalScalar::Int(1).into(),
+                        ]),
+                    ),
+                    (K, CanonicalScalar::Int(1).into()),
+                    (PropertyKeyId(5), list(vec![CanonicalScalar::Null.into()])),
+                ],
+            }),
+            BulkRow::Vertex(BulkVertex {
+                key: "middle".into(),
+                labels: vec![LabelId(1)],
+                props: vec![
+                    (
+                        P,
+                        list(vec![
+                            CanonicalScalar::Int(3).into(),
+                            CanonicalScalar::Int(2).into(),
+                        ]),
+                    ),
+                    (K, CanonicalScalar::Int(2).into()),
+                    (PropertyKeyId(3), list(vec![])),
+                ],
+            }),
+            BulkRow::Edge(BulkEdge {
+                key: "e0".into(),
+                source: "near".into(),
+                destination: "far".into(),
+                relation: R,
+                props: vec![
+                    (
+                        P,
+                        list(vec![
+                            CanonicalScalar::Int(1).into(),
+                            CanonicalScalar::Null.into(),
+                            list(vec![
+                                CanonicalScalar::Bool(true).into(),
+                                CanonicalScalar::Int(2).into(),
+                            ]),
+                        ]),
+                    ),
+                    (K, CanonicalScalar::Int(3).into()),
+                ],
+            }),
+            BulkRow::Edge(BulkEdge {
+                key: "e1".into(),
+                source: "far".into(),
+                destination: "middle".into(),
+                relation: S,
+                props: vec![(P, list(vec![])), (K, CanonicalScalar::Int(4).into())],
+            }),
+        ]
+    }
+
+    fn resume_and_search(before_capsule: bool) {
+        let fixture = Fixture::new("list-resume", SOURCE);
+        let reference = Fixture::new("list-uninterrupted", SOURCE);
+        let mut interrupted = fixture.load_command(Some(2));
+        interrupted.env("FGDB_LOAD_CRASH_CHUNK", "1");
+        if before_capsule {
+            interrupted.env("FGDB_LOAD_CRASH_POINT", "before-capsule");
+        }
+        let interrupted = Outcome::new(interrupted.output().unwrap());
+        assert!(!interrupted.output.status.success());
+        assert_eq!(interrupted.progress(), [(2, fixture.basis + 1)]);
+        let checkpoint = fixture.checkpoint();
+        assert_eq!(checkpoint.next_row, 2);
+        assert_eq!(checkpoint.committed_chunks, 1);
+        assert_eq!(checkpoint.frontier, CommitSeq(fixture.basis + 1));
+        let saved = std::fs::read(&fixture.checkpoint).unwrap();
+        let durable = fixture.basis + if before_capsule { 1 } else { 2 };
+
+        // Equal decoded values do not authorize replacing the sealed raw
+        // source. Refuse before acknowledging or writing any remaining chunk.
+        let respelled = SOURCE.replace("[0.1,0.2]", "[0.10,0.2]");
+        assert_ne!(respelled, SOURCE);
+        std::fs::write(&fixture.input, respelled).unwrap();
+        let refusal = fixture.load(None);
+        refusal.refusal("InvalidResume", None);
+        assert!(refusal.progress().is_empty());
+        assert_eq!(std::fs::read(&fixture.checkpoint).unwrap(), saved);
+        runtime_check(async |contexts| {
+            let db = open(&fixture.db, &contexts).await;
+            assert_eq!(db.frontier().unwrap(), CommitSeq(durable));
+        });
+        std::fs::write(&fixture.input, SOURCE).unwrap();
+
+        let resumed = fixture.load(None);
+        resumed.loaded(5, 3, fixture.basis + 3);
+        assert_eq!(
+            resumed.progress(),
+            [(4, fixture.basis + 2), (5, fixture.basis + 3)]
+        );
+        reference.load(Some(2)).loaded(5, 3, reference.basis + 3);
+        let completed = fixture.checkpoint();
+        let baseline = reference.checkpoint();
+        runtime_check(async |contexts| {
+            let db = open(&fixture.db, &contexts).await;
+            let control = open(&reference.db, &contexts).await;
+            assert_eq!(logical(&db, &completed), expected(&rows()));
+            assert_eq!(logical(&db, &completed), logical(&control, &baseline));
+        });
+
+        // Every search opens a new process. The first saves a named index;
+        // the second restores it from the persisted numeric-List definition.
+        let search = || {
+            fixture.run(
+                "search",
+                &[
+                    "--vector",
+                    "0.1,0.2",
+                    "--vector-property",
+                    "p",
+                    "--vector-encoding",
+                    "list-rounded",
+                    "--vertex-label",
+                    "Person",
+                    "--k",
+                    "3",
+                    "--index-checkpoint",
+                    "loaded-lists",
+                ],
+            )
+        };
+        let searched = search();
+        searched.success();
+        assert_eq!(searched.terminal().get("kind").string(), "searched");
+        assert_eq!(searched.terminal().get("seq").unsigned(), fixture.basis + 3);
+        let hits: Vec<_> = searched
+            .events
+            .iter()
+            .filter(|event| event.get("event").string() == "row")
+            .map(|event| event.get("cells").array())
+            .collect();
+        assert_eq!(hits.len(), 3);
+        for (hit, key) in hits.iter().zip(["near", "middle", "far"]) {
+            assert_eq!(hit[0].get("type").string(), "vertex");
+            assert_eq!(
+                hit[0].get("value").string(),
+                completed.vertices[key].0.to_string()
+            );
+        }
+        assert_eq!(hits[0][1], json(r#"{"type":"float","value":"0"}"#));
+        let restored = search();
+        restored.success();
+        assert_eq!(restored.events, searched.events);
+
+        let saved = std::fs::read(&fixture.checkpoint).unwrap();
+        let finished = fixture.load(None);
+        finished.loaded(5, 3, fixture.basis + 3);
+        assert!(finished.progress().is_empty());
+        assert_eq!(std::fs::read(&fixture.checkpoint).unwrap(), saved);
+    }
+
+    #[test]
+    fn lists_resume_after_a_durable_unacknowledged_chunk_and_feed_vector_search() {
+        resume_and_search(false);
+    }
+
+    #[test]
+    fn lists_resume_before_capsule_publication_and_feed_vector_search() {
+        resume_and_search(true);
+    }
+
+    #[test]
+    fn invalid_collection_properties_and_nonscalar_endpoints_refuse_before_writes() {
+        let too_deep = format!("json:{}0{}", "[".repeat(65), "]".repeat(65));
+        for value in [
+            "json:{}",
+            "json:[{}]",
+            "json:[1,[null,[{}]]]",
+            "json:[9223372036854775808]",
+            "json:[1e999]",
+            &too_deep,
+        ] {
+            refusal_preserves_frontier(
+                &format!(
+                    r#"{{"kind":"vertex","key":"bad","labels":["Person"],"props":{{"p":{}}}}}"#,
+                    quote(value),
+                ),
+                "InvalidProperty",
+            );
+        }
+        for value in ["json:[]", "json:[1]", "json:{}", "uint:1"] {
+            refusal_preserves_frontier(
+                &format!(
+                    r#"{{"kind":"edge","key":"bad","source":{{"property":"p","value":{}}},"destination":"v0","relation":"R","props":{{"p":"json:[1,2]"}}}}"#,
+                    quote(value),
+                ),
+                "InvalidProperty",
+            );
+        }
+    }
+}
