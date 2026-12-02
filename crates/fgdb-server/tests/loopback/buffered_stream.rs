@@ -2049,12 +2049,18 @@ fn buffered_default_reads_refuse_without_rows_and_release_after_cancel() {
                 VId(age as u128 + 1),
                 vec![LabelId(1)],
                 vec![
-                    (PropertyKeyId(1), CanonicalScalar::ucs_basic_text("hidden").unwrap()),
+                    (
+                        PropertyKeyId(1),
+                        CanonicalScalar::ucs_basic_text("hidden").unwrap(),
+                    ),
                     (PropertyKeyId(2), CanonicalScalar::Int(age)),
                 ],
             );
         }
-        assert_eq!(writer.write(&contexts.commit(), seed).await.unwrap(), CommitSeq(2));
+        assert_eq!(
+            writer.write(&contexts.commit(), seed).await.unwrap(),
+            CommitSeq(2)
+        );
         let (addr, shutdown, mut task, _) =
             start_buffered_at(cx, &path, false, buffered_config(), true, 1).await;
         let statement = "MATCH (n:Person) RETURN n.age AS age, n.name AS hidden ORDER BY n";
@@ -2064,7 +2070,11 @@ fn buffered_default_reads_refuse_without_rows_and_release_after_cancel() {
             (1_000_000, 1, 100),
         ] {
             let mut scope = reader_grant();
-            scope.limits = QueryLimits { max_nodes, max_work, max_rows };
+            scope.limits = QueryLimits {
+                max_nodes,
+                max_work,
+                max_rows,
+            };
             let mut reader = Client::connect(cx, addr, token(&scope)).await.unwrap();
             reader.select(cx, "social").await.unwrap();
             let mut delivered = 0;
@@ -2097,7 +2107,9 @@ fn buffered_default_reads_refuse_without_rows_and_release_after_cancel() {
             reader.close(cx).await.unwrap();
         }
 
-        let mut reader = Client::connect(cx, addr, token(&reader_grant())).await.unwrap();
+        let mut reader = Client::connect(cx, addr, token(&reader_grant()))
+            .await
+            .unwrap();
         reader.select(cx, "social").await.unwrap();
         let mut delivered = 0;
         let error = reader
@@ -2114,10 +2126,16 @@ fn buffered_default_reads_refuse_without_rows_and_release_after_cancel() {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, ClientError::Protocol("cancel collected buffered rows")));
+        assert!(matches!(
+            error,
+            ClientError::Protocol("cancel collected buffered rows")
+        ));
         assert_eq!(delivered, 1);
         reader.ping(cx, 645).await.unwrap();
-        let result = reader.execute(cx, ExecuteMode::Read, statement, vec![]).await.unwrap();
+        let result = reader
+            .execute(cx, ExecuteMode::Read, statement, vec![])
+            .await
+            .unwrap();
         assert_eq!(ages(&result.rows), [0, 1, 2, 3]);
         assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
         reader.close(cx).await.unwrap();
@@ -2139,12 +2157,18 @@ fn buffered_http_reads_pin_history_mask_rows_and_retire_idle_output() {
                 VId(id),
                 vec![LabelId(label)],
                 vec![
-                    (PropertyKeyId(1), CanonicalScalar::ucs_basic_text("secret").unwrap()),
+                    (
+                        PropertyKeyId(1),
+                        CanonicalScalar::ucs_basic_text("secret").unwrap(),
+                    ),
                     (PropertyKeyId(2), CanonicalScalar::Int(age)),
                 ],
             );
         }
-        assert_eq!(writer.write(&contexts.commit(), seed).await.unwrap(), CommitSeq(2));
+        assert_eq!(
+            writer.write(&contexts.commit(), seed).await.unwrap(),
+            CommitSeq(2)
+        );
         let mut server = Server::new(cx, ServerLimits::default()).unwrap();
         let mut config = DatabaseConfig::new("social", keys(), issuer_key());
         config.buffered_reads = Some(buffered_config());
@@ -2156,13 +2180,19 @@ fn buffered_http_reads_pin_history_mask_rows_and_retire_idle_output() {
         let addr = listener.local_addr().unwrap();
         let mut task = cx
             .spawn(move |child| async move {
-                server.serve_http(&child, listener, vec!["127.0.0.1".into()]).await.unwrap();
+                server
+                    .serve_http(&child, listener, vec!["127.0.0.1".into()])
+                    .await
+                    .unwrap();
             })
             .unwrap();
 
         let mut advance = fgdb::WriteBatch::new(RelationId(1));
         advance.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(70)));
-        assert_eq!(writer.write(&contexts.commit(), advance).await.unwrap(), CommitSeq(3));
+        assert_eq!(
+            writer.write(&contexts.commit(), advance).await.unwrap(),
+            CommitSeq(3)
+        );
         let bearer = token(&reader_grant());
         let body = r#"{"statement":"MATCH (n) RETURN n.age AS age, n.name AS hidden ORDER BY n"}"#;
         let expected = format!(
@@ -2205,10 +2235,19 @@ fn buffered_http_reads_pin_history_mask_rows_and_retire_idle_output() {
                 }
             }
         };
-        assert_eq!(std::str::from_utf8(&response[body_start..]).unwrap(), expected);
+        assert_eq!(
+            std::str::from_utf8(&response[body_start..]).unwrap(),
+            expected
+        );
         let (status, answer) = http(
-            addr, "POST", "/v1/databases/social/query", "127.0.0.1", Some(&bearer), body,
-        ).await;
+            addr,
+            "POST",
+            "/v1/databases/social/query",
+            "127.0.0.1",
+            Some(&bearer),
+            body,
+        )
+        .await;
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer, expected);
 
@@ -2222,21 +2261,35 @@ fn buffered_http_reads_pin_history_mask_rows_and_retire_idle_output() {
         let mut limited = reader_grant();
         limited.limits.max_rows = 1;
         let (status, answer) = http(
-            addr, "POST", "/v1/databases/social/query", "127.0.0.1",
-            Some(&token(&limited)), body,
-        ).await;
+            addr,
+            "POST",
+            "/v1/databases/social/query",
+            "127.0.0.1",
+            Some(&token(&limited)),
+            body,
+        )
+        .await;
         assert_eq!(status, 429, "{answer}");
         assert!(!answer.contains("\"rows\""));
         let (status, answer) = http(
-            addr, "POST", "/v1/databases/social/query", "127.0.0.1", Some(&bearer),
+            addr,
+            "POST",
+            "/v1/databases/social/query",
+            "127.0.0.1",
+            Some(&bearer),
             r#"{"statement":"MATCH (n) RETURN count(*) AS total"}"#,
-        ).await;
+        )
+        .await;
         assert_eq!(status, 400, "{answer}");
         let (status, answer) = http(
-            addr, "POST", "/v1/databases/social/query", "127.0.0.1",
+            addr,
+            "POST",
+            "/v1/databases/social/query",
+            "127.0.0.1",
             Some(&token(&grant(Rights::Write))),
             r#"{"statement":"not a valid read statement"}"#,
-        ).await;
+        )
+        .await;
         assert_eq!(status, 403, "{answer}");
         drop(idle);
         shutdown.trigger();

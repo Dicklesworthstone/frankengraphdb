@@ -1972,10 +1972,10 @@ fn cold_effect_and_cut_admission_precedes_payloads_and_scratch_even_under_empty_
             assert_eq!(pool.used(), bytes, "{text}");
             assert!(
                 matches!(ordered.execute_ordered(&cx, &prepared, &args).unwrap().await,
-                    Err(NativeSpoolError::Authorized(error))
-                        if matches!(*error, QueryError::Authorization(
-                            Error::LimitExceeded(LimitDimension::Nodes)
-                        ))),
+                Err(NativeSpoolError::Authorized(error))
+                    if matches!(*error, QueryError::Authorization(
+                        Error::LimitExceeded(LimitDimension::Nodes)
+                    ))),
                 "{text}"
             );
             assert!(!ordered.is_closed());

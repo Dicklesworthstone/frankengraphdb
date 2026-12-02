@@ -3524,11 +3524,27 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
                 let mut birth = original.clone();
                 birth.birth_ordinal += 1;
                 let cases = [
-                    ("changed properties", scan_vertex(identity(1), 1, Some(2), 99), false),
+                    (
+                        "changed properties",
+                        scan_vertex(identity(1), 1, Some(2), 99),
+                        false,
+                    ),
                     ("changed birth ordinal", birth, false),
-                    ("unretired predecessor", scan_vertex(identity(1), 4, None, 200_001), false),
-                    ("removed retirement", scan_vertex(identity(1), 1, None, 1), true),
-                    ("moved retirement", scan_vertex(identity(1), 1, Some(4), 1), true),
+                    (
+                        "unretired predecessor",
+                        scan_vertex(identity(1), 4, None, 200_001),
+                        false,
+                    ),
+                    (
+                        "removed retirement",
+                        scan_vertex(identity(1), 1, None, 1),
+                        true,
+                    ),
+                    (
+                        "moved retirement",
+                        scan_vertex(identity(1), 1, Some(4), 1),
+                        true,
+                    ),
                 ];
                 for (name, row, retirement) in cases {
                     let bytes = encode_patch(std::slice::from_ref(&row)).unwrap();
@@ -3548,7 +3564,10 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
                             &query,
                             id,
                             pool.clone(),
-                            BufferedReadLimits { max_vertex_patches: 129, ..bounded },
+                            BufferedReadLimits {
+                                max_vertex_patches: 129,
+                                ..bounded
+                            },
                         )
                         .await
                         .err()
@@ -3557,11 +3576,21 @@ fn partitioned_vertex_open_keeps_repeated_full_width_histories_in_a_small_pool()
                         panic!("{name}: unexpected refusal {error:?}");
                     };
                     use fgdb_strata::root::RootError;
-                    assert!(matches!(
-                        (retirement, error.as_ref()),
-                        (false, StoreError::MalformedRoot(RootError::VertexIdentityMismatch { .. }))
-                            | (true, StoreError::MalformedRoot(RootError::VertexRetirementMismatch { .. }))
-                    ), "{name}: {error:?}");
+                    assert!(
+                        matches!(
+                            (retirement, error.as_ref()),
+                            (
+                                false,
+                                StoreError::MalformedRoot(RootError::VertexIdentityMismatch { .. })
+                            ) | (
+                                true,
+                                StoreError::MalformedRoot(
+                                    RootError::VertexRetirementMismatch { .. }
+                                )
+                            )
+                        ),
+                        "{name}: {error:?}"
+                    );
                     assert_eq!(pool.used(), 0);
                 }
             }
@@ -4263,7 +4292,11 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
         for (spread, legacy) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = dir.join(format!(
                 "{}-{}",
-                if spread { "opposite-halves" } else { "shared-prefix" },
+                if spread {
+                    "opposite-halves"
+                } else {
+                    "shared-prefix"
+                },
                 if legacy { "legacy" } else { "v6" },
             ));
             std::fs::create_dir(&dir).unwrap();
@@ -4606,114 +4639,114 @@ fn partitioned_edge_histories_fit_and_retain_exact_laws_and_cumulative_limits() 
 #[test]
 fn delayed_edge_hints_complete_the_overflowing_isolated_block() {
     for legacy in [false, true] {
-    run(move |contexts, dir| async move {
-        let commit = contexts.commit();
-        let query = contexts.query();
-        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
-        let mut blocks = Vec::new();
-        let mut descriptors = Vec::new();
-        let mut previous = None;
-        let mut source = 0;
-        for version in 1..=4 {
-            let count = if version == 4 { 128 } else { 256 };
-            let rows: Vec<_> = (1..=count)
-                .map(|id| {
-                    let retired = match version {
-                        1 | 2 => Some(version + 1),
-                        3 if id <= 128 => Some(4),
-                        _ => None,
-                    };
-                    edge(id, 3, id, version, retired)
-                })
+        run(move |contexts, dir| async move {
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+            let mut blocks = Vec::new();
+            let mut descriptors = Vec::new();
+            let mut previous = None;
+            let mut source = 0;
+            for version in 1..=4 {
+                let count = if version == 4 { 128 } else { 256 };
+                let rows: Vec<_> = (1..=count)
+                    .map(|id| {
+                        let retired = match version {
+                            1 | 2 => Some(version + 1),
+                            3 if id <= 128 => Some(4),
+                            _ => None,
+                        };
+                        edge(id, 3, id, version, retired)
+                    })
+                    .collect();
+                let bytes = encode_block(0, previous, &rows).unwrap();
+                source += bytes.len();
+                descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &rows));
+                let block = store.put(&commit, &bytes).await.unwrap();
+                blocks.push(BlockRef {
+                    block_id: block.0,
+                    first_seq: CommitSeq(version),
+                    last_seq: CommitSeq(if version < 4 { version + 1 } else { 4 }),
+                });
+                previous = Some(block);
+            }
+            // The isolated block follows the versioned prefix at the same
+            // publication frontier as its final block.
+            let frontier = CommitSeq(4);
+            let isolated: Vec<_> = (0..256)
+                .map(|offset| edge(1000 + offset, 3, 1000 + offset, frontier.0, None))
                 .collect();
-            let bytes = encode_block(0, previous, &rows).unwrap();
+            let bytes = encode_block(0, previous, &isolated).unwrap();
             source += bytes.len();
-            descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &rows));
+            descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &isolated));
             let block = store.put(&commit, &bytes).await.unwrap();
             blocks.push(BlockRef {
                 block_id: block.0,
-                first_seq: CommitSeq(version),
-                last_seq: CommitSeq(if version < 4 { version + 1 } else { 4 }),
+                first_seq: frontier,
+                last_seq: frontier,
             });
-            previous = Some(block);
-        }
-        // The isolated block follows the versioned prefix at the same
-        // publication frontier as its final block.
-        let frontier = CommitSeq(4);
-        let isolated: Vec<_> = (0..256)
-            .map(|offset| edge(1000 + offset, 3, 1000 + offset, frontier.0, None))
-            .collect();
-        let bytes = encode_block(0, previous, &isolated).unwrap();
-        source += bytes.len();
-        descriptors.extend_from_slice(&edge_history_descriptor(&bytes, &isolated));
-        let block = store.put(&commit, &bytes).await.unwrap();
-        blocks.push(BlockRef {
-            block_id: block.0,
-            first_seq: frontier,
-            last_seq: frontier,
-        });
-        let mut root = PartitionRoot {
-            graph: GraphId(1),
-            branch: BranchId(2),
-            partition: 0,
-            published_at: frontier,
-            blocks,
-            vertex_patches: Vec::new(),
-        };
-        let id = store.put_root(&commit, &root).await.unwrap();
-        let id = if legacy {
-            let (id, bytes) = legacy_history_test_root(&root);
-            std::fs::write(store.path(id.0), bytes).unwrap();
-            id
-        } else {
-            id
-        };
-        let bounded = BufferedReadLimits {
-            max_source_bytes: 8 * source,
-            max_work: 100_000,
-            ..limits()
-        };
-        // Four versioned prefixes fit, but funding 256 new keys at once does
-        // not. The coarse block-count estimate does not build hints up front.
-        let pool = MemoryPool::new(1_670_000, 0).unwrap();
-        assert!(matches!(
-            store
-                .open_buffered_root_with_history_counts(&query, id, pool.clone(), bounded, 0,)
-                .await,
-            Err(BufferedReadError::Memory(
-                MemoryError::ResourceExhausted { .. }
-            ))
-        ));
-        drop(
-            store
-                .open_buffered_root(&query, id, pool.clone(), bounded)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(pool.used(), 0);
+            let mut root = PartitionRoot {
+                graph: GraphId(1),
+                branch: BranchId(2),
+                partition: 0,
+                published_at: frontier,
+                blocks,
+                vertex_patches: Vec::new(),
+            };
+            let id = store.put_root(&commit, &root).await.unwrap();
+            let id = if legacy {
+                let (id, bytes) = legacy_history_test_root(&root);
+                std::fs::write(store.path(id.0), bytes).unwrap();
+                id
+            } else {
+                id
+            };
+            let bounded = BufferedReadLimits {
+                max_source_bytes: 8 * source,
+                max_work: 100_000,
+                ..limits()
+            };
+            // Four versioned prefixes fit, but funding 256 new keys at once does
+            // not. The coarse block-count estimate does not build hints up front.
+            let pool = MemoryPool::new(1_670_000, 0).unwrap();
+            assert!(matches!(
+                store
+                    .open_buffered_root_with_history_counts(&query, id, pool.clone(), bounded, 0,)
+                    .await,
+                Err(BufferedReadError::Memory(
+                    MemoryError::ResourceExhausted { .. }
+                ))
+            ));
+            drop(
+                store
+                    .open_buffered_root(&query, id, pool.clone(), bounded)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(pool.used(), 0);
 
-        let mut invalid = isolated;
-        invalid.last_mut().unwrap().eid = EId(1000);
-        let bytes = encode_block(0, previous, &invalid).unwrap();
-        let block = store.put(&commit, &bytes).await.unwrap();
-        root.blocks.last_mut().unwrap().block_id = block.0;
-        assert!(store.put_root(&commit, &root).await.is_err());
-        let at = (root.blocks.len() - 1) * 205;
-        descriptors[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
-        let (forged, bytes) = if legacy {
-            legacy_history_test_root(&root)
-        } else {
-            edge_history_test_root(&root, &descriptors)
-        };
-        std::fs::write(store.path(forged.0), bytes).unwrap();
-        assert!(matches!(
-            store.open_buffered_root(&query, forged, pool.clone(), bounded).await,
-            Err(BufferedReadError::Store(error))
-                if matches!(*error, StoreError::MalformedRoot(
-                    fgdb_strata::root::RootError::EdgeIdentityMismatch { .. }))
-        ));
-        assert_eq!(pool.used(), 0);
-    });
+            let mut invalid = isolated;
+            invalid.last_mut().unwrap().eid = EId(1000);
+            let bytes = encode_block(0, previous, &invalid).unwrap();
+            let block = store.put(&commit, &bytes).await.unwrap();
+            root.blocks.last_mut().unwrap().block_id = block.0;
+            assert!(store.put_root(&commit, &root).await.is_err());
+            let at = (root.blocks.len() - 1) * 205;
+            descriptors[at..at + 205].copy_from_slice(&edge_history_descriptor(&bytes, &invalid));
+            let (forged, bytes) = if legacy {
+                legacy_history_test_root(&root)
+            } else {
+                edge_history_test_root(&root, &descriptors)
+            };
+            std::fs::write(store.path(forged.0), bytes).unwrap();
+            assert!(matches!(
+                store.open_buffered_root(&query, forged, pool.clone(), bounded).await,
+                Err(BufferedReadError::Store(error))
+                    if matches!(*error, StoreError::MalformedRoot(
+                        fgdb_strata::root::RootError::EdgeIdentityMismatch { .. }))
+            ));
+            assert_eq!(pool.used(), 0);
+        });
     }
 }
 

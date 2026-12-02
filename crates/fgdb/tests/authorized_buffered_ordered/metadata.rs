@@ -102,7 +102,11 @@ fn cold_leaf_metadata_distinct_and_hidden_order_use_completed_values() {
                 assert_send(&execution);
                 let mut cursor = execution.await.unwrap();
                 assert_eq!(cursor.snapshot_seq(), old);
-                assert_eq!(values(&mut cursor).await, expected, "{text}; hidden={hidden}");
+                assert_eq!(
+                    values(&mut cursor).await,
+                    expected,
+                    "{text}; hidden={hidden}"
+                );
                 drop(cursor);
                 assert!(!ordered.is_closed());
             }

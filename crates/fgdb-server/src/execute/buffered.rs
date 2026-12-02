@@ -306,10 +306,16 @@ pub(crate) async fn collect(
         parameters,
     )
     .await?;
-    let mut memory = session.pool.reserve(&query, 0).map_err(|_| output_budget())?;
+    let mut memory = session
+        .pool
+        .reserve(&query, 0)
+        .map_err(|_| output_budget())?;
     let mut source = {
         let _operation = generation.enter().map_err(Refusal::from)?;
-        let source = session.native.stream(&query, &prepared, parameters).map_err(refusal)?;
+        let source = session
+            .native
+            .stream(&query, &prepared, parameters)
+            .map_err(refusal)?;
         generation.check().map_err(Refusal::from)?;
         source
     };
@@ -335,9 +341,9 @@ pub(crate) async fn collect(
         // node/key or 64 payload bytes. The conservative copy allowance also
         // covers Vec/String capacity, JSON escaping and temporary cell encoding.
         super::edge_upsert_output::admit_graph_output(row.values(), &mut |units| {
-            query.checkpoint().map_err(|error| {
-                Refusal::new(ErrorCode::Cancelled, error.to_string())
-            })?;
+            query
+                .checkpoint()
+                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
             let bytes = usize::try_from(units)
                 .ok()
                 .and_then(|units| units.checked_mul(4096))
@@ -350,9 +356,9 @@ pub(crate) async fn collect(
     }
     drop(source);
     authorize_read(db, token)?;
-    query.checkpoint().map_err(|error| {
-        Refusal::new(ErrorCode::Cancelled, error.to_string())
-    })?;
+    query
+        .checkpoint()
+        .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
     generation.check().map_err(Refusal::from)?;
     Ok(Answer {
         columns,
@@ -501,12 +507,13 @@ mod tests {
     #[test]
     fn collected_cold_rows_retain_pool_and_slot_until_delivery_and_refund_refusals() {
         let ((), report) = run_async_under_lab(0x79a0_b004, |root| async move {
-            let (server, token, _) = served_with_config(&root, "buffered-collected-owner", |config| {
-                let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
-                buffered.max_concurrent = 1;
-                config.buffered_reads = Some(buffered);
-            })
-            .await;
+            let (server, token, _) =
+                served_with_config(&root, "buffered-collected-owner", |config| {
+                    let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
+                    buffered.max_concurrent = 1;
+                    config.buffered_reads = Some(buffered);
+                })
+                .await;
             let db = &server.databases["test"];
             let contexts = PurposeContexts::narrow_runtime_root(&root);
             let parameters = GqlParameters::new();
@@ -573,9 +580,16 @@ mod tests {
             assert!(answer.generation.check().is_err());
             drop(answer);
             assert_eq!(pool.used(), 0);
-            assert!(matches!(settled(db).await, crate::DatabaseStatus::Ready { .. }));
-            let recovered = accepted(collect(&root, db, &token, None, statement, &parameters).await);
-            assert_eq!(recovered.rows, [vec![WireValue::Vertex(1)], vec![WireValue::Vertex(2)]]);
+            assert!(matches!(
+                settled(db).await,
+                crate::DatabaseStatus::Ready { .. }
+            ));
+            let recovered =
+                accepted(collect(&root, db, &token, None, statement, &parameters).await);
+            assert_eq!(
+                recovered.rows,
+                [vec![WireValue::Vertex(1)], vec![WireValue::Vertex(2)]]
+            );
             assert_eq!(recovered.outcome, Outcome::Rows { seq: 2 });
             drop(recovered);
             assert_eq!(pool.used(), 0);

@@ -3704,9 +3704,7 @@ mod async_elements {
         for stage in plan.stages() {
             let mut next = Vec::new();
             for row in rows {
-                next.extend(
-                    run_source(stage, row, &mut reader, &frames, &mut |_| Ok(())).unwrap(),
-                );
+                next.extend(run_source(stage, row, &mut reader, &frames, &mut |_| Ok(())).unwrap());
             }
             if let Some(order) = stage.order() {
                 next.sort_by(|left, right| compare(left, right, order));

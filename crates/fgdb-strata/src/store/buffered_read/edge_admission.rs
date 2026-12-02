@@ -380,7 +380,9 @@ pub(super) async fn validate_synthesized_routing<V: Vfs + Clone>(
         let bytes = store
             .get_bytes(cx, crate::DeltaBlockVersion(reference.block_id))
             .await?;
-        observe(HistoryReadEvent::Read(RootReadEvent::SourceBytes(bytes.len())))?;
+        observe(HistoryReadEvent::Read(RootReadEvent::SourceBytes(
+            bytes.len(),
+        )))?;
         let entries = crate::read_block(
             store.k_oid.expose(),
             store.namespace,
@@ -388,7 +390,9 @@ pub(super) async fn validate_synthesized_routing<V: Vfs + Clone>(
             reference.block_id,
         )
         .map_err(|error| StoreError::MalformedRoot(crate::root::RootError::Block { at, error }))?;
-        observe(HistoryReadEvent::Read(RootReadEvent::Incidences(entries.len())))?;
+        observe(HistoryReadEvent::Read(RootReadEvent::Incidences(
+            entries.len(),
+        )))?;
         let hint = hints[at];
         check_routed_block(
             cx,

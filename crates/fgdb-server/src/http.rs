@@ -78,9 +78,9 @@ mod transaction;
 use crate::Server;
 use crate::commits::CommitWatcher;
 use crate::execute::{
-    Answer, DifferenceAnswer, ReadBatchAnswer, Refusal, authorize_write, current_write_head,
-    read, read_batch, read_difference, read_statement_batch, write, write_batch,
-    write_if_current, write_if_head,
+    Answer, DifferenceAnswer, ReadBatchAnswer, Refusal, authorize_write, current_write_head, read,
+    read_batch, read_difference, read_statement_batch, write, write_batch, write_if_current,
+    write_if_head,
 };
 use crate::recovery::Generation;
 use asupersync::Cx;
@@ -201,7 +201,9 @@ impl<'s> OutputAuthority<'s> {
     }
 
     fn retain(&self, retained: Option<crate::execute::buffered::BufferedOutput>) -> bool {
-        let Some(retained) = retained else { return true };
+        let Some(retained) = retained else {
+            return true;
+        };
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -209,7 +211,10 @@ impl<'s> OutputAuthority<'s> {
             self.stop();
             return false;
         };
-        if let OutputDecision::Protected { retained: output, .. } = &mut *decision {
+        if let OutputDecision::Protected {
+            retained: output, ..
+        } = &mut *decision
+        {
             *output = Some(retained);
             true
         } else {
@@ -564,10 +569,14 @@ fn branch_head(value: Option<Json>) -> Result<BranchHead, Response> {
     }
     .ok_or_else(|| malformed("head seq must be a positive decimal u64"))?;
     let Some(Json::String(hash)) = fields.remove("chain_hash") else {
-        return Err(malformed("head chain_hash must contain exactly 64 hex digits"));
+        return Err(malformed(
+            "head chain_hash must contain exactly 64 hex digits",
+        ));
     };
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(malformed("head chain_hash must contain exactly 64 hex digits"));
+        return Err(malformed(
+            "head chain_hash must contain exactly 64 hex digits",
+        ));
     }
     let chain_hash = fgdb_protocol::json::bytes_from_hex(&hash)
         .map_err(|_| malformed("invalid head chain_hash"))?
