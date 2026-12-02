@@ -246,7 +246,7 @@ pub(crate) async fn prepare_read(
         }
     };
     let parameters = query.with_restriction(|| {
-        convert::parameters(&request.parameters, None)
+        db.parameters(&request.parameters)
             .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
     });
     permit
@@ -302,6 +302,7 @@ pub(crate) async fn prepare_read(
 /// Convert one wire transcript, recheck live controls, then reserve its original
 /// canonical bytes before deriving map fields or capturing statement time.
 fn write_arguments(
+    db: &Served,
     query: &fgdb_types::QueryCx,
     permit: &mut fgdb_warden::ExecutionPermit<'_, fgdb_warden::WriteAccess>,
     generation: &Generation,
@@ -311,7 +312,7 @@ fn write_arguments(
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
     let converted = query.with_restriction(|| {
-        convert::parameters(parameters, None)
+        db.parameters(parameters)
             .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
     });
     permit
@@ -353,7 +354,7 @@ async fn prepare_write(
     query
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-    let parameters = write_arguments(&query, &mut permit, &generation, &request.parameters)?;
+    let parameters = write_arguments(db, &query, &mut permit, &generation, &request.parameters)?;
     // Map arguments standing for property maps splice with the representative
     // arguments' keys; the template keeps the keys, never the values.
     let lowered = fgdb_gql::GqlMapArgumentText::lower(&request.statement, &parameters);
@@ -458,7 +459,7 @@ async fn prepare_row_write(
     query
         .checkpoint()
         .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-    let parameters = write_arguments(&query, &mut permit, &generation, &request.parameters)?;
+    let parameters = write_arguments(db, &query, &mut permit, &generation, &request.parameters)?;
     if unwind.is_some() {
         unwind::Control::new(&query, &mut permit, &generation).require_read()?;
     }
@@ -659,7 +660,7 @@ async fn write_chain_prepared_batch(
                 .charge_work_at(unix_millis(), parameters.len() as u64 + 1)
                 .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
             admitted.push(
-                write_arguments(&query, &mut permit, &prepared.generation, parameters).map_err(
+                write_arguments(db, &query, &mut permit, &prepared.generation, parameters).map_err(
                     |error| {
                         Refusal::new(
                             error.code,
@@ -830,7 +831,7 @@ async fn write_returning_prepared(
         query
             .checkpoint()
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-        let parameters = write_arguments(&query, &mut permit, &prepared.generation, parameters)?;
+        let parameters = write_arguments(db, &query, &mut permit, &prepared.generation, parameters)?;
         if let Some(source) = &prepared.unwind {
             unwind::Control::new(&query, &mut permit, &prepared.generation).admit(
                 source,
@@ -930,6 +931,7 @@ async fn write_prepared_inner(
     // The expanded statement bound also precedes the converted vector.
     let parameters = match parameters {
         PreparedParameters::Single(parameters) => NativeParameters::Single(write_arguments(
+            db,
             &query,
             &mut permit,
             &prepared.generation,
@@ -963,7 +965,7 @@ async fn write_prepared_inner(
             })?;
             for (index, parameters) in argument_sets.iter().enumerate() {
                 converted.push(
-                    write_arguments(&query, &mut permit, &prepared.generation, parameters)
+                    write_arguments(db, &query, &mut permit, &prepared.generation, parameters)
                         .map_err(|error| {
                             Refusal::new(
                                 error.code,
@@ -1273,7 +1275,7 @@ async fn read_prepared_inner(
         .begin_read_at(TRUNK, now)
         .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
     prepared.generation.check().map_err(Refusal::from)?;
-    let parameters: GqlParameters = convert::parameters(parameters, None)
+    let parameters: GqlParameters = db.parameters(parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
     if db.db.fixed_buffered().is_some() {
         return super::buffered::collect(

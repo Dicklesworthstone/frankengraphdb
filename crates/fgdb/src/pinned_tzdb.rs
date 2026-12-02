@@ -126,6 +126,9 @@ impl std::fmt::Display for TzdbArtifactError {
 impl std::error::Error for TzdbArtifactError {}
 
 impl PinnedTzdb {
+    /// Maximum encoded size accepted by the artifact decoder.
+    pub const MAX_ARTIFACT_BYTES: usize = MAX_ARTIFACT_BYTES;
+
     /// Validates the supplied order and values without sorting or repairing them.
     ///
     /// Offsets must be within +/-18 hours. Identifiers follow the canonical

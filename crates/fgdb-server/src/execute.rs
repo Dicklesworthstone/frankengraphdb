@@ -595,7 +595,7 @@ async fn read_inner(
     authorize_read(db, token)?;
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let query = crate::query_cx(&contexts);
-    let parameters = convert::parameters(&statement.parameters, None)
+    let parameters = db.parameters(&statement.parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
     if db.db.fixed_buffered().is_some() {
         return buffered::collect(cx, db, token, None, &statement.statement, &parameters).await;
@@ -765,7 +765,7 @@ async fn write_inner(
         .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
     refuse_element_identity(&statement.statement)?;
     let parameters = query.with_restriction(|| {
-        convert::parameters(&statement.parameters, None)
+        db.parameters(&statement.parameters)
             .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
     });
     permit
@@ -959,7 +959,7 @@ async fn write_batch_inner(
             query
                 .checkpoint()
                 .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-            convert::parameters(arguments, None).map_err(|error| {
+            db.parameters(arguments).map_err(|error| {
                 Refusal::new(
                     ErrorCode::Statement,
                     format!("argument set {record}: {error}"),

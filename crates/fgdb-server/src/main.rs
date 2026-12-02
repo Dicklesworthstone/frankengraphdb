@@ -49,7 +49,7 @@ USAGE:
                   [--buffered-native-run-limits <rows,incidences,image-bytes,property-bytes>]
                   [--buffered-sealed-analytics-limits <kernel-bytes,result-bytes,source-incidences,rows,incidences,image-bytes,property-bytes>]
                   [--max-snapshot-records <n>] [--max-result-rows <n>]
-                  [--max-work-units <n>] [--max-scratch-entries <n>] [--bindings-file <path>]
+                  [--max-work-units <n>] [--max-scratch-entries <n>] [--bindings-file <path>] [--tzdb-file <path>]
                   [--compact-interval-seconds <n>] [--scrub-interval-seconds <n>]
                   [--capsule-donor <native-database-directory>]
                   [--capsule-donor-fallback <native-database-directory>]...
@@ -216,6 +216,9 @@ exact captured sequence, chain hash and archive path. An empty origin has no
 recorded history to archive. Keep keys separately: archives contain committed
 markers and authenticated native capsules, and can supply --capsule-donor;
 they do not contain private keys or the full authority state of a deployment.
+
+--tzdb-file pins a canonical fgdb time-zone artifact to the selected database.
+Named-zone arguments must match its identity, zone and UTC offset at the supplied instant.
 
 --capsule-donor opts one database into a full local capsule scrub and history
 replay at startup and whenever its writer needs authoritative recovery. It
@@ -421,6 +424,7 @@ struct DatabaseOptions {
     symbols: Symbols,
     /// `--bindings-file`: more bindings, merged in before the database opens.
     bindings_file: Option<PathBuf>,
+    tzdb_file: Option<PathBuf>,
     beacon_indexes: Vec<BeaconIndexOptions>,
 }
 
@@ -831,6 +835,7 @@ impl ServeOptions {
                         subscription_coalesce_ticks: None,
                         symbols: Symbols::new(),
                         bindings_file: None,
+                        tzdb_file: None,
                         beacon_indexes: Vec::new(),
                     });
                 }
@@ -917,6 +922,9 @@ impl ServeOptions {
                         }
                         "--write-relation" => {
                             db.write_relation = number(value(args, &mut at, flag)?, flag)?
+                        }
+                        "--tzdb-file" if db.tzdb_file.is_none() => {
+                            db.tzdb_file = Some(PathBuf::from(value(args, &mut at, flag)?));
                         }
                         "--bindings-file" if db.bindings_file.is_none() => {
                             db.bindings_file = Some(PathBuf::from(value(args, &mut at, flag)?));
@@ -1142,21 +1150,25 @@ impl ServeOptions {
     }
 }
 
-/// A bindings file's bytes, at most one past the parser's ceiling, so a
+/// A bounded configuration file's bytes, at most one past the parser's ceiling, so a
 /// mistaken path to a huge file is refused without reading it whole. A FIFO
 /// or device is refused BEFORE it is opened: opening a FIFO blocks until a
 /// writer appears.
-async fn read_bindings_bytes(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
+async fn read_config_bytes(
+    path: &std::path::Path,
+    limit: usize,
+    kind: &str,
+) -> Result<Vec<u8>, Failure> {
     use asupersync::io::AsyncReadExt as _;
     let named = asupersync::fs::metadata(path).await.map_err(Failure::io)?;
     if !named.is_file() {
-        return Err(Failure::usage("bindings file must be a regular file"));
+        return Err(Failure::usage(format!("{kind} must be a regular file")));
     }
     let file = asupersync::fs::File::open(path)
         .await
         .map_err(Failure::io)?;
     let mut bytes = Vec::new();
-    file.take(fgdb_gql::symbol_bindings::MAX_SYMBOL_BINDINGS_BYTES as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(Failure::io)?;
@@ -1274,7 +1286,12 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
     for mut db in options.databases {
         if let Some(path) = &db.bindings_file {
             cx.checkpoint().map_err(Failure::io)?;
-            let bytes = read_bindings_bytes(path).await?;
+            let bytes = read_config_bytes(
+                path,
+                fgdb_gql::symbol_bindings::MAX_SYMBOL_BINDINGS_BYTES,
+                "bindings file",
+            )
+            .await?;
             let bindings =
                 fgdb_gql::symbol_bindings::parse_symbol_bindings(&bytes).map_err(Failure::usage)?;
             for binding in bindings {
@@ -1311,6 +1328,14 @@ async fn serve(cx: &Cx, options: ServeOptions) -> Result<(), Failure> {
         .await?;
         let buffered_reads = db.buffered_read_config();
         let mut config = DatabaseConfig::new(db.name, keys, issuer_key);
+        if let Some(path) = db.tzdb_file.as_deref() {
+            cx.checkpoint().map_err(Failure::io)?;
+            let bytes =
+                read_config_bytes(path, fgdb::PinnedTzdb::MAX_ARTIFACT_BYTES, "tzdb file").await?;
+            config.tzdb = Some(Arc::new(
+                fgdb::PinnedTzdb::decode(&bytes).map_err(Failure::open)?,
+            ));
+        }
         config.beacon_indexes = beacon_indexes;
         config.catalog_frontier = catalog_frontier;
         config.policy_epoch = db.policy_epoch;

@@ -2,7 +2,7 @@
 //! lock. The transport owns delivery and recovery; native owns the one permit.
 
 use super::{Answer, Created, Refusal, finished};
-use crate::execute::{authorize_read, convert, edge_upsert_output, query_refusal, symbols_at};
+use crate::execute::{authorize_read, edge_upsert_output, query_refusal, symbols_at};
 use crate::recovery::Generation;
 use crate::{Served, TRUNK, unix_millis};
 use asupersync::Cx;
@@ -97,7 +97,7 @@ impl<'s> NativeReadTransaction<'s> {
             .checkpoint()
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
         let parameters = query.with_restriction(|| {
-            convert::parameters(&request.parameters, None)
+            self.db.parameters(&request.parameters)
                 .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
         })?;
         let (columns, rows) = owner.query_with_output(

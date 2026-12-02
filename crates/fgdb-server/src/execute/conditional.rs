@@ -221,7 +221,7 @@ async fn write_if_current_inner(
         .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
     refuse_element_identity(text)?;
     let parameters = query.with_restriction(|| {
-        convert::parameters(params, None)
+        db.parameters(params)
             .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
     });
     permit

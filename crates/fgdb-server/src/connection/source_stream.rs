@@ -150,7 +150,7 @@ impl Lane {
         statement: SourceStatement<'_>,
         parameters: &[(String, WireValue)],
     ) -> Result<(), Stop> {
-        let parameters = match crate::convert::parameters(parameters, None) {
+        let parameters = match db.parameters(parameters) {
             Ok(parameters) => parameters,
             Err(error) => {
                 return self

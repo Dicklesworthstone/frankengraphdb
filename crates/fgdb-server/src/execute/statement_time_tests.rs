@@ -826,3 +826,77 @@ fn write_prepare_keeps_original_map_bytes_in_the_native_preparation_allowance() 
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn named_zone_write_binds_fresh_offsets_using_only_the_served_artifact() {
+    let ((), report) = run_async_under_lab(0x7db0_0042, |root| async move {
+        let tzdb = Arc::new(
+            fgdb::PinnedTzdb::new(vec![fgdb::TzdbZone {
+                identifier: "Test/City".into(),
+                initial_offset_seconds: 3600,
+                transitions: vec![fgdb::TzdbTransition {
+                    instant_utc_seconds: 0,
+                    offset_seconds: 7200,
+                }],
+            }])
+            .unwrap(),
+        );
+        let zone = fgdb_protocol::body::WireZone {
+            identifier: "Test/City".into(),
+            tzdb_oid: tzdb.object_id().0,
+        };
+        let (server, token, _) =
+            crate::recovery::tests::served_with_config(&root, "named-zone-write", |config| {
+                config.tzdb = Some(tzdb);
+                config.symbols.bind(GraphSymbolKind::Property, "stamp", 1).unwrap();
+            })
+            .await;
+        let db = &server.databases["test"];
+        let arguments = |instant_utc_nanos, utc_offset_seconds, zone| {
+            vec![(
+                "ts".to_owned(),
+                WireValue::Timestamp(WireTimestamp {
+                    instant_utc_nanos,
+                    utc_offset_seconds,
+                    zone: Some(zone),
+                }),
+            )]
+        };
+        let definition = accepted(
+            prepare_statement(
+                &root,
+                db,
+                &token,
+                &Prepare {
+                    mode: PrepareMode::Write,
+                    statement: "CREATE (n {stamp:$ts})".into(),
+                    parameters: arguments(-1, 3600, zone.clone()),
+                },
+            )
+            .await,
+        );
+        let mut foreign = zone.clone();
+        foreign.tzdb_oid[0] ^= 1;
+        for invalid in [arguments(0, 3600, zone.clone()), arguments(0, 7200, foreign)] {
+            let failure = run_prepared(
+                &root, db, &token, &definition, PreparedExecutionMode::Write, &invalid,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(failure.code, ErrorCode::Statement);
+            assert_eq!(state(&root, db).await, (CommitSeq(0), 0));
+        }
+        let valid = arguments(0, 7200, zone);
+        accepted(run_prepared(
+            &root, db, &token, &definition, PreparedExecutionMode::Write, &valid,
+        ).await);
+        let rows = accepted(read(
+            &root, db, &token,
+            &request(ExecuteMode::Read, "MATCH (n) RETURN n.stamp AS stored"),
+        ).await).rows;
+        assert_eq!(rows, [vec![valid[0].1.clone()]]);
+        server.join_database_workers(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

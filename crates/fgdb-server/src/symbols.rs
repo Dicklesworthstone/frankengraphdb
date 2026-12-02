@@ -16,6 +16,7 @@ pub struct Symbols {
     // Sessions retain this immutable catalog. Operator changes fork its state
     // only when an older resolver still owns a reference.
     catalog: Arc<SymbolCatalog>,
+    pub(crate) zones: Option<fgdb_gql::GqlTimeZones>,
     // Preserve provenance: refreshing or selecting an older snapshot must
     // overlay only operator declarations, never another snapshot's names.
     declarations: Arc<SymbolCatalog>,
@@ -129,6 +130,7 @@ impl Symbols {
         }
         Ok(Self {
             catalog: Arc::new(catalog),
+            zones: self.zones.clone(),
             declarations: Arc::clone(&self.declarations),
             reverse: Arc::new(reverse),
         })
@@ -178,6 +180,10 @@ impl Symbols {
 impl GraphSymbolResolver for Symbols {
     fn resolve_symbol(&mut self, kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
         self.resolve(kind, name)
+    }
+
+    fn time_zones(&self) -> Option<fgdb_gql::GqlTimeZones> {
+        self.zones.clone()
     }
 
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {

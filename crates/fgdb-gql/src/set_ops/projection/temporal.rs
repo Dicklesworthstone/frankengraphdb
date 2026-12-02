@@ -38,6 +38,11 @@ impl GqlTimeZones {
         self.tzdb
     }
 
+    /// Immutable resolver used to validate transport arguments under the same artifact.
+    pub fn resolver(&self) -> &(dyn TzdbResolver + Send + Sync) {
+        &*self.resolver
+    }
+
     fn offset_at(&self, zone: &str, instant: i128) -> Option<i32> {
         self.resolver
             .canonical_utc_offset_seconds(&self.tzdb, zone, instant)

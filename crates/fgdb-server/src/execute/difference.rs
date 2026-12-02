@@ -88,7 +88,7 @@ async fn difference_inner(
     if let Definition::Prepared(prepared) = &definition {
         prepared.generation.check().map_err(Refusal::from)?;
     }
-    let parameters = convert::parameters(parameters, None)
+    let parameters = db.parameters(parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()));
     admission
         .checkpoint_at(unix_millis())

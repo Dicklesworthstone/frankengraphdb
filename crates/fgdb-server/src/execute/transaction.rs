@@ -4,7 +4,7 @@
 //! discards the whole unpublished prefix. Only commit may publish effects.
 
 use super::{
-    Answer, Created, Refusal, authorize_write, convert, edge_upsert_output, write_refusal,
+    Answer, Created, Refusal, authorize_write, edge_upsert_output, write_refusal,
 };
 use crate::recovery::Generation;
 use crate::{Served, Symbols, TRUNK, unix_millis};
@@ -180,7 +180,7 @@ impl<'s> NativeWriteTransaction<'s> {
             .checkpoint()
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
         let parameters = query.with_restriction(|| {
-            convert::parameters(&request.parameters, None)
+            self.db.parameters(&request.parameters)
                 .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))
         })?;
         let mut guard = self.db.db.write(cx).await.map_err(Refusal::from)?;
@@ -498,6 +498,10 @@ impl GraphSymbolResolver for &TransactionCatalog<'_> {
             return None;
         }
         symbol
+    }
+
+    fn time_zones(&self) -> Option<fgdb_gql::GqlTimeZones> {
+        self.symbols.time_zones()
     }
 
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {

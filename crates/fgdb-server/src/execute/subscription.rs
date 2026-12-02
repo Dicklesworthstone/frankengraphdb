@@ -425,7 +425,7 @@ pub(crate) async fn subscribe(
     let mut guard = db.db.write(cx).await.map_err(Refusal::from)?;
     let generation = guard.generation();
     permit.checkpoint_at(unix_millis()).map_err(authorization)?;
-    let parameters = convert::parameters(&statement.parameters, None)
+    let parameters = db.parameters(&statement.parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
     // Registration binds one instant into the maintained circuit. Tick replay
     // and later polling never consult a moving host calendar.

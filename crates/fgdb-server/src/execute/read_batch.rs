@@ -155,7 +155,7 @@ async fn read_batch_inner(
         let (text, arguments) = input.statement(index)?;
         parameters.push((
             text,
-            convert::parameters(arguments, None)
+            db.parameters(arguments)
                 .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?,
         ));
     }

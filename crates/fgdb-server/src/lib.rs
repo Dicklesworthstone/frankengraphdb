@@ -246,6 +246,9 @@ pub struct DatabaseConfig {
     /// The selector clients name in SELECT_DATABASE.
     pub name: String,
     pub keys: DatabaseKeys,
+    /// Exact time-zone artifact shared by argument binding, query evaluation,
+    /// writes, and recovery for this database.
+    pub tzdb: Option<Arc<fgdb::PinnedTzdb>>,
     /// The Warden root key whose capabilities this database accepts.
     pub issuer_key: AuthKey,
     /// Bumping the policy epoch invalidates every token issued under the old one.
@@ -317,6 +320,7 @@ impl DatabaseConfig {
             name: name.into(),
             keys,
             issuer_key,
+            tzdb: None,
             policy_epoch: 1,
             symbols: Symbols::new(),
             catalog_frontier: None,
@@ -551,6 +555,16 @@ pub(crate) struct Served {
 }
 
 impl Served {
+    pub(crate) fn parameters(
+        &self,
+        arguments: &[(String, fgdb_protocol::body::WireValue)],
+    ) -> Result<fgdb_gql::GqlParameters, convert::ArgumentError> {
+        convert::parameters(
+            arguments,
+            self.symbols.zones.as_ref().map(|zones| zones.resolver()),
+        )
+    }
+
     /// Verify a capability against this database's issuer at the host clock.
     pub(crate) fn admits(&self, token: &CapabilityToken) -> bool {
         self.authority
@@ -611,8 +625,12 @@ impl Server {
         &mut self,
         cx: &Cx,
         path: &Path,
-        config: DatabaseConfig,
+        mut config: DatabaseConfig,
     ) -> Result<(), ServerError> {
+        if let Some(tzdb) = config.tzdb {
+            config.keys = config.keys.with_scalar_resolver(tzdb.clone());
+            config.symbols.zones = fgdb_gql::GqlTimeZones::new(tzdb.clone(), tzdb.object_id());
+        }
         let name = &config.name;
         if name.is_empty()
             || name.len() > 128
