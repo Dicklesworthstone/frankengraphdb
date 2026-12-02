@@ -538,13 +538,28 @@ where
                     Some(decoded_reservation(&pool, work.cx, bytes.as_ref(), copies)?)
                 };
                 let mut charge = pool.reserve(work.cx, 512).map_err(SpillError::Memory)?;
-                let (row, rank) = project_computed(
-                    &opened.definition,
-                    opened.input.as_mut(),
-                    row,
-                    &mut charge,
-                    work.cx,
-                )?;
+                let (row, rank) = if opened.definition.output_may_read_elements()
+                    && opened.input.has_async_host_output(&opened.definition)
+                {
+                    opened
+                        .input
+                        .project_async_host_output(
+                            &opened.definition,
+                            row,
+                            &mut charge,
+                            &pool,
+                            work.cx,
+                        )
+                        .await?
+                } else {
+                    project_computed(
+                        &opened.definition,
+                        opened.input.as_mut(),
+                        row,
+                        &mut charge,
+                        work.cx,
+                    )?
+                };
                 let output_envelope = envelope(&row);
                 // Keep bytes and their charge in field-drop order: a tuple
                 // frees its byte vector before refunding the codec workspace.

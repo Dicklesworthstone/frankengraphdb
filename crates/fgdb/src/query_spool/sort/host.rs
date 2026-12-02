@@ -35,6 +35,51 @@ pub(crate) trait ExternalOrderHost: Send {
         false
     }
 
+    fn supports_async_aggregate_output_elements(
+        &self,
+        _definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+    ) -> bool {
+        false
+    }
+
+    /// Awaited output effects keep the same source owner, original counters
+    /// and payload reservation. The separate pool admits temporary recursive
+    /// future frames; those grants retire before the encoded row is retained.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn project_aggregate_output_async<'a>(
+        &'a mut self,
+        _definition: &'a fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+        _row: fgdb_gql::GraphAggregateRow,
+        _policy: GqlQueryPolicy,
+        _records: &'a mut u64,
+        _pool: &'a MemoryPool,
+        _cx: &'a QueryCx,
+        _control: &'a mut (
+                    dyn FnMut(
+            GlaExecutionEvent,
+        ) -> core::result::Result<(), NativeAggregateSpoolError>
+                        + Send
+                ),
+    ) -> crate::SendFuture<
+        'a,
+        core::result::Result<
+            (
+                fgdb_gql::GraphAggregateRow,
+                Option<fgdb_gql::GraphAggregateRow>,
+            ),
+            GqlQueryError<
+                fgdb_gql::GraphAggregateError<ScanError<ReadError>>,
+                NativeAggregateSpoolError,
+            >,
+        >,
+    > {
+        Box::pin(async {
+            Err(GqlQueryError::Interrupted(
+                NativeAggregateSpoolError::Unsupported,
+            ))
+        })
+    }
+
     /// Evaluate reached output operands at the original cut and authority.
     /// The caller retains its cumulative evaluator, source-record count and
     /// per-allocation memory reservation through the encoded output frame.

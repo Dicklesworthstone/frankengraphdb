@@ -393,6 +393,19 @@ trait GroupInput: Send {
     fn has_host_output(&self) -> bool {
         false
     }
+    fn has_async_host_output(&self, _definition: &SpillAggregateDefinition) -> bool {
+        false
+    }
+    fn project_async_host_output<'a>(
+        &'a mut self,
+        _definition: &'a SpillAggregateDefinition,
+        _row: GraphAggregateRow,
+        _charge: &'a mut MemoryCharge,
+        _pool: &'a MemoryPool,
+        _cx: &'a QueryCx,
+    ) -> crate::SendFuture<'a, Result<(GraphAggregateRow, Option<GraphAggregateRow>)>> {
+        Box::pin(async { Err(NativeAggregateSpoolError::Unsupported) })
+    }
     fn project_host_output(
         &mut self,
         _definition: &SpillAggregateDefinition,

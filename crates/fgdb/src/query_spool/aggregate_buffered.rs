@@ -259,6 +259,52 @@ impl<H: ExternalOrderHost> GroupInput for HostedRelation<'_, '_, H> {
     fn has_host_output(&self) -> bool {
         self.host.supports_aggregate_output_elements()
     }
+    fn has_async_host_output(&self, definition: &SpillAggregateDefinition) -> bool {
+        self.host
+            .supports_async_aggregate_output_elements(definition)
+    }
+    fn project_async_host_output<'a>(
+        &'a mut self,
+        definition: &'a SpillAggregateDefinition,
+        row: GraphAggregateRow,
+        charge: &'a mut MemoryCharge,
+        pool: &'a MemoryPool,
+        cx: &'a QueryCx,
+    ) -> crate::SendFuture<'a, Result<(GraphAggregateRow, Option<GraphAggregateRow>)>> {
+        Box::pin(async move {
+            let policy = self.meter.policy;
+            let mut records = self.meter.rows.snapshot_records;
+            let result = self
+                .host
+                .project_aggregate_output_async(
+                    definition,
+                    row,
+                    policy,
+                    &mut records,
+                    pool,
+                    cx,
+                    &mut |event| {
+                        let event = match event {
+                            GlaExecutionEvent::Work => VertexScanEvent::Work,
+                            GlaExecutionEvent::ScratchEntry => VertexScanEvent::ScratchEntry,
+                            GlaExecutionEvent::ResultRow => {
+                                return Err(NativeSpoolError::IncompleteCursor.into());
+                            }
+                        };
+                        self.meter.charge(event).map_err(execute_error)?;
+                        if event == VertexScanEvent::ScratchEntry {
+                            let bytes = 8 * size_of::<GraphValue>()
+                                .max(fgdb_gql::algebra::GRAPH_VALUE_PAYLOAD_UNIT_BYTES);
+                            charge.grow(cx, bytes).map_err(SpillError::Memory)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            self.meter.rows.snapshot_records = records;
+            result.map_err(controlled_error)
+        })
+    }
     fn project_host_output(
         &mut self,
         definition: &SpillAggregateDefinition,
@@ -356,7 +402,9 @@ where
         limits.page_bytes,
         limits.max_row_bytes,
     )?;
-    if (definition.output_may_read_elements() && !host.supports_aggregate_output_elements())
+    if (definition.output_may_read_elements()
+        && !host.supports_aggregate_output_elements()
+        && !host.supports_async_aggregate_output_elements(definition))
         || !crate::query::aggregate_stream::valid_layout(
             columns,
             slots,

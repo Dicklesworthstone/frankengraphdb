@@ -1,5 +1,7 @@
 //! Row-local input -> external-reducer boundary, independently of scratch I/O.
 //! The native integration tests separately force authenticated partition replay.
+mod async_output;
+
 use super::*;
 use crate::algebra::GlaDirection;
 use crate::edge_stream::{

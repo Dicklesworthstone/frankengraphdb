@@ -259,6 +259,149 @@ impl<'v, 'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Elements<'v, 'q, V, C> {
         }
         Ok(property)
     }
+
+    async fn metadata(
+        &mut self,
+        element: ElementId,
+        kind: fgdb_gql::GraphElementMetadata,
+        catalog: &fgdb_gql::ReverseSymbolCatalog,
+        control: &mut (impl FnMut(GlaExecutionEvent) -> Result<()> + Send),
+    ) -> Result<Option<fgdb_gql::algebra::GraphValue>> {
+        use crate::gql_exec::{property_maps, source::SourceEvent};
+        use fgdb_gql::GraphElementMetadata;
+
+        self.execution
+            .borrow_mut()
+            .poll_fresh()
+            .map_err(authorized)?;
+        let execution = &self.execution;
+        let records = &mut self.records;
+        let budget = self.budget;
+        let mut observe = |_| execution.borrow_mut().poll_fresh().map_err(authorized);
+        let failure = |error| {
+            authorized(QueryError::Set(GqlQueryError::Source(
+                fgdb_gql::GraphSetExecutionError::Source(GqlError::Read(error)),
+            )))
+        };
+        let result = match element {
+            ElementId::Vertex(vid) => {
+                let mut admit = |_, labels: &[LabelId]| {
+                    {
+                        let mut live = execution.borrow_mut();
+                        live.poll_fresh().map_err(authorized)?;
+                        if !live.permit.predicates().allows_vertex(labels) {
+                            return Ok(false);
+                        }
+                    }
+                    admit_vertex(execution, labels, control)?;
+                    admit_record(records, budget)?;
+                    Ok(true)
+                };
+                // EMPTY selects no property payload. The returned owner keeps
+                // the admitted labels live while the shared collector copies
+                // only visible catalog names under the original output charge.
+                let candidate = self
+                    .scan
+                    .vertex_admitted_properties_candidate_with(
+                        self.cx,
+                        vid,
+                        PropertySelection::EMPTY,
+                        &mut admit,
+                        &mut observe,
+                    )
+                    .await
+                    .map_err(scan_error)?
+                    .ok_or(NativeSpoolError::IncompleteCursor)?;
+                if let Some(row) = candidate.row {
+                    Some(property_maps::collect_labels(
+                        row.labels().iter().copied(),
+                        catalog,
+                        |label| execution.borrow().permit.predicates().allows_label(label),
+                        &mut |event| {
+                            control(match event {
+                                SourceEvent::Work | SourceEvent::SnapshotRecord => {
+                                    GlaExecutionEvent::Work
+                                }
+                                SourceEvent::ScratchEntry => GlaExecutionEvent::ScratchEntry,
+                            })
+                        },
+                        &failure,
+                    )?)
+                } else {
+                    None
+                }
+            }
+            ElementId::Edge(eid) => {
+                let mut admit =
+                    |row: &fgdb_strata::tiered::edge_scan::BufferedEdgeTopologyEndpoints| {
+                        let edge = row.edge().entry();
+                        {
+                            let mut live = execution.borrow_mut();
+                            live.poll_fresh().map_err(authorized)?;
+                            let scope = live.permit.predicates();
+                            if !scope.allows_relation(edge.relation)
+                                || !scope.allows_vertex(row.source_vertex().labels())
+                                || !scope.allows_vertex(row.target_vertex().labels())
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        control(GlaExecutionEvent::Work)?;
+                        admit_vertex(execution, row.source_vertex().labels(), control)?;
+                        if edge.src != edge.dst {
+                            admit_vertex(execution, row.target_vertex().labels(), control)?;
+                        }
+                        admit_record(records, budget)?;
+                        Ok(true)
+                    };
+                let candidate = self
+                    .scan
+                    .edge_admitted_properties_candidate_with(
+                        self.cx,
+                        eid,
+                        PropertySelection::EMPTY,
+                        &mut admit,
+                        &mut observe,
+                    )
+                    .await
+                    .map_err(scan_error)?
+                    .ok_or(NativeSpoolError::IncompleteCursor)?;
+                if let Some(row) = candidate.row {
+                    let edge = row.edge().entry();
+                    let mut events = |event| {
+                        control(match event {
+                            SourceEvent::Work | SourceEvent::SnapshotRecord => {
+                                GlaExecutionEvent::Work
+                            }
+                            SourceEvent::ScratchEntry => GlaExecutionEvent::ScratchEntry,
+                        })
+                    };
+                    Some(match kind {
+                        GraphElementMetadata::Type => property_maps::relation_type(
+                            edge.relation,
+                            catalog,
+                            &mut events,
+                            &failure,
+                        )?,
+                        GraphElementMetadata::StartNode => {
+                            property_maps::endpoint(edge.src, &mut events)?
+                        }
+                        GraphElementMetadata::EndNode => {
+                            property_maps::endpoint(edge.dst, &mut events)?
+                        }
+                        _ => return Err(NativeSpoolError::IncompleteCursor),
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        self.execution
+            .borrow_mut()
+            .poll_fresh()
+            .map_err(authorized)?;
+        Ok(result)
+    }
 }
 
 impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AsyncSpillElementSource for Elements<'_, '_, V, C> {
@@ -284,6 +427,33 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AsyncSpillElementSource for Eleme
         let cx = self.cx;
         Some(
             cx.with_restriction_async(self.read(element, key, control))
+                .await,
+        )
+    }
+
+    async fn element_metadata_with_control(
+        &mut self,
+        element: ElementId,
+        kind: fgdb_gql::GraphElementMetadata,
+        catalog: &fgdb_gql::ReverseSymbolCatalog,
+        control: &mut (impl FnMut(GlaExecutionEvent) -> Result<()> + Send),
+    ) -> Option<Result<Option<fgdb_gql::algebra::GraphValue>>> {
+        use fgdb_gql::GraphElementMetadata;
+        if !matches!(
+            (element, kind),
+            (ElementId::Vertex(_), GraphElementMetadata::Labels)
+                | (
+                    ElementId::Edge(_),
+                    GraphElementMetadata::Type
+                        | GraphElementMetadata::StartNode
+                        | GraphElementMetadata::EndNode
+                )
+        ) {
+            return None;
+        }
+        let cx = self.cx;
+        Some(
+            cx.with_restriction_async(self.metadata(element, kind, catalog, control))
                 .await,
         )
     }

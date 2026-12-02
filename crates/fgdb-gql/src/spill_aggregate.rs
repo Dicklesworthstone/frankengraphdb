@@ -759,6 +759,11 @@ impl SpillAggregateDefinition {
     pub fn output_may_read_elements(&self) -> bool {
         self.output_elements
     }
+    /// Whether any output branch requires complete element property metadata,
+    /// beyond selected-key and topology-only source capabilities.
+    pub fn output_requires_complete_element_metadata(&self) -> bool {
+        self.aggregate.output_requires_complete_element_metadata()
+    }
     pub fn has_distinct_output(&self) -> bool {
         self.aggregate.incremental_output_is_distinct()
     }
@@ -962,6 +967,46 @@ impl SpillAggregateDefinition {
             GqlQueryError::IdentifiedEdgesRequired => GqlQueryError::IdentifiedEdgesRequired,
             GqlQueryError::Data(error) => GqlQueryError::Data(error),
         })
+    }
+
+    /// Await only reached element operands while retaining the complete
+    /// group's exact count, sum and rational-average domains. Every recursive
+    /// future is reserved before allocation and releases its guard on drop.
+    /// The host retains its output payload charge until the frame is encoded.
+    pub async fn project_output_with_rank_with_async_elements<S, E, C, M, G>(
+        &self,
+        row: GraphAggregateRow,
+        elements: &mut S,
+        control: &mut (
+                 impl FnMut(VertexScanEvent) -> Result<(), GqlQueryError<GraphAggregateError<E>, C>>
+                 + Send
+             ),
+        reserve: &M,
+    ) -> Result<
+        (GraphAggregateRow, Option<GraphAggregateRow>),
+        GqlQueryError<GraphAggregateError<E>, C>,
+    >
+    where
+        S: crate::spill_set::AsyncSpillElementSource<
+                Error = GqlQueryError<GraphAggregateError<E>, C>,
+            >,
+        E: Send,
+        C: Send,
+        M: Fn(usize) -> Result<G, GqlQueryError<GraphAggregateError<E>, C>> + Sync,
+        G: Send,
+    {
+        self.check_complete(&row)?;
+        if self.computed_rank_width() == 0 && !self.aggregate.transforms_streamed_columns() {
+            return Ok((row, None));
+        }
+        self.aggregate
+            .project_complete_output_with_async_elements(
+                &row,
+                elements,
+                &mut |event| control(result_event(event)),
+                reserve,
+            )
+            .await
     }
 
     /// The SAME exact comparator used by completed in-memory groups. Unsigned

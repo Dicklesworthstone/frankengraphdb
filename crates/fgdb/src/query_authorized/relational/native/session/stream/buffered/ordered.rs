@@ -21,6 +21,8 @@ use fgdb_strata::tiered::edge_scan::BufferedEdgeScanState;
 use fgdb_strata::tiered::memory::{SpillError, SpillFile};
 use fgdb_types::{CanonicalPropertyValue, CanonicalScalarResolver};
 
+#[path = "ordered/aggregate_output.rs"]
+mod aggregate_output;
 #[path = "ordered/elements.rs"]
 mod elements;
 #[path = "ordered/procedure.rs"]
@@ -391,10 +393,9 @@ fn bind_aggregate(
     default: CommitSeq,
 ) -> Result<(BoundAggregateOrder, CommitSeq)> {
     let bound = bind_aggregate_definition(prepared, params, default, true).map_err(authorized)?;
-    // The synchronous resident output reader is not a cold-source capability.
-    // Preserve pre-I/O refusal until exact aggregate expressions can await
-    // reached cold element reads under this host's own source reservations.
-    if bound.definition.output_may_read_elements() {
+    // Full property metadata still needs a complete visible-key reader. The
+    // asynchronous terminal owner supports selected fields and topology only.
+    if bound.definition.output_requires_complete_element_metadata() {
         return Err(unsupported(prepared.facade_class()));
     }
     admit(&bound.input, prepared.facade_class())?;
@@ -750,6 +751,45 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> ExternalOrderHost for Host<'_, V,
         self.execution.borrow_mut().checkpoint().map_err(authorized)
     }
 
+    fn supports_async_aggregate_output_elements(
+        &self,
+        definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+    ) -> bool {
+        !definition.output_requires_complete_element_metadata()
+    }
+
+    fn project_aggregate_output_async<'a>(
+        &'a mut self,
+        definition: &'a fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+        row: fgdb_gql::GraphAggregateRow,
+        policy: GqlQueryPolicy,
+        records: &'a mut u64,
+        pool: &'a MemoryPool,
+        cx: &'a QueryCx,
+        control: &'a mut (
+                    dyn FnMut(
+            GlaExecutionEvent,
+        ) -> core::result::Result<(), crate::NativeAggregateSpoolError>
+                        + Send
+                ),
+    ) -> crate::SendFuture<
+        'a,
+        core::result::Result<
+            (
+                fgdb_gql::GraphAggregateRow,
+                Option<fgdb_gql::GraphAggregateRow>,
+            ),
+            aggregate_output::OutputError,
+        >,
+    > {
+        Box::pin(async move {
+            cx.with_restriction_async(aggregate_output::project(
+                self, definition, row, policy, records, pool, cx, control,
+            ))
+            .await
+        })
+    }
+
     fn leaf<'q, A, B>(
         &'q mut self,
         plan: &'q AsyncSpillSetPlan,
@@ -997,8 +1037,10 @@ where
     /// Complete exact terminal aggregates over the same scoped cold relation.
     /// Numeric cells and collection occurrence semantics stay in the native
     /// external aggregate owner. Only delivered groups spend signed rows.
-    /// Terminal and intermediate output expressions requiring an element
-    /// reader refuse during recursive preflight, including under LIMIT zero.
+    /// Reached terminal output properties and topology metadata await the
+    /// same authorized read cut and cumulative allowance as the input.
+    /// Complete property maps and intermediate element-dependent aggregate
+    /// outputs refuse during recursive preflight, including under LIMIT zero.
     pub fn execute_ordered_aggregate<'q>(
         &'q mut self,
         cx: &'q QueryCx,

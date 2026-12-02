@@ -113,7 +113,33 @@ growth with retained history or establish benchmark superiority. Keep
 `fgdb-d5vo4`, `fgdb-rc1111-persistent-tier-r-7hsan` and
 `fgdb-qualify-integrated-nov22-maz0p` open.
 
-### Extent geometry admission before payload allocation — qualification pending
+### Post-seal buffered suffix routing — qualification pending
+
+Source review 2026-12-01: enabling native durable-run reads now admits a
+sequence directory over the buffered block descriptors. Each balanced subtree
+retains the descriptor with the greatest ending sequence; both suffix counting
+and payload routing can skip history already covered by the selected sealed
+run. Selected blocks retain their original publication order, including
+nonmonotone sequence spans, relation gaps and retirement restatements.
+
+The directory is built once per enabled source and charged to its source pool
+as one usize per nonempty indexed descriptor, with N + 2 controlled setup
+steps. Admission completes before the mode or detached-cursor owner changes;
+allocation, work and cancellation refusals preserve the previous configuration.
+Repeated enablement reuses the directory, and disabling it refunds its charge.
+Ordinary tier-D readers do not allocate it. Initial cold root admission still
+reads the complete admitted directory; this improves repeated suffix routing,
+not the initial source-admission cost or retained-history metadata size.
+
+Regression sources compare the indexed result with the former full scan,
+exercise atomic setup and exact reservation refunds, and hold the selected
+suffix at three blocks as the history grows from 64 to 65,536 descriptors.
+The deterministic directory-work bound is not a latency benchmark. Scoped
+pinned formatting, whitespace checks and independent source review pass;
+native compilation and runtime qualification remain open. Keep
+`fgdb-d5vo4`, `fgdb-w3-buffer-g2v` and the integrated qualification task open.
+
+### Controlled extent encoding and geometry admission — qualification pending
 
 Source review 2026-12-01: the direct FGEC encoder validates the entire encoding
 geometry before encrypting or copying payload bytes. Checked alignment,
@@ -123,13 +149,29 @@ lengths, including the complete supported nonzero u16 stripe-frame range.
 Direct extent reads now reject empty ranges beyond EOF, matching admitted
 reads while preserving empty-at-EOF success.
 
+The encoder now writes encrypted frames directly into their final FGEC image,
+feeds the unchanged ordered Merkle transcript incrementally, and derives stripe
+repair symbols from those frame bytes. It no longer retains a second complete
+frame image or a vector of every Merkle leaf. Temporary crypto/FEC workspace
+depends on the configured frame and stripe geometry. The plaintext, final
+image, batch retention and durable verification reread still have their
+existing owners; this is not a whole-writer memory bound.
+
+Loose writes, batches, packed writes and both scrub repairs now pass their
+original CommitCx into encoding. Checkpoints cover admission, bounded copy and
+zero-fill work, frames, source/repair symbols and final mirror construction.
+An encoding refusal preserves the original error before staging or canonical
+publication. Sync, readback, collision and durable-byte checks remain intact.
+
 Added regression sources cover invalid profiles, count and capacity overflow,
 independently calculated wire lengths, EOF boundaries and MAC-authenticated
 invalid geometry refused before admitted payload reads with reservation
-refunds. Scoped pinned formatting, whitespace checks and independent source
-review pass. Native regressions remain unrun; this does not add a whole-operation
-memory bound to the direct codec or close the broader ECS and buffered-memory
-work.
+refunds. An independent buffered-encoder oracle requires byte identity across
+empty, partial and complete stripes, both supported frame sizes and extreme
+legal profiles. Controlled-write regressions interrupt encoding checkpoints,
+require no staged inode, and then require successful byte-identical readback.
+Scoped pinned formatting, whitespace checks and independent source review pass.
+Native regressions remain unrun; broader ECS and buffered-memory work stays open.
 
 ### Reusable prepared relationship imports — qualification pending
 
@@ -2993,17 +3035,38 @@ at the original cut. These reads recheck element visibility and share the
 input's cumulative record, evaluator and signed node allowances; selected
 property copies retain the output frame's memory reservation. Lazy expression
 effects and exact aggregate values survive output evaluation before DISTINCT,
-ordering and paging. Cold asynchronous terminal element reads and hidden
-computed ordering expressions requiring such reads remain unsupported. The
-source graph remains resident, and this adds neither durable result retention
-nor a whole-query memory bound.
+ordering and paging.
+
+The cold authorized ordered owner now awaits selected properties and
+`labels`/`type`/`startNode`/`endNode` metadata in completed aggregate outputs.
+The exact aggregate evaluator shares its expression semantics with the
+synchronous evaluator instead of narrowing through ordinary row values.
+Reached operands suspend once in their original order; recursive futures are
+physically reserved before allocation, and their source/property owners are
+destroyed before the corresponding grants retire. Original source and control
+errors, the historical cut, affine backend ownership and cumulative input plus
+output allowances survive these awaits. The resident owner still retains its
+decoded source graph; the cold owner uses the staged point-read path.
+
+Complete element `properties()` and `keys()` remain unsupported by the cold
+owner and refuse structurally before input or scratch I/O, including endpoint
+results, unreachable branches and LIMIT zero. Intermediate aggregate outputs
+and hidden computed ordering expressions requiring element reads retain their
+existing refusal. This adds neither durable result retention nor a whole-query
+memory bound.
 
 Resident regression sources cover collected properties, masked metadata,
 hidden or missing carried identities and endpoints, exact cumulative quotas,
 historical cuts, lazy branches, LIMIT zero and property-copy memory refusal
-and refunds. The cold regression retains refusal before payload or scratch
-I/O. Scoped pinned formatting, whitespace checks and independent source review
-pass; compilation and runtime qualification of these additions remain open.
+and refunds. Cold regression sources cover old/current/old cuts, denied fields
+and carried identities, wide exact numeric cells, topology metadata, DISTINCT
+and pagination, cumulative node/record exhaustion, lazy effects and unpolled or
+pending output-future destruction. Focused evaluator laws compare exact output
+and private rank values with synchronous evaluation, refuse each control or
+frame-allocation boundary, and check lexical and ownership cleanup. Unsupported
+complete metadata retains refusal before payload or scratch I/O. Scoped pinned
+formatting, whitespace checks and independent source reviews pass; compilation
+and runtime qualification of these additions remain open.
 
 New native/server/FGP regression sources cover exact values, forced partitioning,
 collection order, masked inputs, prepared old/new/old snapshots, flow credit,

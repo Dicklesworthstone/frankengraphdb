@@ -1,4 +1,5 @@
 //! Borrowed post-group expressions and governed projected ranking.
+mod async_output;
 mod incremental;
 
 use super::*;
@@ -21,6 +22,16 @@ struct ExpressionInput<'s, 'r, F, E> {
     width: usize,
     locals: Vec<GraphAggregateValue>,
     read: &'s mut crate::set_ops::ElementRead<'r, E>,
+}
+
+// Both physical effect modes keep the same exact column and local domains.
+// Synchronous callers still erase their source/control types before entering
+// the shared expression body, avoiding a copy of it for every query host.
+struct ExpressionState<'s, F, R: ?Sized> {
+    columns: F,
+    width: usize,
+    locals: Vec<GraphAggregateValue>,
+    read: &'s mut R,
 }
 
 fn result_cell(value: &GraphAggregateValue) -> Cell<'_> {
@@ -205,6 +216,7 @@ use crate::set_ops::projection::{Relay, Stop};
 type Erased = QueryError<Stop, Stop>;
 type Control<'c> = &'c mut dyn FnMut(GlaExecutionEvent) -> Result<(), Erased>;
 type Columns<'c, 'g> = &'c dyn Fn(usize) -> Result<Cell<'g>, GraphIntegerErrorKind>;
+type AsyncColumns<'c, 'g> = &'c (dyn Fn(usize) -> Result<Cell<'g>, GraphIntegerErrorKind> + Sync);
 
 /// One governed result expression. The evaluator below is type-erased, so one
 /// copy serves every source and control type. Monomorphized per caller it was
@@ -227,11 +239,11 @@ fn governed_expression<'g, E, C>(
         read: &mut *input.read,
         failed: &failed,
     };
-    let mut erased = ExpressionInput {
+    let mut erased = ExpressionState {
         columns: &input.columns as Columns<'_, 'g>,
         width: input.width,
         locals: core::mem::take(&mut input.locals),
-        read: &mut relay,
+        read: &mut relay as &mut crate::set_ops::ElementRead<'_, Stop>,
     };
     let mut stop = |event| {
         control(event).map_err(|error| {
@@ -239,7 +251,13 @@ fn governed_expression<'g, E, C>(
             GqlQueryError::Interrupted(Stop)
         })
     };
-    let result = expression(value, &mut erased, column, &mut (&mut stop as Control<'_>));
+    let result = synchronous::expression(
+        value,
+        &mut erased,
+        column,
+        &mut (&mut stop as Control<'_>),
+        &|_| Ok(()),
+    );
     input.locals = erased.locals;
     result.map_err(|error| match error {
         GqlQueryError::Interrupted(Stop) => {
@@ -257,12 +275,170 @@ fn governed_expression<'g, E, C>(
     })
 }
 
-fn expression<'g>(
+trait SynchronousElements {
+    fn property(
+        &mut self,
+        element: ElementId,
+        key: PropertyKeyId,
+    ) -> Option<Result<Option<CanonicalPropertyValue>, Erased>>;
+
+    fn metadata(
+        &mut self,
+        element: ElementId,
+        kind: crate::GraphElementMetadata,
+        catalog: &crate::ReverseSymbolCatalog,
+        control: &mut dyn FnMut(GlaExecutionEvent) -> Result<(), Erased>,
+    ) -> Option<Result<Option<GraphValue>, Erased>>;
+}
+
+impl SynchronousElements for crate::set_ops::ElementRead<'_, Stop> {
+    fn property(
+        &mut self,
+        element: ElementId,
+        key: PropertyKeyId,
+    ) -> Option<Result<Option<CanonicalPropertyValue>, Erased>> {
+        crate::set_ops::projection::ElementReader::property(self, element, key).map(|result| {
+            result.map_err(|error| GqlQueryError::Source(GraphAggregateError::Source(error)))
+        })
+    }
+
+    fn metadata(
+        &mut self,
+        element: ElementId,
+        kind: crate::GraphElementMetadata,
+        catalog: &crate::ReverseSymbolCatalog,
+        mut control: &mut dyn FnMut(GlaExecutionEvent) -> Result<(), Erased>,
+    ) -> Option<Result<Option<GraphValue>, Erased>> {
+        crate::set_ops::projection::read_metadata(
+            &mut crate::set_ops::projection::MappedElements {
+                read: self,
+                error: |error| GqlQueryError::Source(GraphAggregateError::Source(error)),
+            },
+            element,
+            kind,
+            catalog,
+            &mut control,
+        )
+    }
+}
+
+trait AsynchronousElements: crate::spill_set::AsyncSpillElementSource<Error = Erased> {}
+impl<R: crate::spill_set::AsyncSpillElementSource<Error = Erased> + ?Sized> AsynchronousElements
+    for R
+{
+}
+
+// Charge each recursive future before boxing it. Tuple order retires the
+// suspended frame before releasing its independent physical reservation.
+fn reserve_expression_future<'a, F, M, G>(
+    future: F,
+    reserve: &M,
+) -> Result<
+    (
+        std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>,
+        G,
+    ),
+    Erased,
+>
+where
+    F: Future + Send + 'a,
+    M: Fn(usize) -> Result<G, Erased>,
+{
+    let guard = reserve(core::mem::size_of::<F>())?;
+    Ok((Box::pin(future), guard))
+}
+
+macro_rules! expression {
+    (synchronous, $value:expr, $input:expr, $column:expr, $control:expr, $reserve:expr) => {
+        expression($value, $input, $column, $control, $reserve)
+    };
+    (asynchronous, $value:expr, $input:expr, $column:expr, $control:expr, $reserve:expr) => {{
+        match reserve_expression_future(
+            expression($value, $input, $column, $control, $reserve),
+            $reserve,
+        ) {
+            Ok(mut frame) => {
+                let result = frame.0.as_mut().await;
+                drop(frame);
+                result
+            }
+            Err(error) => Err(error),
+        }
+    }};
+}
+
+macro_rules! expression_block {
+    (synchronous, $body:block) => {
+        (|| $body)()
+    };
+    (asynchronous, $body:block) => {
+        async { $body }.await
+    };
+}
+
+macro_rules! expression_property {
+    (synchronous, $read:expr, $element:expr, $key:expr, $column:expr, $control:expr) => {
+        SynchronousElements::property($read, $element, $key)
+    };
+    (asynchronous, $read:expr, $element:expr, $key:expr, $column:expr, $control:expr) => {
+        async_output::property($read, $element, $key, $column, $control).await
+    };
+}
+
+macro_rules! expression_metadata {
+    (synchronous, $read:expr, $element:expr, $kind:expr, $catalog:expr, $control:expr) => {
+        SynchronousElements::metadata($read, $element, $kind, $catalog, $control)
+    };
+    (asynchronous, $read:expr, $element:expr, $kind:expr, $catalog:expr, $control:expr) => {
+        $read
+            .element_metadata_with_control($element, $kind, $catalog, $control)
+            .await
+    };
+}
+
+macro_rules! expression_entry {
+    (synchronous) => {};
+    (asynchronous) => {
+        pub(super) fn expression<'g, R, C, M, G>(
+            value: &'g GraphSetValue,
+            input: &mut ExpressionState<'_, AsyncColumns<'_, 'g>, R>,
+            column: usize,
+            control: &mut C,
+            reserve: &M,
+        ) -> impl Future<Output = Result<OutputValue<'g>, Erased>> + Send
+        where
+            R: AsynchronousElements + ?Sized,
+            C: FnMut(GlaExecutionEvent) -> Result<(), Erased> + Send,
+            M: Fn(usize) -> Result<G, Erased> + Sync,
+            G: Send,
+        {
+            expression_inner(value, input, column, control, reserve)
+        }
+    };
+}
+
+// One body fixes operand order, lazy effects, exact numbers, scope restoration
+// and allocation events. Only recursive scheduling and source effects differ.
+macro_rules! expression_evaluator {
+    ($mode:ident, [$($asyncness:tt)*], $reader:ident, $columns:ident,
+     [$($send:tt)*], [$($sync:tt)*], $entry:ident) => {
+mod $mode {
+use super::*;
+expression_entry!($mode);
+
+pub(super) $($asyncness)* fn $entry<'g, R, C, M, G>(
     value: &'g GraphSetValue,
-    input: &mut ExpressionInput<'_, '_, Columns<'_, 'g>, Stop>,
+    input: &mut ExpressionState<'_, $columns<'_, 'g>, R>,
     column: usize,
-    control: &mut Control<'_>,
-) -> Result<OutputValue<'g>, Erased> {
+    control: &mut C,
+    reserve: &M,
+) -> Result<OutputValue<'g>, Erased>
+where
+    R: $reader + ?Sized,
+    C: FnMut(GlaExecutionEvent) -> Result<(), Erased> $($send)*,
+    M: Fn(usize) -> Result<G, Erased> $($sync)*,
+    G: Sized $($send)*,
+{
     // The same checked expression program reads batch or maintained cells.
     // Preparation bounds the recursive expression depth and number of nodes.
     control(GlaExecutionEvent::Work)?;
@@ -367,7 +543,7 @@ fn expression<'g>(
             control(GlaExecutionEvent::ScratchEntry)?;
             let mut list = Vec::new();
             for value in values {
-                let value = expression(value, input, column, control)?.into_owned(control)?;
+                let value = expression!($mode, value, input, column, control, reserve)?.into_owned(control)?;
                 let value = graph_value(value, column)?;
                 control(GlaExecutionEvent::ScratchEntry)?;
                 list.push(value);
@@ -379,7 +555,7 @@ fn expression<'g>(
             OutputValue::Owned(GraphAggregateValue::Value(value))
         }
         GraphSetValue::Size(list) => {
-            let list = expression(list, input, column, control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             let value = match list.cell() {
                 cell if cell.is_null() => CanonicalScalar::Null,
                 Cell::Value(ValueRef::List(values)) => CanonicalScalar::Int(
@@ -410,8 +586,8 @@ fn expression<'g>(
         // set_ops): both operands execute once, a NULL list is UNKNOWN, and
         // any other non-list is an expression error.
         GraphSetValue::In { value, list } => {
-            let value = expression(value, input, column, control)?.into_owned(control)?;
-            let list = expression(list, input, column, control)?;
+            let value = expression!($mode, value, input, column, control, reserve)?.into_owned(control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             let truth = match list.cell() {
                 cell if cell.is_null() => None,
                 Cell::Value(ValueRef::List(members)) => match &value {
@@ -451,7 +627,7 @@ fn expression<'g>(
             argument,
             zones,
         } => {
-            let argument = expression(argument, input, column, control)?.into_owned(control)?;
+            let argument = expression!($mode, argument, input, column, control, reserve)?.into_owned(control)?;
             let argument = graph_value(argument, column)?;
             let value = crate::set_ops::construct_temporal(*function, &argument, zones.as_ref())
                 .map_err(|kind| failure(column, kind))?;
@@ -463,7 +639,7 @@ fn expression<'g>(
         GraphSetValue::Case { arms, otherwise } => {
             let mut selected = otherwise.as_deref();
             for (condition, value) in arms {
-                let truth = match expression(condition, input, column, control)?.cell() {
+                let truth = match expression!($mode, condition, input, column, control, reserve)?.cell() {
                     cell if cell.is_null() => false,
                     Cell::Value(ValueRef::Scalar(CanonicalScalar::Bool(truth))) => *truth,
                     _ => return Err(failure(column, GraphIntegerErrorKind::NonBoolean)),
@@ -474,7 +650,7 @@ fn expression<'g>(
                 }
             }
             match selected {
-                Some(value) => expression(value, input, column, control)?,
+                Some(value) => expression!($mode, value, input, column, control, reserve)?,
                 None => {
                     control(GlaExecutionEvent::ScratchEntry)?;
                     OutputValue::Owned(GraphAggregateValue::Value(GraphValue::Scalar(
@@ -495,7 +671,7 @@ fn expression<'g>(
             };
             let mut first = None;
             for argument in arguments {
-                let value = expression(argument, input, column, control)?.into_owned(control)?;
+                let value = expression!($mode, argument, input, column, control, reserve)?.into_owned(control)?;
                 if !result_cell(&value).is_null() {
                     first = Some(value);
                     break;
@@ -512,7 +688,7 @@ fn expression<'g>(
         }
         // reverse() and split() with the row evaluator's law (fgdb-13l85).
         GraphSetValue::Function { function, argument } => {
-            let argument = expression(argument, input, column, control)?.into_owned(control)?;
+            let argument = expression!($mode, argument, input, column, control, reserve)?.into_owned(control)?;
             let argument = graph_value(argument, column)?;
             let value = crate::set_ops::value_function(*function, &argument, column, control)
                 .map_err(|error| match error {
@@ -528,8 +704,8 @@ fn expression<'g>(
         }
         // Three-valued equality with the row evaluator's law (fgdb-9cawv).
         GraphSetValue::Equal { left, right } => {
-            let left = expression(left, input, column, control)?.into_owned(control)?;
-            let right = expression(right, input, column, control)?.into_owned(control)?;
+            let left = expression!($mode, left, input, column, control, reserve)?.into_owned(control)?;
+            let right = expression!($mode, right, input, column, control, reserve)?.into_owned(control)?;
             let truth = compare_values(IntegerComparison::Equal, &left, &right, control)?;
             control(GlaExecutionEvent::ScratchEntry)?;
             OutputValue::Owned(GraphAggregateValue::Value(GraphValue::Scalar(
@@ -544,8 +720,8 @@ fn expression<'g>(
             left,
             right,
         } => {
-            let left = expression(left, input, column, control)?.into_owned(control)?;
-            let right = expression(right, input, column, control)?.into_owned(control)?;
+            let left = expression!($mode, left, input, column, control, reserve)?.into_owned(control)?;
+            let right = expression!($mode, right, input, column, control, reserve)?.into_owned(control)?;
             let truth = compare_values(*comparison, &left, &right, control)?;
             control(GlaExecutionEvent::ScratchEntry)?;
             OutputValue::Owned(GraphAggregateValue::Value(GraphValue::Scalar(
@@ -561,7 +737,7 @@ fn expression<'g>(
             let depth = input.locals.len();
             let mut computed = Vec::with_capacity(values.len());
             for value in values {
-                computed.push(expression(value, input, column, control)?.into_owned(control)?);
+                computed.push(expression!($mode, value, input, column, control, reserve)?.into_owned(control)?);
             }
             // Charge every slot before pushing any, so a refused charge
             // leaves the outer scope as it was.
@@ -569,7 +745,7 @@ fn expression<'g>(
                 control(GlaExecutionEvent::ScratchEntry)?;
             }
             input.locals.extend(computed);
-            let value = expression(body, input, column, control);
+            let value = expression!($mode, body, input, column, control, reserve);
             // Restore the outer scope before propagating any failure.
             input.locals.truncate(depth);
             value?
@@ -590,7 +766,7 @@ fn expression<'g>(
             OutputValue::Owned(OutputValue::Borrowed(cell).into_owned(control)?)
         }
         GraphSetValue::Comprehension { list, filter, map } => {
-            let list = expression(list, input, column, control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             if list.cell().is_null() {
                 return Ok(OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL))));
             }
@@ -606,9 +782,9 @@ fn expression<'g>(
                 input.locals.push(GraphAggregateValue::Value(
                     member.copy_with_control(control)?,
                 ));
-                let projected = (|| -> Result<Option<GraphValue>, Erased> {
+                let projected: Result<Option<GraphValue>, Erased> = expression_block!($mode, {
                     if let Some(filter) = filter {
-                        let predicate = expression(filter, input, column, control)?;
+                        let predicate = expression!($mode, filter, input, column, control, reserve)?;
                         if !element_truth(predicate.cell(), column)?.unwrap_or(false) {
                             return Ok(None);
                         }
@@ -616,13 +792,13 @@ fn expression<'g>(
                     let value = match map {
                         Some(map) => {
                             let value =
-                                expression(map, input, column, control)?.into_owned(control)?;
+                                expression!($mode, map, input, column, control, reserve)?.into_owned(control)?;
                             graph_value(value, column)?
                         }
                         None => member.copy_with_control(control)?,
                     };
                     Ok(Some(value))
-                })();
+                });
                 // Restore the outer scope before propagating any failure.
                 input.locals.truncate(depth);
                 if let Some(value) = projected? {
@@ -641,7 +817,7 @@ fn expression<'g>(
             list,
             predicate,
         } => {
-            let list = expression(list, input, column, control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             if list.cell().is_null() {
                 return Ok(OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL))));
             }
@@ -657,7 +833,7 @@ fn expression<'g>(
                 input.locals.push(GraphAggregateValue::Value(
                     member.copy_with_control(control)?,
                 ));
-                let predicate = expression(predicate, input, column, control)
+                let predicate = expression!($mode, predicate, input, column, control, reserve)
                     .and_then(|value| element_truth(value.cell(), column));
                 input.locals.truncate(depth);
                 let predicate = predicate?;
@@ -670,8 +846,8 @@ fn expression<'g>(
             )))
         }
         GraphSetValue::Reduce { init, list, expr } => {
-            let mut accumulator = expression(init, input, column, control)?.into_owned(control)?;
-            let list = expression(list, input, column, control)?;
+            let mut accumulator = expression!($mode, init, input, column, control, reserve)?.into_owned(control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             if list.cell().is_null() {
                 return Ok(OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL))));
             }
@@ -686,7 +862,7 @@ fn expression<'g>(
                 control(GlaExecutionEvent::ScratchEntry)?;
                 input.locals.push(accumulator);
                 input.locals.push(GraphAggregateValue::Value(member));
-                let reduced = expression(expr, input, column, control)
+                let reduced = expression!($mode, expr, input, column, control, reserve)
                     .and_then(|value| value.into_owned(control));
                 input.locals.truncate(depth);
                 accumulator = reduced?;
@@ -702,14 +878,14 @@ fn expression<'g>(
             guard,
         } => {
             if let Some(guard) = guard
-                && expression(guard, input, column, control)?.cell().is_null()
+                && expression!($mode, guard, input, column, control, reserve)?.cell().is_null()
             {
                 return Ok(OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL))));
             }
             control(GlaExecutionEvent::ScratchEntry)?;
             let mut entries = Vec::new();
             for value in values {
-                let value = expression(value, input, column, control)?.into_owned(control)?;
+                let value = expression!($mode, value, input, column, control, reserve)?.into_owned(control)?;
                 control(GlaExecutionEvent::ScratchEntry)?;
                 entries.push(graph_value(value, column)?);
             }
@@ -731,7 +907,7 @@ fn expression<'g>(
             OutputValue::Owned(GraphAggregateValue::Value(value))
         }
         GraphSetValue::MapOverlay { base, keys, values } => {
-            let base = expression(base, input, column, control)?;
+            let base = expression!($mode, base, input, column, control, reserve)?;
             match base.cell() {
                 cell if cell.is_null() => {
                     return Ok(OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL))));
@@ -742,7 +918,7 @@ fn expression<'g>(
             let base = graph_value(base.into_owned(control)?, column)?;
             let mut entries = Vec::new();
             for value in values {
-                let value = expression(value, input, column, control)?.into_owned(control)?;
+                let value = expression!($mode, value, input, column, control, reserve)?.into_owned(control)?;
                 control(GlaExecutionEvent::ScratchEntry)?;
                 entries.push(graph_value(value, column)?);
             }
@@ -759,7 +935,7 @@ fn expression<'g>(
             OutputValue::Owned(GraphAggregateValue::Value(value))
         }
         GraphSetValue::MapGet { map, key, property } => {
-            let map = expression(map, input, column, control)?;
+            let map = expression!($mode, map, input, column, control, reserve)?;
             match map.cell() {
                 cell if cell.is_null() => {
                     OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL)))
@@ -775,11 +951,10 @@ fn expression<'g>(
                         crate::GraphElementKey::Missing => Some(Ok(None)),
                         crate::GraphElementKey::Property(key) => {
                             control(GlaExecutionEvent::Work)?;
-                            input.read.property(element, *key)
+                            expression_property!($mode, input.read, element, *key, column, control)
                         }
                     }
-                    .ok_or_else(|| failure(column, GraphIntegerErrorKind::IncompatibleOperands))?
-                    .map_err(|error| GqlQueryError::Source(GraphAggregateError::Source(error)))?;
+                    .ok_or_else(|| failure(column, GraphIntegerErrorKind::IncompatibleOperands))??;
                     control(GlaExecutionEvent::ScratchEntry)?;
                     match value {
                         Some(fgdb_types::CanonicalPropertyValue::Scalar(value)) => {
@@ -830,7 +1005,7 @@ fn expression<'g>(
             value,
             catalog,
         } => {
-            let value = expression(value, input, column, control)?;
+            let value = expression!($mode, value, input, column, control, reserve)?;
             if value.cell().is_null() {
                 OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL)))
             } else if *kind == crate::GraphElementMetadata::Properties
@@ -880,15 +1055,12 @@ fn expression<'g>(
                     }
                 };
                 control(GlaExecutionEvent::Work)?;
-                let result = crate::set_ops::projection::read_metadata(
-                    &mut crate::set_ops::projection::MappedElements {
-                        read: &mut *input.read,
-                        error: |error| GqlQueryError::Source(GraphAggregateError::Source(error)),
-                    },
+                let result = expression_metadata!($mode,
+                    input.read,
                     element,
                     *kind,
                     catalog,
-                    control,
+                    control
                 )
                 .ok_or_else(|| failure(column, GraphIntegerErrorKind::IncompatibleOperands))??;
                 match result {
@@ -903,7 +1075,7 @@ fn expression<'g>(
             }
         }
         GraphSetValue::Keys(map) => {
-            let map = expression(map, input, column, control)?;
+            let map = expression!($mode, map, input, column, control, reserve)?;
             match map.cell() {
                 cell if cell.is_null() => {
                     OutputValue::Borrowed(Cell::Value(ValueRef::Scalar(&NULL)))
@@ -922,12 +1094,12 @@ fn expression<'g>(
         // The row evaluator's slice and range laws (set_ops slice_bounds and
         // range_values), over the aggregate cells.
         GraphSetValue::Slice { list, from, to } => {
-            let list = expression(list, input, column, control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
             let mut bounds = [None, None];
             let mut null = list.cell().is_null();
             for (slot, bound) in bounds.iter_mut().zip([from, to]) {
                 if let Some(bound) = bound {
-                    let bound = expression(bound, input, column, control)?;
+                    let bound = expression!($mode, bound, input, column, control, reserve)?;
                     let cell = bound.cell();
                     if cell.is_null() {
                         null = true;
@@ -967,7 +1139,7 @@ fn expression<'g>(
                 let Some(part) = part else {
                     continue;
                 };
-                let part = expression(part, input, column, control)?;
+                let part = expression!($mode, part, input, column, control, reserve)?;
                 let cell = part.cell();
                 if cell.is_null() {
                     null = true;
@@ -1007,8 +1179,8 @@ fn expression<'g>(
             }
         }
         GraphSetValue::Index { list, index } => {
-            let list = expression(list, input, column, control)?;
-            let index = expression(index, input, column, control)?;
+            let list = expression!($mode, list, input, column, control, reserve)?;
+            let index = expression!($mode, index, input, column, control, reserve)?;
             let list_cell = list.cell();
             let index = index.cell();
             if list_cell.is_null() || index.is_null() {
@@ -1069,6 +1241,21 @@ fn expression<'g>(
         }
     })
 }
+
+}
+    };
+}
+
+expression_evaluator!(
+    synchronous,
+    [],
+    SynchronousElements,
+    Columns,
+    [],
+    [],
+    expression
+);
+expression_evaluator!(asynchronous, [async], AsynchronousElements, AsyncColumns, [+ Send], [+ Sync], expression_inner);
 
 /// Evaluate a pure HAVING alias through the same governed result-expression
 /// kernel as RETURN. Its cells keep exact aggregate domains; no result tuple

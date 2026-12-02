@@ -838,7 +838,7 @@ impl GraphSetValue {
 
     /// Conservative result-domain check for metadata effects. Known maps,
     /// lists and NULLs stay reader-free even though metadata accepts elements.
-    fn may_be_element_value(&self) -> bool {
+    pub(crate) fn may_be_element_value(&self) -> bool {
         match self {
             Self::Column(_)
             | Self::Local(_)
@@ -847,6 +847,10 @@ impl GraphSetValue {
             | Self::Reduce { .. }
             | Self::Let { .. }
             | Self::Case { .. } => true,
+            Self::ElementMetadata {
+                kind: GraphElementMetadata::StartNode | GraphElementMetadata::EndNode,
+                ..
+            } => true,
             Self::Value(value) => matches!(value, GraphValue::Vertex(_) | GraphValue::Edge(_)),
             Self::Function {
                 function: GraphValueFunction::Coalesce,
