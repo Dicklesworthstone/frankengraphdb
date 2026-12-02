@@ -1455,6 +1455,347 @@ fn cold_completed_aggregate_pending_output_reads_keep_the_affine_source() {
 }
 
 #[test]
+fn cold_topology_metadata_composes_through_lists_groups_and_correlated_calls() {
+    let ((), report) = run_async_under_lab(0xa8_0224, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200, 5), 100).unwrap();
+        let args = GqlParameters::new();
+        let text_value =
+            |value: &str| GraphValue::Scalar(CanonicalScalar::ucs_basic_text(value).unwrap());
+        let labels = GraphValue::List(vec![text_value("L")].into_boxed_slice());
+        for hidden in [false, true] {
+            let (vfs, _db, old, current) = fixture(&commit, hidden).await;
+            for at in [old, current, old] {
+                let first = if at == old { 3 } else { 30 };
+                let pool = memory();
+                let (mut ordered, _) = session(
+                    &commit,
+                    &cx,
+                    &vfs,
+                    &pool,
+                    &authority,
+                    &token,
+                    at,
+                    || 100,
+                    policy(5),
+                )
+                .await;
+                for (text, expected) in [
+                    (
+                        "MATCH (n:L) WITH n,[n] AS items RETURN n,labels(items[0]) AS visible \
+                         ORDER BY n LIMIT 2",
+                        vec![
+                            vec![GraphValue::Vertex(VId(1)), labels.clone()],
+                            vec![GraphValue::Vertex(VId(2)), labels.clone()],
+                        ],
+                    ),
+                    (
+                        "MATCH (n:L) WITH [n] AS items UNWIND labels(items[0]) AS label \
+                         RETURN DISTINCT label",
+                        vec![vec![text_value("L")]],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b) WITH r,[r] AS links RETURN r, \
+                         type(links[0]) AS relation,startNode(links[0]) AS source, \
+                         endNode(links[0]) AS target ORDER BY r",
+                        vec![
+                            vec![
+                                GraphValue::Edge(EId(101)),
+                                text_value("R"),
+                                GraphValue::Vertex(VId(1)),
+                                GraphValue::Vertex(VId(2)),
+                            ],
+                            vec![
+                                GraphValue::Edge(EId(102)),
+                                text_value("R"),
+                                GraphValue::Vertex(VId(1)),
+                                GraphValue::Vertex(VId(2)),
+                            ],
+                            vec![
+                                GraphValue::Edge(EId(103)),
+                                text_value("R"),
+                                GraphValue::Vertex(VId(2)),
+                                GraphValue::Vertex(VId(3)),
+                            ],
+                        ],
+                    ),
+                    (
+                        "MATCH (a)-[r:R]->(b) WITH [r] AS links CALL(links) { \
+                         RETURN startNode(links[0]) AS source,endNode(links[0]) AS target } \
+                         RETURN type(links[0]) AS relation,[source][0].score AS score, \
+                         [target][0].secret AS hidden ORDER BY score DESC LIMIT 2",
+                        vec![
+                            vec![text_value("R"), scalar(first), null()],
+                            vec![text_value("R"), scalar(first), null()],
+                        ],
+                    ),
+                    (
+                        "MATCH (n:L) WITH collect(n) AS items RETURN \
+                         labels(items[0]) AS names,items[0].score AS first",
+                        vec![vec![labels.clone(), scalar(first)]],
+                    ),
+                    (
+                        "MATCH (n:L) WITH labels(collect(n)[0]) AS names \
+                         RETURN names",
+                        vec![vec![labels.clone()]],
+                    ),
+                ] {
+                    let prepared = ordered.prepare(&cx, text, &args).unwrap();
+                    let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+                    assert_send(&execution);
+                    let mut cursor = execution.await.unwrap();
+                    assert_send(&cursor);
+                    assert_eq!(cursor.snapshot_seq(), at);
+                    assert_eq!(
+                        values(&mut cursor).await,
+                        expected,
+                        "{text}; hidden={hidden}; at={at:?}"
+                    );
+                    drop(cursor);
+                    assert!(!ordered.is_closed());
+                }
+                drop(ordered);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_topology_stages_recheck_visibility_and_share_point_allowances() {
+    let ((), report) = run_async_under_lab(0xa8_0225, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, true).await;
+        let authority = issuer();
+        let text_value =
+            |value: &str| GraphValue::Scalar(CanonicalScalar::ucs_basic_text(value).unwrap());
+        let labels = GraphValue::List(vec![text_value("L")].into_boxed_slice());
+        let vertices = vec![
+            GraphValue::Vertex(VId(1)),
+            GraphValue::Vertex(VId(1)),
+            GraphValue::Vertex(VId(10)),
+            GraphValue::Vertex(VId(99)),
+        ];
+        let edges = vec![
+            GraphValue::Edge(EId(10)),
+            GraphValue::Edge(EId(101)),
+            GraphValue::Edge(EId(101)),
+            GraphValue::Edge(EId(201)),
+            GraphValue::Edge(EId(999)),
+        ];
+        for (kind, refs, nodes, expected) in [
+            (
+                "labels",
+                vertices,
+                2,
+                vec![labels.clone(), labels, null(), null()],
+            ),
+            (
+                "type",
+                edges.clone(),
+                4,
+                vec![null(), text_value("R"), text_value("R"), null(), null()],
+            ),
+            (
+                "startNode",
+                edges.clone(),
+                4,
+                vec![
+                    null(),
+                    GraphValue::Vertex(VId(1)),
+                    GraphValue::Vertex(VId(1)),
+                    null(),
+                    null(),
+                ],
+            ),
+            (
+                "endNode",
+                edges,
+                4,
+                vec![
+                    null(),
+                    GraphValue::Vertex(VId(2)),
+                    GraphValue::Vertex(VId(2)),
+                    null(),
+                    null(),
+                ],
+            ),
+        ] {
+            let args = GqlParameters::new()
+                .with_list("refs", refs.clone())
+                .unwrap();
+            let text = format!(
+                "UNWIND $refs AS item WITH [item] AS carried RETURN \
+                 carried[0] AS item,{kind}(carried[0]) AS value ORDER BY item"
+            );
+            // Parameters themselves consume no source-record allowance. Only
+            // the two visible point lookups count; repeats are not free.
+            for (node_limit, record_limit) in [(nodes, 2), (nodes - 1, 2), (nodes, 1)] {
+                let token = authority.issue_at(&grant(node_limit, 5), 100).unwrap();
+                let pool = memory();
+                let (mut ordered, _) = session(
+                    &commit,
+                    &cx,
+                    &vfs,
+                    &pool,
+                    &authority,
+                    &token,
+                    at,
+                    || 100,
+                    GqlQueryPolicy::new(record_limit, 5, 1_000_000, 1_000_000),
+                )
+                .await;
+                let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+                let result = ordered
+                    .execute_ordered(&cx, &prepared, &args)
+                    .unwrap()
+                    .await;
+                if node_limit == nodes && record_limit == 2 {
+                    let mut cursor = result.unwrap();
+                    let rows = refs
+                        .iter()
+                        .cloned()
+                        .zip(expected.iter().cloned())
+                        .map(|(item, value)| vec![item, value])
+                        .collect::<Vec<_>>();
+                    assert_eq!(values(&mut cursor).await, rows, "{kind}");
+                } else {
+                    let error = result.unwrap_err();
+                    if node_limit < nodes {
+                        assert!(matches!(error, NativeSpoolError::Authorized(error)
+                            if matches!(*error, QueryError::Authorization(
+                                Error::LimitExceeded(LimitDimension::Nodes)))));
+                    } else {
+                        assert!(matches!(error, NativeSpoolError::Authorized(error)
+                            if matches!(*error, QueryError::Set(fgdb_gql::GqlQueryError::Rows(error))
+                                if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
+                                    && error.limit == 1 && error.observed == 2)));
+                    }
+                }
+                assert!(!ordered.is_closed());
+                drop(ordered);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+        // Structural support does not eagerly execute an unchosen operand.
+        let args = GqlParameters::new()
+            .with_list("refs", vec![GraphValue::Vertex(VId(1))])
+            .unwrap();
+        let token = authority.issue_at(&grant(0, 1), 100).unwrap();
+        let pool = memory();
+        let (mut ordered, _) = session(
+            &commit,
+            &cx,
+            &vfs,
+            &pool,
+            &authority,
+            &token,
+            at,
+            || 100,
+            GqlQueryPolicy::new(0, 1, 1_000_000, 1_000_000),
+        )
+        .await;
+        let prepared = ordered
+            .prepare(
+                &cx,
+                "UNWIND $refs AS item WITH [item] AS carried RETURN \
+                 CASE WHEN true THEN [] ELSE labels(carried[0]) END AS names",
+                &args,
+            )
+            .unwrap();
+        vfs.reset();
+        let mut cursor = ordered
+            .execute_ordered(&cx, &prepared, &args)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(
+            values(&mut cursor).await,
+            vec![vec![GraphValue::List(Box::new([]))]]
+        );
+        drop(cursor);
+        assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+        drop(ordered);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_topology_stage_pending_drop_retires_its_affine_source() {
+    let ((), report) = run_async_under_lab(0xa8_0226, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, at, _) = fixture(&commit, true).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(1, 1), 100).unwrap();
+        let args = GqlParameters::new()
+            .with_list("refs", vec![GraphValue::Vertex(VId(1))])
+            .unwrap();
+        let pool = memory();
+        let (mut ordered, files) = session(
+            &commit,
+            &cx,
+            &vfs,
+            &pool,
+            &authority,
+            &token,
+            at,
+            || 100,
+            GqlQueryPolicy::new(1, 1, 1_000_000, 1_000_000),
+        )
+        .await;
+        let prepared = ordered
+            .prepare(
+                &cx,
+                "UNWIND $refs AS item WITH [item] AS carried \
+                 RETURN labels(carried[0]) AS names",
+                &args,
+            )
+            .unwrap();
+        let baseline = pool.used();
+        let before = observations(&files);
+        vfs.reset();
+        drop(ordered.execute_ordered(&cx, &prepared, &args).unwrap());
+        assert!(!ordered.is_closed());
+        assert_eq!(pool.used(), baseline);
+        assert_eq!(observations(&files), before);
+        assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+        vfs.pause.store(true, Ordering::SeqCst);
+        let mut pending = Box::pin(ordered.execute_ordered(&cx, &prepared, &args).unwrap());
+        let mut polls = 0;
+        poll_fn(|task| {
+            polls += 1;
+            assert!(
+                polls <= 1024,
+                "the metadata operand must reach its cold read"
+            );
+            assert!(pending.as_mut().poll(task).is_pending());
+            if vfs.reads.load(Ordering::SeqCst) != 0 {
+                Poll::Ready(())
+            } else {
+                task.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+        drop(pending);
+        assert!(ordered.is_closed());
+        drop(ordered);
+        assert_eq!(pool.used(), 0);
+        vfs.pause.store(false, Ordering::SeqCst);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn cold_endpoint_fields_compose_with_sorting_scalar_stages_and_exact_aggregates() {
     use GraphAggregateValue::{Count, Integer, Value};
     let ((), report) = run_async_under_lab(0xa8_0210, |root| async move {

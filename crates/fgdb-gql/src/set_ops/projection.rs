@@ -836,6 +836,76 @@ impl GraphSetValue {
         }
     }
 
+    /// Complete property maps and key sets need a stronger source capability
+    /// than selected properties or topology. Inspect every expression child,
+    /// including lazy branches, before the host opens any graph or scratch I/O.
+    pub(crate) fn requires_complete_element_metadata(&self) -> bool {
+        let requires = Self::requires_complete_element_metadata;
+        let optional = |value: Option<&Self>| value.is_some_and(requires);
+        match self {
+            Self::Column(_)
+            | Self::Local(_)
+            | Self::Literal(_)
+            | Self::TypedNull(_)
+            | Self::Value(_)
+            | Self::Integer(_)
+            | Self::Random { .. } => false,
+            Self::ElementMetadata { kind, value, .. } => {
+                (matches!(
+                    kind,
+                    GraphElementMetadata::Properties | GraphElementMetadata::Keys
+                ) && value.may_be_element_value())
+                    || requires(value)
+            }
+            Self::MapGet { map: value, .. }
+            | Self::Size(value)
+            | Self::Keys(value)
+            | Self::Temporal {
+                argument: value, ..
+            }
+            | Self::Function {
+                argument: value, ..
+            } => requires(value),
+            Self::List(values) => values.iter().any(requires),
+            Self::Index {
+                list: left,
+                index: right,
+            }
+            | Self::In {
+                value: left,
+                list: right,
+            }
+            | Self::Equal { left, right }
+            | Self::Ordered { left, right, .. }
+            | Self::Quantifier {
+                list: left,
+                predicate: right,
+                ..
+            } => requires(left) || requires(right),
+            Self::Comprehension { list, filter, map } => {
+                requires(list) || optional(filter.as_deref()) || optional(map.as_deref())
+            }
+            Self::Slice { list, from, to } => {
+                requires(list) || optional(from.as_deref()) || optional(to.as_deref())
+            }
+            Self::Range { start, end, step } => {
+                requires(start) || requires(end) || optional(step.as_deref())
+            }
+            Self::Reduce { init, list, expr } => requires(init) || requires(list) || requires(expr),
+            Self::MapLiteral { values, guard, .. } => {
+                values.iter().any(requires) || optional(guard.as_deref())
+            }
+            Self::MapOverlay { base, values, .. } | Self::Let { body: base, values } => {
+                requires(base) || values.iter().any(requires)
+            }
+            Self::Case { arms, otherwise } => {
+                arms.iter()
+                    .any(|(condition, value)| requires(condition) || requires(value))
+                    || optional(otherwise.as_deref())
+            }
+        }
+    }
+
     /// Conservative result-domain check for metadata effects. Known maps,
     /// lists and NULLs stay reader-free even though metadata accepts elements.
     pub(crate) fn may_be_element_value(&self) -> bool {

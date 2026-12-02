@@ -3675,6 +3675,74 @@ mod async_elements {
     }
 
     #[test]
+    fn metadata_admission_separates_topology_from_complete_element_enumeration() {
+        for expression in [
+            "items[0].p",
+            "labels(items[0])",
+            "type(items[0])",
+            "startNode(items[0])",
+            "endNode(items[0])",
+            "labels(startNode(items[0]))",
+            "CASE WHEN true THEN labels(items[0]) ELSE type(items[0]) END",
+            "properties({p:items[0].p})",
+            "keys({p:items[0].p})",
+            "keys(properties({p:items[0].p}))",
+            "properties(NULL)",
+            "keys(NULL)",
+        ] {
+            assert!(
+                !metadata_stage(expression).requires_complete_element_metadata(),
+                "{expression} needs no element property enumeration",
+            );
+        }
+        for expression in [
+            "properties(items[0])",
+            "keys(items[0])",
+            "properties(startNode(items[0]))",
+            "keys(endNode(items[0]))",
+            "CASE WHEN true THEN {} ELSE properties(items[0]) END",
+            "coalesce({},properties(items[0]))",
+            "[x IN items | properties(x)]",
+            "[x IN items WHERE size(keys(x)) > 0 | x]",
+            "reduce(value={},x IN items | properties(x))",
+            "size(keys(items[0]))",
+        ] {
+            assert!(
+                metadata_stage(expression).requires_complete_element_metadata(),
+                "{expression} must retain its complete source capability",
+            );
+        }
+
+        // The same pre-I/O capability check covers UNWIND expressions. A
+        // later empty page cannot conceal a complete-map dependency.
+        for (expression, complete) in [
+            ("labels(items[0])", false),
+            ("keys(items[0])", true),
+            ("keys(endNode(items[0]))", true),
+        ] {
+            let query = PreparedGraphSetText::prepare_with_parameter_types_and_resolver(
+                &format!(
+                    "MATCH (n) WITH [n] AS items UNWIND {expression} AS item \
+                     RETURN item LIMIT 0"
+                ),
+                &[],
+                &mut MetadataCatalog,
+            )
+            .unwrap()
+            .bind_parameters(&GqlParameters::new())
+            .unwrap();
+            let plan = AsyncSpillSetPlan::compile(&query).unwrap();
+            assert_eq!(
+                plan.stages()
+                    .iter()
+                    .any(SpillSetStage::requires_complete_element_metadata),
+                complete,
+                "{expression}",
+            );
+        }
+    }
+
+    #[test]
     fn metadata_uses_the_same_async_stage_for_lists_nulls_names_and_failures() {
         let list = |values: Vec<_>| GraphValue::List(values.into_boxed_slice());
         let text = |name| GraphValue::Scalar(CanonicalScalar::ucs_basic_text(name).unwrap());

@@ -1057,6 +1057,20 @@ impl SpillSetStage {
         self.element_read_effect() == projection::ElementReadEffect::Metadata
     }
 
+    /// Complete element property maps and key sets require enumeration, while
+    /// topology readers can serve labels, type and endpoints independently.
+    /// Inspect the whole stage before I/O, including an unchosen lazy branch;
+    /// maps already carried as values do not require element enumeration.
+    pub fn requires_complete_element_metadata(&self) -> bool {
+        match &self.operation {
+            Operation::Identity | Operation::Filter(_) => false,
+            Operation::Project { projection, .. } => projection
+                .iter()
+                .any(|output| output.value().requires_complete_element_metadata()),
+            Operation::Unwind { value, .. } => value.requires_complete_element_metadata(),
+        }
+    }
+
     fn element_read_effect(&self) -> projection::ElementReadEffect {
         match &self.operation {
             Operation::Identity | Operation::Filter(_) => projection::ElementReadEffect::None,

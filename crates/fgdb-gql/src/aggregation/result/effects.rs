@@ -173,78 +173,14 @@ impl PreparedGraphAggregate {
     /// decoding a complete property map. Refuse a complete-map dependency in
     /// every branch before opening storage, even when a final page is empty.
     pub(crate) fn output_requires_complete_element_metadata(&self) -> bool {
-        fn requires(value: &GraphSetValue) -> bool {
-            use GraphSetValue as V;
-            let optional = |value: Option<&V>| value.is_some_and(requires);
-            match value {
-                V::Column(_)
-                | V::Local(_)
-                | V::Literal(_)
-                | V::TypedNull(_)
-                | V::Value(_)
-                | V::Integer(_)
-                | V::Random { .. } => false,
-                V::ElementMetadata { kind, value, .. } => {
-                    (matches!(
-                        kind,
-                        crate::GraphElementMetadata::Properties | crate::GraphElementMetadata::Keys
-                    ) && value.may_be_element_value())
-                        || requires(value)
-                }
-                V::MapGet { map: value, .. }
-                | V::Size(value)
-                | V::Keys(value)
-                | V::Temporal {
-                    argument: value, ..
-                }
-                | V::Function {
-                    argument: value, ..
-                } => requires(value),
-                V::List(values) => values.iter().any(requires),
-                V::Index {
-                    list: left,
-                    index: right,
-                }
-                | V::In {
-                    value: left,
-                    list: right,
-                }
-                | V::Equal { left, right }
-                | V::Ordered { left, right, .. }
-                | V::Quantifier {
-                    list: left,
-                    predicate: right,
-                    ..
-                } => requires(left) || requires(right),
-                V::Comprehension { list, filter, map } => {
-                    requires(list) || optional(filter.as_deref()) || optional(map.as_deref())
-                }
-                V::Slice { list, from, to } => {
-                    requires(list) || optional(from.as_deref()) || optional(to.as_deref())
-                }
-                V::Range { start, end, step } => {
-                    requires(start) || requires(end) || optional(step.as_deref())
-                }
-                V::Reduce { init, list, expr } => {
-                    requires(init) || requires(list) || requires(expr)
-                }
-                V::MapLiteral { values, guard, .. } => {
-                    values.iter().any(requires) || optional(guard.as_deref())
-                }
-                V::MapOverlay { base, values, .. } | V::Let { body: base, values } => {
-                    requires(base) || values.iter().any(requires)
-                }
-                V::Case { arms, otherwise } => {
-                    arms.iter()
-                        .any(|(condition, value)| requires(condition) || requires(value))
-                        || optional(otherwise.as_deref())
-                }
-            }
-        }
-        self.output_projection
-            .as_ref()
-            .is_some_and(|outputs| outputs.iter().any(|output| requires(output.value())))
-            || self.computed_ordering.iter().any(requires)
+        self.output_projection.as_ref().is_some_and(|outputs| {
+            outputs
+                .iter()
+                .any(|output| output.value().requires_complete_element_metadata())
+        }) || self
+            .computed_ordering
+            .iter()
+            .any(GraphSetValue::requires_complete_element_metadata)
     }
 
     /// Reader-free owners must refuse an untracked graph property dependency

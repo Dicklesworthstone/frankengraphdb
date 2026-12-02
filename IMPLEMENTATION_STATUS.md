@@ -12,6 +12,32 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Cold topology metadata in composed query stages — qualification pending
+
+Source review 2026-12-01: cold authorized row projections and UNWIND stages
+can now await `labels`, `type`, `startNode` and `endNode` through their existing
+scoped point reader. Explicit carried-element expressions compose through WITH,
+native intermediate groups and recursively admitted correlated CALL bodies.
+Selected-property reads after intermediate groups already used this owner;
+the new capability removes the blanket topology-metadata stage refusal.
+
+Row stages and completed aggregate outputs now share one exhaustive capability
+classifier. Complete element `properties()` and `keys()` still refuse before
+storage or scratch I/O, including nested endpoint results, lazy branches and
+empty pages; metadata on an already carried map remains reader-free. Direct
+graph-leaf profiles keep their existing admission boundaries. Reached topology
+lookups retain the original cut, visibility predicates, cumulative record and
+node allowances, source reservations and affine cancellation behavior.
+
+Parsed-stage laws cover selected fields, topology, maps, nested expressions and
+UNWIND. Cold regression sources cover composed and correlated queries,
+post-group metadata, old/current/old cuts, repeated and denied identities,
+exact allowance exhaustion, lazy effects and pending-future destruction.
+Scoped pinned formatting and source reviews completed. Native qualification
+remains open: the renewed pinned single-job dependency check was externally
+SIGKILLed while compiling asupersync before first-party diagnostics. Keep
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Bounded catalog continuity after cold reopen — qualification pending
 
 Source review 2026-12-01: newly registered topology analytics and unchanged

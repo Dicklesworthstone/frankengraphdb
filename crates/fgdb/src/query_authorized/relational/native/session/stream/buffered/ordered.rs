@@ -249,13 +249,14 @@ fn unsupported(facade: crate::NativeReadClass) -> NativeSpoolError {
 }
 
 // Every branch and correlated body is inspected, including one hidden by an
-// empty input or LIMIT zero. No output-stage reader can gain unscoped storage
-// authority just because a leaf was already visible.
+// empty input or LIMIT zero. The scoped point reader can expose topology;
+// complete maps and key sets still need a visible-property enumeration owner.
+// Input visibility never grants an output expression unscoped authority.
 fn admit(plan: &AsyncSpillSetPlan, facade: crate::NativeReadClass) -> Result<()> {
     if plan
         .stages()
         .iter()
-        .any(|stage| stage.may_read_element_metadata())
+        .any(|stage| stage.requires_complete_element_metadata())
     {
         return Err(unsupported(facade));
     }
@@ -632,7 +633,8 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> SpoolInput for Input<'_, V, C> {
 }
 
 // Row-only programs retain their reader-free path. The cached effect selects
-// the scoped point owner only when a stage can request a selected property.
+// the scoped point owner only when a stage can request a selected property or
+// topology metadata. The same cached effect covers every lazy expression child.
 struct NoElements;
 impl AsyncSpillElementSource for NoElements {
     type Error = NativeSpoolError;
