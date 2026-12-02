@@ -2617,8 +2617,25 @@ impl EdgeHistoryValidator {
             .collect()
     }
 
+    /// Consume every admitted content statement once in chain order. Callers
+    /// that supply their own output order need neither a globally EId-sorted
+    /// map nor the probe index used to validate the source.
+    pub(crate) fn visit_unordered(self, mut visit: impl FnMut(crate::AdjacencyEntry)) {
+        let Self { chains, index, .. } = self;
+        drop(index);
+        for chain in chains {
+            for statement in chain.statements() {
+                visit(*statement);
+            }
+        }
+    }
+
+    pub(crate) fn superseded(&self) -> usize {
+        self.seen - self.statements
+    }
+
     fn into_canonical(self) -> CollapsedEdgeHistory {
-        let superseded = self.seen - self.statements;
+        let superseded = self.superseded();
         (self.statements(), superseded)
     }
 
@@ -2765,11 +2782,17 @@ impl LatestEdgeRows {
 pub(crate) fn collapse_edge_history(
     blocks: &[impl AsRef<[crate::AdjacencyEntry]>],
 ) -> Result<CollapsedEdgeHistory, RootError> {
+    Ok(admit_edge_history(blocks)?.into_canonical())
+}
+
+pub(crate) fn admit_edge_history(
+    blocks: &[impl AsRef<[crate::AdjacencyEntry]>],
+) -> Result<EdgeHistoryValidator, RootError> {
     let mut validator = EdgeHistoryValidator::default();
     for (block_at, block) in blocks.iter().enumerate() {
         validator.observe_block(block_at, block.as_ref())?;
     }
-    Ok(validator.into_canonical())
+    Ok(validator)
 }
 
 /// Which of a root's blocks can contribute to a read at `as_of`.

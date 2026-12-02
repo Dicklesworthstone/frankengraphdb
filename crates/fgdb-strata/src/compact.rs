@@ -347,6 +347,26 @@ fn retain_with_props(
     // Use the exact validation and last-block-wins rule the read path uses. A
     // compactor must not turn allocator corruption into a new lawful-looking
     // root merely because the conflicting births occupy different blocks.
+    if block_props.iter().all(Option::is_none) {
+        let history = crate::root::admit_edge_history(blocks)?;
+        let count = history.statement_count();
+        let superseded = history.superseded();
+        let mut rows = if floor.0 == 0 {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+        history.visit_unordered(|entry| {
+            if entry.retired_at.is_none_or(|r| r > floor) {
+                rows.push((entry, Vec::new()));
+            }
+        });
+        return Ok(RetainedRows {
+            dropped: count - rows.len(),
+            superseded,
+            rows,
+        });
+    }
     let (entries, superseded) = collapse_edge_history(blocks)?;
 
     // The winning statement's row, by the same forward last-block-wins pass
@@ -875,6 +895,44 @@ mod tests {
             );
         }
         assert!(consolidated(&blocks, &props, &patches));
+    }
+
+    #[test]
+    fn unhosted_compaction_matches_ordered_packing_and_retention_counters() {
+        let blocks = vec![
+            vec![entry(9), entry(12)],
+            vec![entry(1), entry(3)],
+            vec![version(3, 1, Some(4)), version(3, 4, None)],
+            vec![version(12, 1, Some(6))],
+        ];
+        let absent = vec![None::<BlockProps>; blocks.len()];
+        // Zero locators force the ordered property-carrying fold but yield
+        // the same empty property rows. Compare complete replacement blocks,
+        // their deterministic order and both independent retention counters.
+        let empty: Vec<_> = blocks
+            .iter()
+            .map(|block| {
+                Some(BlockProps {
+                    locators: vec![0; block.len()],
+                    rows: Vec::new(),
+                })
+            })
+            .collect();
+        for floor in 0..=7 {
+            for limit in [1, 2, 256] {
+                let cut = CommitSeq(floor);
+                let actual = compact_with_limit(&blocks, &absent, cut, limit, 255).unwrap();
+                assert_eq!(
+                    actual,
+                    compact_with_limit(&blocks, &empty, cut, limit, 255).unwrap()
+                );
+                assert_eq!(actual.superseded, 2);
+                assert_eq!(
+                    actual.dropped,
+                    usize::from(floor >= 4) + usize::from(floor >= 6)
+                );
+            }
+        }
     }
 
     #[test]
