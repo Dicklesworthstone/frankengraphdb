@@ -58,7 +58,8 @@ USAGE:
                   [--subscription-coalesce-ticks <n>]
                   [--label <name>=<u64>]... [--relation <name>=<u64>]... [--property <name>=<u64>]...
                   [--beacon-index <name> [--beacon-text <property>]
-                    [--beacon-vector <property,...> | --beacon-packed-vector <property>=<dimensions>]
+                    [--beacon-vector <property,...> | --beacon-packed-vector <property>=<dimensions>
+                      | --beacon-list-vector <property>=<dimensions>]
                     [--beacon-label <label>] [--beacon-metric l2|cosine|dot]]...
       [--max-connections <n>]
   fgdbd token --key-file <path> --issuer-key-file <path> [--policy-epoch <n>]
@@ -98,6 +99,8 @@ Supply a text lane, a vector lane, or both. Properties and optional labels
 resolve from the durable catalog and explicit flags or --bindings-file.
 Coordinate properties keep the stated order and round to f32; packed vectors
 contain exactly <dimensions> little-endian f32 values in one bytes property.
+--beacon-list-vector reads a numeric List property of exactly <dimensions>
+cells, rounding each once to f32; its CALL encoding is 'list-rounded'.
 The default metric is l2. Each database admits at most 64 named definitions,
 and vector dimensions must be 1..=65536. Names identify operator diagnostics
 and derived checkpoints, not GQL catalog names: matching CALL hybrid.search
@@ -472,6 +475,7 @@ struct BeaconIndexOptions {
 enum BeaconVectorOptions {
     Coordinates(Vec<String>),
     Packed { property: String, dimensions: usize },
+    List { property: String, dimensions: usize },
 }
 
 impl BeaconIndexOptions {
@@ -515,19 +519,26 @@ impl BeaconIndexOptions {
                 }
                 self.vector = Some(BeaconVectorOptions::Coordinates(properties));
             }
-            "--beacon-packed-vector" if self.vector.is_none() => {
+            "--beacon-packed-vector" | "--beacon-list-vector" if self.vector.is_none() => {
                 let (property, dimensions) = raw.split_once('=').ok_or_else(|| {
-                    Failure::usage("--beacon-packed-vector needs <property>=<dimensions>")
+                    Failure::usage(format!("{flag} needs <property>=<dimensions>"))
                 })?;
                 let dimensions = number(dimensions, flag)?;
                 if property.is_empty() || !(1..=65_536).contains(&dimensions) {
-                    return Err(Failure::usage(
-                        "--beacon-packed-vector needs a property and 1..=65536 dimensions",
-                    ));
+                    return Err(Failure::usage(format!(
+                        "{flag} needs a property and 1..=65536 dimensions"
+                    )));
                 }
-                self.vector = Some(BeaconVectorOptions::Packed {
-                    property: property.to_owned(),
-                    dimensions,
+                self.vector = Some(if flag == "--beacon-list-vector" {
+                    BeaconVectorOptions::List {
+                        property: property.to_owned(),
+                        dimensions,
+                    }
+                } else {
+                    BeaconVectorOptions::Packed {
+                        property: property.to_owned(),
+                        dimensions,
+                    }
                 });
             }
             "--beacon-metric" if self.metric.is_none() => {
@@ -601,6 +612,14 @@ impl BeaconIndexOptions {
                 vec![property(name)?],
                 *dimensions,
                 VectorEncoding::PackedF32Le,
+            ),
+            Some(BeaconVectorOptions::List {
+                property: name,
+                dimensions,
+            }) => (
+                vec![property(name)?],
+                *dimensions,
+                VectorEncoding::ListRoundedF32,
             ),
         };
         let mut native_limits = [0; 4];
@@ -919,6 +938,7 @@ impl ServeOptions {
                         "--beacon-text"
                         | "--beacon-vector"
                         | "--beacon-packed-vector"
+                        | "--beacon-list-vector"
                         | "--beacon-label"
                         | "--beacon-metric" => {
                             let index = db.beacon_indexes.last_mut().ok_or_else(|| {
@@ -2261,6 +2281,81 @@ mod tests {
                 .beacon_indexes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn beacon_list_vectors_bind_one_property_with_an_explicit_dimension() {
+        let parsed = beacon_options(&[
+            "--beacon-index",
+            "vectors",
+            "--beacon-list-vector",
+            "embedding=384",
+            "--beacon-metric",
+            "cosine",
+            "--property",
+            "embedding=7",
+        ])
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let database = &parsed.databases[0];
+        let bound = database.beacon_indexes[0]
+            .bind(&database.symbols, DatabaseConfig::DEFAULT_QUERY_LIMITS)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(bound.options.projection.vector, [PropertyKeyId(7)]);
+        assert_eq!(
+            bound.options.projection.encoding,
+            VectorEncoding::ListRoundedF32
+        );
+        assert_eq!(
+            bound.options.index.vector,
+            Some(HnswConfig::new(384, DistanceMetric::Cosine).exact_only())
+        );
+        assert!(bound.options.index.text.is_none());
+        for declaration in [
+            "embedding",
+            "=2",
+            "embedding=0",
+            "embedding=-1",
+            "embedding=1.5",
+            "embedding=65537",
+            "embedding=18446744073709551616",
+        ] {
+            assert!(
+                beacon_options(&[
+                    "--beacon-index",
+                    "vectors",
+                    "--beacon-list-vector",
+                    declaration,
+                ])
+                .is_err(),
+                "{declaration}"
+            );
+        }
+        for other in [
+            "--beacon-vector",
+            "--beacon-packed-vector",
+            "--beacon-list-vector",
+        ] {
+            for reversed in [false, true] {
+                let first = ["--beacon-list-vector", "embedding=2"];
+                let second = [
+                    other,
+                    if other == "--beacon-vector" {
+                        "x"
+                    } else {
+                        "e=2"
+                    },
+                ];
+                let mut parts = vec!["--beacon-index", "vectors"];
+                if reversed {
+                    parts.extend_from_slice(&second);
+                    parts.extend_from_slice(&first);
+                } else {
+                    parts.extend_from_slice(&first);
+                    parts.extend_from_slice(&second);
+                }
+                assert!(beacon_options(&parts).is_err(), "{parts:?}");
+            }
+        }
     }
 
     #[test]

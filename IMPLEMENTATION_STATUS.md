@@ -12,6 +12,41 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Stored numeric-list embeddings — qualification pending
+
+Source review 2026-12-01: Beacon can project one ordinary List property as a
+whole embedding with explicit `VectorEncoding::ListRoundedF32` /
+`vector_encoding => 'list-rounded'`. Native `hybrid.search`, embedded
+prepared and maintained indexes, staged reads, CLI search and server index
+declarations share the same projector. The server declaration is
+`--beacon-list-vector property=dimensions`; existing coordinate and packed
+defaults are unchanged.
+
+The admitted List must have the configured positive dimension and contain
+only integers, finite binary64 values or decimals. Coordinates use the existing
+once-rounded binary32 conversion, including direct decimal-to-f32 rounding.
+Nested collections, null cells, nonnumeric values, overflow and wrong dimensions
+refuse; missing or scalar-NULL properties omit the vector lane. Visibility
+masking precedes shape and numeric validation. The shared work budget admits
+all coordinate work before allocation or child inspection. Persistent index
+definitions use a new explicit encoding tag while retaining tags 1–3 byte for
+byte, and restored or reused indexes must match the complete definition.
+
+Added regression sources cover independent packed-f32 oracles, exact and ANN
+search, all three distance metrics, mixed text search, native list writes,
+staged abort, property and vertex masking, maintained updates and failure
+fencing, checkpoint reopen and CLI process recovery. Existing integration
+targets are reused. Independent source review, exact-base edit checks, added
+whitespace checks, pinned scoped rustfmt and robot-schema JSON parsing completed.
+The nine-file static scan is incomplete: its command-executable detector refused
+an unsupported existing callable in CLI main (exit 2; no critical findings in
+the partial result). A locked single-job Beacon check was interrupted by executor
+loss while compiling dependencies, before a first-party compiler verdict.
+Native compilation, Clippy, runtime regressions and full exact-tree qualification
+remain UNRUN. This adds stored embedding input support; it does not claim ANN
+recall or performance qualification.
+Keep `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Single-pass authenticated root and run selection — qualification pending
 
 Source review 2026-12-01: V7/V8 decoding retains the already authenticated

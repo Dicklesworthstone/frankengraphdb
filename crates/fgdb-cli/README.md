@@ -324,8 +324,12 @@ corpus is an explicit projection chosen by flags:
   properties. `--metric l2|cosine|dot` defaults to `l2`. The search is exact
   unless `--ann <ef_search>` asks for the approximate HNSW walk. With
   `--vector-encoding packed`, name exactly one bytes property containing all
-  coordinates as little-endian f32 values (see CSV example above). The default
-  encoding is `coordinates-rounded`: each stored integer, float or decimal
+  coordinates as little-endian f32 values (see CSV example above). With
+  `--vector-encoding list-rounded`, name exactly one stored numeric List
+  property, such as `embedding: [0.1, 0.2, 0.3]`. The list length must match the
+  query dimension; every integer, finite float or decimal rounds once to f32.
+  Null cells, nested collections, wrong lengths and overflow refuse the search.
+  The default encoding is `coordinates-rounded`: each stored integer, float or decimal
   coordinate rounds once to the nearest f32. `--vector-encoding coordinates`
   opts into exact mode, which refuses any value f32 cannot hold exactly. No
   stored-value type is used to guess the encoding.
@@ -366,7 +370,7 @@ A lane that did not rank a hit leaves its fields `null`. These are usage errors
 - no lane;
 - a lane flag without its lane;
 - a coordinate-encoded vector whose length differs from its property count,
-  or packed encoding without exactly one vector property;
+  or packed/list-rounded encoding without exactly one vector property;
 - a non-finite coordinate;
 - `--candidates` without a fused search (both lanes, or the graph lane);
 - `--max-expansions` without a fuzzy mode;

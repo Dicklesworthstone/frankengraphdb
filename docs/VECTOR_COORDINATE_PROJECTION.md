@@ -39,10 +39,55 @@ was the default before fgdb-ekic6.
 `vector_encoding` is an ordinary text argument and can be parameterized.
 Omission/null selects the defaults: `vector_properties` selects rounded
 numeric coordinates, while singular `vector_property` selects packed f32
-bytes. An explicit `packed` encoding requires the singular declaration;
-`coordinates` and `coordinates-rounded` require the plural declaration. A
+bytes. Explicit `packed` and `list-rounded` encodings require the singular
+declaration; `coordinates` and `coordinates-rounded` require the plural declaration. A
 nonnull encoding without a vector, an unknown encoding, and a mismatched
 coordinate count are rejected rather than guessed.
+
+## Stored numeric-list embeddings
+
+A whole embedding can be stored as an ordinary List property. Select
+`list-rounded` explicitly to project that one property:
+
+```sql
+CREATE (:Document {embedding: [0.1, 0.2, 0.3]})
+```
+
+```sql
+CALL hybrid.search(
+  vector => [0.1, 0.2, 0.3],
+  vector_property => 'embedding',
+  vector_encoding => 'list-rounded',
+  label => 'Document', metric => 'l2', k => 10
+)
+YIELD node, vector_distance
+RETURN node, vector_distance
+```
+
+The CLI uses the same projection:
+
+```sh
+fgdb --robot search --db graph.db --key-file keys \
+  --vector 0.1,0.2,0.3 --vector-property embedding \
+  --vector-encoding list-rounded --metric l2 --k 10
+```
+
+The Rust encoding is `VectorEncoding::ListRoundedF32`. A server can maintain
+the same definition with `--beacon-index documents --beacon-list-vector
+embedding=3`; matching native calls reuse its maintained generation.
+`--beacon-list-vector` is an alternative to coordinate and packed declarations
+and requires an explicit dimension from 1 through 65,536. CLI and server
+properties resolve through their usual catalog or explicit bindings.
+
+The List length must equal the configured dimension, and every cell must be an
+integer, finite binary64 value or decimal. Cells use the same once-rounded
+conversion described below, including direct decimal-to-f32 rounding. Nested
+lists, maps, null cells, nonnumeric cells, overflow and a wrong length refuse
+the complete search. Missing or scalar-NULL properties omit the vector lane;
+an empty List is a present value and cannot supply a positive dimension.
+Property and vertex visibility still apply before list shape or cells are
+inspected. No stored value is rewritten, and no value type selects an encoding
+implicitly. The singular declaration without an encoding remains packed bytes.
 
 ## Certificates and replay across the default change
 
@@ -85,7 +130,14 @@ exact mode is `VectorEncoding::Coordinates`. Resident, pinned,
 commit-maintained and authorized index definitions retain that encoding across
 searches and refreshes. A CALL reuses a prepared or maintained index only when
 the encodings match, so an index frozen with `Coordinates` serves only CALLs
-that name `vector_encoding => 'coordinates'`. This adds no persistent index descriptor, automatic
-server index cache, spill mechanism, or new dependency. Existing source,
-work, memory-admission and result bounds remain in force; decimal conversion
-also charges bounded work before formatting its short canonical spelling.
+that name `vector_encoding => 'coordinates'`. List and packed definitions
+likewise remain distinct even when they project identical f32 coordinates.
+Persistent checkpoints bind the encoding: existing tags for exact coordinates,
+packed bytes and rounded coordinates retain their original meaning and bytes;
+the list encoding has its own tag. An incompatible definition refuses reuse
+and follows the existing authoritative rebuild path.
+
+Existing source, work, memory-admission and result bounds remain in force.
+List projection reserves its complete coordinate work allowance before
+allocating or inspecting cells, and decimal conversion charges bounded work
+before formatting its short canonical spelling. No new dependency is required.

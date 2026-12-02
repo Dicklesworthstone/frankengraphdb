@@ -546,3 +546,576 @@ fn maintained_and_historical_indexes_keep_their_frozen_rounding_definition() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+mod list_vectors {
+    //! Stored list embeddings use the ordinary property, transaction and search paths.
+    //! Packed f32 constants are an independent projection oracle. The lists are
+    //! written both through native GQL and through the public stored-value API.
+
+    use asupersync::lab::run_async_under_lab;
+    use asupersync::security::key::AuthKey;
+    use fgdb::{
+        Database, DatabaseKeys, DerivedCheckpointOutcome, MemVfs, QueryResult, QueryValue,
+        WriteBatch,
+    };
+    use fgdb_beacon::read::{Projection, ReadOptions, ReadPolicy, Search, VectorEncoding};
+    use fgdb_beacon::{DistanceMetric, HnswConfig, IndexConfig, VectorSearch};
+    use fgdb_delta_types::{ElementId, LabelId, PropertyKeyId, RelationId, SchemaEpoch};
+    use fgdb_gql::algebra::GraphValue;
+    use fgdb_gql::{
+        GqlParameters, GqlQueryPolicy, GraphSymbol, GraphSymbolKind, GraphWriteProgramPolicy,
+    };
+    use fgdb_types::{
+        CanonicalDecimal, CanonicalF64, CanonicalList, CanonicalPropertyValue, CanonicalScalar,
+        CommitCx, DatabaseSecurityNamespaceId, PurposeContexts, VId,
+    };
+    use fgdb_warden::{Authority, Grant, QueryLimits, Scope};
+    use std::convert::Infallible;
+
+    const NS: DatabaseSecurityNamespaceId = DatabaseSecurityNamespaceId([0x76; 32]);
+    const DOC: LabelId = LabelId(1);
+    const SECRET: LabelId = LabelId(2);
+    const EMBEDDING: PropertyKeyId = PropertyKeyId(1);
+    const PACKED: PropertyKeyId = PropertyKeyId(2);
+    const NAME: PropertyKeyId = PropertyKeyId(3);
+    const REL: RelationId = RelationId(1);
+
+    fn keys() -> DatabaseKeys {
+        DatabaseKeys::new([0x75; 32], NS, [0x77; 32])
+    }
+
+    fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
+        match (kind, name) {
+            (GraphSymbolKind::Label, "Doc") => Some(GraphSymbol::Label(DOC)),
+            (GraphSymbolKind::Property, "embedding") => Some(GraphSymbol::Property(EMBEDDING)),
+            (GraphSymbolKind::Property, "packed") => Some(GraphSymbol::Property(PACKED)),
+            (GraphSymbolKind::Property, "name") => Some(GraphSymbol::Property(NAME)),
+            _ => None,
+        }
+    }
+
+    fn host() -> GqlQueryPolicy {
+        GqlQueryPolicy::new(1000, 100, 10_000_000, 100_000)
+    }
+
+    fn float(value: f64) -> CanonicalScalar {
+        CanonicalScalar::Float(CanonicalF64::new(value))
+    }
+
+    fn list(values: Vec<CanonicalPropertyValue>) -> CanonicalPropertyValue {
+        CanonicalPropertyValue::List(CanonicalList::try_new(values).unwrap())
+    }
+
+    fn coordinate(value: CanonicalScalar) -> CanonicalPropertyValue {
+        list(vec![value.into()])
+    }
+
+    fn packed(bits: u32) -> CanonicalScalar {
+        CanonicalScalar::bytes(f32::from_bits(bits).to_le_bytes().to_vec()).unwrap()
+    }
+
+    async fn seed(db: &mut Database<MemVfs>, cx: &CommitCx, hidden: bool) {
+        let mut batch = WriteBatch::new(REL);
+        // Binary64 0.1, a decimal above the f32 midpoint at one, and an integer
+        // midpoint exercise three numeric kinds without deriving the oracle
+        // from the projector under test.
+        for (id, name, value, bits) in [
+            (1, "a", float(0.1), 0x3dcc_cccd),
+            (
+                2,
+                "b",
+                CanonicalScalar::Decimal(
+                    CanonicalDecimal::from_coefficient(1_000_000_059_604_644_776).unwrap(),
+                ),
+                0x3f80_0001,
+            ),
+            (3, "c", CanonicalScalar::Int(16_777_217), 0x4b80_0000),
+        ] {
+            batch.create_vertex_values(
+                VId(id),
+                vec![DOC],
+                vec![
+                    (EMBEDDING, coordinate(value)),
+                    (PACKED, packed(bits).into()),
+                    (NAME, CanonicalScalar::ucs_basic_text(name).unwrap().into()),
+                ],
+            );
+        }
+        // Missing and scalar NULL properties omit the vector lane.
+        batch.create_vertex(VId(4), vec![DOC], vec![]);
+        batch.create_vertex(VId(5), vec![DOC], vec![(EMBEDDING, CanonicalScalar::Null)]);
+        if hidden {
+            batch.create_vertex_values(
+                VId(90),
+                vec![SECRET],
+                vec![(EMBEDDING, coordinate(float(f64::MAX)))],
+            );
+        }
+        db.write(cx, batch).await.unwrap();
+    }
+
+    async fn database(cx: &CommitCx, hidden: bool) -> Database<MemVfs> {
+        let mut db = Database::open_memory(cx, keys()).await.unwrap();
+        seed(&mut db, cx, hidden).await;
+        db
+    }
+
+    fn call(arguments: &str) -> String {
+        format!(
+            "CALL hybrid.search(vector => [0.0], {arguments}, k => 3) \
+             YIELD node, vector_distance RETURN node, vector_distance \
+             ORDER BY vector_distance, node"
+        )
+    }
+
+    fn list_call() -> String {
+        call("vector_property => 'embedding', vector_encoding => 'list-rounded'")
+    }
+
+    fn packed_call() -> String {
+        call("vector_property => 'packed'")
+    }
+
+    fn options(encoding: VectorEncoding) -> ReadOptions<PropertyKeyId, LabelId> {
+        ReadOptions {
+            as_of: None,
+            vertex_label: None,
+            projection: Projection {
+                text: None,
+                vector: vec![if encoding == VectorEncoding::PackedF32Le {
+                    PACKED
+                } else {
+                    EMBEDDING
+                }],
+                encoding,
+            },
+            index: IndexConfig {
+                text: None,
+                vector: Some(HnswConfig::new(1, DistanceMetric::SquaredEuclidean).exact_only()),
+                ..IndexConfig::default()
+            },
+            policy: ReadPolicy::default(),
+        }
+    }
+
+    fn search() -> Search<'static> {
+        Search::Vector {
+            query: &[0.0],
+            k: 3,
+            mode: VectorSearch::Exact,
+        }
+    }
+
+    fn distances(result: &QueryResult) -> Vec<(VId, f64)> {
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected native read rows");
+        };
+        rows.iter()
+            .map(|row| match row.as_slice() {
+                [
+                    QueryValue::Value(GraphValue::Vertex(id)),
+                    QueryValue::Value(GraphValue::Scalar(CanonicalScalar::Float(distance))),
+                ] => (*id, distance.get()),
+                _ => panic!("unexpected result shape: {row:?}"),
+            })
+            .collect()
+    }
+
+    fn update(value: CanonicalScalar, bits: u32) -> WriteBatch {
+        let mut batch = WriteBatch::new(REL);
+        batch.set_vertex_property_value(VId(1), EMBEDDING, Some(coordinate(value)));
+        batch.set_vertex_property(VId(1), PACKED, Some(packed(bits)));
+        batch
+    }
+
+    #[test]
+    fn gql_lists_native_calls_and_staged_updates_match_fixed_packed_vectors() {
+        let ((), report) = run_async_under_lab(0xbeac_7201, |root| async move {
+            let c = PurposeContexts::narrow_runtime_root(&root);
+            let mut db = database(&c.commit(), false).await;
+            // This is the ordinary user path: store an embedding as a GQL list.
+            db.query_write(
+                &c.txn(),
+                &c.query(),
+                &c.commit(),
+                "MATCH (n:Doc {name:'a'}) SET n.embedding=[0.1]",
+                &GqlParameters::new(),
+                symbols,
+                REL,
+                GraphWriteProgramPolicy::new(host(), 1, 0, 0),
+                |_| -> Result<ElementId, Infallible> { panic!("SET allocates no identity") },
+            )
+            .await
+            .unwrap();
+            let before = (db.frontier().unwrap(), db.vertices().unwrap());
+            let params = GqlParameters::new();
+            let result = db
+                .query(&c.query(), &list_call(), &params, symbols, host())
+                .unwrap();
+            assert_eq!(
+                result,
+                db.query(&c.query(), &packed_call(), &params, symbols, host())
+                    .unwrap()
+            );
+            let expected: Vec<_> = [0x3dcc_cccd, 0x3f80_0001, 0x4b80_0000]
+                .into_iter()
+                .enumerate()
+                .map(|(at, bits)| {
+                    let value = f64::from(f32::from_bits(bits));
+                    (VId(at as u128 + 1), value * value)
+                })
+                .collect();
+            assert_eq!(distances(&result), expected);
+            assert_eq!(
+                db.beacon_search(
+                    &c.query(),
+                    &options(VectorEncoding::ListRoundedF32),
+                    search(),
+                )
+                .unwrap(),
+                db.beacon_search(&c.query(), &options(VectorEncoding::PackedF32Le), search())
+                    .unwrap()
+            );
+            let parameterized =
+                call("vector_property => 'embedding', vector_encoding => $encoding");
+            let args = GqlParameters::new()
+                .with_text("encoding", "list-rounded")
+                .unwrap();
+            assert_eq!(
+                db.query(&c.query(), &parameterized, &args, symbols, host())
+                    .unwrap(),
+                result
+            );
+
+            let mut txn = db.begin(&c.txn()).unwrap();
+            txn.write_ordered(&mut db, vec![update(float(0.2), 0x3e4c_cccd)])
+                .unwrap();
+            let staged = txn
+                .query(&db, &c.query(), &list_call(), &params, symbols, host())
+                .unwrap();
+            assert_ne!(staged, result);
+            assert_eq!(
+                staged,
+                txn.query(&db, &c.query(), &packed_call(), &params, symbols, host())
+                    .unwrap()
+            );
+            txn.abort();
+            assert_eq!((db.frontier().unwrap(), db.vertices().unwrap()), before);
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn malformed_list_values_and_incompatible_modes_refuse_without_search_effects() {
+        let ((), report) = run_async_under_lab(0xbeac_7202, |root| async move {
+            let c = PurposeContexts::narrow_runtime_root(&root);
+            let mut db = database(&c.commit(), false).await;
+            let definition = options(VectorEncoding::ListRoundedF32);
+            let params = GqlParameters::new();
+            let before = (db.frontier().unwrap(), db.vertices().unwrap());
+            for arguments in [
+                "vector_property => 'embedding'",
+                "vector_property => 'embedding', vector_encoding => 'packed'",
+                "vector_properties => ['embedding'], vector_encoding => 'list-rounded'",
+                "vector_properties => ['embedding'], vector_encoding => 'coordinates-rounded'",
+                "vector_property => 'packed', vector_encoding => 'list-rounded'",
+            ] {
+                assert!(
+                    db.query(&c.query(), &call(arguments), &params, symbols, host())
+                        .is_err(),
+                    "{arguments}"
+                );
+            }
+            assert_eq!((db.frontier().unwrap(), db.vertices().unwrap()), before);
+
+            for value in [
+                list(vec![]),
+                list(vec![CanonicalScalar::Int(1).into(); 2]),
+                coordinate(CanonicalScalar::Null),
+                list(vec![coordinate(CanonicalScalar::Int(1))]),
+                coordinate(CanonicalScalar::Bool(true)),
+                coordinate(CanonicalScalar::ucs_basic_text("0.1").unwrap()),
+                coordinate(float(f64::MAX)),
+                coordinate(float(f64::INFINITY)),
+                coordinate(float(f64::NAN)),
+                CanonicalScalar::Int(1).into(),
+                packed(0x3dcc_cccd).into(),
+            ] {
+                let mut bad = WriteBatch::new(REL);
+                bad.set_vertex_property_value(VId(1), EMBEDDING, Some(value));
+                db.write(&c.commit(), bad).await.unwrap();
+                let before = (db.frontier().unwrap(), db.vertices().unwrap());
+                assert!(db.beacon_search(&c.query(), &definition, search()).is_err());
+                assert!(
+                    db.query(&c.query(), &list_call(), &params, symbols, host())
+                        .is_err()
+                );
+                assert_eq!((db.frontier().unwrap(), db.vertices().unwrap()), before);
+            }
+            // Removing the malformed property omits the lane instead of
+            // interpreting the absence as an empty, dimensionally invalid list.
+            let mut absent = WriteBatch::new(REL);
+            absent.set_vertex_property_value(VId(1), EMBEDDING, None);
+            db.write(&c.commit(), absent).await.unwrap();
+            let remaining = db
+                .query(&c.query(), &list_call(), &params, symbols, host())
+                .unwrap();
+            assert_eq!(
+                distances(&remaining)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+                vec![VId(2), VId(3)]
+            );
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn authorization_masks_hidden_malformed_lists_before_projection_and_reuse() {
+        let ((), report) = run_async_under_lab(0xbeac_7203, |root| async move {
+            let c = PurposeContexts::narrow_runtime_root(&root);
+            let db = database(&c.commit(), true).await;
+            let clean = database(&c.commit(), false).await;
+            let authority =
+                Authority::new(AuthKey::from_seed(7203), NS, "main", SchemaEpoch(0), 1).unwrap();
+            let mut grant = Grant::read_only(
+                "main",
+                1000,
+                QueryLimits {
+                    max_nodes: 1000,
+                    max_work: 10_000_000,
+                    max_rows: 100,
+                },
+            );
+            grant.labels = Scope::only([DOC]);
+            grant.properties = Scope::only([EMBEDDING, PACKED, NAME]);
+            let token = authority.issue_at(&grant, 100).unwrap();
+            let params = GqlParameters::new();
+            let expected = clean
+                .query(&c.query(), &list_call(), &params, symbols, host())
+                .unwrap();
+            assert!(
+                db.query(&c.query(), &list_call(), &params, symbols, host())
+                    .is_err()
+            );
+            let mut session = db
+                .authorized_read_session(
+                    &c.query(),
+                    &authority,
+                    &token,
+                    "main",
+                    symbols,
+                    host(),
+                    || 100,
+                )
+                .unwrap();
+            assert_eq!(
+                session.query(&c.query(), &list_call(), &params).unwrap(),
+                expected
+            );
+            let definition = options(VectorEncoding::ListRoundedF32);
+            let prepared = session
+                .prepare_beacon_index(&c.query(), &definition)
+                .unwrap();
+            assert_eq!(
+                session
+                    .search_beacon_index(&c.query(), &prepared, search(), ReadPolicy::default())
+                    .unwrap(),
+                clean
+                    .beacon_search(&c.query(), &definition, search())
+                    .unwrap()
+            );
+            session.close();
+            assert!(
+                session
+                    .search_beacon_index(&c.query(), &prepared, search(), ReadPolicy::default())
+                    .is_err()
+            );
+            // Make the malformed row visible, then mask only its property.
+            // The callback must omit the lane before inspecting the invalid
+            // list's type, length or numeric children.
+            grant.labels = Scope::only([DOC, SECRET]);
+            grant.properties = Scope::only([PACKED]);
+            let token = authority.issue_at(&grant, 100).unwrap();
+            let mut masked = db
+                .authorized_read_session(
+                    &c.query(),
+                    &authority,
+                    &token,
+                    "main",
+                    symbols,
+                    host(),
+                    || 100,
+                )
+                .unwrap();
+            assert!(
+                masked
+                    .beacon_search(&c.query(), &definition, search())
+                    .unwrap()
+                    .is_empty()
+            );
+            masked.close();
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn maintained_list_indexes_preserve_pins_and_reopen_over_durable_properties() {
+        let ((), report) = run_async_under_lab(0xbeac_7204, |root| async move {
+            let c = PurposeContexts::narrow_runtime_root(&root);
+            let vfs = MemVfs::new().unwrap();
+            let path = vfs.database_dir();
+            let mut db = Database::create_with_vfs(&c.commit(), vfs.clone(), &path, keys())
+                .await
+                .unwrap();
+            seed(&mut db, &c.commit(), false).await;
+            let mut definition = options(VectorEncoding::ListRoundedF32);
+            let resident = db.prepare_beacon_index(&c.query(), &definition).unwrap();
+            let pin = resident.snapshot();
+            let handle = db
+                .register_beacon_index(&c.query(), &definition, ReadPolicy::default())
+                .unwrap();
+            let before = pin
+                .search(&c.query(), search(), ReadPolicy::default())
+                .unwrap();
+            // Retained definitions own their encoding; a caller cannot silently
+            // reinterpret a stored list as packed bytes.
+            definition.projection.encoding = VectorEncoding::PackedF32Le;
+            assert!(db.prepare_beacon_index(&c.query(), &definition).is_err());
+            let through = db
+                .write(&c.commit(), update(float(0.2), 0x3e4c_cccd))
+                .await
+                .unwrap();
+            let after = db
+                .search_beacon_index(&c.query(), &handle, search(), ReadPolicy::default())
+                .unwrap();
+            assert_ne!(after, before);
+            assert_eq!(
+                after,
+                db.beacon_search(&c.query(), &options(VectorEncoding::PackedF32Le), search())
+                    .unwrap()
+            );
+            assert_eq!(
+                pin.search(&c.query(), search(), ReadPolicy::default())
+                    .unwrap(),
+                before
+            );
+            assert_eq!(
+                resident
+                    .search(&c.query(), search(), ReadPolicy::default())
+                    .unwrap(),
+                before
+            );
+            let status = db.beacon_index_status(&c.query(), &handle).unwrap();
+            assert_eq!(status.source_sequence, through);
+            assert!(status.failure.is_none());
+
+            // Bad stored data may commit, but cannot publish a partial maintained
+            // generation or invalidate an already pinned good generation.
+            let mut bad = WriteBatch::new(REL);
+            bad.set_vertex_property_value(
+                VId(1),
+                EMBEDDING,
+                Some(coordinate(CanonicalScalar::Null)),
+            );
+            let invalid = db.write(&c.commit(), bad).await.unwrap();
+            assert!(db.beacon_index_snapshot(&c.query(), &handle).is_err());
+            let status = db.beacon_index_status(&c.query(), &handle).unwrap();
+            assert_eq!(status.source_sequence, through);
+            assert_eq!(status.failure.unwrap().at, invalid);
+            assert_eq!(
+                pin.search(&c.query(), search(), ReadPolicy::default())
+                    .unwrap(),
+                before
+            );
+            db.write(&c.commit(), update(float(0.3), 0x3e99_999a))
+                .await
+                .unwrap();
+            db.rebuild_beacon_index(
+                &c.query(),
+                &handle,
+                ReadPolicy::default(),
+                ReadPolicy::default(),
+            )
+            .unwrap();
+            let current = db
+                .search_beacon_index(&c.query(), &handle, search(), ReadPolicy::default())
+                .unwrap();
+            assert_eq!(
+                current,
+                db.beacon_search(&c.query(), &options(VectorEncoding::PackedF32Le), search())
+                    .unwrap()
+            );
+            let watermark = db.frontier().unwrap();
+            assert_eq!(
+                db.save_beacon_checkpoint(&c.commit(), &c.query(), &handle, "list_vectors")
+                    .await
+                    .unwrap(),
+                watermark
+            );
+            drop(db);
+            let mut reopened = Database::open_with_vfs(&c.commit(), vfs, &path, keys())
+                .await
+                .unwrap();
+            assert!(reopened.beacon_index_snapshot(&c.query(), &handle).is_err());
+            let (restored, outcome) = reopened
+                .load_or_rebuild_beacon_checkpoint(
+                    &c.commit(),
+                    &c.query(),
+                    "list_vectors",
+                    &options(VectorEncoding::ListRoundedF32),
+                    ReadPolicy::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                DerivedCheckpointOutcome::CatchUp {
+                    watermark_seq: watermark,
+                    head_seq: watermark,
+                    commits_replayed: 0,
+                    touched_vertices: 0,
+                    healed_by_raptorq: false,
+                }
+            );
+            assert_eq!(
+                reopened
+                    .search_beacon_index(&c.query(), &restored, search(), ReadPolicy::default())
+                    .unwrap(),
+                current
+            );
+            assert_eq!(
+                reopened
+                    .beacon_search(
+                        &c.query(),
+                        &options(VectorEncoding::ListRoundedF32),
+                        search(),
+                    )
+                    .unwrap(),
+                current
+            );
+            assert_eq!(
+                reopened
+                    .query(
+                        &c.query(),
+                        &list_call(),
+                        &GqlParameters::new(),
+                        symbols,
+                        host()
+                    )
+                    .unwrap(),
+                reopened
+                    .query(
+                        &c.query(),
+                        &packed_call(),
+                        &GqlParameters::new(),
+                        symbols,
+                        host(),
+                    )
+                    .unwrap()
+            );
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+}

@@ -343,7 +343,10 @@ fn graph_fusion_reuses_the_checkpoint_and_tracks_edge_only_commits() {
     let db = Fixture::new();
     db.seed();
     db.okay("write", &["CREATE (:Document {name:'destination'})"]);
-    let destination = db.okay("query", &["MATCH (v:Document {name:'destination'}) RETURN v"]);
+    let destination = db.okay(
+        "query",
+        &["MATCH (v:Document {name:'destination'}) RETURN v"],
+    );
     let endpoint = first_vertex(&destination);
     let vector = db.search(true, &["--k", "1"]);
     let seed = first_vertex(&vector);
@@ -730,4 +733,87 @@ fn decimal_coordinates_round_once_by_default_and_exact_is_an_explicit_opt_in() {
             "{stdout}"
         );
     }
+}
+
+#[test]
+fn numeric_list_embeddings_search_and_restore_through_real_cli_processes() {
+    let db = Fixture::new();
+    db.okay("create", &[]);
+    db.okay(
+        "write",
+        &["CREATE (:Document {name:'near', bio:'graph memory', \
+                x:0.1, y:0.2, embedding:[0.1,0.2]}), \
+                (:Document {name:'far', bio:'other', x:6, y:1, embedding:[6,1]}), \
+                (:Document {name:'middle', bio:'graph', x:3, y:2, embedding:[3,2]}), \
+                (:Document {name:'missing', bio:'graph'})"],
+    );
+    let search = |extra: &[&str]| {
+        let mut args = vec![
+            "--vector",
+            "1,0",
+            "--vector-property",
+            "embedding",
+            "--vector-encoding",
+            "list-rounded",
+        ];
+        args.extend_from_slice(extra);
+        db.okay("search", &args)
+    };
+    for metric in ["l2", "cosine", "dot"] {
+        for ann in [false, true] {
+            for hybrid in [false, true] {
+                let mut extra = vec!["--metric", metric, "--k", "3"];
+                if ann {
+                    extra.extend_from_slice(&["--ann", "16"]);
+                }
+                if hybrid {
+                    extra.extend_from_slice(&["--text", "graph", "--text-property", "bio"]);
+                }
+                let actual = search(&extra);
+                let expected = db.search(false, &extra);
+                assert_eq!(rows(&actual), rows(&expected), "{metric} {ann} {hybrid}");
+                assert_eq!(
+                    terminal_number(&actual, "seq"),
+                    terminal_number(&expected, "seq")
+                );
+            }
+        }
+    }
+
+    let cached = ["--k", "3", "--index-checkpoint", "list-vectors"];
+    let expected = search(&["--k", "3"]);
+    assert_eq!(search(&cached), expected);
+    assert_eq!(search(&cached), expected);
+    db.okay(
+        "write",
+        &["MATCH (n:Document {name:'near'}) \
+                SET n.embedding=[6.0,0.0], n.x=6.0, n.y=0.0"],
+    );
+    let refreshed = search(&cached);
+    assert_ne!(rows(&refreshed), rows(&expected));
+    assert_eq!(rows(&refreshed), rows(&db.search(false, &["--k", "3"])));
+    assert_eq!(search(&cached), refreshed);
+
+    db.okay(
+        "write",
+        &["MATCH (n:Document {name:'near'}) SET n.embedding=[1]"],
+    );
+    let refused = db.command(
+        "search",
+        &[
+            "--vector",
+            "1,0",
+            "--vector-property",
+            "embedding",
+            "--vector-encoding",
+            "list-rounded",
+            "--index-checkpoint",
+            "list-vectors",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(3));
+    let stdout = String::from_utf8(refused.stdout).unwrap();
+    assert!(stdout.contains("\"event\":\"error\""), "{stdout}");
+    assert!(!stdout.contains("\"event\":\"columns\""), "{stdout}");
+    assert!(!stdout.contains("\"kind\":\"searched\""), "{stdout}");
 }

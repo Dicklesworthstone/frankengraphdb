@@ -13,7 +13,8 @@
 //! independently, and `eligible` remains the all-lane endpoint restriction.
 //! `vector` over one `vector_properties` entry per coordinate, or over one
 //! `vector_property` holding the whole embedding as packed little-endian f32
-//! bytes (`metric`
+//! bytes, or a numeric List with explicit `vector_encoding => 'list-rounded'`
+//! (`metric`
 //! l2/cosine/dot, exact unless `ann` gives the HNSW `ef_search`), restricted
 //! to `label` when given. Numeric properties round once to the nearest f32 by
 //! default (`vector_encoding => 'coordinates-rounded'`: finite integers, floats
@@ -433,10 +434,11 @@ impl<'a> HybridSearch<'a> {
                         "coordinates" => VectorEncoding::Coordinates,
                         "coordinates-rounded" => VectorEncoding::CoordinatesRoundedF32,
                         "packed" => VectorEncoding::PackedF32Le,
+                        "list-rounded" => VectorEncoding::ListRoundedF32,
                         _ => {
                             return Err(domain(
                                 "vector_encoding",
-                                "'coordinates', 'coordinates-rounded' or 'packed'",
+                                "'coordinates', 'coordinates-rounded', 'packed' or 'list-rounded'",
                             ));
                         }
                     });
@@ -536,7 +538,7 @@ impl<'a> HybridSearch<'a> {
             }
         };
         // A vector is projected either one property per coordinate, or from
-        // one property holding the whole embedding as packed f32 bytes.
+        // one property holding packed f32 bytes or an explicit numeric List.
         // An explicit encoding may not reinterpret the other declaration shape.
         let vector = match (vector, vector_properties, vector_property) {
             (Some(coordinates), Some(keys), None) => {
@@ -545,20 +547,27 @@ impl<'a> HybridSearch<'a> {
                         "vector needs exactly one vector_properties entry per coordinate",
                     ));
                 }
-                if vector_encoding == Some(VectorEncoding::PackedF32Le) {
+                if matches!(
+                    vector_encoding,
+                    Some(VectorEncoding::PackedF32Le | VectorEncoding::ListRoundedF32)
+                ) {
                     return Err(HybridCallError::Combination(
-                        "packed vector_encoding requires vector_property, not vector_properties",
+                        "packed or list vector_encoding requires vector_property, not vector_properties",
                     ));
                 }
                 Some((coordinates, keys, vector_encoding.unwrap_or_default()))
             }
             (Some(coordinates), None, Some(key)) if !coordinates.is_empty() => {
-                if vector_encoding.is_some_and(|mode| mode != VectorEncoding::PackedF32Le) {
+                let encoding = vector_encoding.unwrap_or(VectorEncoding::PackedF32Le);
+                if !matches!(
+                    encoding,
+                    VectorEncoding::PackedF32Le | VectorEncoding::ListRoundedF32
+                ) {
                     return Err(HybridCallError::Combination(
-                        "numeric vector_encoding requires vector_properties, not vector_property",
+                        "coordinate vector_encoding requires vector_properties, not vector_property",
                     ));
                 }
-                Some((coordinates, vec![key], VectorEncoding::PackedF32Le))
+                Some((coordinates, vec![key], encoding))
             }
             (None, None, None) => None,
             (_, Some(_), Some(_)) => {

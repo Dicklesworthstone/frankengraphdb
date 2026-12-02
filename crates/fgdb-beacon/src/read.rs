@@ -8,8 +8,7 @@
 use fgdb_types::{CanonicalPropertyValue, CanonicalScalar, CommitSeq, VId};
 
 /// A stored property value that is scalar NULL or absent. A List or Map
-/// (fgdb-k3nub) is present, and an indexed lane refuses it as it refuses any
-/// other value of the wrong kind.
+/// (fgdb-k3nub) is present and must match the selected projection's value kind.
 fn is_null(value: Option<&CanonicalPropertyValue>) -> bool {
     matches!(
         value,
@@ -24,9 +23,10 @@ use crate::{
 
 mod numeric;
 
-/// Explicit scalar-property projection. Missing/null text omits that lane;
-/// ANY missing/null coordinate omits the vector lane. A present wrong-typed
-/// value refuses the read. Absent lanes are never filled with synthetic zeros.
+/// Explicit stored-property projection. Missing/null text omits that lane;
+/// ANY missing/null coordinate omits the vector lane. A missing/null packed
+/// or list property also omits the vector lane. A present wrong-typed value
+/// refuses the read. Absent lanes are never filled with synthetic zeros.
 ///
 /// Numeric coordinates round once to the nearest f32 by default
 /// (`CoordinatesRoundedF32`, fgdb-ekic6); exact admission requires the explicit
@@ -62,6 +62,12 @@ pub enum VectorEncoding {
     /// Every value `Coordinates` admits projects to the same f32 here.
     #[default]
     CoordinatesRoundedF32,
+    /// Exactly one key holding a List of `dimensions` numeric scalar values,
+    /// in coordinate order. Each integer, finite binary64 or decimal uses the
+    /// same once-rounded f32 projection as `CoordinatesRoundedF32`. A wrong
+    /// length, null cell, nested collection or nonnumeric cell refuses the
+    /// read. A missing or scalar NULL property omits the whole vector lane.
+    ListRoundedF32,
 }
 
 impl<K> Projection<K> {
@@ -72,7 +78,9 @@ impl<K> Projection<K> {
             VectorEncoding::Coordinates | VectorEncoding::CoordinatesRoundedF32 => {
                 self.vector.len() == dimensions
             }
-            VectorEncoding::PackedF32Le => self.vector.len() == 1 && dimensions > 0,
+            VectorEncoding::PackedF32Le | VectorEncoding::ListRoundedF32 => {
+                self.vector.len() == 1 && dimensions > 0
+            }
         }
     }
 }
@@ -407,8 +415,21 @@ impl<K: Copy> Projection<K> {
                     limit: config.max_vector_values,
                 });
             }
-            if self.encoding == VectorEncoding::PackedF32Le {
-                return packed(id, text, self.vector[0], vector.dimensions, property, work);
+            match self.encoding {
+                VectorEncoding::PackedF32Le => {
+                    return packed(id, text, self.vector[0], vector.dimensions, property, work);
+                }
+                VectorEncoding::ListRoundedF32 => {
+                    return numeric_list(
+                        id,
+                        text,
+                        self.vector[0],
+                        vector.dimensions,
+                        property,
+                        work,
+                    );
+                }
+                VectorEncoding::Coordinates | VectorEncoding::CoordinatesRoundedF32 => {}
             }
             // Establish completeness before validating any coordinate. An
             // absent (including capability-masked) lane is uniformly absent.
@@ -517,6 +538,54 @@ fn packed<'a, K>(
         Some(_) => {
             return Err(BeaconError::InvalidQuery(
                 "a packed vector property must be a byte string",
+            ));
+        }
+    };
+    work.charge(1)?;
+    Ok(IndexDocument { id, vector, text })
+}
+
+/// One stored numeric List is one embedding. Projection happens only after
+/// the caller's resolver has applied property visibility. Reserve the entire
+/// coordinate allowance before allocation or inspecting individual cells.
+fn numeric_list<'a, K>(
+    id: VId,
+    text: Option<String>,
+    key: K,
+    dimensions: usize,
+    mut property: impl FnMut(K) -> Option<&'a CanonicalPropertyValue>,
+    work: &mut dyn WorkControl,
+) -> Result<IndexDocument, BeaconError> {
+    work.charge(1)?;
+    let vector = match property(key) {
+        None | Some(CanonicalPropertyValue::Scalar(CanonicalScalar::Null)) => None,
+        Some(CanonicalPropertyValue::List(list)) => {
+            if list.len() != dimensions {
+                return Err(BeaconError::InvalidQuery(
+                    "vector list length must match dimensions",
+                ));
+            }
+            work.charge(dimensions)?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(dimensions)
+                .map_err(|_| BeaconError::ResourceLimit {
+                    resource: "vector allocation",
+                    limit: dimensions,
+                })?;
+            for value in list.values() {
+                let CanonicalPropertyValue::Scalar(value) = value else {
+                    return Err(BeaconError::InvalidQuery(
+                        "vector list coordinates must be numeric scalars",
+                    ));
+                };
+                values.push(numeric::rounded(value, work)?);
+            }
+            Some(values)
+        }
+        Some(_) => {
+            return Err(BeaconError::InvalidQuery(
+                "a list vector property must be a numeric list",
             ));
         }
     };

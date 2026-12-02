@@ -799,6 +799,7 @@ fn encode_vector_encoding(enc: fgdb_beacon::read::VectorEncoding) -> u8 {
         fgdb_beacon::read::VectorEncoding::Coordinates => 1,
         fgdb_beacon::read::VectorEncoding::PackedF32Le => 2,
         fgdb_beacon::read::VectorEncoding::CoordinatesRoundedF32 => 3,
+        fgdb_beacon::read::VectorEncoding::ListRoundedF32 => 4,
     }
 }
 
@@ -807,6 +808,7 @@ fn decode_vector_encoding(code: u8) -> Option<fgdb_beacon::read::VectorEncoding>
         1 => Some(fgdb_beacon::read::VectorEncoding::Coordinates),
         2 => Some(fgdb_beacon::read::VectorEncoding::PackedF32Le),
         3 => Some(fgdb_beacon::read::VectorEncoding::CoordinatesRoundedF32),
+        4 => Some(fgdb_beacon::read::VectorEncoding::ListRoundedF32),
         _ => None,
     }
 }
@@ -1029,6 +1031,24 @@ mod tests {
     use fgdb_delta_types::{LocalDeltaBatchIndex, RelationId};
     use fgdb_types::{CanonicalScalar, DatabaseSecurityNamespaceId, PurposeContexts, VId};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn vector_checkpoint_tags_preserve_existing_encodings_and_bind_numeric_lists() {
+        use fgdb_beacon::read::VectorEncoding;
+
+        for (encoding, tag) in [
+            (VectorEncoding::Coordinates, 1),
+            (VectorEncoding::PackedF32Le, 2),
+            (VectorEncoding::CoordinatesRoundedF32, 3),
+            (VectorEncoding::ListRoundedF32, 4),
+        ] {
+            assert_eq!(encode_vector_encoding(encoding), tag);
+            assert_eq!(decode_vector_encoding(tag), Some(encoding));
+        }
+        for tag in [0, 5, u8::MAX] {
+            assert_eq!(decode_vector_encoding(tag), None);
+        }
+    }
 
     fn keys() -> DatabaseKeys {
         DatabaseKeys::new(

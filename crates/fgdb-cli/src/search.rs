@@ -25,6 +25,10 @@
 //!   bytes must contain exactly one finite little-endian f32 per query
 //!   coordinate. The CLI never guesses an encoding from dimensions or the
 //!   first stored value;
+//! - `--vector-encoding list-rounded --vector-property <embedding>` reads
+//!   one stored numeric List, such as a GQL `[0.1, 0.2, 0.3]` property. Its
+//!   length must equal the query dimension; every cell rounds once to f32 by
+//!   the same rule as coordinate properties. Null or nested cells refuse;
 //! - `--vector-encoding coordinates-rounded`, the default, rounds finite stored
 //!   integers, floats and decimals once to the nearest f32 (fgdb-ekic6).
 //!   Distances describe that projection, not the original numbers; overflow
@@ -233,9 +237,10 @@ impl SearchFlags {
                     "coordinates" => VectorEncoding::Coordinates,
                     "coordinates-rounded" => VectorEncoding::CoordinatesRoundedF32,
                     "packed" => VectorEncoding::PackedF32Le,
+                    "list-rounded" => VectorEncoding::ListRoundedF32,
                     _ => {
                         return Err(Failure::usage(
-                            "--vector-encoding is coordinates, coordinates-rounded or packed",
+                            "--vector-encoding is coordinates, coordinates-rounded, packed or list-rounded",
                         ));
                     }
                 };
@@ -494,12 +499,14 @@ pub(super) fn prepare(options: &Options) -> Result<Prepared, Failure> {
                 {
                     return Err(Failure::usage(
                         "--vector needs exactly one --vector-property per coordinate; \
-                         use --vector-encoding packed for one packed embedding property",
+                         use --vector-encoding packed or list-rounded for one embedding property",
                     ));
                 }
-                VectorEncoding::PackedF32Le if flags.vector_properties.len() != 1 => {
+                VectorEncoding::PackedF32Le | VectorEncoding::ListRoundedF32
+                    if flags.vector_properties.len() != 1 =>
+                {
                     return Err(Failure::usage(
-                        "--vector-encoding packed needs exactly one --vector-property",
+                        "packed or list-rounded needs exactly one --vector-property",
                     ));
                 }
                 _ => {}
@@ -1242,6 +1249,41 @@ mod tests {
                     assert!(request.read.config_for(search).is_ok());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn list_encoding_binds_one_property_and_refuses_ambiguous_shapes() {
+        let request = prepare(&options(&[
+            "--vector",
+            "0.1,0.2",
+            "--vector-property",
+            "embedding",
+            "--vector-encoding",
+            "list-rounded",
+        ]))
+        .unwrap();
+        assert_eq!(
+            request.read.projection.encoding,
+            VectorEncoding::ListRoundedF32
+        );
+        assert_eq!(request.read.projection.vector, [PropertyKeyId(3)]);
+        assert!(request.read.config_for(request.search().unwrap()).is_ok());
+        for parts in [
+            vec!["--vector-encoding", "list-rounded"],
+            vec!["--vector", "0.1,0.2", "--vector-encoding", "list-rounded"],
+            vec![
+                "--vector",
+                "0.1,0.2",
+                "--vector-encoding",
+                "list-rounded",
+                "--vector-property",
+                "x",
+                "--vector-property",
+                "y",
+            ],
+        ] {
+            assert!(prepare(&options(&parts)).is_err(), "{parts:?}");
         }
     }
 
