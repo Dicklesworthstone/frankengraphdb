@@ -189,6 +189,7 @@ fn catalog_checkpoint_keeps_the_raw_anchor_and_needs_fresh_compatibility_for_epo
         &catalog,
         GraphId(1),
         BranchId(1),
+        SchemaEpoch(0),
         SchemaEpoch(1),
     );
     assert!(
@@ -261,6 +262,7 @@ fn catalog_checkpoint_keeps_the_raw_anchor_and_needs_fresh_compatibility_for_epo
         &next,
         GraphId(1),
         BranchId(1),
+        SchemaEpoch(0),
         SchemaEpoch(1),
     );
     let delta = restored

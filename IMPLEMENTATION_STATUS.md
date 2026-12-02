@@ -12,6 +12,35 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Bounded catalog continuity after cold reopen — qualification pending
+
+Source review 2026-12-01: newly registered topology analytics and unchanged
+checkpoint restores can follow additive catalog changes after a cold reopen
+when their remembered relation epochs belong to the admitted catalog interval.
+The authenticated cold root supplies the first compatible epoch; validated
+successors extend the upper bound. No origin replay, graph rebuild, historical
+name hydration or delta-window widening is needed for this case.
+
+The shared committed input checks both incoming and remembered epochs whenever
+compatibility widens strict admission. A schema tick must keep both its before
+and after epochs inside the interval, and still requires the exact borrowed
+batch and authenticated transition objects. Equal-epoch strict admission is
+preserved; future epochs refuse. A cold root never proves older epochs, and the
+full-origin evidence predicate retains its previous meaning. Checkpoints with
+older remembered epochs still need the existing origin audit or rebuild path.
+
+Regression sources cover all 13 direct analytics profiles with both fresh and
+unchanged-checkpoint handles, catalog names and allocation floors, current and
+compatible prepared writes, and cross-relation deletion. Lower-level controls
+cover both interval boundaries, old and future epochs, atomic refusal and
+cancellation. Independent source review, scoped pinned formatting and whitespace
+checks completed. The scoped static scan completed without Cargo phases. Native
+compilation, Clippy, runtime regressions and integrated
+qualification remain UNRUN: the bounded single-job build was killed while
+compiling pinned `asupersync`, before any first-party compiler verdict. Keep
+`fgdb-live-topology-catalog-cu13u` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Catalog-compatible cold checkpoint recovery — qualification pending
 
 Source review 2026-12-01: saved reachability, triangle triples, weak and strong
@@ -35,8 +64,9 @@ Query cancellation is checked before and between schema object reads. Malformed
 authoritative objects remain errors; unavailable history retains the existing
 fallback. The audit is O(committed history plus catalog authentication), not
 O(checkpoint suffix). No-suffix and ordinary same-epoch restores keep their cheap
-strict path. A lineage that never needed this audit retains strict live fallback
-if a later schema change requires missing compatibility evidence.
+strict path. An unaudited cold lineage can prove its admitted epoch and validated
+successors; older remembered or incoming epochs retain strict live fallback when
+the required compatibility evidence is missing.
 
 Added regression sources cover 13 analytics profiles through two cold reopens,
 current and older prepared writes, catalog names and floors, and cross-relation

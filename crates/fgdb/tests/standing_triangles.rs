@@ -1398,3 +1398,243 @@ fn cold_catalog_checkpoint_recovery_preserves_live_numeric_maintenance() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn cold_current_epoch_views_and_unchanged_checkpoints_follow_new_catalog_ticks() {
+    use fgdb_delta_types::LabelId;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::zset::components::kcore::CoreProjection;
+
+    let ((), report) = run_async_under_lab(0x7472_6951, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        for family in [
+            CatalogCheckpointFamily::Reachability,
+            CatalogCheckpointFamily::Triangles,
+            CatalogCheckpointFamily::Components,
+            CatalogCheckpointFamily::StrongComponents,
+            CatalogCheckpointFamily::Core(CoreProjection::Undirected),
+            CatalogCheckpointFamily::Core(CoreProjection::Directed),
+            CatalogCheckpointFamily::TriangleCounts,
+            CatalogCheckpointFamily::Clustering,
+        ] {
+            for relation in [Some(R), None] {
+                if relation.is_none()
+                    && matches!(
+                        family,
+                        CatalogCheckpointFamily::Reachability | CatalogCheckpointFamily::Core(_)
+                    )
+                {
+                    continue;
+                }
+                let vfs = MemVfs::new().unwrap();
+                let mut db =
+                    Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let mut names = SymbolCatalog::default();
+                names
+                    .bind("Initial", CatalogSymbol::Label(LabelId(1)))
+                    .unwrap();
+                assert_eq!(
+                    db.register_symbols(&commit, &names).await.unwrap(),
+                    CommitSeq(1)
+                );
+                let mut seed = WriteBatch::new(R);
+                for vertex in 1..=4 {
+                    seed.create_vertex(VId(vertex), vec![], vec![]);
+                }
+                for (edge, source, target) in
+                    [(1, 1, 2), (2, 2, 3), (3, 1, 3), (4, 3, 4), (5, 1, 4)]
+                {
+                    seed.add_edge(EId(edge), VId(source), VId(target), vec![]);
+                }
+                assert_eq!(db.write(&commit, seed).await.unwrap(), CommitSeq(2));
+                let original = family.register(&mut db, &query, relation);
+                assert_eq!(
+                    family.save(&mut db, &commit, &query, &original).await,
+                    CommitSeq(2)
+                );
+                drop(db);
+
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let retained = db.delta_index().unwrap().clone();
+                let (restored, outcome) = family.load(&mut db, &commit, &query, relation).await;
+                assert!(matches!(
+                    outcome,
+                    DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq: CommitSeq(2),
+                        head_seq: CommitSeq(2),
+                        commits_replayed: 0,
+                        touched_vertices: 0,
+                        ..
+                    }
+                ));
+                assert_eq!(db.delta_index().unwrap(), &retained);
+                let fresh = family.register(&mut db, &query, relation);
+                assert!(db.symbol_catalog_at(CommitSeq::ORIGIN).is_err());
+                let initial = [
+                    (1, 1, 2, 2, 2.0 / 3.0),
+                    (2, 2, 2, 1, 1.0),
+                    (3, 3, 2, 2, 2.0 / 3.0),
+                    (4, 4, 2, 1, 1.0),
+                ];
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &initial);
+                }
+
+                // The untouched write was prepared at the admitted cold root,
+                // before the new catalog. Its epoch is inside the proven tail.
+                let mut old = WriteBatch::new(R);
+                old.add_edge(EId(6), VId(4), VId(2), vec![]);
+                let old = db.prepare_write(old).unwrap();
+                let mut later = SymbolCatalog::default();
+                later
+                    .bind("Later", CatalogSymbol::Label(LabelId(2)))
+                    .unwrap();
+                assert_eq!(
+                    db.register_symbols(&commit, &later).await.unwrap(),
+                    CommitSeq(3)
+                );
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &initial);
+                }
+                assert_eq!(
+                    db.commit_prepared(&commit, old).await.unwrap(),
+                    CommitSeq(4)
+                );
+                let cyclic = [
+                    (1, 1, 3, 3, 1.0),
+                    (2, 2, 3, 3, 1.0),
+                    (3, 2, 3, 3, 1.0),
+                    (4, 2, 3, 3, 1.0),
+                ];
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &cyclic);
+                }
+                let mut current = WriteBatch::new(R);
+                current.add_edge(EId(7), VId(4), VId(1), vec![]);
+                assert_eq!(db.write(&commit, current).await.unwrap(), CommitSeq(5));
+                let connected = [
+                    (1, 1, 3, 3, 1.0),
+                    (2, 1, 3, 3, 1.0),
+                    (3, 1, 3, 3, 1.0),
+                    (4, 1, 3, 3, 1.0),
+                ];
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &connected);
+                }
+                let mut floors = SymbolCatalog::default();
+                floors.reserve_through(CatalogSymbol::Property(PropertyKeyId(99)));
+                assert_eq!(
+                    db.register_symbols(&commit, &floors).await.unwrap(),
+                    CommitSeq(6)
+                );
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &connected);
+                }
+                let mut deletion = WriteBatch::new(S);
+                deletion.delete_vertex(VId(3));
+                assert_eq!(db.write(&commit, deletion).await.unwrap(), CommitSeq(7));
+                let final_values = [(1, 1, 2, 1, 1.0), (2, 2, 2, 1, 1.0), (4, 1, 2, 1, 1.0)];
+                for handle in [&restored, &fresh] {
+                    family.check(&db, &query, handle, relation, &final_values);
+                }
+                assert_eq!(
+                    db.delta_index().unwrap().retained_after_commit_seq(),
+                    retained.retained_after_commit_seq()
+                );
+                assert!(db.symbol_catalog_at(CommitSeq::ORIGIN).is_err());
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_current_catalog_does_not_rebind_older_checkpoint_epochs() {
+    use fgdb_delta_types::LabelId;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+
+    let ((), report) = run_async_under_lab(0x7472_6952, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let vfs = MemVfs::new().unwrap();
+        let mut db = Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let mut seed = WriteBatch::new(R);
+        for vertex in 1..=3 {
+            seed.create_vertex(VId(vertex), vec![], vec![]);
+        }
+        seed.add_edge(EId(1), VId(1), VId(2), vec![]);
+        assert_eq!(db.write(&commit, seed).await.unwrap(), CommitSeq(1));
+        let original = db
+            .register_standing_components(&query, R, policy())
+            .unwrap();
+        let mut names = SymbolCatalog::default();
+        names
+            .bind("First", CatalogSymbol::Label(LabelId(1)))
+            .unwrap();
+        assert_eq!(
+            db.register_symbols(&commit, &names).await.unwrap(),
+            CommitSeq(2)
+        );
+        // The catalog tick did not rewrite the arrangement's remembered
+        // relation epoch. Its checkpoint is current, but its input remains 0.
+        db.save_standing_components_checkpoint(&commit, &query, &original, "floor")
+            .await
+            .unwrap();
+        drop(db);
+
+        let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+            .await
+            .unwrap();
+        let (restored, outcome) = db
+            .load_or_rebuild_standing_components_checkpoint(
+                &commit,
+                &query,
+                "floor",
+                R,
+                GqlQueryPolicy::new(0, 100_000, 10_000_000, 10_000_000),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DerivedCheckpointOutcome::CatchUp {
+                commits_replayed: 0,
+                ..
+            }
+        ));
+        let fresh = db
+            .register_standing_components(&query, R, policy())
+            .unwrap();
+        let mut current = WriteBatch::new(R);
+        current.add_edge(EId(2), VId(2), VId(3), vec![]);
+        assert_eq!(db.write(&commit, current).await.unwrap(), CommitSeq(3));
+        assert!(matches!(
+            db.standing_components(&query, &restored),
+            Err(StandingQueryError::Unavailable {
+                frontier: CommitSeq(2),
+                reason: StandingQueryFailure::InvalidDelta,
+            })
+        ));
+        assert_eq!(
+            db.standing_components(&query, &fresh).unwrap().frontier(),
+            CommitSeq(3)
+        );
+        assert_eq!(
+            db.standing_component(&query, &fresh, VId(3)).unwrap(),
+            Some(VId(1))
+        );
+        assert_eq!(db.edges().unwrap().len(), 2);
+        assert!(db.symbol_catalog_at(CommitSeq::ORIGIN).is_err());
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

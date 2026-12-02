@@ -101,13 +101,14 @@ impl Anchor {
     }
 }
 
-/// One live publisher's attestation of an immutable-name-only catalog lineage.
+/// One live publisher's attestation of a bounded immutable-name-only lineage.
 ///
 /// The evidence borrows the exact authenticated batch; it cannot be applied to
 /// another batch or retained in a checkpoint. The publisher must already have
 /// validated this batch against its authoritative catalog and proved that all
-/// epochs from the origin through `current_epoch` differ only by additions of
-/// immutable names or allocation floors. A schema row additionally requires
+/// epochs from `first_epoch` through `current_epoch` differ only by additions
+/// of immutable names or allocation floors. The first epoch must belong to an
+/// authenticated catalog, not an inferred numeric floor. A schema row requires
 /// validation of the referenced before/after catalog objects and transition.
 ///
 /// `CommitCx` witnesses the publisher's authority, not cryptographic validity
@@ -118,6 +119,7 @@ pub struct CommittedSchemaCompatibility<'a> {
     batch: &'a LogicalDeltaBatch,
     graph: GraphId,
     branch: BranchId,
+    first_epoch: SchemaEpoch,
     current_epoch: SchemaEpoch,
 }
 
@@ -130,12 +132,14 @@ impl<'a> CommittedSchemaCompatibility<'a> {
         batch: &'a LogicalDeltaBatch,
         graph: GraphId,
         branch: BranchId,
+        first_epoch: SchemaEpoch,
         current_epoch: SchemaEpoch,
     ) -> Self {
         Self {
             batch,
             graph,
             branch,
+            first_epoch,
             current_epoch,
         }
     }
@@ -148,7 +152,7 @@ impl<'a> CommittedSchemaCompatibility<'a> {
     }
 
     fn admits_epoch(&self, epoch: SchemaEpoch) -> bool {
-        epoch.0 <= self.current_epoch.0
+        self.first_epoch.0 <= epoch.0 && epoch.0 <= self.current_epoch.0
     }
 
     fn admits_schema_tick(&self) -> bool {
@@ -169,6 +173,7 @@ impl<'a> CommittedSchemaCompatibility<'a> {
             && coordinate.schema_transition == Some(*transition_oid)
             && coordinate.schema_epoch == *before_epoch
             && before_epoch.0.checked_add(1) == Some(after_epoch.0)
+            && self.admits_epoch(*before_epoch)
             && self.admits_epoch(*after_epoch)
     }
 }
@@ -359,13 +364,22 @@ impl CommittedEdgeInput {
             let known = epochs
                 .get(&coordinate.relation)
                 .or_else(|| self.epochs.get(&coordinate.relation));
+            let changes_epoch = known.is_some_and(|epoch| *epoch != coordinate.schema_epoch);
             if let Some(proof) = compatibility {
-                if !proof.admits_epoch(coordinate.schema_epoch)
-                    || known.is_some_and(|epoch| !proof.admits_epoch(*epoch))
+                // Equal epochs already pass strict admission, including a
+                // checkpoint's older remembered epoch. Bounded evidence may
+                // widen that rule only when BOTH epochs are in its lineage.
+                // The authoritative upper bound always rejects future input.
+                let widens_schema = coordinate.schema_transition.is_some() || changes_epoch;
+                if coordinate.schema_epoch.0 > proof.current_epoch.0
+                    || known.is_some_and(|epoch| epoch.0 > proof.current_epoch.0)
+                    || (widens_schema
+                        && (!proof.admits_epoch(coordinate.schema_epoch)
+                            || known.is_some_and(|epoch| !proof.admits_epoch(*epoch))))
                 {
                     return Err(EdgeInputError::SchemaChanged);
                 }
-            } else if known.is_some_and(|epoch| *epoch != coordinate.schema_epoch) {
+            } else if changes_epoch {
                 return Err(EdgeInputError::SchemaChanged);
             }
             if known != Some(&coordinate.schema_epoch) {

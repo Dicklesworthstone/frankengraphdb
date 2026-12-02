@@ -180,6 +180,218 @@ fn catalog_batch(seq: u64, before: u64, after: u64) -> LogicalDeltaBatch {
     batch(seq, vec![entry])
 }
 
+fn seed_at_epoch(cx: &CommitCx, epoch: u64) -> CommittedEdgeInput {
+    let mut entries = vec![
+        coordinate(1, vec![create(1, 1, 1, 2), create(2, 1, 1, 2)]),
+        coordinate(2, vec![create(3, 2, 2, 3)]),
+    ];
+    for entry in &mut entries {
+        entry.schema_epoch = SchemaEpoch(epoch);
+    }
+    let mut state = input();
+    state
+        .prepare_committed_successor(cx, &batch(1, entries), LIMBS, &mut allow)
+        .unwrap()
+        .commit();
+    state
+}
+
+#[test]
+fn bounded_catalog_lineage_accepts_only_proven_epoch_rebindings() {
+    with_commit_context(|cx| {
+        let mut state = seed_at_epoch(cx, 1);
+        let baseline = state.snapshot(LIMBS, &mut allow).unwrap();
+        let catalog = catalog_batch(2, 1, 2);
+        let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+            cx,
+            &catalog,
+            GraphId(1),
+            BranchId(1),
+            SchemaEpoch(1),
+            SchemaEpoch(2),
+        );
+        assert!(proof.matches_batch(&catalog));
+        assert!(!proof.matches_batch(&catalog.clone()));
+        assert!(
+            state
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap()
+                .commit()
+                .is_empty()
+        );
+        assert_eq!(state.snapshot(LIMBS, &mut allow).unwrap(), baseline);
+        assert_eq!(state.frontier(), CommitSeq(2));
+        for (seq, epoch, retired, created) in [(3, 2, 1, 4), (4, 1, 2, 5)] {
+            let mut entry = coordinate(1, vec![delete(retired), create(created, 1, 7, 8)]);
+            entry.schema_epoch = SchemaEpoch(epoch);
+            let next = batch(seq, vec![entry]);
+            let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+                cx,
+                &next,
+                GraphId(1),
+                BranchId(1),
+                SchemaEpoch(1),
+                SchemaEpoch(2),
+            );
+            let delta = state
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap()
+                .commit();
+            assert_eq!(
+                delta.weight(&(RelationId(1), VId(7), VId(8))),
+                Some(&ZWeight::ONE)
+            );
+            assert_eq!(state.frontier(), CommitSeq(seq));
+            assert_eq!(state.epochs[&RelationId(1)], SchemaEpoch(epoch));
+        }
+    });
+}
+
+#[test]
+fn bounded_lineage_preserves_strict_epochs_without_certifying_older_history() {
+    with_commit_context(|cx| {
+        // Neither an equal old epoch nor a relation without an earlier epoch
+        // needs compatibility widening. Both retain ordinary strict admission.
+        for relation in [1, 9] {
+            let next = batch(
+                2,
+                vec![coordinate(relation, vec![create(4, relation, 7, 8)])],
+            );
+            let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+                cx,
+                &next,
+                GraphId(1),
+                BranchId(1),
+                SchemaEpoch(1),
+                SchemaEpoch(2),
+            );
+            let mut strict = seed_at_epoch(cx, 0);
+            let mut bounded = seed_at_epoch(cx, 0);
+            let expected = strict
+                .prepare_committed_successor(cx, &next, LIMBS, &mut allow)
+                .unwrap()
+                .commit();
+            let actual = bounded
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap()
+                .commit();
+            assert_eq!(actual, expected);
+            assert_eq!(bounded, strict);
+            assert_eq!(bounded.epochs[&RelationId(relation)], SchemaEpoch(0));
+        }
+
+        for (known, incoming, floor, ceiling, schema) in [
+            (1, 0, 1, 2, false), // incoming epoch precedes the admitted root
+            (0, 2, 1, 2, false), // remembered epoch precedes the admitted root
+            (1, 3, 1, 2, false), // future incoming epoch
+            (3, 3, 1, 2, false), // equality cannot authorize a future epoch
+            (0, 0, 1, 2, true),  // transition starts before the admitted root
+            (1, 1, 1, 1, true),  // transition ends beyond the admitted interval
+            (0, 1, 1, 2, true),  // transition fits, remembered epoch does not
+        ] {
+            let next = if schema {
+                catalog_batch(2, incoming, incoming + 1)
+            } else {
+                let mut entry = coordinate(1, vec![delete(1), create(4, 1, 7, 8)]);
+                entry.schema_epoch = SchemaEpoch(incoming);
+                batch(2, vec![entry])
+            };
+            let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+                cx,
+                &next,
+                GraphId(1),
+                BranchId(1),
+                SchemaEpoch(floor),
+                SchemaEpoch(ceiling),
+            );
+            let before = seed_at_epoch(cx, known);
+            let mut candidate = seed_at_epoch(cx, known);
+            assert_eq!(
+                candidate
+                    .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                    .unwrap_err(),
+                EdgeInputError::SchemaChanged
+            );
+            assert_eq!(candidate, before);
+        }
+
+        // A valid first coordinate must not publish when a later coordinate
+        // would rebind a known relation to an epoch outside the proof.
+        let mut first = coordinate(1, vec![delete(1), create(4, 1, 7, 8)]);
+        first.schema_epoch = SchemaEpoch(2);
+        let next = batch(2, vec![first, coordinate(2, vec![delete(3)])]);
+        let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+            cx,
+            &next,
+            GraphId(1),
+            BranchId(1),
+            SchemaEpoch(1),
+            SchemaEpoch(2),
+        );
+        let before = seed_at_epoch(cx, 1);
+        let mut candidate = seed_at_epoch(cx, 1);
+        assert_eq!(
+            candidate
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap_err(),
+            EdgeInputError::SchemaChanged
+        );
+        assert_eq!(candidate, before);
+    });
+}
+
+#[test]
+fn bounded_epoch_rebinding_refusals_and_drops_preserve_the_input() {
+    with_commit_context(|cx| {
+        let mut entry = coordinate(1, vec![delete(1), create(4, 1, 7, 8)]);
+        entry.schema_epoch = SchemaEpoch(2);
+        let next = batch(2, vec![entry]);
+        let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
+            cx,
+            &next,
+            GraphId(1),
+            BranchId(1),
+            SchemaEpoch(1),
+            SchemaEpoch(2),
+        );
+        let before = seed_at_epoch(cx, 1);
+        let mut success = seed_at_epoch(cx, 1);
+        let mut calls = 0;
+        let expected = success
+            .prepare_catalog_successor(cx, &proof, LIMBS, &mut |_| {
+                calls += 1;
+                Ok::<_, usize>(())
+            })
+            .unwrap()
+            .commit();
+        for stop in 1..=calls {
+            let mut candidate = seed_at_epoch(cx, 1);
+            let mut seen = 0;
+            assert_eq!(
+                candidate
+                    .prepare_catalog_successor(cx, &proof, LIMBS, &mut |_| {
+                        seen += 1;
+                        if seen == stop { Err(stop) } else { Ok(()) }
+                    })
+                    .unwrap_err(),
+                EdgeInputError::Delta(ZSetError::Control(stop))
+            );
+            assert_eq!(candidate, before);
+            let pending = candidate
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap();
+            assert_eq!(pending.delta(), &expected);
+            drop(pending);
+            assert_eq!(candidate, before);
+            candidate
+                .prepare_catalog_successor(cx, &proof, LIMBS, &mut allow)
+                .unwrap()
+                .commit();
+            assert_eq!(candidate, success);
+        }
+    });
+}
+
 #[test]
 fn attested_catalog_ticks_preserve_raw_anchors_and_accept_old_prepared_epochs() {
     with_commit_context(|cx| {
@@ -191,6 +403,7 @@ fn attested_catalog_ticks_preserve_raw_anchors_and_accept_old_prepared_epochs() 
             &catalog,
             GraphId(1),
             BranchId(1),
+            SchemaEpoch(0),
             SchemaEpoch(1),
         );
         assert!(proof.matches_batch(&catalog));
@@ -243,6 +456,7 @@ fn attested_catalog_ticks_preserve_raw_anchors_and_accept_old_prepared_epochs() 
                 &next,
                 GraphId(1),
                 BranchId(1),
+                SchemaEpoch(0),
                 SchemaEpoch(1),
             );
             assert_eq!(
@@ -284,6 +498,7 @@ fn catalog_and_epoch_rebinding_cancel_or_drop_without_partial_publication() {
                 &next,
                 GraphId(1),
                 BranchId(1),
+                SchemaEpoch(0),
                 SchemaEpoch(1),
             );
             let before = seed().0;
@@ -370,6 +585,7 @@ fn catalog_attestation_cannot_admit_future_epochs_foreign_scopes_or_other_schema
                 &wrong,
                 GraphId(1),
                 BranchId(1),
+                SchemaEpoch(0),
                 SchemaEpoch(1),
             );
             let mut state = seed().0;
@@ -387,7 +603,12 @@ fn catalog_attestation_cannot_admit_future_epochs_foreign_scopes_or_other_schema
             (GraphId(1), BranchId(1), SchemaEpoch(0)),
         ] {
             let proof = CommittedSchemaCompatibility::attest_name_only_catalog(
-                cx, &good, graph, branch, epoch,
+                cx,
+                &good,
+                graph,
+                branch,
+                SchemaEpoch(0),
+                epoch,
             );
             let mut state = seed().0;
             assert_eq!(

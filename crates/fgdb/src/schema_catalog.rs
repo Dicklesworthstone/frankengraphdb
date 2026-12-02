@@ -5,6 +5,7 @@
 //! catalog generation, and recovery derives that generation from those effects.
 
 use crate::*;
+use fgdb_delta_types::SchemaEpoch;
 use fgdb_delta_types::catalog::{
     CatalogBindingError, CatalogSymbol, CatalogSymbolKind, SymbolCatalog,
 };
@@ -171,6 +172,9 @@ pub(super) struct SchemaState {
     // overflow the stack when a long-lived handle releases its history.
     history: Arc<BTreeMap<CommitSeq, AdmittedCatalogGeneration>>,
     origin_available: bool,
+    // A cold-admitted catalog certifies this epoch itself. Only validated
+    // successors extend its compatible interval; earlier epochs stay unknown.
+    topology_floor: SchemaEpoch,
     // Learning numeric compatibility never grants historical catalog access.
     // A shared monotonic cache avoids cloning the graph snapshot and survives
     // validated successor publications without becoming a second authority.
@@ -184,6 +188,7 @@ impl SchemaState {
             catalog: Arc::new(SchemaCatalog::empty(GRAPH, BRANCH)),
             history: Arc::new(BTreeMap::new()),
             origin_available: true,
+            topology_floor: SchemaEpoch(0),
             topology_lineage: Arc::new(OnceLock::new()),
         }
     }
@@ -197,6 +202,7 @@ impl SchemaState {
                 catalog: Arc::clone(&generation.catalog),
                 history: Arc::clone(&self.history),
                 origin_available: self.origin_available,
+                topology_floor: self.topology_floor,
                 topology_lineage: Arc::clone(&self.topology_lineage),
             });
         }
@@ -244,6 +250,7 @@ impl SchemaState {
             catalog,
             history: Arc::new(history),
             origin_available: false,
+            topology_floor: reference.epoch,
             topology_lineage: Arc::new(OnceLock::new()),
         })
     }
@@ -310,17 +317,20 @@ impl SchemaState {
         self.origin_available || self.topology_lineage.get().is_some()
     }
 
-    /// Attest an authenticated committed topology input using retained catalog
-    /// history or the complete numeric-lineage audit. A root alone cannot
-    /// certify compatibility; this never grants historical name resolution.
+    /// Attest an authenticated topology input within a proven catalog interval.
+    /// A cold root certifies only its own epoch and validated successors. Origin
+    /// history or a complete numeric audit also admits earlier epochs. Neither
+    /// kind of numeric evidence grants historical name resolution.
     pub(super) fn topology_compatibility<'a>(
         &self,
         cx: &CommitCx,
         batch: &'a LogicalDeltaBatch,
     ) -> Option<CommittedSchemaCompatibility<'a>> {
-        if !self.has_topology_lineage() {
-            return None;
-        }
+        let first_epoch = if self.has_topology_lineage() {
+            SchemaEpoch(0)
+        } else {
+            self.topology_floor
+        };
         let has_catalog_effect = batch
             .coordinate_entries()
             .iter()
@@ -333,6 +343,7 @@ impl SchemaState {
             batch,
             GRAPH,
             BRANCH,
+            first_epoch,
             self.catalog.epoch(),
         ))
     }
@@ -511,6 +522,7 @@ impl SchemaState {
                         catalog,
                         history,
                         origin_available: self.origin_available,
+                        topology_floor: self.topology_floor,
                         topology_lineage: Arc::clone(&self.topology_lineage),
                     };
                     transitioned = true;
@@ -1272,6 +1284,68 @@ mod tests {
                 .unwrap();
             assert!(!loaded.admits_name_only_delta(&first_batch));
             assert!(!loaded.admits_name_only_delta(&last_batch));
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn cold_catalog_interval_requires_validated_successors_without_claiming_origin() {
+        let ((), report) = run_async_under_lab(0x5ca1_0023, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let cx = contexts.commit();
+            let mut db = Database::open_memory(&cx, keys()).await.unwrap();
+            let first = db.register_symbols(&cx, &bindings()).await.unwrap();
+            let first_batch = db.snapshot.delta_index.get(first).unwrap().clone();
+            let head = db.write(&cx, vertex(1, 1)).await.unwrap();
+            let loaded = SchemaState::load(&cx, &db.store, db.snapshot.schema.reference, head)
+                .await
+                .unwrap();
+            assert_eq!(loaded.topology_floor, SchemaEpoch(1));
+            assert!(!loaded.has_topology_lineage());
+            assert!(loaded.at(CommitSeq::ORIGIN).is_err());
+            assert!(loaded.topology_compatibility(&cx, &first_batch).is_none());
+            let graph = db.snapshot.delta_index.get(head).unwrap();
+            assert!(
+                loaded
+                    .topology_compatibility(&cx, graph)
+                    .unwrap()
+                    .matches_batch(graph)
+            );
+
+            let mut names = SymbolCatalog::default();
+            names
+                .bind("Later", CatalogSymbol::Label(LabelId(8)))
+                .unwrap();
+            let changed = db.register_symbols(&cx, &names).await.unwrap();
+            let changed_batch = db.snapshot.delta_index.get(changed).unwrap();
+            assert!(loaded.topology_compatibility(&cx, changed_batch).is_none());
+            let next = loaded
+                .apply_entries(
+                    &cx,
+                    &db.store,
+                    changed_batch.coordinate_entries(),
+                    marker_at(db.coordinator.chain(), head),
+                )
+                .await
+                .unwrap();
+            assert_eq!(next.topology_floor, SchemaEpoch(1));
+            assert_eq!(next.catalog.epoch(), SchemaEpoch(2));
+            assert!(!next.has_topology_lineage());
+            assert!(Arc::ptr_eq(
+                &loaded.topology_lineage,
+                &next.topology_lineage
+            ));
+            let proof = next.topology_compatibility(&cx, changed_batch).unwrap();
+            assert!(proof.matches_batch(changed_batch));
+            let copied = (*changed_batch).clone();
+            assert!(!proof.matches_batch(&copied));
+            assert!(next.topology_compatibility(&cx, &first_batch).is_none());
+            assert!(next.at(CommitSeq::ORIGIN).is_err());
+            let prior = next.at(head).unwrap();
+            assert_eq!(prior.catalog.epoch(), SchemaEpoch(1));
+            assert_eq!(prior.topology_floor, SchemaEpoch(1));
+            assert!(!prior.has_topology_lineage());
+            assert!(prior.topology_compatibility(&cx, changed_batch).is_none());
         });
         assert!(report.lab_test_passed(), "{report:?}");
     }
