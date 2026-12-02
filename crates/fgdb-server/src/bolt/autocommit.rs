@@ -570,6 +570,7 @@ impl<'s> Connection<'s> {
                     outcome: answer.outcome,
                     generation: answer.generation,
                     created: answer.created,
+                    retained: answer.retained,
                 }
             }
             WriteRequest::Returning {

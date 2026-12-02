@@ -110,6 +110,7 @@ enum OutputDecision<'s> {
         // Boxed: the capability is most of the variant, and Public is empty.
         verified: Box<VerifiedCapability<'s>>,
         generation: Option<(Generation, CommitWatcher)>,
+        retained: Option<crate::execute::buffered::BufferedOutput>,
     },
 }
 
@@ -176,6 +177,7 @@ impl<'s> OutputAuthority<'s> {
             issuer,
             verified: Box::new(verified),
             generation: None,
+            retained: None,
         };
         true
     }
@@ -198,6 +200,35 @@ impl<'s> OutputAuthority<'s> {
         }
     }
 
+    fn retain(&self, retained: Option<crate::execute::buffered::BufferedOutput>) -> bool {
+        let Some(retained) = retained else { return true };
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut decision) = self.decision.try_lock() else {
+            self.stop();
+            return false;
+        };
+        if let OutputDecision::Protected { retained: output, .. } = &mut *decision {
+            *output = Some(retained);
+            true
+        } else {
+            self.stop();
+            false
+        }
+    }
+
+    // The adapter returns buffered Responses. Framed drains each complete
+    // response before polling the underlying flush; no intermediate body
+    // flush can retire this owner. Keep-alive idle time consumes no cold slot.
+    fn retire_output(&self) -> io::Result<()> {
+        let mut decision = self.decision.try_lock().map_err(|_| self.stop())?;
+        if let OutputDecision::Protected { retained, .. } = &mut *decision {
+            retained.take();
+        }
+        Ok(())
+    }
+
     fn poll_authorized<T>(
         &self,
         now: u64,
@@ -212,6 +243,7 @@ impl<'s> OutputAuthority<'s> {
             issuer,
             verified,
             generation,
+            ..
         } = &mut *decision
         {
             issuer
@@ -315,6 +347,7 @@ impl<T: AsyncWrite + Unpin> GuardedIo<'_, T> {
                 self.authority.stop();
                 Poll::Ready(Err(error))
             }
+            Poll::Ready(Ok(())) => Poll::Ready(self.authority.retire_output()),
             result => result,
         }
     }
@@ -723,42 +756,48 @@ fn read_batch_request(request: &Request) -> Result<ReadBatchRequest, Response> {
 }
 
 fn answer_response(answer: &Answer) -> Response {
-    let columns = answer
-        .columns
-        .iter()
-        .map(|column| quote(column))
-        .collect::<Vec<_>>()
-        .join(",");
-    let rows = answer
-        .rows
-        .iter()
-        .map(|row| format!("[{}]", row.iter().map(cell).collect::<Vec<_>>().join(",")))
-        .collect::<Vec<_>>()
-        .join(",");
-    // A write that RETURNs carries its rows beside the commit outcome.
-    let returned = if answer.columns.is_empty() {
-        String::new()
-    } else {
-        format!(r#""columns":[{columns}],"rows":[{rows}],"#)
-    };
+    use std::fmt::Write;
+
+    // Keep only one encoded response and one temporary cell. Cold output
+    // admission covers this representation alongside the retained wire rows.
+    let mut body = String::from(r#"{"v":1,"#);
+    if matches!(answer.outcome, Outcome::Rows { .. }) || !answer.columns.is_empty() {
+        body.push_str(r#""columns":["#);
+        for (at, column) in answer.columns.iter().enumerate() {
+            if at != 0 {
+                body.push(',');
+            }
+            body.push_str(&quote(column));
+        }
+        body.push_str(r#"],"rows":["#);
+        for (at, row) in answer.rows.iter().enumerate() {
+            if at != 0 {
+                body.push(',');
+            }
+            body.push('[');
+            for (at, value) in row.iter().enumerate() {
+                if at != 0 {
+                    body.push(',');
+                }
+                body.push_str(&cell(value));
+            }
+            body.push(']');
+        }
+        body.push_str("],");
+    }
     match answer.outcome {
-        Outcome::Rows { seq } => json_response(
-            200,
-            format!(r#"{{"v":1,"columns":[{columns}],"rows":[{rows}],"seq":{seq}}}"#),
+        Outcome::Rows { seq } => write!(body, r#""seq":{seq}}}"#),
+        Outcome::WriteCommitted { seq, statements } => write!(
+            body,
+            r#""seq":{seq},"statements":{statements},"committed":true}}"#
         ),
-        Outcome::WriteCommitted { seq, statements } => json_response(
-            200,
-            format!(
-                r#"{{"v":1,{returned}"seq":{seq},"statements":{statements},"committed":true}}"#
-            ),
-        ),
-        Outcome::ReadClosed { seq, statements } => json_response(
-            200,
-            format!(
-                r#"{{"v":1,{returned}"seq":{seq},"statements":{statements},"committed":false}}"#
-            ),
+        Outcome::ReadClosed { seq, statements } => write!(
+            body,
+            r#""seq":{seq},"statements":{statements},"committed":false}}"#
         ),
     }
+    .expect("writing JSON to a string cannot fail");
+    json_response(200, body)
 }
 
 fn read_batch_response(answer: &ReadBatchAnswer) -> Response {
@@ -1380,7 +1419,7 @@ pub(crate) async fn respond<'s>(
         write_batch(cx, db, &token, &statement).await
     };
     match answer {
-        Ok(answer) => {
+        Ok(mut answer) => {
             if let Err(error) = answer.generation.check() {
                 return if matches!(answer.outcome, Outcome::WriteCommitted { .. }) {
                     refusal_response(
@@ -1392,6 +1431,9 @@ pub(crate) async fn respond<'s>(
                 };
             }
             if !output.pin_generation(answer.generation.clone()) {
+                return refusal_response(ErrorCode::Execution, "connection unavailable");
+            }
+            if !output.retain(answer.retained.take()) {
                 return refusal_response(ErrorCode::Execution, "connection unavailable");
             }
             answer_response(&answer)

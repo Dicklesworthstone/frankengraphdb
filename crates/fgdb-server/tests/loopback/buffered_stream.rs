@@ -1914,7 +1914,7 @@ fn buffered_ordered_carried_properties_reauthorize_and_keep_missing_historical_f
 }
 
 #[test]
-fn buffered_read_only_uses_one_publication_and_refuses_resident_operations() {
+fn buffered_read_only_uses_one_publication_for_default_and_streaming_reads() {
     run(async |cx| {
         let (path, mut writer) = create_buffered_database(cx, "buffered-fixed-publication").await;
         let contexts = PurposeContexts::narrow_runtime_root(cx);
@@ -1950,6 +1950,28 @@ fn buffered_read_only_uses_one_publication_and_refuses_resident_operations() {
             .unwrap();
         assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
         assert_eq!(ages(&result.rows), [7]);
+
+        let result = reader
+            .execute(cx, ExecuteMode::Read, current, vec![])
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
+        assert_eq!(ages(&result.rows), [7]);
+
+        let collected = "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut \
+            RETURN n.age AS age, n.name AS hidden ORDER BY n";
+        let args = || vec![("cut".into(), WireValue::Count(2))];
+        let handle = reader.prepare_read(cx, collected, args()).await.unwrap();
+        let result = reader.execute_prepared(cx, handle, args()).await.unwrap();
+        assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
+        assert_eq!(ages(&result.rows), [7]);
+        let empty = reader
+            .execute_prepared(cx, handle, vec![("cut".into(), WireValue::Count(1))])
+            .await
+            .unwrap();
+        assert_eq!(empty.outcome, Outcome::Rows { seq: 1 });
+        assert!(empty.rows.is_empty());
+        reader.release_prepared(cx, handle).await.unwrap();
 
         let historical = "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut \
             RETURN n.age AS age, n.name AS hidden ORDER BY age";
@@ -1994,17 +2016,231 @@ fn buffered_read_only_uses_one_publication_and_refuses_resident_operations() {
                 .await
                 .unwrap_err(),
         );
-        assert_read_only(
-            owner
-                .execute(cx, ExecuteMode::Read, current, vec![])
-                .await
-                .unwrap_err(),
+        assert_eq!(
+            server_code(
+                owner
+                    .execute(
+                        cx,
+                        ExecuteMode::Read,
+                        "MATCH (n:Person) RETURN count(*) AS total",
+                        vec![],
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Statement
         );
         owner.close(cx).await.unwrap();
         assert_eq!(writer.frontier().unwrap(), CommitSeq(3));
         shutdown.trigger();
         task.join(cx).await.unwrap();
         super::ordered_stream::empty_scratch(&directory).await;
+    });
+}
+
+#[test]
+fn buffered_default_reads_refuse_without_rows_and_release_after_cancel() {
+    run(async |cx| {
+        let (path, mut writer) = create_buffered_database(cx, "buffered-default-limits").await;
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let mut seed = fgdb::WriteBatch::new(RelationId(1));
+        for age in 0..4 {
+            seed.create_vertex(
+                VId(age as u128 + 1),
+                vec![LabelId(1)],
+                vec![
+                    (PropertyKeyId(1), CanonicalScalar::ucs_basic_text("hidden").unwrap()),
+                    (PropertyKeyId(2), CanonicalScalar::Int(age)),
+                ],
+            );
+        }
+        assert_eq!(writer.write(&contexts.commit(), seed).await.unwrap(), CommitSeq(2));
+        let (addr, shutdown, mut task, _) =
+            start_buffered_at(cx, &path, false, buffered_config(), true, 1).await;
+        let statement = "MATCH (n:Person) RETURN n.age AS age, n.name AS hidden ORDER BY n";
+        for (max_nodes, max_work, max_rows) in [
+            (1_000_000, 100_000_000, 2),
+            (0, 100_000_000, 100),
+            (1_000_000, 1, 100),
+        ] {
+            let mut scope = reader_grant();
+            scope.limits = QueryLimits { max_nodes, max_work, max_rows };
+            let mut reader = Client::connect(cx, addr, token(&scope)).await.unwrap();
+            reader.select(cx, "social").await.unwrap();
+            let mut delivered = 0;
+            let error = reader
+                .execute_streaming(
+                    cx,
+                    ExecuteMode::Read,
+                    statement,
+                    vec![],
+                    |_| Ok(()),
+                    |_| {
+                        delivered += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(server_code(error), ErrorCode::Budget);
+            assert_eq!(delivered, 0);
+            reader.ping(cx, 644).await.unwrap();
+            if max_rows == 2 {
+                let handle = reader.prepare_read(cx, statement, vec![]).await.unwrap();
+                let error = reader
+                    .execute_prepared(cx, handle, vec![])
+                    .await
+                    .unwrap_err();
+                assert_eq!(server_code(error), ErrorCode::Budget);
+                reader.release_prepared(cx, handle).await.unwrap();
+            }
+            reader.close(cx).await.unwrap();
+        }
+
+        let mut reader = Client::connect(cx, addr, token(&reader_grant())).await.unwrap();
+        reader.select(cx, "social").await.unwrap();
+        let mut delivered = 0;
+        let error = reader
+            .execute_streaming(
+                cx,
+                ExecuteMode::Read,
+                statement,
+                vec![],
+                |_| Ok(()),
+                |_| {
+                    delivered += 1;
+                    Err(ClientError::Protocol("cancel collected buffered rows"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Protocol("cancel collected buffered rows")));
+        assert_eq!(delivered, 1);
+        reader.ping(cx, 645).await.unwrap();
+        let result = reader.execute(cx, ExecuteMode::Read, statement, vec![]).await.unwrap();
+        assert_eq!(ages(&result.rows), [0, 1, 2, 3]);
+        assert_eq!(result.outcome, Outcome::Rows { seq: 2 });
+        reader.close(cx).await.unwrap();
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
+    });
+}
+
+#[test]
+fn buffered_http_reads_pin_history_mask_rows_and_retire_idle_output() {
+    run(async |cx| {
+        use asupersync::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (path, mut writer) = create_buffered_database(cx, "buffered-http-default").await;
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let mut seed = fgdb::WriteBatch::new(RelationId(1));
+        for (id, label, age) in [(1, 1, 7), (2, 1, 8), (3, 2, 99)] {
+            seed.create_vertex(
+                VId(id),
+                vec![LabelId(label)],
+                vec![
+                    (PropertyKeyId(1), CanonicalScalar::ucs_basic_text("secret").unwrap()),
+                    (PropertyKeyId(2), CanonicalScalar::Int(age)),
+                ],
+            );
+        }
+        assert_eq!(writer.write(&contexts.commit(), seed).await.unwrap(), CommitSeq(2));
+        let mut server = Server::new(cx, ServerLimits::default()).unwrap();
+        let mut config = DatabaseConfig::new("social", keys(), issuer_key());
+        config.buffered_reads = Some(buffered_config());
+        config.buffered_read_only = true;
+        server.open_database(cx, &path, config).await.unwrap();
+        let server = Arc::new(server);
+        let shutdown = server.shutdown();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut task = cx
+            .spawn(move |child| async move {
+                server.serve_http(&child, listener, vec!["127.0.0.1".into()]).await.unwrap();
+            })
+            .unwrap();
+
+        let mut advance = fgdb::WriteBatch::new(RelationId(1));
+        advance.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(70)));
+        assert_eq!(writer.write(&contexts.commit(), advance).await.unwrap(), CommitSeq(3));
+        let bearer = token(&reader_grant());
+        let body = r#"{"statement":"MATCH (n) RETURN n.age AS age, n.name AS hidden ORDER BY n"}"#;
+        let expected = format!(
+            r#"{{"v":1,"columns":["age","hidden"],"rows":[[{},{}],[{},{}]],"seq":2}}"#,
+            fgdb_protocol::json::cell(&WireValue::Int(7)),
+            fgdb_protocol::json::cell(&WireValue::Null),
+            fgdb_protocol::json::cell(&WireValue::Int(8)),
+            fgdb_protocol::json::cell(&WireValue::Null),
+        );
+
+        // Leave a completed connection idle. Its finished response must not
+        // monopolize the sole cold slot or the retained result-copy charge.
+        let mut idle = asupersync::net::TcpStream::connect(addr).await.unwrap();
+        let hex: String = bearer.iter().map(|byte| format!("{byte:02x}")).collect();
+        let request = format!(
+            "POST /v1/databases/social/query HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {hex}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        idle.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let body_start = loop {
+            let mut chunk = [0u8; 4096];
+            let count = idle.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0, "connection closed before the complete response");
+            response.extend_from_slice(&chunk[..count]);
+            if let Some(at) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&response[..at]).unwrap();
+                assert!(head.starts_with("HTTP/1.1 200"));
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .expect("buffered response has a content length");
+                if response.len() >= at + 4 + length {
+                    assert_eq!(response.len(), at + 4 + length);
+                    break at + 4;
+                }
+            }
+        };
+        assert_eq!(std::str::from_utf8(&response[body_start..]).unwrap(), expected);
+        let (status, answer) = http(
+            addr, "POST", "/v1/databases/social/query", "127.0.0.1", Some(&bearer), body,
+        ).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer, expected);
+
+        let (status, answer) = http(
+            addr, "POST", "/v1/databases/social/query", "127.0.0.1", Some(&bearer),
+            r#"{"statement":"MATCH (n) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.age AS age ORDER BY n","parameters":{"cut":{"$uint64":"1"}}}"#,
+        ).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer, r#"{"v":1,"columns":["age"],"rows":[],"seq":1}"#);
+
+        let mut limited = reader_grant();
+        limited.limits.max_rows = 1;
+        let (status, answer) = http(
+            addr, "POST", "/v1/databases/social/query", "127.0.0.1",
+            Some(&token(&limited)), body,
+        ).await;
+        assert_eq!(status, 429, "{answer}");
+        assert!(!answer.contains("\"rows\""));
+        let (status, answer) = http(
+            addr, "POST", "/v1/databases/social/query", "127.0.0.1", Some(&bearer),
+            r#"{"statement":"MATCH (n) RETURN count(*) AS total"}"#,
+        ).await;
+        assert_eq!(status, 400, "{answer}");
+        let (status, answer) = http(
+            addr, "POST", "/v1/databases/social/query", "127.0.0.1",
+            Some(&token(&grant(Rights::Write))),
+            r#"{"statement":"not a valid read statement"}"#,
+        ).await;
+        assert_eq!(status, 403, "{answer}");
+        drop(idle);
+        shutdown.trigger();
+        task.join(cx).await.unwrap();
     });
 }
 

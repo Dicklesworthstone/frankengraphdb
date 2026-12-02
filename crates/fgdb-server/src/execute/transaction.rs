@@ -310,6 +310,7 @@ impl<'s> NativeWriteTransaction<'s> {
             outcome: Outcome::Rows { seq: self.basis.0 },
             generation,
             created,
+            retained: None,
         })
     }
 
@@ -361,6 +362,7 @@ impl<'s> NativeWriteTransaction<'s> {
                 vertices: stats.created_vertices,
                 edges: stats.created_edges,
             },
+            retained: None,
         })
     }
 

@@ -117,6 +117,7 @@ impl<'s> NativeReadTransaction<'s> {
             outcome: Outcome::Rows { seq: self.basis.0 },
             generation,
             created: Created::default(),
+            retained: None,
         })
     }
 
@@ -138,6 +139,7 @@ impl<'s> NativeReadTransaction<'s> {
             },
             generation,
             created: Created::default(),
+            retained: None,
         })
     }
 

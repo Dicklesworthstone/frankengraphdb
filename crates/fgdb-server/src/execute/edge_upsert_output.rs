@@ -11,6 +11,14 @@ use fgdb_protocol::body::{
 
 mod admission;
 
+/// Validate borrowed cold output before the adapter reserves and copies it.
+pub(super) fn admit_graph_output(
+    cells: &[fgdb_gql::algebra::GraphValue],
+    charge: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    admission::row(cells, charge)
+}
+
 /// Hydrated metadata uses the identical borrowed admission as ordinary native
 /// RETURN cells. No representation is copied before its depth, payload and
 /// signed work have been admitted by the still-private write owner.

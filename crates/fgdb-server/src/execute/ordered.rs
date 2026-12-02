@@ -212,6 +212,7 @@ async fn read_buffered_ordered_session_for<'a>(
         publication,
         selected,
         definition,
+        pool: _,
         lease: buffered_lease,
     } = captured;
     let (native, prepared) = in_generation(&generation, async {

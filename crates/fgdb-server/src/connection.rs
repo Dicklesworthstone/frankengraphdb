@@ -2159,6 +2159,7 @@ impl Lane {
         answer: Answer,
         transaction: Option<(fgdb_protocol::body::TransactionHandle, u64)>,
     ) -> Result<bool, Stop> {
+        let _retained = answer.retained;
         let committed = matches!(&answer.outcome, Outcome::WriteCommitted { .. });
         self.send_generation = Some(answer.generation);
         let mut window = FlowWindow::new(self.initial_window, self.maximum_window)

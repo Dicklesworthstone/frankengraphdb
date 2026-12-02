@@ -98,6 +98,9 @@ pub(crate) struct Answer<R = Vec<Vec<WireValue>>> {
     /// RETURN family (chains included, which run there with or without a
     /// RETURN); Bolt reports it as `stats` (fgdb-xwmqs). Reads leave it zero.
     pub(crate) created: Created,
+    /// Cold results keep their copy allowance and source slot until delivery
+    /// completes, is cancelled, or the transport is dropped.
+    pub(crate) retained: Option<buffered::BufferedOutput>,
 }
 
 /// The vertices and relationships a write program created.
@@ -589,10 +592,14 @@ async fn read_inner(
     token: &CapabilityToken,
     statement: &Execute,
 ) -> Result<Answer, Refusal> {
+    authorize_read(db, token)?;
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let query = crate::query_cx(&contexts);
     let parameters = convert::parameters(&statement.parameters, None)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
+    if db.db.fixed_buffered().is_some() {
+        return buffered::collect(cx, db, token, None, &statement.statement, &parameters).await;
+    }
     let (mut session, _) =
         read_session_for(cx, db, token, &[(&statement.statement, &parameters)]).await?;
     match session.query_with_snapshot(&query, &statement.statement, &parameters) {
@@ -605,6 +612,7 @@ async fn read_inner(
             outcome: Outcome::Rows { seq: snapshot.0 },
             generation: session.generation(),
             created: Created::default(),
+            retained: None,
         }),
         Ok((QueryResult::Write { .. }, _)) => Err(Refusal::new(
             ErrorCode::Statement,
@@ -905,6 +913,7 @@ async fn write_stats_in_guard(
             vertices: stats.created_vertices,
             edges: stats.created_edges,
         },
+        retained: None,
     })
 }
 
@@ -987,6 +996,7 @@ async fn write_batch_inner(
             vertices: stats.created_vertices,
             edges: stats.created_edges,
         },
+        retained: None,
     })
 }
 /// Prepared write projections share the same capability and native completion
@@ -1623,6 +1633,7 @@ async fn write_returning_in_guard<R: Send>(
         outcome,
         generation,
         created,
+        retained: None,
     })
 }
 

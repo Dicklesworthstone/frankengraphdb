@@ -370,6 +370,37 @@ clients can call `preview_transaction_batch_streaming` with either access mode.
 
 ## fgdbd: the served subset
 
+### Ordinary reads on fixed cold mounts
+
+A host configured with `buffered_read_only(...)` serves ordinary FGP
+`ExecuteMode::Read`, the default prepared-read mode, and HTTP
+`POST /v1/databases/<name>/query` from its pinned cold publication. Clients
+can use the ordinary read interface for admitted source-cursor queries without
+requiring a resident graph. Historical selection stays within that publication;
+an independent writer advancing the database does not advance the mount.
+
+These reads use the existing authorized buffered cursor, exact snapshot
+catalog, graph/property filtering, signed node/work/row allowances and
+recovery-generation checks. Collection succeeds only after the cursor completes.
+A collection refusal returns no successful row prefix. Query shapes outside
+the source cursor profile, including unsupported aggregates or ordering, keep
+their explicit refusal; this route does not select the separate ordered
+executor or a resident fallback. Writable mounts with optional buffered reads
+retain their existing default resident-read behavior.
+
+The server reserves the additional collected wire/JSON representation from
+the same host cold-memory pool before copying values. The result keeps this
+reservation and one cold-source slot until delivery completes, is cancelled,
+or the connection is dropped. FGP flow-control waits retain both owners.
+For HTTP, a successful flush of the complete buffered response retires them;
+an idle keep-alive connection then consumes no cold-source slot. Large results
+may therefore require a larger host pool or the explicit streaming interface.
+
+Regression sources cover fixed and historical cuts, capability masking,
+quota refusals without a row prefix, cancellation, recovery fencing, and reuse
+of the sole source slot after FGP cancellation or HTTP keep-alive completion.
+Compilation and runtime qualification of this new collected route remain open.
+
 ### Explicit native transactions
 
 A client with Write or ReadWrite authority may open one connection-scoped

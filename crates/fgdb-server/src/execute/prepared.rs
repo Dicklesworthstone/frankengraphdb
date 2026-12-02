@@ -800,6 +800,7 @@ async fn write_chain_prepared_batch(
             vertices: stats.created_vertices,
             edges: stats.created_edges,
         },
+        retained: None,
     })
 }
 
@@ -1135,6 +1136,7 @@ async fn write_prepared_inner(
             vertices: stats.created_vertices,
             edges: stats.created_edges,
         },
+        retained: None,
     })
 }
 
@@ -1270,9 +1272,21 @@ async fn read_prepared_inner(
     capability
         .begin_read_at(TRUNK, now)
         .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
-    let _operation = prepared.generation.enter().map_err(Refusal::from)?;
+    prepared.generation.check().map_err(Refusal::from)?;
     let parameters: GqlParameters = convert::parameters(parameters, None)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
+    if db.db.fixed_buffered().is_some() {
+        return super::buffered::collect(
+            cx,
+            db,
+            token,
+            Some(prepared),
+            prepared.statement(),
+            &parameters,
+        )
+        .await;
+    }
+    let _operation = prepared.generation.enter().map_err(Refusal::from)?;
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let (mut session, template) =
         read_prepared_session_for(cx, db, token, prepared, &parameters).await?;
@@ -1292,6 +1306,7 @@ async fn read_prepared_inner(
             outcome: Outcome::Rows { seq: snapshot.0 },
             generation: prepared.generation.clone(),
             created: super::Created::default(),
+            retained: None,
         }),
         QueryResult::Write { .. } => Err(Refusal::new(
             ErrorCode::Statement,

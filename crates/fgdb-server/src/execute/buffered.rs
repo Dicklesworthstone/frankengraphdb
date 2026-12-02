@@ -8,6 +8,7 @@ use fgdb::{
 use fgdb_delta_types::catalog::SymbolCatalog;
 use fgdb_gql::GqlParameters;
 use fgdb_strata::tiered::buffer::BufferError;
+use fgdb_strata::tiered::memory::{MemoryCharge, MemoryPool};
 use fgdb_types::QueryCx;
 use std::sync::Arc;
 
@@ -19,7 +20,14 @@ pub(crate) struct BufferedSession<'a> {
         AuthorizedBufferedReadSource<UnixVfs>,
     >,
     generation: Generation,
+    pool: MemoryPool,
     // Native owners retire before another source may occupy this slot.
+    lease: Option<crate::buffered::BufferedLease>,
+}
+
+/// A collected result remains charged until its transport finishes delivery.
+pub(crate) struct BufferedOutput {
+    _memory: MemoryCharge,
     _lease: crate::buffered::BufferedLease,
 }
 
@@ -29,6 +37,7 @@ pub(super) struct PreparedBufferedPublication {
     pub(super) publication: fgdb::BufferedReadPublication<UnixVfs>,
     pub(super) selected: fgdb_types::CommitSeq,
     pub(super) definition: PreparedRead,
+    pub(super) pool: MemoryPool,
     pub(super) lease: crate::buffered::BufferedLease,
 }
 
@@ -110,6 +119,7 @@ pub(crate) async fn read_buffered_session_for<'a>(
         publication,
         selected,
         definition,
+        pool,
         lease,
     } = capture_prepared_publication_for(cx, db, token, prepared, &generation, text, parameters)
         .await?;
@@ -139,7 +149,8 @@ pub(crate) async fn read_buffered_session_for<'a>(
         BufferedSession {
             native,
             generation,
-            _lease: lease,
+            pool,
+            lease: Some(lease),
         },
         prepared,
     ))
@@ -204,6 +215,7 @@ pub(super) async fn capture_prepared_publication_for(
         )
     })?;
     let (pool, limits, lease) = host.admit()?;
+    let output_pool = pool.clone();
     let (publication, selected, definition) = ordered::in_generation(generation, async {
         let mut checkpoint = || {
             admission.checkpoint_at(unix_millis())
@@ -260,7 +272,98 @@ pub(super) async fn capture_prepared_publication_for(
         publication,
         selected,
         definition,
+        pool: output_pool,
         lease,
+    })
+}
+
+fn output_budget() -> Refusal {
+    Refusal::new(ErrorCode::Budget, "buffered result copy allowance exceeded")
+}
+
+/// Collect the admitted cold source for ordinary FGP/HTTP reads. Selection,
+/// filtering and signed row/work allowances remain native cursor ownership;
+/// the adapter reserves its additional wire and JSON representations before
+/// copying them and retains that reservation through actual delivery.
+pub(crate) async fn collect(
+    cx: &Cx,
+    db: &Served,
+    token: &CapabilityToken,
+    definition: Option<&PreparedRead>,
+    text: &str,
+    parameters: &GqlParameters,
+) -> Result<Answer, Refusal> {
+    let contexts = PurposeContexts::narrow_runtime_root(cx);
+    let query = crate::query_cx(&contexts);
+    let generation = ordered::ordered_generation(db, token)?;
+    let (mut session, prepared) = read_buffered_session_for(
+        cx,
+        db,
+        token,
+        definition,
+        generation.clone(),
+        text,
+        parameters,
+    )
+    .await?;
+    let mut memory = session.pool.reserve(&query, 0).map_err(|_| output_budget())?;
+    let mut source = {
+        let _operation = generation.enter().map_err(Refusal::from)?;
+        let source = session.native.stream(&query, &prepared, parameters).map_err(refusal)?;
+        generation.check().map_err(Refusal::from)?;
+        source
+    };
+    let metadata = source
+        .columns()
+        .iter()
+        .try_fold(4096usize, |bytes, name| {
+            bytes.checked_add(name.len().checked_mul(64)?.checked_add(1024)?)
+        })
+        .ok_or_else(output_budget)?;
+    memory.grow(&query, metadata).map_err(|_| output_budget())?;
+    let columns = source.columns().to_vec();
+    let seq = source.snapshot_seq().0;
+    let mut rows = Vec::new();
+    loop {
+        let row = ordered::in_generation(&generation, async {
+            source.next().await.transpose().map_err(refusal)
+        })
+        .await?;
+        let Some(row) = row else { break };
+        // Keep the native row's own charges alive while admitting every
+        // borrowed value node and payload. One preflight unit covers a value
+        // node/key or 64 payload bytes. The conservative copy allowance also
+        // covers Vec/String capacity, JSON escaping and temporary cell encoding.
+        super::edge_upsert_output::admit_graph_output(row.values(), &mut |units| {
+            query.checkpoint().map_err(|error| {
+                Refusal::new(ErrorCode::Cancelled, error.to_string())
+            })?;
+            let bytes = usize::try_from(units)
+                .ok()
+                .and_then(|units| units.checked_mul(4096))
+                .ok_or_else(output_budget)?;
+            memory.grow(&query, bytes).map_err(|_| output_budget())
+        })?;
+        memory.grow(&query, 128).map_err(|_| output_budget())?;
+        rows.try_reserve(1).map_err(|_| output_budget())?;
+        rows.push(row.values().iter().map(convert::graph).collect());
+    }
+    drop(source);
+    authorize_read(db, token)?;
+    query.checkpoint().map_err(|error| {
+        Refusal::new(ErrorCode::Cancelled, error.to_string())
+    })?;
+    generation.check().map_err(Refusal::from)?;
+    Ok(Answer {
+        columns,
+        rows,
+        outcome: Outcome::Rows { seq },
+        generation,
+        created: Created::default(),
+        retained: Some(BufferedOutput {
+            _memory: memory,
+            _lease: session.lease.take().expect("buffered source owns one slot"),
+        }),
     })
 }
 
@@ -393,6 +496,92 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("expected refusal"),
         }
+    }
+
+    #[test]
+    fn collected_cold_rows_retain_pool_and_slot_until_delivery_and_refund_refusals() {
+        let ((), report) = run_async_under_lab(0x79a0_b004, |root| async move {
+            let (server, token, _) = served_with_config(&root, "buffered-collected-owner", |config| {
+                let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
+                buffered.max_concurrent = 1;
+                config.buffered_reads = Some(buffered);
+            })
+            .await;
+            let db = &server.databases["test"];
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let parameters = GqlParameters::new();
+            let statement = "MATCH (n) RETURN n ORDER BY n";
+            db.db
+                .write(&root)
+                .await
+                .unwrap()
+                .write(&contexts.commit(), vertex(1))
+                .await
+                .unwrap();
+            let host = db.buffered_reads.as_ref().unwrap();
+            let pool = host.pool();
+            assert_eq!(pool.used(), 0);
+
+            let answer = accepted(collect(&root, db, &token, None, statement, &parameters).await);
+            assert_eq!(answer.rows, [vec![WireValue::Vertex(1)]]);
+            assert_eq!(answer.outcome, Outcome::Rows { seq: 1 });
+            assert!(answer.retained.is_some());
+            assert!(pool.used() > 0);
+            assert_eq!(refused(host.admit()).code, ErrorCode::Budget);
+            drop(answer);
+            assert_eq!(pool.used(), 0);
+
+            let limited = db
+                .authority
+                .issue_at(
+                    &fgdb_warden::Grant::read_only(
+                        TRUNK,
+                        u64::MAX / 2,
+                        fgdb_warden::QueryLimits {
+                            max_nodes: 100,
+                            max_work: 100_000,
+                            max_rows: 0,
+                        },
+                    ),
+                    crate::unix_millis(),
+                )
+                .unwrap();
+            assert_eq!(
+                refused(collect(&root, db, &limited, None, statement, &parameters).await).code,
+                ErrorCode::Budget
+            );
+            assert_eq!(pool.used(), 0);
+            assert_eq!(
+                refused(
+                    collect(
+                        &root,
+                        db,
+                        &token,
+                        None,
+                        "MATCH (n) RETURN count(*) AS total",
+                        &parameters,
+                    )
+                    .await
+                )
+                .code,
+                ErrorCode::Statement
+            );
+            assert_eq!(pool.used(), 0);
+
+            let answer = accepted(collect(&root, db, &token, None, statement, &parameters).await);
+            fail_after_marker(&root, db, 2).await;
+            assert!(answer.generation.check().is_err());
+            drop(answer);
+            assert_eq!(pool.used(), 0);
+            assert!(matches!(settled(db).await, crate::DatabaseStatus::Ready { .. }));
+            let recovered = accepted(collect(&root, db, &token, None, statement, &parameters).await);
+            assert_eq!(recovered.rows, [vec![WireValue::Vertex(1)], vec![WireValue::Vertex(2)]]);
+            assert_eq!(recovered.outcome, Outcome::Rows { seq: 2 });
+            drop(recovered);
+            assert_eq!(pool.used(), 0);
+            server.finish_shutdown(&root).await;
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
     }
 
     #[test]
