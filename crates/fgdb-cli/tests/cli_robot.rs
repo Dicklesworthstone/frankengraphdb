@@ -672,6 +672,7 @@ fn check_events(stdout: &str, code: i32) -> Vec<Json> {
                     "verified_history"
                     | "verified_catalog_history"
                     | "history_backup"
+                    | "history_restore"
                     | "capsule_inventory"
                     | "branch_head" => {
                         exact_fields(event, &["v", "event", "kind", "seq", "chain_hash"]);

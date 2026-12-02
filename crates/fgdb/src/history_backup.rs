@@ -497,6 +497,39 @@ impl<V: Vfs + Clone> Database<V> {
         .map_err(DatabaseBackupFailure::into_error)
     }
 
+    /// Reconstruct a fresh database from a nonempty retained marker prefix
+    /// whose exact chain commitment the caller has independently retained.
+    /// The selected capsules authenticate under the supplied keys. Schema
+    /// effects additionally require the immutable transitions and catalog roots
+    /// they name. Neither the source graph publication nor its derived data
+    /// blocks are consulted, and no repair or write is performed on the source.
+    ///
+    /// The destination must be new and outside the source. As with backup,
+    /// an interrupted attempt can leave a partial directory. Completion means
+    /// ordinary recovery independently reopened the exact cut and final catalog.
+    pub async fn restore_history_through_with_vfs(
+        cx: &CommitCx,
+        vfs: V,
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        keys: DatabaseKeys,
+        cut: (std::num::NonZeroU64, Digest),
+    ) -> Result<Digest, DatabaseBackupError> {
+        let source = source.as_ref();
+        crate::require_database_dir(cx, &vfs, source).await?;
+        Self::copy_committed_history(
+            cx,
+            vfs,
+            source,
+            destination.as_ref(),
+            keys,
+            (CommitSeq(cut.0.get()), cut.1),
+            None,
+        )
+        .await
+        .map_err(DatabaseBackupFailure::into_error)
+    }
+
     // The static API and a captured live cut share this sole catalog-complete
     // copy owner. Keep the provenance attached before projecting legacy errors.
     async fn backup_history_through_classified(
@@ -543,6 +576,19 @@ impl<V: Vfs + Clone> Database<V> {
             ));
         }
         drop(resolved);
+        Self::copy_committed_history(cx, vfs, source, destination, keys, cut, Some(source_store))
+            .await
+    }
+
+    async fn copy_committed_history(
+        cx: &CommitCx,
+        vfs: V,
+        source: &Path,
+        destination: &Path,
+        keys: DatabaseKeys,
+        cut: (CommitSeq, Digest),
+        mut source_store: Option<BlockStore<V>>,
+    ) -> Result<Digest, DatabaseBackupFailure> {
         let capsule_keys = keys.capsule_keys();
         let mut archive = CommitCoordinator::prepare_history_backup_through_classified(
             cx,
@@ -586,9 +632,23 @@ impl<V: Vfs + Clone> Database<V> {
                     cx.checkpoint()
                         .map_err(DatabaseBackupFailure::interrupted)?;
                     if let DeltaRow::Schema { transition_oid, .. } = row {
+                        // A graph-only disaster restore needs no source Strata
+                        // directory. Open its catalog store on the first schema effect.
+                        if source_store.is_none() {
+                            source_store =
+                                crate::open_block_store_for_read(cx, &vfs, source, &keys, None)
+                                    .await
+                                    .map_err(DatabaseBackupFailure::source)?;
+                        }
+                        let store = source_store.as_ref().ok_or_else(|| {
+                            DatabaseBackupFailure::source(StoreError::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "committed schema transition requires the source Strata object store",
+                            )))
+                        })?;
                         copy_schema_closure(
                             cx,
-                            &source_store,
+                            store,
                             &destination_store,
                             SchemaTransitionVersion(*transition_oid),
                         )
@@ -600,15 +660,12 @@ impl<V: Vfs + Clone> Database<V> {
             // failures cannot be mistaken for a broken live catalog. Both
             // auditors reuse authoritative recovery and retain only their
             // current catalog, never a history-sized catalog collection.
-            source_schema
-                .audit_entries(
-                    cx,
-                    &source_store,
-                    template.coordinate_entries(),
-                    predecessor,
-                )
-                .await
-                .map_err(DatabaseBackupFailure::source)?;
+            if let Some(store) = &source_store {
+                source_schema
+                    .audit_entries(cx, store, template.coordinate_entries(), predecessor)
+                    .await
+                    .map_err(DatabaseBackupFailure::source)?;
+            }
             schema
                 .audit_entries(
                     cx,

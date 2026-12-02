@@ -135,6 +135,7 @@ pub(super) async fn query_revision(
 pub(super) enum Command {
     VerifyHistory,
     BackupHistory,
+    RestoreHistory,
     ListCapsules,
 }
 
@@ -142,6 +143,7 @@ impl Command {
     fn name(self) -> &'static str {
         match self {
             Self::BackupHistory => "backup-history",
+            Self::RestoreHistory => "restore-history",
             Self::VerifyHistory => "verify-history",
             Self::ListCapsules => "list-capsules",
         }
@@ -168,6 +170,7 @@ struct Options<'a> {
 
 fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
     let name = command.name();
+    let copies_history = matches!(command, Command::BackupHistory | Command::RestoreHistory);
     let mut db = None;
     let mut key = None;
     let mut passphrase = None;
@@ -206,7 +209,7 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
             "--kek-passphrase-file" if command != Command::ListCapsules && passphrase.is_none() => {
                 passphrase = Some(Path::new(value))
             }
-            "--output" if command == Command::BackupHistory && output.is_none() => {
+            "--output" if copies_history && output.is_none() => {
                 output = Some(Path::new(value));
             }
             "--through" if through.is_none() => {
@@ -241,20 +244,25 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
         strata_ecs,
         db: db.ok_or_else(|| Failure::usage(format!("{name} requires --db")))?,
         source: match command {
-            Command::VerifyHistory | Command::BackupHistory => Source::Verified {
-                backup: if command == Command::BackupHistory {
-                    Some((
-                        output.ok_or_else(|| Failure::usage("backup-history requires --output"))?,
-                        expected.ok_or_else(|| {
-                            Failure::usage("backup-history requires --expect-chain")
-                        })?,
-                    ))
-                } else {
-                    None
-                },
-                key: key.ok_or_else(|| Failure::usage(format!("{name} requires --key-file")))?,
-                passphrase,
-            },
+            Command::VerifyHistory | Command::BackupHistory | Command::RestoreHistory => {
+                Source::Verified {
+                    backup: if copies_history {
+                        Some((
+                            output.ok_or_else(|| {
+                                Failure::usage(format!("{name} requires --output"))
+                            })?,
+                            expected.ok_or_else(|| {
+                                Failure::usage(format!("{name} requires --expect-chain"))
+                            })?,
+                        ))
+                    } else {
+                        None
+                    },
+                    key: key
+                        .ok_or_else(|| Failure::usage(format!("{name} requires --key-file")))?,
+                    passphrase,
+                }
+            }
             Command::ListCapsules => Source::List,
         },
         through: through.ok_or_else(|| Failure::usage(format!("{name} requires --through")))?,
@@ -285,6 +293,18 @@ pub(super) fn run(
                     read_keys(&contexts.query(), key, passphrase, options.strata_ecs).await?;
                 let capsule_keys = keys.capsule_keys();
                 if let Some((destination, expected)) = backup {
+                    if command == Command::RestoreHistory {
+                        return fgdb::Database::restore_history_through_with_vfs(
+                            &cx,
+                            vfs,
+                            options.db,
+                            destination,
+                            keys,
+                            (options.through, expected),
+                        )
+                        .await
+                        .map_err(Failure::io);
+                    }
                     fgdb::Database::backup_history_through_with_vfs(
                         &cx,
                         vfs,
@@ -348,6 +368,10 @@ pub(super) fn run(
     }
     let hash = hex(&hash.0);
     let (kind, description) = match command {
+        Command::RestoreHistory => (
+            "history_restore",
+            "restored and reopened database history and catalogs",
+        ),
         Command::BackupHistory => (
             "history_backup",
             "backed up and reopened database history and catalogs",

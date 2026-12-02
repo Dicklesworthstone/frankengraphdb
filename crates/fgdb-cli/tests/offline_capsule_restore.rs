@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,16 +26,12 @@ fn success(root: &Path, cmd: &str, args: &[&str]) -> Vec<u8> {
     result.stdout
 }
 
-#[test]
-fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
+fn fixture(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "fgdb-capsule-restart-{}-{nonce}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("fgdb-{name}-{}-{nonce}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let key_path = root.join("keys");
     fs::write(
@@ -49,6 +45,12 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
     )
     .unwrap();
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    root
+}
+
+#[test]
+fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
+    let root = fixture("capsule-restart");
     success(
         &root,
         "create",
@@ -256,7 +258,11 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
     }
     assert!(catalogs > 0 && transitions > 0);
     fs::rename(&live, root.join("withheld-again")).unwrap();
-    assert!(!invoke(&root, "verify-history", &audit_args).status.success());
+    assert!(
+        !invoke(&root, "verify-history", &audit_args)
+            .status
+            .success()
+    );
 
     fs::create_dir(root.join("empty-archive")).unwrap();
     std::os::unix::fs::symlink(root.join("graph"), root.join("target-alias")).unwrap();
@@ -265,15 +271,28 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
         vec!["--archive-donor", "target-alias"],
         vec!["--archive-donor", "donor", "--archive-donor", "donor-alias"],
         vec!["--archive-donor", "donor", "--rebuild-derived"],
-        vec!["--archive-donor", "donor", "--restore-capsule", oid, &first_backup],
+        vec![
+            "--archive-donor",
+            "donor",
+            "--restore-capsule",
+            oid,
+            &first_backup,
+        ],
     ] {
         assert_eq!(invoke(&root, "scrub", &rejected).status.code(), Some(2));
     }
     let many: Vec<_> = (0..9).map(|n| format!("donor-{n}")).collect();
-    let too_many: Vec<_> = many.iter().flat_map(|name| ["--archive-donor", name.as_str()]).collect();
+    let too_many: Vec<_> = many
+        .iter()
+        .flat_map(|name| ["--archive-donor", name.as_str()])
+        .collect();
     assert_eq!(invoke(&root, "scrub", &too_many).status.code(), Some(2));
     assert!(!live.exists());
-    assert!(!invoke(&root, "scrub", &["--archive-donor", "empty-archive"]).status.success());
+    assert!(
+        !invoke(&root, "scrub", &["--archive-donor", "empty-archive"])
+            .status
+            .success()
+    );
     let donors = [
         "--archive-donor",
         "unmounted",
@@ -289,4 +308,139 @@ fn scrub_imports_a_committed_backup_capsule_across_process_opens() {
         assert_eq!(success(&root, "query", &query), expected);
         assert_eq!(fs::read(&history_path).unwrap(), journal);
     }
+}
+
+#[test]
+fn restore_history_rebuilds_the_receipted_cut_without_a_source_graph_publication() {
+    let root = fixture("restore-cut");
+    success(
+        &root,
+        "create",
+        &["--persist-bindings", "--label", "Doc", "--property", "n"],
+    );
+    success(&root, "write", &["CREATE (:Doc {n:1})"]);
+    let query = ["MATCH (d:Doc) RETURN d.n ORDER BY d.n"];
+    let expected = success(&root, "query", &query);
+    let receipt = String::from_utf8(success(
+        &root,
+        "verify-history",
+        &["--through", "2", "--catalogs"],
+    ))
+    .unwrap();
+    let hash = receipt
+        .split(r#""chain_hash":""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    success(&root, "write", &["CREATE (:Doc {n:2})"]);
+    let journal = fs::read(root.join("graph/commits.log")).unwrap();
+    fs::rename(root.join("graph/manifest.root"), root.join("lost-root")).unwrap();
+
+    let args = [
+        "--through",
+        "2",
+        "--expect-chain",
+        hash,
+        "--output",
+        "recovered",
+    ];
+    assert!(!invoke(&root, "backup-history", &args).status.success());
+    let wrong = "00".repeat(32);
+    assert!(
+        !invoke(
+            &root,
+            "restore-history",
+            &[
+                "--through",
+                "2",
+                "--expect-chain",
+                &wrong,
+                "--output",
+                "wrong"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(!root.join("wrong/commits.log").exists());
+    let restored = success(&root, "restore-history", &args);
+    assert!(String::from_utf8_lossy(&restored).contains(r#""kind":"history_restore""#));
+    assert!(!invoke(&root, "restore-history", &args).status.success());
+    let reopened = Command::new(env!("CARGO_BIN_EXE_fgdb"))
+        .current_dir(&root)
+        .args([
+            "--robot",
+            "query",
+            "--db",
+            "recovered",
+            "--key-file",
+            "keys",
+            query[0],
+        ])
+        .output()
+        .unwrap();
+    assert!(reopened.status.success(), "{reopened:?}");
+    assert_eq!(reopened.stdout, expected);
+    assert_eq!(fs::read(root.join("graph/commits.log")).unwrap(), journal);
+    assert!(!root.join("graph/manifest.root").exists());
+
+    // A trusted journal hash cannot substitute for the keyed schema objects.
+    fs::rename(root.join("graph/strata-blocks"), root.join("lost-blocks")).unwrap();
+    let missing_schema = [
+        "--through",
+        "2",
+        "--expect-chain",
+        hash,
+        "--output",
+        "missing-schema",
+    ];
+    assert!(
+        !invoke(&root, "restore-history", &missing_schema)
+            .status
+            .success()
+    );
+    assert!(!root.join("missing-schema/commits.log").exists());
+    assert!(!root.join("graph/strata-blocks").exists());
+}
+
+#[test]
+fn restore_history_needs_only_markers_and_capsules_for_an_unnamed_graph() {
+    let root = fixture("restore-no-strata");
+    success(&root, "create", &[]);
+    success(&root, "write", &["--label", "Node=1", "CREATE (:Node)"]);
+    let receipt = String::from_utf8(success(&root, "verify-history", &["--through", "1"])).unwrap();
+    let hash = receipt
+        .split(r#""chain_hash":""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let query = ["MATCH (v) RETURN v"];
+    let expected = success(&root, "query", &query);
+    fs::rename(root.join("graph/manifest.root"), root.join("lost-root")).unwrap();
+    fs::rename(root.join("graph/strata-blocks"), root.join("lost-blocks")).unwrap();
+    success(
+        &root,
+        "restore-history",
+        &["--through", "1", "--expect-chain", hash, "--output", "new"],
+    );
+    let reopened = Command::new(env!("CARGO_BIN_EXE_fgdb"))
+        .current_dir(&root)
+        .args([
+            "--robot",
+            "query",
+            "--db",
+            "new",
+            "--key-file",
+            "keys",
+            query[0],
+        ])
+        .output()
+        .unwrap();
+    assert!(reopened.status.success(), "{reopened:?}");
+    assert_eq!(reopened.stdout, expected);
+    assert!(!root.join("graph/strata-blocks").exists());
 }
