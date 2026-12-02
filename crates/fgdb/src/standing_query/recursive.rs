@@ -362,6 +362,7 @@ impl State {
         commit_cx: &CommitCx,
         query_cx: &QueryCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
     ) -> Result<bool, StandingQueryError> {
         query_cx
             .checkpoint()
@@ -377,10 +378,13 @@ impl State {
                 stats: self.stats,
                 checkpoint: &mut checkpoint,
             };
-            match self.maintain(commit_cx, batch, None, &mut meter) {
+            let result = self.maintain(commit_cx, batch, topology, &mut meter);
+            // A strict schema refusal may trigger an authenticated retry. Its
+            // input/kernel guards roll back; its resource debits do not.
+            self.stats = meter.stats;
+            match result {
                 Ok(()) => {
                     self.frontier = batch.commit_seq();
-                    self.stats = meter.stats;
                     Ok(true)
                 }
                 Err(StandingQueryFailure::InvalidDelta) => Ok(false),

@@ -12,6 +12,44 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Catalog-compatible cold checkpoint recovery — qualification pending
+
+Source review 2026-12-01: saved reachability, triangle triples, weak and strong
+components, directed and undirected cores, per-vertex triangle counts and
+clustering can catch up across compatible catalog additions after an ordinary
+cold reopen. Each owner first tries strict replay. If catalog compatibility is
+needed and the opened lineage lacks evidence, it authenticates an origin-to-head
+replay, then retries the same borrowed batch with the resulting proof.
+
+The audit checks the committed chain, transition object identities, ordered
+predecessors and complete catalog successors. Only after reaching the exact
+selected head and catalog root does it publish compact numeric-lineage evidence.
+That evidence stays separate from historical name availability: no graph snapshot
+clone, historical catalog materialization or retained delta-window replacement is
+required. Validated successors inherit completed evidence, allowing audited
+handles to continue through later catalog changes and older prepared writes.
+
+One cumulative restore allowance includes the failed strict attempt, every audit
+pull and observed row, retained transition entries, and the successful retry.
+Query cancellation is checked before and between schema object reads. Malformed
+authoritative objects remain errors; unavailable history retains the existing
+fallback. The audit is O(committed history plus catalog authentication), not
+O(checkpoint suffix). No-suffix and ordinary same-epoch restores keep their cheap
+strict path. A lineage that never needed this audit retains strict live fallback
+if a later schema change requires missing compatibility evidence.
+
+Added regression sources cover 13 analytics profiles through two cold reopens,
+current and older prepared writes, catalog names and floors, and cross-relation
+vertex deletion, requiring catch-up with zero base-graph allowance. Private
+controls cover incomplete or substituted proofs, exact and one-short work/scratch
+allowances, every observed audit cancellation, cache inheritance and unchanged
+historical-name access. Independent source reviews, pinned scoped formatting and
+whitespace checks completed. The scoped static scan ran without Cargo phases;
+native compilation, Clippy, runtime regressions and integrated qualification
+remain UNRUN after executor loss during the bounded dependency build. Keep
+`fgdb-live-topology-catalog-cu13u` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Stored numeric-list embeddings — qualification pending
 
 Source review 2026-12-01: Beacon can project one ordinary List property as a
@@ -142,7 +180,8 @@ combining its edge derivative with vertex lifetime changes. Missing evidence
 keeps strict schema admission; mismatched batches and malformed schema changes
 refuse. Capability-projected batches do not inherit a proof for the unfiltered
 batch. Existing input, kernel and output guards still publish atomically.
-Detached checkpoint replay retains its conservative rebuild fallback.
+Cold checkpoint replay uses the lazy authenticated compatibility audit described
+above, with strict fallback when the required lineage is unavailable.
 
 The public regression covers every affected family, selected shortest
 distances, downstream aggregates and replay rows through name and floor

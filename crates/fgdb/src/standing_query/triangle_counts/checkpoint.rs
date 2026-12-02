@@ -192,6 +192,7 @@ impl State {
         commit: &CommitCx,
         query: &QueryCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
     ) -> Result<bool, StandingQueryError> {
         query
             .checkpoint()
@@ -207,14 +208,17 @@ impl State {
                 stats: self.stats,
                 checkpoint: &mut checkpoint,
             };
-            match self.maintain(commit, batch, None, &mut meter) {
+            let result = self.maintain(commit, batch, topology, &mut meter);
+            // A strict schema refusal may trigger an authenticated retry. Its
+            // input/kernel guards roll back; its resource debits do not.
+            self.stats = meter.stats;
+            match result {
                 Ok(()) => {
                     self.frontier = batch.commit_seq();
-                    self.stats = meter.stats;
                     Ok(true)
                 }
-                // Detached replay cannot invent schema compatibility. Cached
-                // data errors rebuild; authority/control failures remain errors.
+                // Missing evidence retains strict admission. Cached data
+                // errors rebuild; authority/control failures remain errors.
                 Err(StandingQueryFailure::InvalidDelta) => Ok(false),
                 Err(error) => Err(StandingQueryError::Maintenance(error)),
             }
@@ -318,11 +322,23 @@ impl<V: Vfs + Clone> Database<V> {
                     })?,
                 },
             )?;
+            let topology = self.snapshot.schema.topology_compatibility(commit, &batch);
             if !state
-                .apply_checkpoint_successor(commit, query, &batch)
+                .apply_checkpoint_successor(commit, query, &batch, topology.as_ref())
                 .map_err(DerivedCheckpointError::Standing)?
             {
-                return Ok(None);
+                if self.snapshot.schema.has_topology_lineage() {
+                    return Ok(None);
+                }
+                self.authenticate_checkpoint_topology(commit, query, policy, &mut state.stats)
+                    .await?;
+                let topology = self.snapshot.schema.topology_compatibility(commit, &batch);
+                if !state
+                    .apply_checkpoint_successor(commit, query, &batch, topology.as_ref())
+                    .map_err(DerivedCheckpointError::Standing)?
+                {
+                    return Ok(None);
+                }
             }
         }
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, target)

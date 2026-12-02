@@ -956,3 +956,445 @@ fn live_numeric_topology_follows_catalog_ticks_and_older_prepared_writes() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[derive(Clone, Copy, Debug)]
+enum CatalogCheckpointFamily {
+    Reachability,
+    Triangles,
+    Components,
+    StrongComponents,
+    Core(fgdb_delta_types::zset::components::kcore::CoreProjection),
+    TriangleCounts,
+    Clustering,
+}
+
+impl CatalogCheckpointFamily {
+    fn register(
+        self,
+        db: &mut Database<MemVfs>,
+        query: &QueryCx,
+        relation: Option<RelationId>,
+    ) -> StandingQueryHandle {
+        match self {
+            Self::Reachability => {
+                db.register_standing_reachability(query, relation.unwrap(), policy())
+            }
+            Self::Triangles => db.register_standing_triangles(
+                query,
+                relation,
+                TriangleQuantifier::Distinct,
+                policy(),
+            ),
+            Self::Components => db.register_standing_components(query, relation, policy()),
+            Self::StrongComponents => {
+                db.register_standing_strong_components(query, relation, policy())
+            }
+            Self::Core(projection) => db.register_standing_projected_core_numbers(
+                query,
+                relation.unwrap(),
+                projection,
+                policy(),
+            ),
+            Self::TriangleCounts => db.register_standing_triangle_counts(query, relation, policy()),
+            Self::Clustering => {
+                db.register_standing_clustering_coefficients(query, relation, policy())
+            }
+        }
+        .unwrap()
+    }
+
+    async fn save(
+        self,
+        db: &mut Database<MemVfs>,
+        commit: &fgdb_types::CommitCx,
+        query: &QueryCx,
+        handle: &StandingQueryHandle,
+    ) -> CommitSeq {
+        match self {
+            Self::Reachability => {
+                db.save_standing_reachability_checkpoint(commit, query, handle, "catalog")
+                    .await
+            }
+            Self::Triangles => {
+                db.save_standing_triangles_checkpoint(commit, query, handle, "catalog")
+                    .await
+            }
+            Self::Components | Self::StrongComponents => {
+                db.save_standing_components_checkpoint(commit, query, handle, "catalog")
+                    .await
+            }
+            Self::Core(_) => {
+                db.save_standing_core_numbers_checkpoint(commit, query, handle, "catalog")
+                    .await
+            }
+            Self::TriangleCounts | Self::Clustering => {
+                db.save_standing_triangle_counts_checkpoint(commit, query, handle, "catalog")
+                    .await
+            }
+        }
+        .unwrap()
+    }
+
+    async fn load(
+        self,
+        db: &mut Database<MemVfs>,
+        commit: &fgdb_types::CommitCx,
+        query: &QueryCx,
+        relation: Option<RelationId>,
+    ) -> (StandingQueryHandle, DerivedCheckpointOutcome) {
+        let no_scan = GqlQueryPolicy::new(0, 100_000, 10_000_000, 10_000_000);
+        match self {
+            Self::Reachability => {
+                db.load_or_rebuild_standing_reachability_checkpoint(
+                    commit,
+                    query,
+                    "catalog",
+                    relation.unwrap(),
+                    no_scan,
+                )
+                .await
+            }
+            Self::Triangles => {
+                db.load_or_rebuild_standing_triangles_checkpoint(
+                    commit,
+                    query,
+                    "catalog",
+                    relation,
+                    TriangleQuantifier::Distinct,
+                    no_scan,
+                )
+                .await
+            }
+            Self::Components => {
+                db.load_or_rebuild_standing_components_checkpoint(
+                    commit, query, "catalog", relation, no_scan,
+                )
+                .await
+            }
+            Self::StrongComponents => {
+                db.load_or_rebuild_standing_strong_components_checkpoint(
+                    commit, query, "catalog", relation, no_scan,
+                )
+                .await
+            }
+            Self::Core(projection) => {
+                db.load_or_rebuild_standing_projected_core_numbers_checkpoint(
+                    commit,
+                    query,
+                    "catalog",
+                    relation.unwrap(),
+                    projection,
+                    no_scan,
+                )
+                .await
+            }
+            Self::TriangleCounts => {
+                db.load_or_rebuild_standing_triangle_counts_checkpoint(
+                    commit, query, "catalog", relation, no_scan,
+                )
+                .await
+            }
+            Self::Clustering => {
+                db.load_or_rebuild_standing_clustering_coefficients_checkpoint(
+                    commit, query, "catalog", relation, no_scan,
+                )
+                .await
+            }
+        }
+        .unwrap_or_else(|error| panic!("{self:?}, relation {relation:?}: {error:?}"))
+    }
+
+    fn check(
+        self,
+        db: &Database<MemVfs>,
+        query: &QueryCx,
+        handle: &StandingQueryHandle,
+        relation: Option<RelationId>,
+        expected: &[(u128, u128, u64, i64, f64)],
+    ) {
+        use fgdb::QueryValue;
+        use fgdb_gql::algebra::GraphValue;
+        use fgdb_types::CanonicalF64;
+        use std::collections::BTreeSet;
+
+        let frontier = db.frontier().unwrap();
+        match self {
+            Self::Reachability => {
+                // Independent positive transitive closure of the physical
+                // records, including cycle-induced reflexive reachability.
+                let mut closure: BTreeSet<_> = db
+                    .edges()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|edge| Some(edge.entry.relation) == relation)
+                    .map(|edge| (edge.entry.src, edge.entry.dst))
+                    .collect();
+                loop {
+                    let previous = closure.clone();
+                    for &(from, via) in &previous {
+                        for &(candidate, to) in &previous {
+                            if via == candidate {
+                                closure.insert((from, to));
+                            }
+                        }
+                    }
+                    if closure.len() == previous.len() {
+                        break;
+                    }
+                }
+                let view = db.standing_reachability(query, handle).unwrap();
+                assert_eq!(view.frontier(), frontier);
+                let actual: BTreeSet<_> = view
+                    .rows()
+                    .iter()
+                    .map(|(pair, weight)| {
+                        assert_eq!(weight.to_i128(), Some(1));
+                        *pair
+                    })
+                    .collect();
+                assert_eq!(actual, closure);
+            }
+            Self::Triangles => {
+                check(db, query, handle, relation, TriangleQuantifier::Distinct);
+            }
+            Self::Components | Self::StrongComponents => {
+                let view = db.standing_components(query, handle).unwrap();
+                assert_eq!(view.frontier(), frontier);
+                assert_eq!(view.rows().len(), expected.len());
+                for &(vertex, strong, _, _, _) in expected {
+                    let representative = if matches!(self, Self::Components) {
+                        1
+                    } else {
+                        strong
+                    };
+                    assert_eq!(
+                        db.standing_component(query, handle, VId(vertex)).unwrap(),
+                        Some(VId(representative))
+                    );
+                }
+            }
+            Self::Core(_) => {
+                let view = db.standing_core_numbers(query, handle).unwrap();
+                assert_eq!(view.frontier(), frontier);
+                assert_eq!(view.rows().len(), expected.len());
+                for &(vertex, _, core, _, _) in expected {
+                    assert_eq!(
+                        db.standing_core_number(query, handle, VId(vertex)).unwrap(),
+                        Some(core)
+                    );
+                }
+            }
+            Self::TriangleCounts | Self::Clustering => {
+                let (at, rows) = db.standing_native_bag(query, handle, policy()).unwrap();
+                assert_eq!(at, frontier);
+                let actual: BTreeMap<_, _> = rows
+                    .iter()
+                    .map(|(row, weight)| {
+                        assert_eq!(weight.to_i128(), Some(1));
+                        let [
+                            QueryValue::Value(GraphValue::Vertex(vertex)),
+                            QueryValue::Value(GraphValue::Scalar(value)),
+                        ] = row.as_slice()
+                        else {
+                            panic!("unexpected numeric topology row: {row:?}");
+                        };
+                        (*vertex, value.clone())
+                    })
+                    .collect();
+                assert_eq!(actual.len(), rows.len());
+                let expected: BTreeMap<_, _> = expected
+                    .iter()
+                    .map(|&(vertex, _, _, triangles, clustering)| {
+                        let value = if matches!(self, Self::Clustering) {
+                            CanonicalScalar::Float(CanonicalF64::new(clustering))
+                        } else {
+                            CanonicalScalar::Int(triangles)
+                        };
+                        (VId(vertex), value)
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_catalog_checkpoint_recovery_preserves_live_numeric_maintenance() {
+    use fgdb_delta_types::LabelId;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::zset::components::kcore::CoreProjection;
+
+    let ((), report) = run_async_under_lab(0x7472_6950, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let query = contexts.query();
+        for family in [
+            CatalogCheckpointFamily::Reachability,
+            CatalogCheckpointFamily::Triangles,
+            CatalogCheckpointFamily::Components,
+            CatalogCheckpointFamily::StrongComponents,
+            CatalogCheckpointFamily::Core(CoreProjection::Undirected),
+            CatalogCheckpointFamily::Core(CoreProjection::Directed),
+            CatalogCheckpointFamily::TriangleCounts,
+            CatalogCheckpointFamily::Clustering,
+        ] {
+            for relation in [Some(R), None] {
+                if relation.is_none()
+                    && matches!(
+                        family,
+                        CatalogCheckpointFamily::Reachability | CatalogCheckpointFamily::Core(_)
+                    )
+                {
+                    continue;
+                }
+                let vfs = MemVfs::new().unwrap();
+                let mut db =
+                    Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let mut seed = WriteBatch::new(R);
+                for vertex in 1..=4 {
+                    seed.create_vertex(VId(vertex), vec![], vec![]);
+                }
+                for (edge, source, target) in [(1, 1, 2), (2, 2, 3), (3, 1, 3)] {
+                    seed.add_edge(EId(edge), VId(source), VId(target), vec![]);
+                }
+                assert_eq!(db.write(&commit, seed).await.unwrap(), CommitSeq(1));
+                let original = family.register(&mut db, &query, relation);
+                let saved = family.save(&mut db, &commit, &query, &original).await;
+                assert_eq!(saved, CommitSeq(1));
+                let mut old = WriteBatch::new(R);
+                old.add_edge(EId(4), VId(3), VId(4), vec![]);
+                let old = db.prepare_write(old).unwrap();
+                let mut names = SymbolCatalog::default();
+                names
+                    .bind_all([("Added", CatalogSymbol::Label(LabelId(1)))])
+                    .unwrap();
+                assert_eq!(
+                    db.register_symbols(&commit, &names).await.unwrap(),
+                    CommitSeq(2)
+                );
+                assert_eq!(
+                    db.commit_prepared(&commit, old).await.unwrap(),
+                    CommitSeq(3)
+                );
+                let mut current = WriteBatch::new(R);
+                current.add_edge(EId(5), VId(1), VId(4), vec![]);
+                assert_eq!(db.write(&commit, current).await.unwrap(), CommitSeq(4));
+                let mut floors = SymbolCatalog::default();
+                floors.reserve_through(CatalogSymbol::Property(PropertyKeyId(99)));
+                assert_eq!(
+                    db.register_symbols(&commit, &floors).await.unwrap(),
+                    CommitSeq(5)
+                );
+                drop(db);
+
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let retained = db.delta_index().unwrap().clone();
+                assert!(db.symbol_catalog_at(CommitSeq::ORIGIN).is_err());
+                let (restored, outcome) = family.load(&mut db, &commit, &query, relation).await;
+                assert!(matches!(
+                    outcome,
+                    DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq: CommitSeq(1),
+                        head_seq: CommitSeq(5),
+                        commits_replayed: 4,
+                        touched_vertices: 0,
+                        ..
+                    }
+                ));
+                assert_eq!(db.delta_index().unwrap(), &retained);
+                assert!(
+                    db.symbol_catalog_at(CommitSeq::ORIGIN).is_err(),
+                    "numeric-lineage evidence must not invent historical name availability"
+                );
+                family.check(
+                    &db,
+                    &query,
+                    &restored,
+                    relation,
+                    &[
+                        (1, 1, 2, 2, 2.0 / 3.0),
+                        (2, 2, 2, 1, 1.0),
+                        (3, 3, 2, 2, 2.0 / 3.0),
+                        (4, 4, 2, 1, 1.0),
+                    ],
+                );
+
+                // Ended on a catalog tick: the very next current-epoch graph
+                // write must maintain the restored arrangement, not stale it.
+                let mut cyclic = WriteBatch::new(R);
+                cyclic.add_edge(EId(6), VId(4), VId(2), vec![]);
+                assert_eq!(db.write(&commit, cyclic).await.unwrap(), CommitSeq(6));
+                let cyclic_values = [
+                    (1, 1, 3, 3, 1.0),
+                    (2, 2, 3, 3, 1.0),
+                    (3, 2, 3, 3, 1.0),
+                    (4, 2, 3, 3, 1.0),
+                ];
+                family.check(&db, &query, &restored, relation, &cyclic_values);
+                let mut old = WriteBatch::new(R);
+                old.add_edge(EId(7), VId(4), VId(1), vec![]);
+                let old = db.prepare_write(old).unwrap();
+                let mut later = SymbolCatalog::default();
+                later
+                    .bind_all([("Later", CatalogSymbol::Label(LabelId(2)))])
+                    .unwrap();
+                assert_eq!(
+                    db.register_symbols(&commit, &later).await.unwrap(),
+                    CommitSeq(7)
+                );
+                family.check(&db, &query, &restored, relation, &cyclic_values);
+                assert_eq!(
+                    db.commit_prepared(&commit, old).await.unwrap(),
+                    CommitSeq(8)
+                );
+                family.check(
+                    &db,
+                    &query,
+                    &restored,
+                    relation,
+                    &[
+                        (1, 1, 3, 3, 1.0),
+                        (2, 1, 3, 3, 1.0),
+                        (3, 1, 3, 3, 1.0),
+                        (4, 1, 3, 3, 1.0),
+                    ],
+                );
+                let mut deletion = WriteBatch::new(S);
+                deletion.delete_vertex(VId(3));
+                assert_eq!(db.write(&commit, deletion).await.unwrap(), CommitSeq(9));
+                let final_values = [(1, 1, 2, 1, 1.0), (2, 2, 2, 1, 1.0), (4, 1, 2, 1, 1.0)];
+                family.check(&db, &query, &restored, relation, &final_values);
+                drop(db);
+
+                // The numeric evidence is an optional opened-lineage cache.
+                // A second cold open reconstructs it from authenticated history.
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let retained = db.delta_index().unwrap().clone();
+                let (restored, outcome) = family.load(&mut db, &commit, &query, relation).await;
+                assert!(matches!(
+                    outcome,
+                    DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq: CommitSeq(1),
+                        head_seq: CommitSeq(9),
+                        commits_replayed: 8,
+                        touched_vertices: 0,
+                        ..
+                    }
+                ));
+                assert_eq!(db.delta_index().unwrap(), &retained);
+                assert!(db.symbol_catalog_at(CommitSeq::ORIGIN).is_err());
+                family.check(&db, &query, &restored, relation, &final_values);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

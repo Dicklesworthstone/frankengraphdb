@@ -13,6 +13,7 @@ use fgdb_strata::catalog::{
     CatalogError, CatalogRef, SchemaCatalog, SchemaTransition, SchemaTransitionVersion,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Available only within the full, lease-owning replay of a configured donor recovery.
 #[derive(Clone, Copy)]
@@ -53,11 +54,17 @@ fn unavailable_archive_object(error: &StoreError) -> bool {
     use fgdb_strata::store::ExtentError;
     match error {
         StoreError::Io(error) => fgdb_chronicle::commit::donor::retry_donor_read(error),
-        StoreError::IdentityMismatch { .. } | StoreError::MalformedCatalog(_)
+        StoreError::IdentityMismatch { .. }
+        | StoreError::MalformedCatalog(_)
         | StoreError::ObjectTooLarge { .. }
-        | StoreError::Extent(ExtentError::AuthenticationFailed | ExtentError::MalformedHeader
-            | ExtentError::InsufficientSymbols { .. } | ExtentError::MerkleMismatch
-            | ExtentError::PlaintextTooLarge { .. } | ExtentError::FrameOutOfBounds { .. }) => true,
+        | StoreError::Extent(
+            ExtentError::AuthenticationFailed
+            | ExtentError::MalformedHeader
+            | ExtentError::InsufficientSymbols { .. }
+            | ExtentError::MerkleMismatch
+            | ExtentError::PlaintextTooLarge { .. }
+            | ExtentError::FrameOutOfBounds { .. },
+        ) => true,
         _ => false,
     }
 }
@@ -146,6 +153,15 @@ struct AdmittedCatalogGeneration {
     transition: Option<SchemaTransitionVersion>,
 }
 
+/// Numeric topology needs the exact transition identity, not the historical
+/// catalog's names. Only complete authenticated origin audits populate this
+/// compact evidence; later generations inherit it through apply_entries.
+#[derive(Clone, Copy, Debug)]
+struct AdmittedTopologyTransition {
+    transition: SchemaTransitionVersion,
+    after: CatalogRef,
+}
+
 /// Names and their root travel with the same immutable snapshot as the graph.
 #[derive(Clone, Debug)]
 pub(super) struct SchemaState {
@@ -155,6 +171,10 @@ pub(super) struct SchemaState {
     // overflow the stack when a long-lived handle releases its history.
     history: Arc<BTreeMap<CommitSeq, AdmittedCatalogGeneration>>,
     origin_available: bool,
+    // Learning numeric compatibility never grants historical catalog access.
+    // A shared monotonic cache avoids cloning the graph snapshot and survives
+    // validated successor publications without becoming a second authority.
+    topology_lineage: Arc<OnceLock<BTreeMap<CommitSeq, AdmittedTopologyTransition>>>,
 }
 
 impl SchemaState {
@@ -164,6 +184,7 @@ impl SchemaState {
             catalog: Arc::new(SchemaCatalog::empty(GRAPH, BRANCH)),
             history: Arc::new(BTreeMap::new()),
             origin_available: true,
+            topology_lineage: Arc::new(OnceLock::new()),
         }
     }
 
@@ -176,11 +197,13 @@ impl SchemaState {
                 catalog: Arc::clone(&generation.catalog),
                 history: Arc::clone(&self.history),
                 origin_available: self.origin_available,
+                topology_lineage: Arc::clone(&self.topology_lineage),
             });
         }
         if self.origin_available {
             let mut empty = Self::empty();
             empty.history = Arc::clone(&self.history);
+            empty.topology_lineage = Arc::clone(&self.topology_lineage);
             return Ok(empty);
         }
         Err(invalid(
@@ -221,6 +244,7 @@ impl SchemaState {
             catalog,
             history: Arc::new(history),
             origin_available: false,
+            topology_lineage: Arc::new(OnceLock::new()),
         })
     }
 
@@ -232,8 +256,8 @@ impl SchemaState {
     /// check does not replace marker or payload authentication.
     ///
     /// Only apply_entries records a transition after validating both catalog
-    /// generations and the ordered predecessor. Root-only opens deliberately
-    /// lack that evidence; checkpoint catch-up retains its rebuild fallback.
+    /// generations and the ordered predecessor. Root-only opens have no such
+    /// evidence until a complete authenticated audit fills the numeric cache.
     pub(super) fn admits_name_only_delta(&self, batch: &LogicalDeltaBatch) -> bool {
         let [coordinate] = batch.coordinate_entries() else {
             return false;
@@ -252,7 +276,23 @@ impl SchemaState {
         let Some(basis) = sequence.0.checked_sub(1).map(CommitSeq) else {
             return false;
         };
-        let Some(generation) = self.history.get(&basis) else {
+        let admitted = self
+            .history
+            .get(&basis)
+            .filter(|generation| {
+                generation.catalog.epoch() == generation.reference.epoch
+                    && generation.catalog.changed_after() == basis
+            })
+            .and_then(|generation| {
+                generation
+                    .transition
+                    .map(|transition| AdmittedTopologyTransition {
+                        transition,
+                        after: generation.reference,
+                    })
+            })
+            .or_else(|| self.topology_lineage.get()?.get(&basis).copied());
+        let Some(admitted) = admitted else {
             return false;
         };
         batch.frontier() == sequence
@@ -261,22 +301,24 @@ impl SchemaState {
             && coordinate.schema_transition == Some(*transition_oid)
             && coordinate.schema_epoch == *before_epoch
             && before_epoch.0.checked_add(1) == Some(after_epoch.0)
-            && generation.transition == Some(SchemaTransitionVersion(*transition_oid))
-            && generation.reference.epoch == *after_epoch
-            && generation.catalog.epoch() == *after_epoch
+            && admitted.transition == SchemaTransitionVersion(*transition_oid)
+            && admitted.after.epoch == *after_epoch
             && after_epoch.0 <= self.catalog.epoch().0
-            && generation.catalog.changed_after() == basis
     }
 
-    /// Attest a live committed topology input after publication has verified
-    /// its batch and installed the resulting catalog. A root loaded without
-    /// its catalog history cannot certify the full lineage.
+    pub(super) fn has_topology_lineage(&self) -> bool {
+        self.origin_available || self.topology_lineage.get().is_some()
+    }
+
+    /// Attest an authenticated committed topology input using retained catalog
+    /// history or the complete numeric-lineage audit. A root alone cannot
+    /// certify compatibility; this never grants historical name resolution.
     pub(super) fn topology_compatibility<'a>(
         &self,
         cx: &CommitCx,
         batch: &'a LogicalDeltaBatch,
     ) -> Option<CommittedSchemaCompatibility<'a>> {
-        if !self.origin_available {
+        if !self.has_topology_lineage() {
             return None;
         }
         let has_catalog_effect = batch
@@ -330,10 +372,24 @@ impl SchemaState {
         predecessor: Option<MarkerRef>,
         archives: Option<ArchiveDonors<'_>>,
     ) -> Result<Self, RebuildError> {
+        self.apply_entries_controlled(cx, store, coordinates, predecessor, archives, || Ok(()))
+            .await
+    }
+
+    async fn apply_entries_controlled<V: Vfs>(
+        &self,
+        cx: &CommitCx,
+        store: &BlockStore<V>,
+        coordinates: &[CoordinateEntry],
+        predecessor: Option<MarkerRef>,
+        archives: Option<ArchiveDonors<'_>>,
+        mut checkpoint: impl FnMut() -> Result<(), RebuildError> + Send,
+    ) -> Result<Self, RebuildError> {
         let mut next = self.clone();
         let mut transitioned = false;
         for coordinate in coordinates {
             cx.checkpoint().map_err(RebuildError::Interrupted)?;
+            checkpoint()?;
             if (coordinate.graph, coordinate.branch) != (GRAPH, BRANCH) {
                 continue;
             }
@@ -383,11 +439,13 @@ impl SchemaState {
                     );
                     let version = SchemaTransitionVersion(transition_oid);
                     let local = read_transition.await;
+                    checkpoint()?;
                     let fetch: crate::SendFuture<'_, _> =
                         Box::pin(recover_missing(local, archives, |repl, directory| {
                             store.read_archive_transition(repl, directory, version)
                         }));
                     let (transition, restore_transition) = fetch.await?;
+                    checkpoint()?;
                     if (transition.graph, transition.branch) != (GRAPH, BRANCH)
                         || transition.apply_basis != predecessor
                         || transition.before != self.reference
@@ -400,11 +458,13 @@ impl SchemaState {
                     let read_catalog: crate::SendFuture<'_, _> =
                         Box::pin(store.get_catalog(cx, transition.after.root));
                     let local = read_catalog.await;
+                    checkpoint()?;
                     let fetch: crate::SendFuture<'_, _> =
                         Box::pin(recover_missing(local, archives, |repl, directory| {
                             store.read_archive_catalog(repl, directory, transition.after.root)
                         }));
                     let (catalog, restore_catalog) = fetch.await?;
+                    checkpoint()?;
                     if catalog.epoch() != transition.after.epoch {
                         return Err(invalid("catalog object and transition epochs disagree"));
                     }
@@ -414,6 +474,7 @@ impl SchemaState {
                         .map_err(|error| {
                             RebuildError::Store(StoreError::MalformedCatalog(error))
                         })?;
+                    checkpoint()?;
                     // Only a locally authenticated schema row can reach these
                     // writes, after its basis, epochs and full successor were
                     // validated. Publish dependencies first through the ordinary
@@ -425,6 +486,7 @@ impl SchemaState {
                         if write.await? != transition.after.root {
                             return Err(invalid("restored catalog changed identity"));
                         }
+                        checkpoint()?;
                     }
                     if restore_transition {
                         let write: crate::SendFuture<'_, _> =
@@ -432,6 +494,7 @@ impl SchemaState {
                         if write.await? != version {
                             return Err(invalid("restored schema transition changed identity"));
                         }
+                        checkpoint()?;
                     }
                     let catalog = Arc::new(catalog);
                     let mut history = Arc::clone(&self.history);
@@ -448,6 +511,7 @@ impl SchemaState {
                         catalog,
                         history,
                         origin_available: self.origin_available,
+                        topology_lineage: Arc::clone(&self.topology_lineage),
                     };
                     transitioned = true;
                 }
@@ -474,6 +538,93 @@ impl SchemaState {
             Arc::make_mut(&mut next.history).clear();
         }
         *self = next;
+        Ok(())
+    }
+}
+
+/// Private bounded-history audit for numeric topology. The replay owner
+/// authenticates every complete batch and charges each pull/row plus retained
+/// transition entries before calling this adapter. Only the current catalog
+/// and compact exact transition identities survive between pulls.
+pub(super) struct TopologyLineageAudit {
+    schema: SchemaState,
+    through: CommitSeq,
+    transitions: BTreeMap<CommitSeq, AdmittedTopologyTransition>,
+}
+
+impl TopologyLineageAudit {
+    pub(super) fn new() -> Self {
+        Self {
+            schema: SchemaState::empty(),
+            through: CommitSeq::ORIGIN,
+            transitions: BTreeMap::new(),
+        }
+    }
+
+    pub(super) async fn apply_batch<V: Vfs>(
+        &mut self,
+        cx: &CommitCx,
+        query: &fgdb_types::QueryCx,
+        store: &BlockStore<V>,
+        batch: &LogicalDeltaBatch,
+        predecessor: Option<MarkerRef>,
+    ) -> Result<(), RebuildError> {
+        if self.through.0.checked_add(1) != Some(batch.commit_seq().0)
+            || batch.frontier() != batch.commit_seq()
+            || predecessor.map_or(CommitSeq::ORIGIN, |marker| marker.commit_seq) != self.through
+        {
+            return Err(invalid(
+                "topology catalog audit is not an origin-contiguous replay",
+            ));
+        }
+        let mut next = self
+            .schema
+            .apply_entries_controlled(
+                cx,
+                store,
+                batch.coordinate_entries(),
+                predecessor,
+                None,
+                || query.checkpoint().map_err(RebuildError::Interrupted),
+            )
+            .await?;
+        for (&basis, generation) in next.history.iter() {
+            let Some(transition) = generation.transition else {
+                return Err(invalid(
+                    "topology catalog audit lacks a validated transition",
+                ));
+            };
+            self.transitions.insert(
+                basis,
+                AdmittedTopologyTransition {
+                    transition,
+                    after: generation.reference,
+                },
+            );
+        }
+        if !next.history.is_empty() {
+            Arc::make_mut(&mut next.history).clear();
+        }
+        self.schema = next;
+        self.through = batch.commit_seq();
+        Ok(())
+    }
+
+    /// Publish evidence only after the full audit reaches the exact selected
+    /// head and catalog root. This never replaces snapshot/history state.
+    pub(super) fn finish(
+        self,
+        expected: &SchemaState,
+        head: CommitSeq,
+    ) -> Result<(), RebuildError> {
+        if self.through != head || self.schema.reference != expected.reference {
+            return Err(invalid(
+                "topology catalog audit disagrees with the selected generation",
+            ));
+        }
+        // Another owner sharing this exact lineage may already have installed
+        // valid evidence. OnceLock preserves that first complete proof.
+        let _ = expected.topology_lineage.set(self.transitions);
         Ok(())
     }
 }
@@ -1121,6 +1272,175 @@ mod tests {
                 .unwrap();
             assert!(!loaded.admits_name_only_delta(&first_batch));
             assert!(!loaded.admits_name_only_delta(&last_batch));
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn topology_lineage_audit_keeps_exact_proofs_separate_from_historical_catalogs() {
+        async fn audit_to(
+            db: &mut Database<MemVfs>,
+            cx: &CommitCx,
+            query: &fgdb_types::QueryCx,
+            through: CommitSeq,
+        ) -> TopologyLineageAudit {
+            let mut audit = TopologyLineageAudit::new();
+            let mut cursor = db.delta_replay(CommitSeq::ORIGIN, through).unwrap();
+            while let Some(batch) = db.next_delta_replay(cx, &mut cursor).await.unwrap() {
+                audit
+                    .apply_batch(
+                        cx,
+                        query,
+                        &db.store,
+                        &batch,
+                        marker_at(db.coordinator.chain(), CommitSeq(batch.commit_seq().0 - 1)),
+                    )
+                    .await
+                    .unwrap();
+                assert!(audit.schema.history.is_empty());
+            }
+            audit
+        }
+
+        let ((), report) = run_async_under_lab(0x5ca1_0022, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let cx = contexts.commit();
+            let query = contexts.query();
+            let mut db = Database::open_memory(&cx, keys()).await.unwrap();
+            let first = db.register_symbols(&cx, &bindings()).await.unwrap();
+            let first_reference = db.snapshot.schema.reference;
+            let first_batch = db.snapshot.delta_index.get(first).unwrap().clone();
+            db.write(&cx, vertex(1, 1)).await.unwrap();
+            let mut floors = SymbolCatalog::default();
+            floors.reserve_through(CatalogSymbol::Property(PropertyKeyId(99)));
+            let changed = db.register_symbols(&cx, &floors).await.unwrap();
+            let changed_batch = db.snapshot.delta_index.get(changed).unwrap().clone();
+            let head = db.write(&cx, vertex(2, 2)).await.unwrap();
+            let loaded = SchemaState::load(&cx, &db.store, db.snapshot.schema.reference, head)
+                .await
+                .unwrap();
+            let history = Arc::clone(&loaded.history);
+            assert!(!loaded.has_topology_lineage());
+            assert!(loaded.at(CommitSeq::ORIGIN).is_err());
+            assert!(loaded.topology_compatibility(&cx, &first_batch).is_none());
+
+            // A valid prefix is insufficient, even when its last epoch already
+            // equals the current one: the complete selected head is required.
+            assert!(
+                audit_to(&mut db, &cx, &query, changed)
+                    .await
+                    .finish(&loaded, head)
+                    .is_err()
+            );
+            assert!(!loaded.has_topology_lineage());
+            let wrong_root = SchemaState::load(&cx, &db.store, first_reference, head)
+                .await
+                .unwrap();
+            assert!(
+                audit_to(&mut db, &cx, &query, head)
+                    .await
+                    .finish(&wrong_root, head)
+                    .is_err()
+            );
+            assert!(!wrong_root.has_topology_lineage());
+
+            // A suffix cannot masquerade as origin evidence. A damaged
+            // authoritative transition remains an error, not a cache miss.
+            let mut skipped = TopologyLineageAudit::new();
+            assert!(
+                skipped
+                    .apply_batch(
+                        &cx,
+                        &query,
+                        &db.store,
+                        &changed_batch,
+                        marker_at(db.coordinator.chain(), CommitSeq(changed.0 - 1)),
+                    )
+                    .await
+                    .is_err()
+            );
+            let mut coordinates = first_batch.coordinate_entries().to_vec();
+            let missing = fgdb_types::ids::ObjectId([0xd7; 32]);
+            coordinates[0].schema_transition = Some(missing);
+            let DeltaRow::Schema { transition_oid, .. } = &mut coordinates[0].rows[0] else {
+                unreachable!("the fixture starts with a committed catalog transition");
+            };
+            *transition_oid = missing;
+            let forged = LogicalDeltaBatch::from_parts_for_test(
+                coordinates,
+                *first_batch.source_template_digest(),
+                first_batch.commit_marker_identity(),
+                first,
+                first,
+            );
+            assert!(
+                TopologyLineageAudit::new()
+                    .apply_batch(&cx, &query, &db.store, &forged, None)
+                    .await
+                    .is_err()
+            );
+            assert!(!loaded.has_topology_lineage());
+
+            audit_to(&mut db, &cx, &query, head)
+                .await
+                .finish(&loaded, head)
+                .unwrap();
+            assert!(loaded.has_topology_lineage());
+            assert!(!loaded.origin_available);
+            assert!(Arc::ptr_eq(&loaded.history, &history));
+            assert!(loaded.at(CommitSeq::ORIGIN).is_err());
+            for batch in [&first_batch, &changed_batch] {
+                let proof = loaded.topology_compatibility(&cx, batch).unwrap();
+                assert!(proof.matches_batch(batch));
+                let copied = (*batch).clone();
+                assert!(!proof.matches_batch(&copied));
+            }
+            assert!(!loaded.admits_name_only_delta(&forged));
+            let wrong_cut = LogicalDeltaBatch::from_parts_for_test(
+                first_batch.coordinate_entries().to_vec(),
+                *first_batch.source_template_digest(),
+                first_batch.commit_marker_identity(),
+                changed,
+                changed,
+            );
+            assert!(!loaded.admits_name_only_delta(&wrong_cut));
+            let mut coordinates = changed_batch.coordinate_entries().to_vec();
+            coordinates[0].schema_epoch.0 += 1;
+            let wrong_epoch = LogicalDeltaBatch::from_parts_for_test(
+                coordinates,
+                *changed_batch.source_template_digest(),
+                changed_batch.commit_marker_identity(),
+                changed,
+                changed,
+            );
+            assert!(!loaded.admits_name_only_delta(&wrong_epoch));
+
+            // Only a validated catalog successor inherits the learned proof.
+            // Numeric continuity does not make an older catalog selectable.
+            let mut later = SymbolCatalog::default();
+            later
+                .bind("Later", CatalogSymbol::Label(LabelId(8)))
+                .unwrap();
+            let next = db.register_symbols(&cx, &later).await.unwrap();
+            let next_batch = db.snapshot.delta_index.get(next).unwrap();
+            let successor = loaded
+                .apply_entries(
+                    &cx,
+                    &db.store,
+                    next_batch.coordinate_entries(),
+                    marker_at(db.coordinator.chain(), head),
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                &successor.topology_lineage,
+                &loaded.topology_lineage
+            ));
+            assert!(successor.topology_compatibility(&cx, next_batch).is_some());
+            assert!(successor.admits_name_only_delta(&first_batch));
+            assert!(!successor.origin_available);
+            assert!(successor.at(CommitSeq::ORIGIN).is_err());
+            assert!(loaded.topology_compatibility(&cx, next_batch).is_none());
         });
         assert!(report.lab_test_passed(), "{report:?}");
     }

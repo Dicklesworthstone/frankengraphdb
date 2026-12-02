@@ -659,6 +659,109 @@ impl<V: Vfs + Clone> Database<V> {
         Ok(self.store_standing_query(StandingQuery::Reachability(Box::new(query))))
     }
 
+    /// Lazily authenticate numeric catalog lineage only after a strict
+    /// checkpoint successor needs compatibility evidence. Normal same-epoch
+    /// tails and unchanged-head restores never enter this origin replay.
+    ///
+    /// This is O(retained history), not O(delta). It scans no base graph and
+    /// installs no historical catalog or delta window. Every pull, observed
+    /// row and compact transition entry spends the restore's existing meter.
+    fn authenticate_checkpoint_topology<'a>(
+        &'a mut self,
+        commit: &'a CommitCx,
+        query: &'a QueryCx,
+        policy: GqlQueryPolicy,
+        stats: &'a mut StandingQueryStats,
+    ) -> crate::SendFuture<'a, Result<(), crate::DerivedCheckpointError>> {
+        Box::pin(async move {
+            use crate::{DeltaReplayError, DerivedCheckpointError};
+
+            if self.snapshot.schema.has_topology_lineage() {
+                return Ok(());
+            }
+            let head = self.frontier().map_err(DerivedCheckpointError::Read)?;
+            let mut cursor = self.delta_replay(CommitSeq::ORIGIN, head)?;
+            let mut audit = crate::schema_catalog::TopologyLineageAudit::new();
+            while !cursor.is_exhausted() {
+                // Charge before I/O, even if the capsule contains no selected
+                // topology. No callback or meter is held across suspension.
+                query.with_restriction(|| {
+                    let mut checkpoint = || {
+                        query
+                            .checkpoint()
+                            .map_err(|_| StandingQueryFailure::Interrupted)
+                    };
+                    let mut meter = Meter {
+                        policy,
+                        stats: *stats,
+                        checkpoint: &mut checkpoint,
+                    };
+                    let result = meter.charge(ZSetEvent::Work);
+                    *stats = meter.stats;
+                    result
+                        .map_err(StandingQueryError::Maintenance)
+                        .map_err(DerivedCheckpointError::Standing)
+                })?;
+                let expected = CommitSeq(cursor.position().0 + 1);
+                let batch = self
+                    .next_delta_replay(commit, &mut cursor)
+                    .await?
+                    .ok_or(DeltaReplayError::Gap { expected })?;
+                query.with_restriction(|| {
+                    let mut checkpoint = || {
+                        query
+                            .checkpoint()
+                            .map_err(|_| StandingQueryFailure::Interrupted)
+                    };
+                    let mut meter = Meter {
+                        policy,
+                        stats: *stats,
+                        checkpoint: &mut checkpoint,
+                    };
+                    let result = (|| {
+                        recursive::observe_batch(&batch, &mut meter)?;
+                        for coordinate in batch.coordinate_entries() {
+                            if coordinate.schema_transition.is_some() {
+                                // Private audit generation and retained compact
+                                // transition evidence are separate entries.
+                                meter.charge(ZSetEvent::ScratchEntry)?;
+                                meter.charge(ZSetEvent::ScratchEntry)?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    *stats = meter.stats;
+                    result
+                        .map_err(StandingQueryError::Maintenance)
+                        .map_err(DerivedCheckpointError::Standing)
+                })?;
+                audit
+                    .apply_batch(
+                        commit,
+                        query,
+                        &self.store,
+                        &batch,
+                        crate::schema_catalog::marker_at(
+                            self.coordinator.chain(),
+                            CommitSeq(batch.commit_seq().0 - 1),
+                        ),
+                    )
+                    .await
+                    .map_err(DeltaReplayError::from)?;
+                query
+                    .checkpoint()
+                    .map_err(DerivedCheckpointError::Interrupted)?;
+            }
+            query
+                .checkpoint()
+                .map_err(DerivedCheckpointError::Interrupted)?;
+            audit
+                .finish(&self.snapshot.schema, head)
+                .map_err(DeltaReplayError::from)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn export_standing_reachability_checkpoint(
         &self,
         cx: &QueryCx,
@@ -738,11 +841,34 @@ impl<V: Vfs + Clone> Database<V> {
             query_cx
                 .checkpoint()
                 .map_err(DerivedCheckpointError::Interrupted)?;
+            let topology = self
+                .snapshot
+                .schema
+                .topology_compatibility(commit_cx, &batch);
             if !state
-                .apply_checkpoint_successor(commit_cx, query_cx, &batch)
+                .apply_checkpoint_successor(commit_cx, query_cx, &batch, topology.as_ref())
                 .map_err(DerivedCheckpointError::Standing)?
             {
-                return Ok(None);
+                if self.snapshot.schema.has_topology_lineage() {
+                    return Ok(None);
+                }
+                self.authenticate_checkpoint_topology(
+                    commit_cx,
+                    query_cx,
+                    policy,
+                    &mut state.stats,
+                )
+                .await?;
+                let topology = self
+                    .snapshot
+                    .schema
+                    .topology_compatibility(commit_cx, &batch);
+                if !state
+                    .apply_checkpoint_successor(commit_cx, query_cx, &batch, topology.as_ref())
+                    .map_err(DerivedCheckpointError::Standing)?
+                {
+                    return Ok(None);
+                }
             }
         }
         let boundary = crate::empty_delta_window_at(commit_cx, &self.coordinator, target_head)

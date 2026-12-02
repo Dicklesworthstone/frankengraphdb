@@ -202,6 +202,7 @@ impl State {
         commit: &CommitCx,
         query: &QueryCx,
         batch: &LogicalDeltaBatch,
+        topology: Option<&CommittedSchemaCompatibility<'_>>,
     ) -> Result<bool, StandingQueryError> {
         query
             .checkpoint()
@@ -217,10 +218,13 @@ impl State {
                 stats: self.stats,
                 checkpoint: &mut checkpoint,
             };
-            match self.maintain(commit, batch, None, &mut meter) {
+            let result = self.maintain(commit, batch, topology, &mut meter);
+            // A strict schema refusal may trigger an authenticated retry. Its
+            // input/kernel guards roll back; its resource debits do not.
+            self.stats = meter.stats;
+            match result {
                 Ok(()) => {
                     self.frontier = batch.commit_seq();
-                    self.stats = meter.stats;
                     Ok(true)
                 }
                 Err(StandingQueryFailure::InvalidDelta) => Ok(false),
@@ -317,11 +321,23 @@ impl<V: Vfs + Clone> Database<V> {
                     expected: CommitSeq(state.frontier.0 + 1),
                 },
             )?;
+            let topology = self.snapshot.schema.topology_compatibility(commit, &batch);
             if !state
-                .apply_checkpoint_successor(commit, query, &batch)
+                .apply_checkpoint_successor(commit, query, &batch, topology.as_ref())
                 .map_err(DerivedCheckpointError::Standing)?
             {
-                return Ok(None);
+                if self.snapshot.schema.has_topology_lineage() {
+                    return Ok(None);
+                }
+                self.authenticate_checkpoint_topology(commit, query, policy, &mut state.stats)
+                    .await?;
+                let topology = self.snapshot.schema.topology_compatibility(commit, &batch);
+                if !state
+                    .apply_checkpoint_successor(commit, query, &batch, topology.as_ref())
+                    .map_err(DerivedCheckpointError::Standing)?
+                {
+                    return Ok(None);
+                }
             }
         }
         let boundary = crate::empty_delta_window_at(commit, &self.coordinator, target)
@@ -344,5 +360,252 @@ impl<V: Vfs + Clone> Database<V> {
         state: State,
     ) -> Result<StandingQueryHandle, StandingQueryError> {
         self.store_standing_components(cx, state)
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use crate::{DatabaseKeys, MemVfs, WriteBatch};
+    use asupersync::lab::run_async_under_lab;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::{LabelId, PropertyKeyId};
+    use fgdb_types::context::SimulationCheckpointProbe;
+    use fgdb_types::{DatabaseSecurityNamespaceId, EId, PurposeContexts};
+    use std::sync::Arc;
+
+    const RELATION: RelationId = RelationId(1);
+
+    fn keys() -> DatabaseKeys {
+        DatabaseKeys::new(
+            [0xc1; 32],
+            DatabaseSecurityNamespaceId([0xc2; 32]),
+            [0xc3; 32],
+        )
+    }
+
+    fn policy(work: u64, scratch: u64) -> GqlQueryPolicy {
+        GqlQueryPolicy::new(0, 100, work, scratch)
+    }
+
+    fn seed() -> WriteBatch {
+        let mut batch = WriteBatch::new(RELATION);
+        for vertex in 1..=3 {
+            batch.create_vertex(VId(vertex), vec![], vec![]);
+        }
+        batch.add_edge(EId(1), VId(1), VId(2), vec![]);
+        batch
+    }
+
+    #[test]
+    fn private_catalog_audit_is_cumulative_cancel_safe_and_leaves_snapshot_history_untouched() {
+        #[derive(Clone, Copy)]
+        enum Refusal {
+            Work,
+            Scratch,
+            Cancel(usize),
+        }
+
+        let ((), report) = run_async_under_lab(0x6363_6421, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let vfs = MemVfs::new().unwrap();
+            let mut db =
+                Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                    .await
+                    .unwrap();
+            db.write(&commit, seed()).await.unwrap();
+            let mut names = SymbolCatalog::default();
+            names
+                .bind("Node", CatalogSymbol::Label(LabelId(1)))
+                .unwrap();
+            db.register_symbols(&commit, &names).await.unwrap();
+            let mut edge = WriteBatch::new(RELATION);
+            edge.add_edge(EId(2), VId(2), VId(3), vec![]);
+            db.write(&commit, edge).await.unwrap();
+            let mut floors = SymbolCatalog::default();
+            floors.reserve_through(CatalogSymbol::Property(PropertyKeyId(99)));
+            db.register_symbols(&commit, &floors).await.unwrap();
+            drop(db);
+
+            let initial = StandingQueryStats {
+                work_units: 7,
+                scratch_entries: 11,
+                ..StandingQueryStats::default()
+            };
+            let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                .await
+                .unwrap();
+            assert!(!db.snapshot.schema.has_topology_lineage());
+            let snapshot = Arc::clone(&db.snapshot);
+            let window = db.delta_index().unwrap().clone();
+            let probe = Arc::new(SimulationCheckpointProbe::new(None));
+            let observed = query.with_checkpoint_probe(Arc::clone(&probe));
+            let mut used = initial;
+            db.authenticate_checkpoint_topology(
+                &commit,
+                &observed,
+                policy(1_000_000, 1_000_000),
+                &mut used,
+            )
+            .await
+            .unwrap();
+            assert!(used.work_units > initial.work_units);
+            assert!(used.scratch_entries > initial.scratch_entries);
+            assert!(used.delta_rows > 0);
+            assert!(db.snapshot.schema.has_topology_lineage());
+            assert!(db.snapshot.schema.at(CommitSeq::ORIGIN).is_err());
+            assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
+            assert_eq!(db.delta_index().unwrap(), &window);
+            assert!(db.standing_queries.is_empty());
+            let calls = probe.calls();
+            assert!(calls > 2);
+            drop(snapshot);
+            drop(db);
+
+            let mut refusals = vec![Refusal::Work, Refusal::Scratch];
+            refusals.extend((1..=calls).map(Refusal::Cancel));
+            for refusal in refusals {
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let snapshot = Arc::clone(&db.snapshot);
+                let window = db.delta_index().unwrap().clone();
+                let limit = match refusal {
+                    Refusal::Work => policy(used.work_units - 1, used.scratch_entries),
+                    Refusal::Scratch => policy(used.work_units, used.scratch_entries - 1),
+                    Refusal::Cancel(_) => policy(used.work_units, used.scratch_entries),
+                };
+                let stop = match refusal {
+                    Refusal::Cancel(stop) => Some(stop),
+                    _ => None,
+                };
+                let interrupted =
+                    query.with_checkpoint_probe(Arc::new(SimulationCheckpointProbe::new(stop)));
+                let mut stats = initial;
+                let error = db
+                    .authenticate_checkpoint_topology(&commit, &interrupted, limit, &mut stats)
+                    .await
+                    .unwrap_err();
+                match refusal {
+                    Refusal::Work => assert!(matches!(
+                        error,
+                        DerivedCheckpointError::Standing(StandingQueryError::Maintenance(
+                            StandingQueryFailure::WorkBudget
+                        ))
+                    )),
+                    Refusal::Scratch => assert!(matches!(
+                        error,
+                        DerivedCheckpointError::Standing(StandingQueryError::Maintenance(
+                            StandingQueryFailure::ScratchBudget
+                        ))
+                    )),
+                    Refusal::Cancel(_) => assert!(matches!(
+                        error,
+                        DerivedCheckpointError::Interrupted(_)
+                            | DerivedCheckpointError::Standing(StandingQueryError::Maintenance(
+                                StandingQueryFailure::Interrupted
+                            ))
+                    )),
+                }
+                assert!(stats.work_units >= initial.work_units);
+                assert!(stats.scratch_entries >= initial.scratch_entries);
+                assert!(!db.snapshot.schema.has_topology_lineage());
+                assert!(db.snapshot.schema.at(CommitSeq::ORIGIN).is_err());
+                assert!(Arc::ptr_eq(&snapshot, &db.snapshot));
+                assert_eq!(db.delta_index().unwrap(), &window);
+                assert!(db.standing_queries.is_empty());
+            }
+
+            let mut db = Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                .await
+                .unwrap();
+            let mut exact = initial;
+            db.authenticate_checkpoint_topology(
+                &commit,
+                &query,
+                policy(used.work_units, used.scratch_entries),
+                &mut exact,
+            )
+            .await
+            .unwrap();
+            assert_eq!(exact, used);
+            // Evidence is monotonic on this opened lineage: a later request
+            // does not repeat the audit or replace its historical catalog.
+            db.authenticate_checkpoint_topology(&commit, &query, policy(0, 0), &mut exact)
+                .await
+                .unwrap();
+            assert_eq!(exact, used);
+            assert!(db.snapshot.schema.at(CommitSeq::ORIGIN).is_err());
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn root_only_unchanged_and_same_epoch_checkpoint_tails_do_not_audit_origin() {
+        let ((), report) = run_async_under_lab(0x6363_6422, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let commit = contexts.commit();
+            let query = contexts.query();
+            let vfs = MemVfs::new().unwrap();
+            let mut db =
+                Database::create_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                    .await
+                    .unwrap();
+            let mut names = SymbolCatalog::default();
+            names
+                .bind("Node", CatalogSymbol::Label(LabelId(1)))
+                .unwrap();
+            db.register_symbols(&commit, &names).await.unwrap();
+            let watermark = db.write(&commit, seed()).await.unwrap();
+            let handle = db
+                .register_standing_components(
+                    &query,
+                    RELATION,
+                    GqlQueryPolicy::new(100, 100, 1_000_000, 1_000_000),
+                )
+                .unwrap();
+            db.save_standing_components_checkpoint(&commit, &query, &handle, "strict")
+                .await
+                .unwrap();
+            drop(db);
+
+            for replayed in 0..=1 {
+                let mut db =
+                    Database::open_with_vfs(&commit, vfs.clone(), vfs.database_dir(), keys())
+                        .await
+                        .unwrap();
+                let window = db.delta_index().unwrap().clone();
+                assert!(!db.snapshot.schema.has_topology_lineage());
+                let (_, outcome) = db
+                    .load_or_rebuild_standing_components_checkpoint(
+                        &commit,
+                        &query,
+                        "strict",
+                        RELATION,
+                        policy(1_000_000, 1_000_000),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    crate::DerivedCheckpointOutcome::CatchUp {
+                        watermark_seq,
+                        commits_replayed,
+                        ..
+                    } if watermark_seq == watermark && commits_replayed == replayed
+                ));
+                assert!(!db.snapshot.schema.has_topology_lineage());
+                assert_eq!(db.delta_index().unwrap(), &window);
+                if replayed == 0 {
+                    let mut edge = WriteBatch::new(RELATION);
+                    edge.add_edge(EId(2), VId(2), VId(3), vec![]);
+                    db.write(&commit, edge).await.unwrap();
+                }
+            }
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
     }
 }
