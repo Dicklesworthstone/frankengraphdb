@@ -249,17 +249,10 @@ fn unsupported(facade: crate::NativeReadClass) -> NativeSpoolError {
 }
 
 // Every branch and correlated body is inspected, including one hidden by an
-// empty input or LIMIT zero. The scoped point reader can expose topology;
-// complete maps and key sets still need a visible-property enumeration owner.
-// Input visibility never grants an output expression unscoped authority.
+// empty input or LIMIT zero. Row-stage metadata uses the scoped point reader,
+// whose complete property/key owners filter stored fields before decoding.
+// Native graph-leaf profiles still require their own admitted projection.
 fn admit(plan: &AsyncSpillSetPlan, facade: crate::NativeReadClass) -> Result<()> {
-    if plan
-        .stages()
-        .iter()
-        .any(|stage| stage.requires_complete_element_metadata())
-    {
-        return Err(unsupported(facade));
-    }
     match plan.source() {
         AsyncSpillSetSourcePlan::Values(_) | AsyncSpillSetSourcePlan::Arguments(_) => Ok(()),
         AsyncSpillSetSourcePlan::Vertex(plan) => {
@@ -394,11 +387,6 @@ fn bind_aggregate(
     default: CommitSeq,
 ) -> Result<(BoundAggregateOrder, CommitSeq)> {
     let bound = bind_aggregate_definition(prepared, params, default, true).map_err(authorized)?;
-    // Full property metadata still needs a complete visible-key reader. The
-    // asynchronous terminal owner supports selected fields and topology only.
-    if bound.definition.output_requires_complete_element_metadata() {
-        return Err(unsupported(prepared.facade_class()));
-    }
     admit(&bound.input, prepared.facade_class())?;
     let at = bound.at;
     Ok((bound, at))
@@ -755,9 +743,9 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> ExternalOrderHost for Host<'_, V,
 
     fn supports_async_aggregate_output_elements(
         &self,
-        definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
+        _definition: &fgdb_gql::spill_aggregate::SpillAggregateDefinition,
     ) -> bool {
-        !definition.output_requires_complete_element_metadata()
+        true
     }
 
     fn project_aggregate_output_async<'a>(

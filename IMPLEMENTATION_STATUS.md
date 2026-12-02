@@ -12,6 +12,44 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Complete cold property metadata in composed queries — qualification pending
+
+Source review 2026-12-01: cold authorized carried-element row stages and
+completed aggregate outputs now await `properties()` and `keys()` for visible
+vertices and edges. Explicit element carriers compose through WITH, UNWIND,
+intermediate groups and correlated CALL, including nested endpoint expressions.
+The reader selects the historical winning record before enumerating its actual
+stored keys. Clearing a property yields an empty map or key list without
+falling back to an older version; hidden or missing elements yield NULL.
+
+Complete property maps filter every stored field through the live property
+scope before value decoding or catalog-name lookup. Key enumeration has its own
+charged key-vector owner: it checks canonical field framing and top-level NULL
+presence without decoding nested values or resolving scalar artifacts. Both
+paths support more than the selected-property reader's sixteen-key capacity,
+subject to the existing record, memory and output limits. A missing catalog
+name refuses only when that present field is authorized and reached.
+
+Point reads preserve the original cut, signed authority, endpoint visibility,
+cumulative node and record allowances and authenticated source reservations.
+Source value/key charges remain live through bounded output copying. Unpolled
+execution is inert; dropping a pending read retires its affine session and
+refunds its memory. Lazy branches avoid unneeded reads, while reached metadata
+still observes errors beneath LIMIT zero. Direct native graph-leaf complete
+metadata projections and graph-reading hidden computed ranks retain their
+existing refusal; point-reader support does not grant those separate owners.
+
+Decoder laws compare complete maps and present-key lists across durable formats,
+wide key sets, masks, NULLs, malformed framing and artifact-bearing values.
+Six new cold integration tests cover historical clear/restore, composed and
+terminal queries, exact and one-short quotas, missing catalog names, lazy and
+empty-page effects, compact keys beside oversized values, and pending-drop
+cleanup. Scoped pinned formatting, whitespace checks and independent source
+reviews completed. Native compilation, Clippy, runtime regressions and integrated
+qualification remain UNRUN: the pinned single-job `asupersync` compiler was
+externally SIGKILLed before first-party diagnostics. Keep
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Fixed typed arguments for atomic CSV imports — qualification pending
 
 Source review 2026-12-01: `fgdb import-csv` accepts the existing `--param` and
@@ -89,13 +127,13 @@ native intermediate groups and recursively admitted correlated CALL bodies.
 Selected-property reads after intermediate groups already used this owner;
 the new capability removes the blanket topology-metadata stage refusal.
 
-Row stages and completed aggregate outputs now share one exhaustive capability
-classifier. Complete element `properties()` and `keys()` still refuse before
-storage or scratch I/O, including nested endpoint results, lazy branches and
-empty pages; metadata on an already carried map remains reader-free. Direct
-graph-leaf profiles keep their existing admission boundaries. Reached topology
-lookups retain the original cut, visibility predicates, cumulative record and
-node allowances, source reservations and affine cancellation behavior.
+Row stages and completed aggregate outputs share one exhaustive capability
+classifier. The complete cold property metadata extension above also admits
+element `properties()` and `keys()` through the scoped point reader; metadata
+on an already carried map remains reader-free. Direct graph-leaf profiles keep
+their existing admission boundaries. Reached topology lookups retain the
+original cut, visibility predicates, cumulative record and node allowances,
+source reservations and affine cancellation behavior.
 
 Parsed-stage laws cover selected fields, topology, maps, nested expressions and
 UNWIND. Cold regression sources cover composed and correlated queries,
@@ -3162,7 +3200,8 @@ effects and exact aggregate values survive output evaluation before DISTINCT,
 ordering and paging.
 
 The cold authorized ordered owner now awaits selected properties and
-`labels`/`type`/`startNode`/`endNode` metadata in completed aggregate outputs.
+`labels`/`type`/`startNode`/`endNode` metadata, complete `properties()` maps and
+value-free `keys()` lists in completed aggregate outputs.
 The exact aggregate evaluator shares its expression semantics with the
 synchronous evaluator instead of narrowing through ordinary row values.
 Reached operands suspend once in their original order; recursive futures are
@@ -3172,12 +3211,13 @@ errors, the historical cut, affine backend ownership and cumulative input plus
 output allowances survive these awaits. The resident owner still retains its
 decoded source graph; the cold owner uses the staged point-read path.
 
-Complete element `properties()` and `keys()` remain unsupported by the cold
-owner and refuse structurally before input or scratch I/O, including endpoint
-results, unreachable branches and LIMIT zero. Intermediate aggregate outputs
-and hidden computed ordering expressions requiring element reads retain their
-existing refusal. This adds neither durable result retention nor a whole-query
-memory bound.
+Complete element maps enumerate the winning record's authorized present fields;
+key lists never decode property values. Both retain their charged source owners
+through output copying. Public intermediate groups project metadata through
+their downstream row stages. Direct element-reading intermediate aggregate
+definitions, native graph-leaf complete metadata projections and hidden computed
+ordering expressions requiring element reads retain their existing refusal.
+This adds neither durable result retention nor a whole-query memory bound.
 
 Resident regression sources cover collected properties, masked metadata,
 hidden or missing carried identities and endpoints, exact cumulative quotas,
@@ -3187,10 +3227,13 @@ and carried identities, wide exact numeric cells, topology metadata, DISTINCT
 and pagination, cumulative node/record exhaustion, lazy effects and unpolled or
 pending output-future destruction. Focused evaluator laws compare exact output
 and private rank values with synchronous evaluation, refuse each control or
-frame-allocation boundary, and check lexical and ownership cleanup. Unsupported
-complete metadata retains refusal before payload or scratch I/O. Scoped pinned
-formatting, whitespace checks and independent source reviews pass; compilation
-and runtime qualification of these additions remain open.
+frame-allocation boundary, and check lexical and ownership cleanup. The complete
+metadata extension adds historical clear/restore, exact quotas, catalog masking,
+lazy empty-page effects, compact keys beside large values and pending-drop
+sources. Unsupported native graph-leaf metadata retains refusal before payload
+or scratch I/O. Scoped pinned formatting, whitespace checks and independent
+source reviews pass; compilation and runtime qualification of these additions
+remain open.
 
 New native/server/FGP regression sources cover exact values, forced partitioning,
 collection order, masked inputs, prepared old/new/old snapshots, flow credit,

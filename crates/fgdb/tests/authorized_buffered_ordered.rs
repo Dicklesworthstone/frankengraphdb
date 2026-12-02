@@ -60,6 +60,9 @@ const T: RelationId = RelationId(9);
 #[path = "authorized_buffered_ordered/vertex_probes.rs"]
 mod vertex_probes;
 
+#[path = "authorized_buffered_ordered/metadata.rs"]
+mod metadata;
+
 fn keys() -> DatabaseKeys {
     DatabaseKeys::new([0xa9; 32], NS, [0xaa; 32])
 }
@@ -1949,78 +1952,22 @@ fn cold_effect_and_cut_admission_precedes_payloads_and_scratch_even_under_empty_
         )
         .await;
         let args = GqlParameters::new();
-        for (text, aggregate) in [
-            (
-                "MATCH (n:L) RETURN n,properties(n) AS fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (n:L) WITH n AS item RETURN properties([item][0]) AS fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (n:L) WITH n AS item RETURN properties(item) AS fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (n:L) WITH n AS item RETURN CASE WHEN true THEN {} ELSE properties([item][0]) END AS fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (a)-[r:R]->(b) RETURN r,properties(b) AS fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN a,r,b,s,c,properties(c) LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (a)-[r:R*1..2]->(b) RETURN a,properties(b) LIMIT 0",
-                false,
-            ),
-            (
-                "UNWIND [] AS item CALL() { MATCH (n:L) WITH n AS carried RETURN properties([carried][0]) AS fields } RETURN fields LIMIT 0",
-                false,
-            ),
-            (
-                "MATCH (n:L) RETURN properties(collect(n)[0]) AS fields LIMIT 0",
-                true,
-            ),
-            (
-                "MATCH (n:L) RETURN keys(collect(n)[0]) AS keys LIMIT 0",
-                true,
-            ),
-            (
-                "MATCH (a)-[r:R]->(b) RETURN properties(startNode(collect(r)[0])) AS fields LIMIT 0",
-                true,
-            ),
-            (
-                "MATCH (a)-[r:R]->(b) RETURN keys(endNode(collect(r)[0])) AS keys LIMIT 0",
-                true,
-            ),
-            (
-                "MATCH (a)-[r:R]->(b) RETURN CASE WHEN true THEN {} \
-                 ELSE properties(startNode(collect(r)[0])) END AS fields LIMIT 0",
-                true,
-            ),
-            (
-                // Whole property maps still require a bounded visible-key
-                // enumerator; an unchosen branch cannot grant that capability.
-                "MATCH (n:L) RETURN CASE WHEN true THEN {} ELSE properties(collect(n)[0]) END AS fields LIMIT 0",
-                true,
-            ),
+        // Complete metadata in carried row stages and completed aggregate
+        // outputs is covered by metadata.rs. These direct native leaf profiles
+        // still lack a complete scan-record projection and must refuse before
+        // I/O; point-reader support alone cannot grant that separate owner.
+        for text in [
+            "MATCH (n:L) RETURN n,properties(n) AS fields LIMIT 0",
+            "MATCH (n:L) RETURN n,keys(n) AS names LIMIT 0",
+            "MATCH (a)-[r:R]->(b) RETURN r,properties(b) AS fields LIMIT 0",
+            "MATCH (a)-[r:R]->(b)-[s:R]->(c) RETURN a,r,b,s,c,properties(c) LIMIT 0",
+            "MATCH (a)-[r:R*1..2]->(b) RETURN a,properties(b) LIMIT 0",
         ] {
             let prepared = ordered.prepare(&cx, text, &args).unwrap();
             let before = observations(&files);
             let bytes = pool.used();
             vfs.reset();
-            let refused = if aggregate {
-                ordered
-                    .execute_ordered_aggregate(&cx, &prepared, &args)
-                    .map(|_| ())
-            } else {
-                ordered.execute_ordered(&cx, &prepared, &args).map(|_| ())
-            };
+            let refused = ordered.execute_ordered(&cx, &prepared, &args).map(|_| ());
             assert!(
                 matches!(refused, Err(NativeSpoolError::Authorized(error))
                 if matches!(*error, QueryError::StreamingUnsupported { .. })),

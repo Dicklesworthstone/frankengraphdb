@@ -93,11 +93,6 @@ pub(super) async fn project<V: Vfs + Clone, C: FnMut() -> u64 + Send>(
 ) -> core::result::Result<(GraphAggregateRow, Option<GraphAggregateRow>), OutputError> {
     host.check_snapshot(host.at).map_err(source_error)?;
     host.checkpoint().map_err(source_error)?;
-    if definition.output_requires_complete_element_metadata() {
-        return Err(GqlQueryError::Interrupted(
-            NativeAggregateSpoolError::Unsupported,
-        ));
-    }
     let execution = host.execution.clone();
     // The lexical reader retires before its checkout parks the backend. A
     // pending drop therefore cannot return a live borrowed source to the slot.
