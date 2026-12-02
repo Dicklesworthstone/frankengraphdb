@@ -4,6 +4,9 @@ use std::sync::Arc;
 use fgdb_types::VId;
 
 use crate::ranking::{Ranked, retain_best};
+use postings::ScoringTerm;
+
+mod postings;
 use crate::{BeaconError, WorkControl};
 
 #[path = "bm25/boolean.rs"]
@@ -159,7 +162,10 @@ impl<'a> PreparedTextQuery<'a> {
             }
             TextMatch::Any => PreparedMatch::Any,
             TextMatch::All | TextMatch::Phrase => PreparedMatch::Conjunction(mode),
-            TextMatch::Prefix { require_all, max_expansions } => PreparedMatch::Expanded {
+            TextMatch::Prefix {
+                require_all,
+                max_expansions,
+            } => PreparedMatch::Expanded {
                 expansion: fuzzy::Expansion::from_prefixes(&terms, corpus, max_expansions, work)?,
                 require_all,
             },
@@ -456,6 +462,7 @@ impl TextSegment {
             PreparedMatch::Any => {}
         }
         let terms = &query.terms.frequencies;
+        let mut posting_count = 0u128;
         let mut streams = Vec::new();
         for term in terms.keys() {
             work.charge(1)?;
@@ -466,10 +473,27 @@ impl TextSegment {
             match (self.postings.get(term), df) {
                 (Some(postings), df) if df != 0 => {
                     let idf = ((corpus.documents - df) as f64 + 0.5) / (df as f64 + 0.5);
+                    posting_count += postings.len() as u128;
                     streams.push((idf.ln_1p(), postings.iter().peekable()));
                 }
                 _ => {}
             }
+        }
+        if postings::prefer_heap(streams.len(), posting_count, self.lengths.len()) {
+            return self.score_sparse_union(
+                streams.into_iter().map(|(idf, postings)| ScoringTerm {
+                    idf,
+                    groups: &[],
+                    postings,
+                }),
+                0,
+                config,
+                corpus,
+                limit,
+                eligible,
+                best,
+                work,
+            );
         }
         let average_length = corpus.total_length as f64 / corpus.documents as f64;
         loop {

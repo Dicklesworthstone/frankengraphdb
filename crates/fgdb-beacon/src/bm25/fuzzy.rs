@@ -10,6 +10,7 @@
 
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
+use super::postings::{ScoringTerm, prefer_heap};
 use super::{AnalyzedText, Bm25Config, CorpusStats, EditDistance, TextSegment, saturation};
 use crate::ranking::{Ranked, retain_best};
 use crate::{BeaconError, WorkControl};
@@ -141,7 +142,10 @@ impl<'a> Expansion<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 if count == maximum {
-                    return Err(BeaconError::ResourceLimit { resource, limit: maximum });
+                    return Err(BeaconError::ResourceLimit {
+                        resource,
+                        limit: maximum,
+                    });
                 }
                 work.reserve_scratch(1)?;
                 entry.insert(Vec::new())
@@ -149,10 +153,12 @@ impl<'a> Expansion<'a> {
         };
         work.charge(1)?;
         work.reserve_scratch(1)?;
-        groups.try_reserve(1).map_err(|_| BeaconError::ResourceLimit {
-            resource: "expanded term groups",
-            limit: self.groups,
-        })?;
+        groups
+            .try_reserve(1)
+            .map_err(|_| BeaconError::ResourceLimit {
+                resource: "expanded term groups",
+                limit: self.groups,
+            })?;
         groups.push(group);
         Ok(())
     }
@@ -165,17 +171,25 @@ impl<'a> Expansion<'a> {
         maximum: usize,
         work: &mut dyn WorkControl,
     ) -> Result<Self, BeaconError> {
-        let mut result = Self { terms: BTreeMap::new(), groups: query.frequencies.len() };
+        let mut result = Self {
+            terms: BTreeMap::new(),
+            groups: query.frequencies.len(),
+        };
         for (group, prefix) in query.frequencies.keys().enumerate() {
             let seek_steps = 1 + corpus.frequencies.len().checked_ilog2().unwrap_or(0) as usize;
             work.charge(seek_steps.saturating_mul(prefix.len()))?;
-            for (term, &df) in corpus.frequencies.range::<str, _>((Included(prefix.as_str()), Unbounded)) {
+            for (term, &df) in corpus
+                .frequencies
+                .range::<str, _>((Included(prefix.as_str()), Unbounded))
+            {
                 work.charge(prefix.len())?;
                 if !term.starts_with(prefix) {
                     break;
                 }
                 if df == 0 || df > corpus.documents {
-                    return Err(BeaconError::Invariant("invalid prefix live document frequency"));
+                    return Err(BeaconError::Invariant(
+                        "invalid prefix live document frequency",
+                    ));
                 }
                 result.record(term, group, maximum, "prefix expanded terms", work)?;
             }
@@ -245,7 +259,9 @@ impl<'a> Expansion<'a> {
                             break;
                         }
                     }
-                    Match::Yes => result.record(candidate, group, maximum, "fuzzy expanded terms", work)?,
+                    Match::Yes => {
+                        result.record(candidate, group, maximum, "fuzzy expanded terms", work)?
+                    }
                 }
             }
         }
@@ -270,6 +286,7 @@ impl TextSegment {
         work: &mut dyn WorkControl,
     ) -> Result<(), BeaconError> {
         work.charge(1)?;
+        let mut posting_count = 0u128;
         let mut streams = Vec::new();
         work.charge(expansion.terms.len())?;
         streams
@@ -278,6 +295,33 @@ impl TextSegment {
                 resource: "fuzzy posting streams",
                 limit: expansion.terms.len(),
             })?;
+        for (&term, groups) in &expansion.terms {
+            work.charge(1)?;
+            if let Some(postings) = self.postings.get(term) {
+                let df = corpus.frequencies[term];
+                let idf = ((corpus.documents - df) as f64 + 0.5) / (df as f64 + 0.5);
+                posting_count += postings.len() as u128;
+                streams.push((groups.as_slice(), idf.ln_1p(), postings.iter().peekable()));
+            }
+        }
+        if prefer_heap(streams.len(), posting_count, self.lengths.len()) {
+            return self.score_sparse_union(
+                streams
+                    .into_iter()
+                    .map(|(groups, idf, postings)| ScoringTerm {
+                        idf,
+                        groups,
+                        postings,
+                    }),
+                if require_all { expansion.groups } else { 0 },
+                config,
+                corpus,
+                limit,
+                eligible,
+                best,
+                work,
+            );
+        }
         let mut covered = Vec::new();
         work.charge(expansion.groups)?;
         covered
@@ -287,14 +331,6 @@ impl TextSegment {
                 limit: expansion.groups,
             })?;
         covered.resize(expansion.groups, false);
-        for (&term, groups) in &expansion.terms {
-            work.charge(1)?;
-            if let Some(postings) = self.postings.get(term) {
-                let df = corpus.frequencies[term];
-                let idf = ((corpus.documents - df) as f64 + 0.5) / (df as f64 + 0.5);
-                streams.push((groups.as_slice(), idf.ln_1p(), postings.iter().peekable()));
-            }
-        }
         let average = corpus.total_length as f64 / corpus.documents as f64;
         loop {
             work.charge(streams.len().saturating_add(1))?;
@@ -462,7 +498,6 @@ mod tests {
         assert_eq!(after_prefix("\u{10ffff}", &mut work).unwrap(), None);
     }
 
-
     #[test]
     fn prefix_ranges_score_overlaps_once_and_require_all_groups_before_top_k() {
         let mut work = WorkBudget::new(usize::MAX);
@@ -475,30 +510,81 @@ mod tests {
                 (VId(4), "école ÉLU".into()),
             ],
             &mut work,
-        ).unwrap();
-        let mode = |require_all, max_expansions| TextMatch::Prefix { require_all, max_expansions };
+        )
+        .unwrap();
+        let mode = |require_all, max_expansions| TextMatch::Prefix {
+            require_all,
+            max_expansions,
+        };
         let run = |query, mode, work: &mut WorkBudget| index.search(query, 4, mode, |_| true, work);
-        assert_eq!(run("C ca d", mode(false, 4), &mut work).unwrap(),
-                   run("cat cattle catalog dog", TextMatch::Any, &mut work).unwrap());
-        let expected = index.search("cat cattle catalog dog", 1, TextMatch::Any, |id| id == VId(1), &mut work).unwrap();
-        assert_eq!(index.search("C ca d", 1, mode(true, 4), |_| true, &mut work).unwrap(), expected);
-        assert_eq!(run("É é", mode(true, 2), &mut work).unwrap(), run("école élu", TextMatch::Any, &mut work).unwrap());
+        assert_eq!(
+            run("C ca d", mode(false, 4), &mut work).unwrap(),
+            run("cat cattle catalog dog", TextMatch::Any, &mut work).unwrap()
+        );
+        let expected = index
+            .search(
+                "cat cattle catalog dog",
+                1,
+                TextMatch::Any,
+                |id| id == VId(1),
+                &mut work,
+            )
+            .unwrap();
+        assert_eq!(
+            index
+                .search("C ca d", 1, mode(true, 4), |_| true, &mut work)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            run("É é", mode(true, 2), &mut work).unwrap(),
+            run("école élu", TextMatch::Any, &mut work).unwrap()
+        );
         assert!(run("e", mode(false, 0), &mut work).unwrap().is_empty());
-        assert!(matches!(run("c ca", mode(true, 2), &mut work), Err(BeaconError::ResourceLimit { resource: "prefix expanded terms", limit: 2 })));
-        assert!(index.search("c", 1, mode(false, 3), |_| true, &mut WorkBudget::new(1)).is_err());
+        assert!(matches!(
+            run("c ca", mode(true, 2), &mut work),
+            Err(BeaconError::ResourceLimit {
+                resource: "prefix expanded terms",
+                limit: 2
+            })
+        ));
+        assert!(
+            index
+                .search("c", 1, mode(false, 3), |_| true, &mut WorkBudget::new(1))
+                .is_err()
+        );
     }
 
     #[test]
     fn prefix_expansion_uses_the_live_vocabulary_of_each_snapshot() {
         let mut work = WorkBudget::new(usize::MAX);
-        let mut index = BeaconIndex::build(IndexConfig::default(), [document(1, "cat"), document(2, "cattle")], &mut work).unwrap();
+        let mut index = BeaconIndex::build(
+            IndexConfig::default(),
+            [document(1, "cat"), document(2, "cattle")],
+            &mut work,
+        )
+        .unwrap();
         let old = index.snapshot();
-        let mode = TextMatch::Prefix { require_all: false, max_expansions: 1 };
-        assert!(matches!(old.text_search("ca", 1, mode, |_| true, &mut work), Err(BeaconError::ResourceLimit { .. })));
-        index.apply_batch([IndexMutation::Upsert(document(1, "dog"))], &mut work).unwrap();
-        let live = index.snapshot().text_search("ca", 3, mode, |_| true, &mut work).unwrap();
+        let mode = TextMatch::Prefix {
+            require_all: false,
+            max_expansions: 1,
+        };
+        assert!(matches!(
+            old.text_search("ca", 1, mode, |_| true, &mut work),
+            Err(BeaconError::ResourceLimit { .. })
+        ));
+        index
+            .apply_batch([IndexMutation::Upsert(document(1, "dog"))], &mut work)
+            .unwrap();
+        let live = index
+            .snapshot()
+            .text_search("ca", 3, mode, |_| true, &mut work)
+            .unwrap();
         assert_eq!(live.iter().map(|hit| hit.id).collect::<Vec<_>>(), [VId(2)]);
-        assert!(matches!(old.text_search("ca", 1, mode, |_| true, &mut work), Err(BeaconError::ResourceLimit { .. })));
+        assert!(matches!(
+            old.text_search("ca", 1, mode, |_| true, &mut work),
+            Err(BeaconError::ResourceLimit { .. })
+        ));
     }
 
     fn corpus() -> Bm25 {
