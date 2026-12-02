@@ -99,20 +99,25 @@ impl<'a> CapsuleDonors<'a> {
     }
 }
 
-fn source_failure(error: &CapsuleError) -> bool {
+/// Whether a failed *source read* permits an attempt at the next configured
+/// mounted donor. Some operating systems do not assign disk EIO a portable
+/// error kind. Authority, interruption, allocation and caller-contract
+/// errors are terminal. Never use this rule for destination failures.
+pub fn retry_donor_read(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
+    !matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied
+            | ErrorKind::Interrupted
+            | ErrorKind::OutOfMemory
+            | ErrorKind::InvalidInput
+            | ErrorKind::Unsupported
+    )
+}
+
+fn source_failure(error: &CapsuleError) -> bool {
     match error {
-        // EIO from a failing mounted disk need not have a portable ErrorKind.
-        // Only source reads reach this classifier. Never retry a local
-        // permission, cancellation, allocation or caller contract failure.
-        CapsuleError::Io(error) => !matches!(
-            error.kind(),
-            ErrorKind::PermissionDenied
-                | ErrorKind::Interrupted
-                | ErrorKind::OutOfMemory
-                | ErrorKind::InvalidInput
-                | ErrorKind::Unsupported
-        ),
+        CapsuleError::Io(error) => retry_donor_read(error),
         CapsuleError::AllocationFailed
         | CapsuleError::Recovery(crate::symbolize::SymbolizeError::AllocationFailed) => false,
         _ => true,

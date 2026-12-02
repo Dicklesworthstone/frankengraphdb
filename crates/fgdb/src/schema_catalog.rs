@@ -51,11 +51,8 @@ async fn recover_missing<'a, T, F: std::future::Future<Output = Result<T, StoreE
 
 fn unavailable_archive_object(error: &StoreError) -> bool {
     use fgdb_strata::store::ExtentError;
-    use std::io::ErrorKind;
     match error {
-        StoreError::Io(e) => matches!(e.kind(),
-            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory |
-            ErrorKind::InvalidData | ErrorKind::UnexpectedEof),
+        StoreError::Io(error) => fgdb_chronicle::commit::donor::retry_donor_read(error),
         StoreError::IdentityMismatch { .. } | StoreError::MalformedCatalog(_)
         | StoreError::ObjectTooLarge { .. }
         | StoreError::Extent(ExtentError::AuthenticationFailed | ExtentError::MalformedHeader
@@ -999,6 +996,56 @@ mod tests {
             vec![(PROPERTY, CanonicalScalar::Int(score))],
         );
         write
+    }
+
+    #[test]
+    fn schema_donor_io_failover_preserves_terminal_refusals() {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ((), report) = run_async_under_lab(0x5ca1_002e, |root| async move {
+            let repl = PurposeContexts::narrow_runtime_root(&root).repl();
+            let directories = [Path::new("primary"), Path::new("fallback")];
+            let donors = ArchiveDonors {
+                repl: &repl,
+                directories: &directories,
+            };
+            for (cause, retry) in [
+                (ErrorKind::TimedOut, true),
+                (ErrorKind::Other, true),
+                #[cfg(target_os = "linux")]
+                (std::io::Error::from_raw_os_error(5).kind(), true), // EIO
+                (ErrorKind::PermissionDenied, false),
+                (ErrorKind::Interrupted, false),
+                (ErrorKind::OutOfMemory, false),
+                (ErrorKind::InvalidInput, false),
+                (ErrorKind::Unsupported, false),
+            ] {
+                let calls = AtomicUsize::new(0);
+                let result = recover_missing(
+                    Err(StoreError::Io(ErrorKind::NotFound.into())),
+                    Some(donors),
+                    |_, path| {
+                        let position = calls.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(path, directories[position]);
+                        std::future::ready(if position == 0 {
+                            Err(StoreError::Io(cause.into()))
+                        } else {
+                            Ok(17)
+                        })
+                    },
+                )
+                .await;
+                if retry {
+                    assert_eq!(result.unwrap(), (17, true));
+                    assert_eq!(calls.load(Ordering::Relaxed), 2);
+                } else {
+                    assert!(matches!(result, Err(StoreError::Io(e)) if e.kind() == cause));
+                    assert_eq!(calls.load(Ordering::Relaxed), 1);
+                }
+            }
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
     }
 
     #[test]
