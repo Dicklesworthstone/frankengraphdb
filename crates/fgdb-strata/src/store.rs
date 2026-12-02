@@ -831,6 +831,12 @@ impl From<std::io::Error> for StoreError {
     }
 }
 
+impl From<ExtentError> for StoreError {
+    fn from(error: ExtentError) -> Self {
+        Self::Extent(error)
+    }
+}
+
 fn read_interrupted(error: &StoreError) -> bool {
     match error {
         // Admission refusal is terminal too: looking for another physical copy
@@ -1089,13 +1095,20 @@ impl<V: Vfs> BlockStore<V> {
 
     fn encode_disk_bytes(
         &self,
+        cx: &CommitCx,
         kind: ExtentObjectKind,
         id: ObjectId,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
         match &self.ecs_coding {
-            Some(cfg) => ecs_extent::encode_extent(cfg, self.namespace, kind, id, plaintext)
-                .map_err(StoreError::Extent),
+            Some(cfg) => ecs_extent::encode_extent_controlled(
+                cfg,
+                self.namespace,
+                kind,
+                id,
+                plaintext,
+                &mut || publication_checkpoint(cx),
+            ),
             None => Ok(plaintext.to_vec()),
         }
     }
@@ -1579,7 +1592,7 @@ impl<V: Vfs> BlockStore<V> {
         ensure_size_within_limit(u64::try_from(bytes.len()).unwrap_or(u64::MAX), limit)?;
         let id = kind.identity(self.k_oid.expose(), self.namespace, bytes);
         let path = self.path(id);
-        let disk_bytes = self.encode_disk_bytes(kind.extent_kind(), id, bytes)?;
+        let disk_bytes = self.encode_disk_bytes(cx, kind.extent_kind(), id, bytes)?;
         let disk_limit = self.disk_limit_for(limit);
 
         if let Some(mut file) = self
@@ -1656,7 +1669,7 @@ impl<V: Vfs> BlockStore<V> {
             kind.identity(self.k_oid.expose(), self.namespace, bytes)
         );
         let path = self.path(id);
-        let disk_bytes = self.encode_disk_bytes(kind.extent_kind(), id, bytes)?;
+        let disk_bytes = self.encode_disk_bytes(cx, kind.extent_kind(), id, bytes)?;
         let disk_limit = self.disk_limit_for(limit);
 
         if let Some(file) = self
@@ -1717,7 +1730,7 @@ impl<V: Vfs> BlockStore<V> {
         limit: u64,
         repair_data: bool,
     ) -> Result<Option<V::File>, StoreError> {
-        let disk_bytes = self.encode_disk_bytes(kind.extent_kind(), id, bytes)?;
+        let disk_bytes = self.encode_disk_bytes(cx, kind.extent_kind(), id, bytes)?;
         let disk_limit = self.disk_limit_for(limit);
         self.existing_batch_object_disk(
             kind,
@@ -2557,14 +2570,8 @@ impl<V: Vfs> BlockStore<V> {
                 continue;
             };
             let _permit = self.acquire_publication_permit(cx)?;
-            let clean_disk = ecs_extent::encode_extent(
-                cfg,
-                self.namespace,
-                ExtentObjectKind::Pack,
-                pack_id,
-                &decoded.plaintext,
-            )
-            .map_err(StoreError::Extent)?;
+            let clean_disk =
+                self.encode_disk_bytes(cx, ExtentObjectKind::Pack, pack_id, &decoded.plaintext)?;
             let staging_path = pack_dir.join(pack::PACK_STAGING_FILE);
             let mut staging = self.open_staging_inode(cx, &staging_path).await?;
             staging.write_all(&clean_disk).await?;
@@ -2612,14 +2619,12 @@ impl<V: Vfs> BlockStore<V> {
                         if actual == id {
                             if decoded.needs_rewrite {
                                 let _permit = self.acquire_publication_permit(cx)?;
-                                let clean_disk = ecs_extent::encode_extent(
-                                    cfg,
-                                    self.namespace,
+                                let clean_disk = self.encode_disk_bytes(
+                                    cx,
                                     kind.extent_kind(),
                                     id,
                                     &decoded.plaintext,
-                                )
-                                .map_err(StoreError::Extent)?;
+                                )?;
                                 let staging_path = self.dir.join(PUBLICATION_STAGING_FILE);
                                 let mut staging =
                                     self.open_staging_inode(cx, &staging_path).await?;
@@ -3381,34 +3386,50 @@ impl<V: Vfs> BlockStore<V> {
         id: ObjectId,
     ) -> Result<Vec<u8>, StoreError> {
         cx.with_restriction_async(async {
-            let checkpoint = || cx.checkpoint().map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Interrupted, e)
-            });
+            let checkpoint = || {
+                cx.checkpoint()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Interrupted, e))
+            };
             checkpoint()?;
             let dir = archive.join(BLOCK_DIR);
-            let invalid = || std::io::Error::new(
-                std::io::ErrorKind::InvalidData, "invalid archive schema object path",
-            );
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid archive schema object path",
+                )
+            };
             if !self.vfs.symlink_metadata(&dir).await?.file_type().is_dir() {
                 return Err(invalid().into());
             }
             let name = self.path(id);
             let path = dir.join(name.file_name().expect("object IDs always have a filename"));
-            if !self.vfs.symlink_metadata(&path).await?.file_type().is_file() {
+            if !self
+                .vfs
+                .symlink_metadata(&path)
+                .await?
+                .file_type()
+                .is_file()
+            {
                 return Err(invalid().into());
             }
             let file = self.vfs.open_read(&path).await?;
             if !file.metadata().await?.file_type().is_file() {
                 return Err(invalid().into());
             }
-            let bytes = self.decode_loose_file(cx, file, kind, id, kind.stored_limit()).await?;
+            let bytes = self
+                .decode_loose_file(cx, file, kind, id, kind.stored_limit())
+                .await?;
             checkpoint()?;
             let actual = kind.identity(self.k_oid.expose(), self.namespace, &bytes);
             if actual != id {
-                return Err(StoreError::IdentityMismatch { expected: id, actual });
+                return Err(StoreError::IdentityMismatch {
+                    expected: id,
+                    actual,
+                });
             }
             Ok(bytes)
-        }).await
+        })
+        .await
     }
 
     /// Store a partition manifest's canonical bytes (fgdb-63w2) — the object
@@ -5911,7 +5932,7 @@ impl<V: Vfs> BlockPublicationBatch<'_, V> {
         let pack_id = ObjectId(fgdb_crypto::blake3::hash(&raw_pack_bytes).0);
         let path = dir.join(pack::name(&raw_pack_bytes));
         let disk_bytes =
-            store.encode_disk_bytes(ExtentObjectKind::Pack, pack_id, &raw_pack_bytes)?;
+            store.encode_disk_bytes(cx, ExtentObjectKind::Pack, pack_id, &raw_pack_bytes)?;
         let disk_limit = store.disk_limit_for(pack::MAX_PACK_BYTES);
         match cx
             .with_restriction_async(store.vfs.symlink_metadata(&path))
@@ -6275,6 +6296,148 @@ mod durability_tests {
     }
 
     #[test]
+    fn ecs_encoding_interruptions_precede_loose_and_batch_staging() {
+        use super::{ExtentObjectKind, StoredObjectKind, StrataEcsConfig};
+        use fgdb_types::context::SimulationCheckpointProbe;
+
+        under_lab(0xec5_9e10, |cx| async move {
+            let directory = scratch_dir("controlled-extent-publication");
+            let store = BlockStore::open_with_vfs_and_ecs(
+                &cx,
+                UnixVfs::new(),
+                &directory,
+                K_OID,
+                NAMESPACE,
+                Some(StrataEcsConfig::new([0x37; 32])),
+            )
+            .await
+            .unwrap();
+            let plain = vec![0x51; 16 * 1024 + 13];
+            let id = super::block_id(&K_OID, NAMESPACE, &plain);
+            let probe = Arc::new(SimulationCheckpointProbe::new(None));
+            let observed = cx.with_checkpoint_probe(probe.clone());
+            let expected = store
+                .encode_disk_bytes(&observed, ExtentObjectKind::Block, id, &plain)
+                .unwrap();
+            let calls = probe.calls();
+            assert!(calls > 8);
+            let permit = store.acquire_publication_permit(&cx).unwrap();
+            for stop in 1..=calls {
+                let probe = Arc::new(SimulationCheckpointProbe::new(Some(stop)));
+                let interrupted = cx.with_checkpoint_probe(probe.clone());
+                let result = store
+                    .put_object_under_permit(
+                        StoredObjectKind::Block,
+                        &interrupted,
+                        &plain,
+                        None,
+                        || panic!("an interrupted encoding cannot reach staging sync"),
+                        &permit,
+                    )
+                    .await;
+                assert!(matches!(result, Err(StoreError::Io(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted));
+                assert_eq!(probe.calls(), stop);
+                assert!(!store.path(id).exists());
+                assert!(!store.dir.join(PUBLICATION_STAGING_FILE).exists());
+
+                let probe = Arc::new(SimulationCheckpointProbe::new(Some(stop)));
+                let interrupted = cx.with_checkpoint_probe(probe.clone());
+                let result = store
+                    .stage_object_under_permit(
+                        StoredObjectKind::Block,
+                        &interrupted,
+                        id,
+                        &plain,
+                        0,
+                        false,
+                        &permit,
+                    )
+                    .await;
+                assert!(matches!(result, Err(StoreError::Io(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted));
+                assert_eq!(probe.calls(), stop);
+                assert!(!store.path(id).exists());
+                assert!(
+                    !store
+                        .dir
+                        .join(format!("{PUBLICATION_STAGING_FILE}.0"))
+                        .exists()
+                );
+            }
+            drop(permit);
+            let version = store.put(&cx, &plain).await.unwrap();
+            assert_eq!(version.0, id);
+            assert_eq!(std::fs::read(store.path(id)).unwrap(), expected);
+            assert_eq!(store.get_bytes(&cx, version).await.unwrap(), plain);
+        });
+    }
+
+    #[test]
+    fn ecs_packed_publication_observes_encoding_cancellation_before_staging() {
+        use super::{ExtentObjectKind, PublishReceipts, StoredObjectKind, StrataEcsConfig, pack};
+        use fgdb_types::context::SimulationCheckpointProbe;
+
+        under_lab(0xec5_9e11, |cx| async move {
+            let directory = scratch_dir("controlled-extent-pack");
+            let store = BlockStore::open_with_vfs_and_ecs(
+                &cx,
+                UnixVfs::new(),
+                &directory,
+                K_OID,
+                NAMESPACE,
+                Some(StrataEcsConfig::new([0x38; 32])),
+            )
+            .await
+            .unwrap();
+            let objects: Vec<_> = (0_u8..2)
+                .map(|value| {
+                    let bytes = vec![value; 16 * 1024 + 13];
+                    (
+                        StoredObjectKind::Block,
+                        super::block_id(&K_OID, NAMESPACE, &bytes),
+                        bytes,
+                    )
+                })
+                .collect();
+            let entries: Vec<_> = objects
+                .iter()
+                .map(|(_, id, bytes)| (*id, bytes.as_slice()))
+                .collect();
+            let packed = pack::encode(&entries);
+            let id = ObjectId(fgdb_crypto::blake3::hash(&packed).0);
+            let path = store.packs.dir().join(pack::name(&packed));
+            let probe = Arc::new(SimulationCheckpointProbe::new(None));
+            let observed = cx.with_checkpoint_probe(probe.clone());
+            let expected = store
+                .encode_disk_bytes(&observed, ExtentObjectKind::Pack, id, &packed)
+                .unwrap();
+            let calls = probe.calls();
+            let mut receipts = PublishReceipts::default();
+            let mut batch = store.publication_batch(&cx, &mut receipts, None).unwrap();
+            for stop in [1, calls / 2, calls] {
+                let probe = Arc::new(SimulationCheckpointProbe::new(Some(stop)));
+                let interrupted = cx.with_checkpoint_probe(probe.clone());
+                let result = batch.flush_pack(&interrupted, &objects).await;
+                assert!(matches!(result, Err(StoreError::Io(error))
+                    if error.kind() == std::io::ErrorKind::Interrupted));
+                assert_eq!(probe.calls(), stop);
+                assert!(!path.exists());
+                assert!(!store.packs.dir().join(pack::PACK_STAGING_FILE).exists());
+            }
+            batch.flush_pack(&cx, &objects).await.unwrap();
+            batch.finish(&cx).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            for (_, id, bytes) in objects {
+                assert_eq!(
+                    store.get_bytes(&cx, DeltaBlockVersion(id)).await.unwrap(),
+                    bytes
+                );
+            }
+        });
+    }
+
+    #[test]
     fn buffered_open_owns_pack_discovery_across_clones_and_integrity_readers() {
         use super::{ExtentError, ExtentObjectKind, StrataEcsConfig, pack};
         use crate::tiered::memory::MemoryPool;
@@ -6309,7 +6472,7 @@ mod durability_tests {
                 let packed = pack::encode(&members);
                 let pack_id = ObjectId(fgdb_crypto::blake3::hash(&packed).0);
                 let disk = publisher
-                    .encode_disk_bytes(ExtentObjectKind::Pack, pack_id, &packed)
+                    .encode_disk_bytes(&cx, ExtentObjectKind::Pack, pack_id, &packed)
                     .unwrap();
                 std::fs::create_dir_all(publisher.packs.dir()).unwrap();
                 std::fs::write(publisher.packs.dir().join(pack::name(&packed)), disk).unwrap();
@@ -6513,7 +6676,7 @@ mod durability_tests {
                 let packed = pack::encode(&[(id, plain.as_slice())]);
                 let pack_id = ObjectId(fgdb_crypto::blake3::hash(&packed).0);
                 let disk = store
-                    .encode_disk_bytes(ExtentObjectKind::Pack, pack_id, &packed)
+                    .encode_disk_bytes(&cx, ExtentObjectKind::Pack, pack_id, &packed)
                     .unwrap();
                 std::fs::create_dir_all(store.packs.dir()).unwrap();
                 let path = store.packs.dir().join(pack::name(&packed));

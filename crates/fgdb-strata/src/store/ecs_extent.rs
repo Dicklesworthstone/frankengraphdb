@@ -194,7 +194,7 @@ impl StrataEcsConfig {
 /// Errors produced when encoding, authenticating, or healing an `FGEC` extent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtentError {
-    /// A bounded reader refused extent scratch before allocating it.
+    /// Extent allocation or a bounded reader's memory admission was refused.
     Memory(crate::tiered::memory::MemoryError),
     InvalidParameters(&'static str),
     PlaintextTooLarge {
@@ -715,6 +715,11 @@ fn verify_header_bytes(
 }
 
 /// Encode `plaintext` into a page-framed `FGEC` v1 extent container.
+///
+/// Frame records are written directly into the returned image. Apart from
+/// that image, temporary encoding storage depends only on the frame/stripe
+/// profile, not the total object length. The caller still owns the resident
+/// plaintext and the complete returned image.
 pub fn encode_extent(
     config: &StrataEcsConfig,
     namespace: DatabaseSecurityNamespaceId,
@@ -722,20 +727,48 @@ pub fn encode_extent(
     object_id: ObjectId,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ExtentError> {
+    encode_extent_controlled(
+        config,
+        namespace,
+        kind,
+        object_id,
+        plaintext,
+        &mut || Ok(()),
+    )
+}
+
+/// The production publication owner supplies its original interruption
+/// channel. No disk staging or publication occurs inside this encoder, so a
+/// refused checkpoint drops the private image before any inode can name it.
+pub(super) fn encode_extent_controlled<E: From<ExtentError>>(
+    config: &StrataEcsConfig,
+    namespace: DatabaseSecurityNamespaceId,
+    kind: ExtentObjectKind,
+    object_id: ObjectId,
+    plaintext: &[u8],
+    control: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
     let (mut header, geom) = encoding_geometry(config, plaintext.len())?;
-    // Reserve the major encoding buffers before encryption begins. Refusal
-    // here never encrypts a plaintext prefix.
-    let mut leaves = extent_buffer(geom.frame_count)?;
-    let mut frame_records = extent_buffer(geom.frames_total_bytes)?;
+    control()?;
+    // Admit the one complete image before touching plaintext. The reserved
+    // trailer prefix is filled after the frame records are in their final
+    // positions; no second whole encrypted object or leaf vector is needed.
     let mut out = extent_buffer(geom.total_encoded_bytes)?;
+    extend_zeroed_controlled(&mut out, geom.frames_start_offset, control)?;
     let coords = coord_transcript(config, namespace, kind, object_id);
     let frame_key = object_subkey("fgdb:strata-ecs:frame-key:v1", config, &coords);
     let nonce_key = object_subkey("fgdb:strata-ecs:frame-nonce:v1", config, &coords);
     let sym_key = object_subkey("fgdb:strata-ecs:sym-key:v1", config, &coords);
     let hdr_key = object_subkey("fgdb:strata-ecs:hdr-key:v1", config, &coords);
+    // This is exactly compute_merkle_root's ordered transcript, fed as the
+    // frames are produced instead of retaining every leaf until the end.
+    let mut merkle = fgdb_crypto::Hasher::new();
+    merkle.update(b"fgdb:strata-ecs:merkle-root:v1");
+    merkle.update(&header.frame_count.to_le_bytes());
 
     let frame_bytes = geom.frame_bytes;
     for ordinal_usize in 0..geom.frame_count {
+        control()?;
         let start = ordinal_usize * frame_bytes;
         let end = (start + frame_bytes).min(plaintext.len());
         let plain_slice = if plaintext.is_empty() {
@@ -745,61 +778,100 @@ pub fn encode_extent(
         };
         let ordinal = ordinal_usize as u32;
         let digest = compute_frame_digest(ordinal, plain_slice);
-        leaves.push(digest);
+        merkle.update(&digest);
         let aad = frame_aad(&coords, ordinal, plain_slice.len() as u32, &digest);
         let nonce = frame_nonce(&nonce_key, ordinal, &digest);
         let sealed = xchacha20poly1305_seal(&frame_key, &nonce, &aad, plain_slice);
-        frame_records.extend_from_slice(&digest);
-        frame_records.extend_from_slice(&sealed);
+        debug_assert_eq!(out.len(), geom.frame_offset(ordinal_usize));
+        out.extend_from_slice(&digest);
+        out.extend_from_slice(&sealed);
     }
 
-    header.merkle_root = compute_merkle_root(&leaves);
-    debug_assert_eq!(frame_records.len(), geom.frames_total_bytes);
-
-    out.extend_from_slice(&encode_header_bytes(&header, kind, &hdr_key, false));
+    header.merkle_root = merkle.finalize().0;
+    debug_assert_eq!(out.len(), geom.mirror_header_offset);
+    out[..HEADER_BYTES].copy_from_slice(&encode_header_bytes(&header, kind, &hdr_key, false));
 
     for stripe in 0..geom.stripe_count {
+        control()?;
         let (rec_off, rec_len) = geom.stripe_records_span(stripe);
-        let (_, _, sym_bytes) = geom.stripe_trailer_span(stripe);
-        let rec_slice = &frame_records
-            [rec_off - geom.frames_start_offset..(rec_off - geom.frames_start_offset) + rec_len];
-        let mut source = Vec::with_capacity(geom.stripe_k);
+        let (trailer_off, trailer_len, sym_bytes) = geom.stripe_trailer_span(stripe);
+        let rec_slice = &out[rec_off..rec_off + rec_len];
+        let mut source = extent_buffer(geom.stripe_k)?;
         for s_idx in 0..geom.stripe_k {
-            let mut sym = vec![0u8; sym_bytes];
+            control()?;
+            let mut sym = extent_buffer(sym_bytes)?;
+            extend_zeroed_controlled(&mut sym, sym_bytes, control)?;
             let chunk_start = s_idx * sym_bytes;
             if chunk_start < rec_slice.len() {
                 let chunk_end = (chunk_start + sym_bytes).min(rec_slice.len());
-                sym[..chunk_end - chunk_start].copy_from_slice(&rec_slice[chunk_start..chunk_end]);
+                for (target, bytes) in sym[..chunk_end - chunk_start]
+                    .chunks_mut(64 * 1024)
+                    .zip(rec_slice[chunk_start..chunk_end].chunks(64 * 1024))
+                {
+                    control()?;
+                    target.copy_from_slice(bytes);
+                }
             }
             source.push(sym);
         }
         let stripe_u32 = stripe as u32;
+        let mut trailer = &mut out[trailer_off..trailer_off + trailer_len];
         for (esi, sym) in source.iter().enumerate() {
+            control()?;
             let mac = symbol_mac(&sym_key, stripe_u32, esi as u32, sym);
-            out.extend_from_slice(&mac);
+            let (slot, remaining) = trailer.split_at_mut(SYMBOL_MAC_BYTES);
+            slot.copy_from_slice(&mac);
+            trailer = remaining;
         }
         if geom.stripe_r > 0 {
+            control()?;
             let encoder =
                 SystematicEncoder::new(&source, sym_bytes, stripe_seed(&coords, stripe_u32))
                     .ok_or(ExtentError::InvalidParameters(
                         "SystematicEncoder unavailable",
                     ))?;
             for r_idx in 0..geom.stripe_r {
+                control()?;
                 let esi = (geom.stripe_k + r_idx) as u32;
                 let payload = encoder
                     .try_repair_symbol(esi)
                     .map_err(|_| ExtentError::InvalidParameters("repair symbol generation"))?;
                 let mac = symbol_mac(&sym_key, stripe_u32, esi, &payload);
-                out.extend_from_slice(&mac);
-                out.extend_from_slice(&payload);
+                let (slot, remaining) = trailer.split_at_mut(SYMBOL_MAC_BYTES + sym_bytes);
+                slot[..SYMBOL_MAC_BYTES].copy_from_slice(&mac);
+                for (target, bytes) in slot[SYMBOL_MAC_BYTES..]
+                    .chunks_mut(64 * 1024)
+                    .zip(payload.chunks(64 * 1024))
+                {
+                    control()?;
+                    target.copy_from_slice(bytes);
+                }
+                trailer = remaining;
             }
         }
+        debug_assert!(trailer.is_empty());
     }
 
-    out.extend_from_slice(&frame_records);
+    control()?;
     out.extend_from_slice(&encode_header_bytes(&header, kind, &hdr_key, true));
     debug_assert_eq!(out.len(), geom.total_encoded_bytes);
     Ok(out)
+}
+
+/// Capacity has already been admitted by extent_buffer. Initialize long
+/// trailer prefixes and unusually large configured symbols in bounded steps
+/// so cancellation does not wait for an entire object-sized zero fill.
+fn extend_zeroed_controlled<E>(
+    bytes: &mut Vec<u8>,
+    len: usize,
+    control: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    debug_assert!(bytes.capacity() >= len);
+    while bytes.len() < len {
+        control()?;
+        bytes.resize(len.min(bytes.len().saturating_add(64 * 1024)), 0);
+    }
+    Ok(())
 }
 
 fn open_single_frame_record(
@@ -1562,6 +1634,206 @@ pub fn open_key_envelope_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original FGEC assembly order, deliberately retaining independent
+    /// leaf/frame buffers. This is a wire oracle for in-place encoding, not a
+    /// production alternative or a memory-bound implementation.
+    fn buffered_reference_extent(
+        config: &StrataEcsConfig,
+        namespace: DatabaseSecurityNamespaceId,
+        kind: ExtentObjectKind,
+        object_id: ObjectId,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let (mut header, geom) = encoding_geometry(config, plaintext.len()).unwrap();
+        let coords = coord_transcript(config, namespace, kind, object_id);
+        let frame_key = object_subkey("fgdb:strata-ecs:frame-key:v1", config, &coords);
+        let nonce_key = object_subkey("fgdb:strata-ecs:frame-nonce:v1", config, &coords);
+        let sym_key = object_subkey("fgdb:strata-ecs:sym-key:v1", config, &coords);
+        let hdr_key = object_subkey("fgdb:strata-ecs:hdr-key:v1", config, &coords);
+        let mut leaves = Vec::new();
+        let mut records = Vec::new();
+        for ordinal in 0..geom.frame_count {
+            let start = ordinal * geom.frame_bytes;
+            let plain = &plaintext[start..start + geom.frame_plain_len(ordinal)];
+            let digest = compute_frame_digest(ordinal as u32, plain);
+            leaves.push(digest);
+            let aad = frame_aad(&coords, ordinal as u32, plain.len() as u32, &digest);
+            let nonce = frame_nonce(&nonce_key, ordinal as u32, &digest);
+            records.extend_from_slice(&digest);
+            records.extend_from_slice(&xchacha20poly1305_seal(&frame_key, &nonce, &aad, plain));
+        }
+        header.merkle_root = compute_merkle_root(&leaves);
+        let mut bytes = encode_header_bytes(&header, kind, &hdr_key, false).to_vec();
+        for stripe in 0..geom.stripe_count {
+            let (start, len) = geom.stripe_records_span(stripe);
+            let start = start - geom.frames_start_offset;
+            let records = &records[start..start + len];
+            let (_, _, symbol_bytes) = geom.stripe_trailer_span(stripe);
+            let source: Vec<_> = (0..geom.stripe_k)
+                .map(|symbol| {
+                    let start = symbol * symbol_bytes;
+                    let mut bytes = vec![0; symbol_bytes];
+                    if start < records.len() {
+                        let end = (start + symbol_bytes).min(records.len());
+                        bytes[..end - start].copy_from_slice(&records[start..end]);
+                    }
+                    bytes
+                })
+                .collect();
+            for (esi, symbol) in source.iter().enumerate() {
+                bytes.extend_from_slice(&symbol_mac(&sym_key, stripe as u32, esi as u32, symbol));
+            }
+            if geom.stripe_r != 0 {
+                let encoder = SystematicEncoder::new(
+                    &source,
+                    symbol_bytes,
+                    stripe_seed(&coords, stripe as u32),
+                )
+                .unwrap();
+                for repair in 0..geom.stripe_r {
+                    let esi = (geom.stripe_k + repair) as u32;
+                    let payload = encoder.try_repair_symbol(esi).unwrap();
+                    bytes.extend_from_slice(&symbol_mac(&sym_key, stripe as u32, esi, &payload));
+                    bytes.extend_from_slice(&payload);
+                }
+            }
+        }
+        bytes.extend_from_slice(&records);
+        bytes.extend_from_slice(&encode_header_bytes(&header, kind, &hdr_key, true));
+        bytes
+    }
+
+    #[test]
+    fn in_place_encoding_preserves_every_wire_byte_across_frame_and_stripe_boundaries() {
+        let namespace = DatabaseSecurityNamespaceId([0x47; 32]);
+        let id = ObjectId([0x73; 32]);
+        for frame_size in [ExtentFrameSize::KiB16, ExtentFrameSize::KiB64] {
+            for (frames, k, r) in [(1, 1, 0), (3, 2, 1), (4, 8, 4)] {
+                let mut config = StrataEcsConfig::new([0x91; 32]).with_frame_size(frame_size);
+                config.stripe_frames = frames;
+                config.stripe_k = k;
+                config.stripe_r = r;
+                let frame = frame_size.bytes();
+                let stripe = frame * usize::from(frames);
+                for len in [
+                    0,
+                    1,
+                    frame - 1,
+                    frame,
+                    frame + 1,
+                    stripe,
+                    stripe + 1,
+                    2 * stripe + 37,
+                ] {
+                    let plain: Vec<_> = (0..len)
+                        .map(|at| (at as u8).wrapping_mul(31).wrapping_add((at >> 9) as u8))
+                        .collect();
+                    let actual =
+                        encode_extent(&config, namespace, ExtentObjectKind::Pack, id, &plain)
+                            .unwrap();
+                    let expected = buffered_reference_extent(
+                        &config,
+                        namespace,
+                        ExtentObjectKind::Pack,
+                        id,
+                        &plain,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "frame={frame}, stripe={frames}, k={k}, r={r}, len={len}"
+                    );
+                    let decoded = decode_extent(
+                        &config,
+                        namespace,
+                        ExtentObjectKind::Pack,
+                        id,
+                        len as u64,
+                        &actual,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(decoded.plaintext, plain);
+                    assert!(!decoded.needs_rewrite);
+                }
+            }
+        }
+        // Large legal stripe profiles and heavily padded final source blocks
+        // keep their original bytes even for a much smaller final stripe.
+        for (frames, k, r) in [(1025, 8, 4), (u16::MAX, 1024, 0), (1, 1, 16)] {
+            let mut config = StrataEcsConfig::new([0x91; 32]);
+            config.stripe_frames = frames;
+            config.stripe_k = k;
+            config.stripe_r = r;
+            for kind in [
+                ExtentObjectKind::Block,
+                ExtentObjectKind::AdjRun,
+                ExtentObjectKind::Root,
+            ] {
+                assert_eq!(
+                    encode_extent(&config, namespace, kind, id, b"short final stripe").unwrap(),
+                    buffered_reference_extent(&config, namespace, kind, id, b"short final stripe")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_encoding_restores_the_original_refusal_at_every_checkpoint() {
+        use super::super::StoreError;
+
+        let config = StrataEcsConfig::new([0x19; 32]);
+        let namespace = DatabaseSecurityNamespaceId([0x47; 32]);
+        let id = ObjectId([0x73; 32]);
+        let plain = vec![0x83; config.frame_size.bytes() + 13];
+        let mut calls = 0;
+        let actual = encode_extent_controlled(
+            &config,
+            namespace,
+            ExtentObjectKind::Pack,
+            id,
+            &plain,
+            &mut || {
+                calls += 1;
+                Ok::<(), StoreError>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            actual,
+            buffered_reference_extent(&config, namespace, ExtentObjectKind::Pack, id, &plain)
+        );
+        assert!(
+            calls > 8,
+            "frames, source symbols and repairs all cooperate"
+        );
+        for stop in 1..=calls {
+            let mut observed = 0;
+            let error = encode_extent_controlled(
+                &config,
+                namespace,
+                ExtentObjectKind::Pack,
+                id,
+                &plain,
+                &mut || {
+                    observed += 1;
+                    if observed == stop {
+                        Err(StoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            format!("original refusal {stop}"),
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(observed, stop);
+            assert!(matches!(error, StoreError::Io(error)
+                if error.kind() == std::io::ErrorKind::Interrupted
+                    && error.to_string() == format!("original refusal {stop}")));
+        }
+    }
 
     #[test]
     fn encoding_geometry_rejects_invalid_profiles_without_a_plaintext_buffer() {
