@@ -15,9 +15,9 @@ use fgdb_beacon::{DistanceMetric, HnswConfig, IndexConfig};
 use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
 use fgdb_gql::{GraphSymbol, GraphSymbolKind};
 use fgdb_server::{
-    BeaconIndexConfig, BufferedReadConfig, DatabaseConfig, HistoryBackupSchedule, Http2Config,
-    MaintenanceEvent, MaintenanceSchedule, OrderedReadConfig, ScheduledMaintenanceEvent, Server,
-    ServerLimits, Symbols, WebSocketConfig,
+    BeaconIndexConfig, BufferedDefaultRead, BufferedReadConfig, DatabaseConfig,
+    HistoryBackupSchedule, Http2Config, MaintenanceEvent, MaintenanceSchedule, OrderedReadConfig,
+    ScheduledMaintenanceEvent, Server, ServerLimits, Symbols, WebSocketConfig,
 };
 use fgdb_strata::tiered::sealed::SealedLimits;
 use fgdb_warden::{Grant, QueryLimits, Restriction, Rights, Scope};
@@ -42,6 +42,7 @@ USAGE:
                   [--kek-passphrase-file <path>] [--strata-ecs]
                   [--policy-epoch <n>] [--write-relation <u64>] [--query-scratch-dir <path>]
                   [--buffered-reads-memory-bytes <n>] [--buffered-read-only]
+                  [--buffered-default-ordered]
                   [--buffered-reads-root-bytes <n>]
                   [--buffered-reads-max-source-bytes <n>]
                   [--buffered-reads-max-work-units <n>]
@@ -146,12 +147,20 @@ sources, including any or finite relation types, through external relational
 and aggregate operators; unsupported shapes refuse. Difference reads and the
 live writer retain their existing resident sources.
 
---buffered-read-only opens a fixed published checkpoint for buffered FGP
-source and ordered reads, including prepared handles. It requires
+--buffered-read-only opens a fixed published checkpoint for ordinary reads and
+buffered FGP source and ordered reads, including prepared handles. It requires
 --buffered-reads-memory-bytes for the same database. The host must retain
 the checkpoint's immutable objects while serving it. Restart to select a
 newer publication. Maintenance, capsule donors, Beacon indexes and
 --buffered-reuse-live-admission are incompatible with this mode.
+
+--buffered-default-ordered opts ordinary FGP reads, default prepared reads and
+HTTP /query into the native external query profile. It requires
+--buffered-read-only and --query-scratch-dir for the same database. Sorting,
+aggregates and relational composition use bounded private scratch, prepay
+max_sort_work and retain both cold and ordered query slots through delivery.
+Without this flag, ordinary fixed-cold reads retain their source profile even
+when scratch is configured. Explicit streaming profiles are unchanged.
 
 --buffered-reads-root-bytes sets the encoded root and segment byte limit for
 one cold read. The default transfer limit is one sixty-fourth of the shared
@@ -405,6 +414,7 @@ struct DatabaseOptions {
     capsule_donor_fallbacks: Vec<PathBuf>,
     buffered_reads_memory_bytes: Option<NonZeroUsize>,
     buffered_read_only: bool,
+    buffered_default_ordered: bool,
     buffered_reads_root_bytes: Option<NonZeroUsize>,
     buffered_reads_source_bytes: Option<NonZeroUsize>,
     buffered_reads_work: Option<NonZeroUsize>,
@@ -461,6 +471,11 @@ impl DatabaseOptions {
         if let Some(work) = self.buffered_reads_work {
             buffered.limits.max_work = work.get();
         }
+        buffered.default_reads = if self.buffered_default_ordered {
+            BufferedDefaultRead::Ordered
+        } else {
+            BufferedDefaultRead::Source
+        };
         buffered.native_run_limits = self.buffered_native_run_limits;
         buffered.sealed_analytics = self.buffered_sealed_analytics;
         buffered.reuse_live_admission = self.buffered_reuse_live_admission;
@@ -820,6 +835,7 @@ impl ServeOptions {
                         capsule_donor_fallbacks: Vec::new(),
                         buffered_reads_memory_bytes: None,
                         buffered_read_only: false,
+                        buffered_default_ordered: false,
                         buffered_reads_root_bytes: None,
                         buffered_reads_source_bytes: None,
                         buffered_reads_work: None,
@@ -878,6 +894,9 @@ impl ServeOptions {
                                 &db.capsule_donor_fallbacks,
                             )
                             .map_err(Failure::usage)?;
+                        }
+                        "--buffered-default-ordered" if !db.buffered_default_ordered => {
+                            db.buffered_default_ordered = true;
                         }
                         "--buffered-read-only" if !db.buffered_read_only => {
                             db.buffered_read_only = true;
@@ -1053,6 +1072,13 @@ impl ServeOptions {
             WebSocketConfig::new(hosts, websocket_origins.clone()).map_err(Failure::usage)?;
         }
         for db in &databases {
+            if db.buffered_default_ordered
+                && (!db.buffered_read_only || db.query_scratch_dir.is_none())
+            {
+                return Err(Failure::usage(
+                    "--buffered-default-ordered requires --buffered-read-only and --query-scratch-dir for the same database",
+                ));
+            }
             if db.buffered_read_only {
                 if db.buffered_reads_memory_bytes.is_none() {
                     return Err(Failure::usage(
@@ -2929,6 +2955,75 @@ mod tests {
             .map(|s| (*s).to_owned())
             .collect();
         assert!(ServeOptions::parse(&misplaced).is_err());
+    }
+
+    #[test]
+    fn buffered_default_ordering_requires_explicit_complete_host_policy() {
+        let base = [
+            "--listen",
+            "127.0.0.1:0",
+            "--database",
+            "first=first-db",
+            "--key-file",
+            "first.key",
+            "--issuer-key-file",
+            "issuer.key",
+        ];
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = base.iter().chain(extra).map(|s| (*s).to_owned()).collect();
+            ServeOptions::parse(&args)
+        };
+        let flag = "--buffered-default-ordered";
+        let memory = "--buffered-reads-memory-bytes";
+        let fixed = "--buffered-read-only";
+        let scratch = "--query-scratch-dir";
+        assert!(parse(&[flag]).is_err());
+        assert!(parse(&[flag, memory, "67108864", scratch, "scratch"]).is_err());
+        assert!(parse(&[flag, memory, "67108864", fixed]).is_err());
+        assert!(parse(&[flag, fixed, scratch, "scratch"]).is_err());
+        assert!(parse(&[flag, flag, memory, "67108864", fixed, scratch, "scratch"]).is_err());
+        let implicit = parse(&[memory, "67108864", fixed, scratch, "scratch"]).unwrap();
+        assert_eq!(
+            implicit.databases[0]
+                .buffered_read_config()
+                .unwrap()
+                .default_reads,
+            BufferedDefaultRead::Source,
+        );
+        let explicit = parse(&[
+            flag,
+            memory,
+            "67108864",
+            fixed,
+            scratch,
+            "scratch",
+            "--database",
+            "second=second-db",
+            "--key-file",
+            "second.key",
+            "--issuer-key-file",
+            "issuer.key",
+            memory,
+            "67108864",
+            fixed,
+            scratch,
+            "second-scratch",
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit.databases[0]
+                .buffered_read_config()
+                .unwrap()
+                .default_reads,
+            BufferedDefaultRead::Ordered,
+        );
+        assert_eq!(
+            explicit.databases[1]
+                .buffered_read_config()
+                .unwrap()
+                .default_reads,
+            BufferedDefaultRead::Source,
+        );
     }
 
     #[test]

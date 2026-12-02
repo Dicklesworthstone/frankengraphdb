@@ -29,6 +29,101 @@ pub(crate) struct BufferedSession<'a> {
 pub(crate) struct BufferedOutput {
     _memory: MemoryCharge,
     _lease: crate::buffered::BufferedLease,
+    _ordered: Option<crate::ordered::OrderLease>,
+}
+
+/// Additional adapter-owned representations, charged before copying. The
+/// same cold pool owns the native input, decoded workspace and retained wire
+/// result; ordered scratch retains its separate physical admission.
+pub(super) struct CopyAllowance {
+    pool: MemoryPool,
+    memory: MemoryCharge,
+}
+
+impl CopyAllowance {
+    pub(super) fn new(query: &QueryCx, pool: MemoryPool) -> Result<Self, Refusal> {
+        let memory = pool.reserve(query, 0).map_err(|_| output_budget())?;
+        Ok(Self { pool, memory })
+    }
+
+    pub(super) fn columns(
+        &mut self,
+        query: &QueryCx,
+        columns: &[String],
+    ) -> Result<Vec<String>, Refusal> {
+        let metadata = columns
+            .iter()
+            .try_fold(4096usize, |bytes, name| {
+                bytes.checked_add(name.len().checked_mul(64)?.checked_add(1024)?)
+            })
+            .ok_or_else(output_budget)?;
+        self.memory
+            .grow(query, metadata)
+            .map_err(|_| output_budget())?;
+        Ok(columns.to_vec())
+    }
+
+    fn charge(&mut self, query: &QueryCx, units: u64) -> Result<(), Refusal> {
+        query
+            .checkpoint()
+            .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
+        let bytes = usize::try_from(units)
+            .ok()
+            .and_then(|units| units.checked_mul(4096))
+            .ok_or_else(output_budget)?;
+        self.memory.grow(query, bytes).map_err(|_| output_budget())
+    }
+
+    pub(super) fn graph(
+        &mut self,
+        query: &QueryCx,
+        cells: &[fgdb_gql::algebra::GraphValue],
+    ) -> Result<(), Refusal> {
+        // One unit admits a node/key or 64 payload bytes. This conservative
+        // bound includes container capacity, escaping and cell encoding.
+        super::edge_upsert_output::admit_graph_output(cells, &mut |units| self.charge(query, units))
+    }
+
+    pub(super) fn aggregate(
+        &mut self,
+        query: &QueryCx,
+        row: &fgdb_gql::GraphAggregateRow,
+        slots: &[fgdb_gql::GraphAggregateTextSlot],
+    ) -> Result<(), Refusal> {
+        super::edge_upsert_output::admit_aggregate_output(row, slots, &mut |units| {
+            self.charge(query, units)
+        })
+    }
+
+    pub(super) fn decoded(&self, query: &QueryCx, frame: &[u8]) -> Result<MemoryCharge, Refusal> {
+        let bytes = fgdb::NativeResultSpool::decoded_row_allocation_bytes(query, frame)
+            .map_err(ordered::spool_refusal)?;
+        self.pool.reserve(query, bytes).map_err(|_| output_budget())
+    }
+
+    pub(super) fn append(
+        &mut self,
+        query: &QueryCx,
+        rows: &mut Vec<Vec<WireValue>>,
+        row: Vec<WireValue>,
+    ) -> Result<(), Refusal> {
+        self.memory.grow(query, 128).map_err(|_| output_budget())?;
+        rows.try_reserve(1).map_err(|_| output_budget())?;
+        rows.push(row);
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        lease: crate::buffered::BufferedLease,
+        ordered: Option<crate::ordered::OrderLease>,
+    ) -> BufferedOutput {
+        BufferedOutput {
+            _memory: self.memory,
+            _lease: lease,
+            _ordered: ordered,
+        }
+    }
 }
 
 /// One pinned publication and its exact catalog binding. Source streaming and
@@ -293,6 +388,13 @@ pub(crate) async fn collect(
     text: &str,
     parameters: &GqlParameters,
 ) -> Result<Answer, Refusal> {
+    if db
+        .buffered_reads
+        .as_ref()
+        .is_some_and(|reads| reads.default_reads() == crate::BufferedDefaultRead::Ordered)
+    {
+        return ordered::collect_buffered(cx, db, token, definition, text, parameters).await;
+    }
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let query = crate::query_cx(&contexts);
     let generation = ordered::ordered_generation(db, token)?;
@@ -306,10 +408,7 @@ pub(crate) async fn collect(
         parameters,
     )
     .await?;
-    let mut memory = session
-        .pool
-        .reserve(&query, 0)
-        .map_err(|_| output_budget())?;
+    let mut copies = CopyAllowance::new(&query, session.pool.clone())?;
     let mut source = {
         let _operation = generation.enter().map_err(Refusal::from)?;
         let source = session
@@ -319,15 +418,7 @@ pub(crate) async fn collect(
         generation.check().map_err(Refusal::from)?;
         source
     };
-    let metadata = source
-        .columns()
-        .iter()
-        .try_fold(4096usize, |bytes, name| {
-            bytes.checked_add(name.len().checked_mul(64)?.checked_add(1024)?)
-        })
-        .ok_or_else(output_budget)?;
-    memory.grow(&query, metadata).map_err(|_| output_budget())?;
-    let columns = source.columns().to_vec();
+    let columns = copies.columns(&query, source.columns())?;
     let seq = source.snapshot_seq().0;
     let mut rows = Vec::new();
     loop {
@@ -336,23 +427,14 @@ pub(crate) async fn collect(
         })
         .await?;
         let Some(row) = row else { break };
-        // Keep the native row's own charges alive while admitting every
-        // borrowed value node and payload. One preflight unit covers a value
-        // node/key or 64 payload bytes. The conservative copy allowance also
-        // covers Vec/String capacity, JSON escaping and temporary cell encoding.
-        super::edge_upsert_output::admit_graph_output(row.values(), &mut |units| {
-            query
-                .checkpoint()
-                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-            let bytes = usize::try_from(units)
-                .ok()
-                .and_then(|units| units.checked_mul(4096))
-                .ok_or_else(output_budget)?;
-            memory.grow(&query, bytes).map_err(|_| output_budget())
-        })?;
-        memory.grow(&query, 128).map_err(|_| output_budget())?;
-        rows.try_reserve(1).map_err(|_| output_budget())?;
-        rows.push(row.values().iter().map(convert::graph).collect());
+        // The native row's own charge remains live while its complete
+        // borrowed representation is admitted, before the wire copy.
+        copies.graph(&query, row.values())?;
+        copies.append(
+            &query,
+            &mut rows,
+            row.values().iter().map(convert::graph).collect(),
+        )?;
     }
     drop(source);
     authorize_read(db, token)?;
@@ -366,10 +448,10 @@ pub(crate) async fn collect(
         outcome: Outcome::Rows { seq },
         generation,
         created: Created::default(),
-        retained: Some(BufferedOutput {
-            _memory: memory,
-            _lease: session.lease.take().expect("buffered source owns one slot"),
-        }),
+        retained: Some(copies.finish(
+            session.lease.take().expect("buffered source owns one slot"),
+            None,
+        )),
     })
 }
 
@@ -593,6 +675,116 @@ mod tests {
             assert_eq!(recovered.outcome, Outcome::Rows { seq: 2 });
             drop(recovered);
             assert_eq!(pool.used(), 0);
+            server.finish_shutdown(&root).await;
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn collected_ordered_results_retain_both_slots_and_refund_after_refusal_or_recovery() {
+        let ((), report) = run_async_under_lab(0x79a0_b005, |root| async move {
+            let (mut server, token, path) =
+                served_with_config(&root, "buffered-ordered-collected-owner", |config| {
+                    let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
+                    buffered.max_concurrent = 1;
+                    config.buffered_reads = Some(buffered);
+                })
+                .await;
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let query = crate::query_cx(&contexts);
+            let directory = path.join("ordered-scratch");
+            asupersync::fs::create_dir(&directory).await.unwrap();
+            let mut config = crate::OrderedReadConfig::new(&directory);
+            config.max_concurrent = 1;
+            config.sort.max_sort_work = 1_000_000;
+            Arc::get_mut(server.databases.get_mut("test").unwrap())
+                .unwrap()
+                .ordered_reads = Some(
+                crate::ordered::OrderedReads::open(&root, config)
+                    .await
+                    .unwrap(),
+            );
+            let db = &server.databases["test"];
+            db.db
+                .write(&root)
+                .await
+                .unwrap()
+                .write(&contexts.commit(), vertex(1))
+                .await
+                .unwrap();
+            let cold = db.buffered_reads.as_ref().unwrap();
+            let ordered = db.ordered_reads.as_ref().unwrap();
+            let pool = cold.pool();
+            let args = GqlParameters::new();
+            let statement = "MATCH (n) RETURN count(*) AS total";
+            let answer = accepted(
+                super::ordered::collect_buffered(&root, db, &token, None, statement, &args).await,
+            );
+            assert_eq!(answer.rows, [vec![WireValue::Count(1)]]);
+            assert_eq!(answer.outcome, Outcome::Rows { seq: 1 });
+            assert!(answer.retained.is_some());
+            assert!(pool.used() > 0);
+            assert_eq!(refused(cold.admit()).code, ErrorCode::Budget);
+            assert_eq!(
+                refused(ordered.files(&root, &query).await).code,
+                ErrorCode::Budget
+            );
+            drop(answer);
+            assert_eq!(pool.used(), 0);
+            drop(accepted(ordered.files(&root, &query).await));
+
+            for (work, rows) in [(100_000_000, 0), (999_999, 100)] {
+                let limited = db
+                    .authority
+                    .issue_at(
+                        &fgdb_warden::Grant::read_only(
+                            TRUNK,
+                            u64::MAX / 2,
+                            fgdb_warden::QueryLimits {
+                                max_nodes: 100,
+                                max_work: work,
+                                max_rows: rows,
+                            },
+                        ),
+                        crate::unix_millis(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    refused(
+                        super::ordered::collect_buffered(
+                            &root, db, &limited, None, statement, &args,
+                        )
+                        .await,
+                    )
+                    .code,
+                    ErrorCode::Budget,
+                );
+                assert_eq!(pool.used(), 0);
+                drop(accepted(cold.admit()));
+                drop(accepted(ordered.files(&root, &query).await));
+            }
+
+            // The same generation fence applies after private scratch has
+            // retired but before the collected result has been delivered.
+            let answer = accepted(
+                super::ordered::collect_buffered(&root, db, &token, None, statement, &args).await,
+            );
+            fail_after_marker(&root, db, 2).await;
+            assert!(answer.generation.check().is_err());
+            drop(answer);
+            assert_eq!(pool.used(), 0);
+            assert!(matches!(
+                settled(db).await,
+                crate::DatabaseStatus::Ready { .. }
+            ));
+            let recovered = accepted(
+                super::ordered::collect_buffered(&root, db, &token, None, statement, &args).await,
+            );
+            assert_eq!(recovered.rows, [vec![WireValue::Count(2)]]);
+            assert_eq!(recovered.outcome, Outcome::Rows { seq: 2 });
+            drop(recovered);
+            assert_eq!(pool.used(), 0);
+            drop(accepted(ordered.files(&root, &query).await));
             server.finish_shutdown(&root).await;
         });
         assert!(report.lab_test_passed(), "{report:?}");

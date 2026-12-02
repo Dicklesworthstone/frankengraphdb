@@ -9,7 +9,7 @@ use core::task::Poll;
 use fgdb::NativeSpoolError;
 use fgdb_gql::algebra::GraphValueRow;
 use fgdb_gql::scan_stream::ScanState;
-use fgdb_strata::tiered::memory::{SpillError, SpillFile};
+use fgdb_strata::tiered::memory::{MemoryPool, SpillError, SpillFile};
 use fgdb_types::QueryCx;
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ enum OrderSession<'a> {
 pub(crate) struct OrderedSession<'a> {
     native: OrderSession<'a>,
     generation: Generation,
+    pool: Option<MemoryPool>,
     // File owners drop before the slot is released. Any already-started
     // foundation syscall finishes against its unlinked, never-reused file.
     _lease: crate::ordered::OrderLease,
@@ -165,6 +166,67 @@ where
     })
 }
 
+/// The host's explicit default policy selects this owner before execution.
+/// Native preparation, binding and the single signed execution permit retain
+/// the complete ordered/aggregate/composed profile; no source retry occurs.
+pub(super) async fn collect_buffered(
+    cx: &Cx,
+    db: &Served,
+    token: &CapabilityToken,
+    definition: Option<&PreparedRead>,
+    text: &str,
+    parameters: &fgdb_gql::GqlParameters,
+) -> Result<Answer, Refusal> {
+    let contexts = PurposeContexts::narrow_runtime_root(cx);
+    let query = crate::query_cx(&contexts);
+    let generation = ordered_generation(db, token)?;
+    let (mut session, prepared) = read_ordered_session_for(
+        cx,
+        db,
+        token,
+        definition,
+        generation.clone(),
+        (text, parameters),
+    )
+    .await?;
+    let pool = session.pool.clone().ok_or_else(|| {
+        Refusal::new(
+            ErrorCode::Execution,
+            "collected cold reads require a buffered owner",
+        )
+    })?;
+    let prepared = prepared.ok_or_else(|| {
+        Refusal::new(
+            ErrorCode::Execution,
+            "collected cold reads require a bound template",
+        )
+    })?;
+    let mut copies = super::buffered::CopyAllowance::new(&query, pool)?;
+    let execution = session.start(&query, &prepared, parameters)?;
+    let columns = copies.columns(&query, execution.columns())?;
+    let mut cursor = execution.finish().await?;
+    let seq = cursor.snapshot_seq();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_collected(&query, &mut copies).await? {
+        copies.append(&query, &mut rows, row)?;
+    }
+    drop(cursor);
+    authorize_read(db, token)?;
+    query
+        .checkpoint()
+        .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
+    generation.check().map_err(Refusal::from)?;
+    let retained = session.into_buffered_output(copies)?;
+    Ok(Answer {
+        columns,
+        rows,
+        outcome: Outcome::Rows { seq },
+        generation,
+        created: Created::default(),
+        retained: Some(retained),
+    })
+}
+
 /// The configured cold route consumes the same publication/catalog capture
 /// as ReadStream and the same private scratch admission as resident ordering.
 /// Difference keeps its separate resident multi-cut route.
@@ -212,7 +274,7 @@ async fn read_buffered_ordered_session_for<'a>(
         publication,
         selected,
         definition,
-        pool: _,
+        pool,
         lease: buffered_lease,
     } = captured;
     let (native, prepared) = in_generation(&generation, async {
@@ -243,6 +305,7 @@ async fn read_buffered_ordered_session_for<'a>(
         OrderedSession {
             native: OrderSession::Buffered(Box::new(native)),
             generation,
+            pool: Some(pool),
             _lease: lease,
             _buffered_lease: Some(buffered_lease),
         },
@@ -413,6 +476,7 @@ async fn read_ordered_session_selected<'a>(
         OrderedSession {
             native: OrderSession::Resident(Box::new(native)),
             generation,
+            pool: None,
             _lease: lease,
             _buffered_lease: None,
         },
@@ -421,6 +485,31 @@ async fn read_ordered_session_selected<'a>(
 }
 
 impl OrderedSession<'_> {
+    fn into_buffered_output(
+        self,
+        copies: super::buffered::CopyAllowance,
+    ) -> Result<super::buffered::BufferedOutput, Refusal> {
+        if self._buffered_lease.is_none() {
+            return Err(Refusal::new(
+                ErrorCode::Execution,
+                "collected cold output lost its source admission",
+            ));
+        }
+        let Self {
+            native,
+            _lease: lease,
+            _buffered_lease: buffered_lease,
+            ..
+        } = self;
+        // Private files and source state retire first. Their concurrency
+        // admissions stay with the collected output until physical delivery.
+        drop(native);
+        Ok(copies.finish(
+            buffered_lease.expect("checked cold source admission"),
+            Some(lease),
+        ))
+    }
+
     pub(crate) fn generation(&self) -> Generation {
         self.generation.clone()
     }
@@ -574,6 +663,21 @@ impl OrderedCursor<'_> {
         !self.failed && state == ScanState::Exhausted
     }
     pub(crate) async fn next(&mut self) -> Result<Option<Vec<WireValue>>, Refusal> {
+        self.next_with_copies(None).await
+    }
+
+    async fn next_collected(
+        &mut self,
+        query: &QueryCx,
+        copies: &mut super::buffered::CopyAllowance,
+    ) -> Result<Option<Vec<WireValue>>, Refusal> {
+        self.next_with_copies(Some((query, copies))).await
+    }
+
+    async fn next_with_copies(
+        &mut self,
+        mut copies: Option<(&QueryCx, &mut super::buffered::CopyAllowance)>,
+    ) -> Result<Option<Vec<WireValue>>, Refusal> {
         if self.failed {
             return Ok(None);
         }
@@ -586,22 +690,34 @@ impl OrderedCursor<'_> {
                 OrderSource::Rows(cursor) => {
                     let frame = cursor.next_row().await.map_err(spool_refusal)?;
                     frame
-                        .map(|frame| decode_ordered_row(frame.as_ref()))
+                        .map(|frame| decode_ordered_row_with_copies(frame.as_ref(), &mut copies))
                         .transpose()
                 }
                 OrderSource::BufferedRows(cursor) => {
                     let frame = cursor.next_row().await.map_err(spool_refusal)?;
                     frame
-                        .map(|frame| decode_ordered_row(frame.as_ref()))
+                        .map(|frame| decode_ordered_row_with_copies(frame.as_ref(), &mut copies))
                         .transpose()
                 }
                 OrderSource::Aggregate(cursor) => {
                     let row = cursor.next_row().await.map_err(spool_refusal)?;
-                    Ok(row.map(|row| convert_ordered_aggregate(&row, cursor.output_slots())))
+                    row.map(|row| {
+                        if let Some((query, copies)) = copies.as_mut() {
+                            copies.aggregate(query, &row, cursor.output_slots())?;
+                        }
+                        Ok(convert_ordered_aggregate(&row, cursor.output_slots()))
+                    })
+                    .transpose()
                 }
                 OrderSource::BufferedAggregate(cursor) => {
                     let row = cursor.next_row().await.map_err(spool_refusal)?;
-                    Ok(row.map(|row| convert_ordered_aggregate(&row, cursor.output_slots())))
+                    row.map(|row| {
+                        if let Some((query, copies)) = copies.as_mut() {
+                            copies.aggregate(query, &row, cursor.output_slots())?;
+                        }
+                        Ok(convert_ordered_aggregate(&row, cursor.output_slots()))
+                    })
+                    .transpose()
                 }
             }
         })
@@ -611,6 +727,23 @@ impl OrderedCursor<'_> {
         }
         result
     }
+}
+
+fn decode_ordered_row_with_copies(
+    frame: &[u8],
+    copies: &mut Option<(&QueryCx, &mut super::buffered::CopyAllowance)>,
+) -> Result<Vec<WireValue>, Refusal> {
+    let Some((query, copies)) = copies.as_mut() else {
+        return decode_ordered_row(frame);
+    };
+    // This workspace is reserved before the canonical decoder allocates, and
+    // remains live until the decoded graph row has retired. Retained wire
+    // storage receives its own admission before conversion.
+    let _decoded = copies.decoded(query, frame)?;
+    let row = GraphValueRow::decode_canonical(frame)
+        .map_err(|_| Refusal::new(ErrorCode::Execution, "invalid canonical ordered row"))?;
+    copies.graph(query, row.values())?;
+    Ok(row.values().iter().map(convert::graph).collect())
 }
 
 fn decode_ordered_row(frame: &[u8]) -> Result<Vec<WireValue>, Refusal> {

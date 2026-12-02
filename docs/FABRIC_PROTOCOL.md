@@ -372,34 +372,55 @@ clients can call `preview_transaction_batch_streaming` with either access mode.
 
 ### Ordinary reads on fixed cold mounts
 
-A host configured with `buffered_read_only(...)` serves ordinary FGP
-`ExecuteMode::Read`, the default prepared-read mode, and HTTP
+A host configured with `DatabaseConfig.buffered_read_only = true` serves
+ordinary FGP `ExecuteMode::Read`, the default prepared-read mode, and HTTP
 `POST /v1/databases/<name>/query` from its pinned cold publication. Clients
-can use the ordinary read interface for admitted source-cursor queries without
-requiring a resident graph. Historical selection stays within that publication;
-an independent writer advancing the database does not advance the mount.
+can use the ordinary read interface without requiring a resident graph.
+Historical selection stays within that publication; an independent writer
+advancing the database does not advance the mount. Writable mounts with
+optional buffered reads retain their existing default resident-read behavior.
 
-These reads use the existing authorized buffered cursor, exact snapshot
-catalog, graph/property filtering, signed node/work/row allowances and
-recovery-generation checks. Collection succeeds only after the cursor completes.
-A collection refusal returns no successful row prefix. Query shapes outside
-the source cursor profile, including unsupported aggregates or ordering, keep
-their explicit refusal; this route does not select the separate ordered
-executor or a resident fallback. Writable mounts with optional buffered reads
-retain their existing default resident-read behavior.
+`BufferedReadConfig.default_reads` selects the trusted execution policy.
+`BufferedDefaultRead::Source` is the default and preserves the existing
+authorized source-cursor profile and costs. Unsupported aggregates or ordering
+keep their explicit refusal. Merely configuring ordered scratch does not
+change this policy.
 
-The server reserves the additional collected wire/JSON representation from
-the same host cold-memory pool before copying values. The result keeps this
-reservation and one cold-source slot until delivery completes, is cancelled,
-or the connection is dropped. FGP flow-control waits retain both owners.
-For HTTP, a successful flush of the complete buffered response retires them;
-an idle keep-alive connection then consumes no cold-source slot. Large results
-may therefore require a larger host pool or the explicit streaming interface.
+Operators can set `BufferedDefaultRead::Ordered`, or pass
+`--buffered-default-ordered` to `fgdbd serve`, to enable the existing native
+external-query profile through these ordinary client interfaces. This requires
+a fixed cold mount and configured ordered scratch; the CLI requires
+`--buffered-read-only`, `--buffered-reads-memory-bytes` and
+`--query-scratch-dir` for the same database. Incomplete configurations refuse
+before opening database or scratch files. Explicit source and ordered stream
+requests keep their own profiles.
+
+The ordered policy admits the native cold executor's sorting, exact terminal
+aggregates and supported relational composition, including sets, joins and
+stages. Aggregate counts, wide sums, rational averages and RETURN-column order
+retain their native domains. Each request prepays the configured
+`max_sort_work` allowance and occupies both cold and ordered query slots;
+operators should account for these additional resource costs before enabling
+the policy. One native execution owner binds the exact catalog and snapshot,
+applies capability masking and spends cumulative signed node/work/row limits.
+There is no failed-source retry or resident fallback.
+
+Both policies retain recovery-generation and cancellation checks. Collection
+succeeds only after the native cursor completes, so a collection refusal returns
+no successful row prefix. The server reserves decoded spool workspace and its
+additional collected wire/JSON representation before allocation or copying.
+The latter uses the same host cold-memory pool and remains charged until
+delivery completes, is cancelled, or the connection is dropped. The result
+also retains its cold-source slot and, under the ordered policy, its ordered
+slot. FGP flow-control waits retain these owners. A successful HTTP flush of
+the complete buffered response retires them; an idle keep-alive connection
+then consumes neither query slot. Large results may require a larger host pool
+or the explicit streaming interface.
 
 Regression sources cover fixed and historical cuts, capability masking,
-quota refusals without a row prefix, cancellation, recovery fencing, and reuse
-of the sole source slot after FGP cancellation or HTTP keep-alive completion.
-Compilation and runtime qualification of this new collected route remain open.
+exact aggregates, default prepared execution, quota refusals without a row
+prefix, cancellation, generation fencing and query-slot reuse after delivery.
+Compilation and runtime qualification of the collected routes remain open.
 
 ### Explicit native transactions
 

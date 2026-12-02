@@ -5,6 +5,9 @@ use fgdb_strata::store::RootReadLimits;
 use fgdb_strata::tiered::sealed::SealedLimits;
 use fgdb_types::{CanonicalScalar, CommitSeq, EId, VId};
 
+#[path = "buffered_default_ordered.rs"]
+mod buffered_default_ordered;
+
 #[path = "buffered_edge_projection.rs"]
 mod buffered_edge_projection;
 
@@ -1617,9 +1620,9 @@ fn buffered_ordered_credit_cancel_and_refusal_release_cold_and_scratch_owners() 
         assert_eq!(rebound, rows);
         reader.release_prepared(cx, handle).await.unwrap();
 
-        // The ordinary resident path accepts these statements. Cold ordering
-        // must preserve recursive native admission even with no final rows,
-        // rather than silently switching to a resident execution owner.
+        // Complete metadata now composes through the cold row-stage owner.
+        // Empty final pages still bind the native expression and retain the
+        // existing resident input-work refusal under a smaller node grant.
         let carried =
             "MATCH (n:Person) WITH n AS item RETURN properties([item][0]) AS fields LIMIT 0";
         // The resident WITH retains twelve bindings and reads their properties.
@@ -1648,43 +1651,22 @@ fn buffered_ordered_credit_cancel_and_refusal_release_cold_and_scratch_owners() 
         assert!(joined_buffered.rows.is_empty());
         super::ordered_stream::empty_scratch(&directory).await;
 
-        for unsupported in [
+        for supported in [
             "MATCH (n:Person) RETURN n,properties(n) AS fields LIMIT 0",
             carried,
         ] {
-            let allowed = if unsupported == carried {
-                &mut resident
-            } else {
-                &mut reader
-            };
-            let answer = allowed
-                .execute(cx, ExecuteMode::Read, unsupported, vec![])
+            let answer = resident
+                .execute(cx, ExecuteMode::Read, supported, vec![])
                 .await
                 .unwrap();
-            assert_eq!(answer.outcome, Outcome::Rows { seq: 2 }, "{unsupported}");
-            assert!(answer.rows.is_empty(), "resident statement: {unsupported}");
-            let mut schemas = 0;
-            let mut delivered = 0;
-            let error = reader
-                .execute_streaming(
-                    cx,
-                    ExecuteMode::ReadOrdered,
-                    unsupported,
-                    vec![],
-                    |_| {
-                        schemas += 1;
-                        Ok(())
-                    },
-                    |_| {
-                        delivered += 1;
-                        Ok(())
-                    },
-                )
+            assert_eq!(answer.outcome, Outcome::Rows { seq: 2 }, "{supported}");
+            assert!(answer.rows.is_empty(), "resident statement: {supported}");
+            let buffered = resident
+                .execute(cx, ExecuteMode::ReadOrdered, supported, vec![])
                 .await
-                .unwrap_err();
-            assert_eq!(server_code(error), ErrorCode::Statement, "{unsupported}");
-            assert_eq!((schemas, delivered), (0, 0), "{unsupported}");
-            reader.ping(cx, 633).await.unwrap();
+                .unwrap();
+            assert_eq!(buffered, answer, "{supported}");
+            resident.ping(cx, 633).await.unwrap();
             super::ordered_stream::empty_scratch(&directory).await;
         }
         resident.close(cx).await.unwrap();

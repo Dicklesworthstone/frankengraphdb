@@ -188,6 +188,18 @@ impl core::fmt::Debug for NativeResultSpool {
     }
 }
 impl NativeResultSpool {
+    /// Allocation-free admission for decoding one canonical result frame.
+    ///
+    /// Adapters must reserve this many bytes before creating a GraphValueRow;
+    /// the reservation covers decoder/vector overlap, not additional wire or
+    /// JSON copies. The canonical decoder remains the value-format authority.
+    pub fn decoded_row_allocation_bytes(
+        cx: &QueryCx,
+        frame: &[u8],
+    ) -> Result<usize, NativeSpoolError> {
+        codec::decoded(frame, cx)
+    }
+
     pub fn columns(&self) -> &[String] {
         &self.columns
     }

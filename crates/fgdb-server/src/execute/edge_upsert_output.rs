@@ -19,6 +19,15 @@ pub(super) fn admit_graph_output(
     admission::row(cells, charge)
 }
 
+/// Admit exact aggregate cells in native RETURN-slot order before copying.
+pub(super) fn admit_aggregate_output(
+    row: &GraphAggregateRow,
+    slots: &[GraphAggregateTextSlot],
+    charge: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    admission::aggregate(row, slots, charge)
+}
+
 /// Hydrated metadata uses the identical borrowed admission as ordinary native
 /// RETURN cells. No representation is copied before its depth, payload and
 /// signed work have been admitted by the still-private write owner.

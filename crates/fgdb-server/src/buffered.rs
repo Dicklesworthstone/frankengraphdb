@@ -14,6 +14,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Trusted execution policy for ordinary reads on a fixed cold mount.
+///
+/// Source preserves the source cursor's existing costs and admitted shapes.
+/// Ordered enables the broader native external-query profile and prepays its
+/// configured sort work; it requires an operator-owned scratch directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BufferedDefaultRead {
+    #[default]
+    Source,
+    Ordered,
+}
+
 /// Select bounded cold-storage sources for FGP `ReadStream` and prepared
 /// `SourceStream`, plus `ReadOrdered` and prepared `OrderedStream` when query
 /// scratch is configured. Both routes share this pool and concurrency limit;
@@ -25,6 +37,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Read-only hosts use the same pool to open their fixed publication.
 #[derive(Clone, Debug)]
 pub struct BufferedReadConfig {
+    /// Ordinary FGP, default prepared and HTTP query execution on fixed mounts.
+    /// Explicit SourceStream/OrderedStream requests keep their own profiles.
+    pub default_reads: BufferedDefaultRead,
     /// Shared metadata, extent-cache and native row reservations across reads.
     /// Wire frames and foundation I/O buffers have their existing separate bounds.
     pub memory_bytes: usize,
@@ -49,6 +64,7 @@ impl BufferedReadConfig {
     pub fn new(memory_bytes: usize) -> Self {
         let root = BufferedReadLimits::root_bytes_for_pool(memory_bytes);
         Self {
+            default_reads: BufferedDefaultRead::Source,
             memory_bytes,
             max_concurrent: 4,
             native_run_limits: None,
@@ -138,6 +154,10 @@ impl BufferedReads {
     #[cfg(test)]
     pub(crate) fn pool(&self) -> &MemoryPool {
         &self.pool
+    }
+
+    pub(crate) fn default_reads(&self) -> BufferedDefaultRead {
+        self.config.default_reads
     }
 
     pub(crate) fn native_run_limits(&self) -> Option<SealedLimits> {

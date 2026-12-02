@@ -119,7 +119,7 @@ mod websocket;
 pub use aegis::{AegisReplicaCoordinator, SingleMemberPublisher};
 pub use backup::{BackupError, HistoryBackup};
 pub use beacon::{BeaconCheckpointReport, BeaconIndexConfig, BeaconIndexStatus};
-pub use buffered::BufferedReadConfig;
+pub use buffered::{BufferedDefaultRead, BufferedReadConfig};
 pub use fgdb_protocol::http2::Http2Config;
 pub use fgdb_resource::{
     Admitted as AdmittedResources, ResourceAxis, ResourceCeiling, ResourceError, ResourceVector,
@@ -395,6 +395,7 @@ pub enum ServerError {
     Open(fgdb::OpenError),
     BufferedOpen(fgdb::BufferedOpenError),
     InvalidBufferedReadOnly,
+    InvalidBufferedDefaultRead,
     CapsuleRecovery(fgdb::CapsuleRecoveryError),
     CapsuleDonorList(fgdb_chronicle::commit::donor::DonorListError),
     Catalog(fgdb::ReadError),
@@ -430,6 +431,9 @@ impl core::fmt::Display for ServerError {
             Self::BufferedOpen(error) => write!(f, "cannot open buffered database: {error}"),
             Self::InvalidBufferedReadOnly => f.write_str(
                 "a buffered read-only database needs buffered reads and cannot use capsule donors, Beacon indexes or live writer admission",
+            ),
+            Self::InvalidBufferedDefaultRead => f.write_str(
+                "ordered default reads require a buffered read-only database and ordered scratch",
             ),
             Self::CapsuleRecovery(error) => write!(f, "cannot recover served database: {error}"),
             Self::CapsuleDonorList(error) => write!(f, "invalid capsule donors: {error}"),
@@ -642,6 +646,14 @@ impl Server {
         }
         if self.databases.contains_key(name) {
             return Err(ServerError::DuplicateDatabase(name.clone()));
+        }
+        if config
+            .buffered_reads
+            .as_ref()
+            .is_some_and(|reads| reads.default_reads == BufferedDefaultRead::Ordered)
+            && (!config.buffered_read_only || config.ordered_reads.is_none())
+        {
+            return Err(ServerError::InvalidBufferedDefaultRead);
         }
         if config.buffered_read_only
             && (config
