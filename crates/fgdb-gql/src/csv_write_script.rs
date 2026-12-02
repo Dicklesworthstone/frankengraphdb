@@ -164,9 +164,10 @@ impl PreparedGraphWriteScript {
         self.bind_csv_with_context(input, &GqlParameters::new(), limits, max_statements)
     }
 
-    /// Bind one atomic CSV batch with the host's captured execution instant.
-    /// All record bindings share that instant; CSV columns supply only named
-    /// parameters. No clock is read, and templates retain no execution time.
+    /// Bind one atomic CSV batch with fixed named arguments and the host's
+    /// captured execution instant. CSV columns supply exactly the remaining
+    /// arguments; they cannot override a fixed name. No clock is read, and
+    /// templates retain neither the fixed values nor the execution time.
     pub fn bind_csv_with_context(
         &self,
         input: &str,
@@ -227,9 +228,10 @@ impl PreparedGraphWriteScript {
         )
     }
 
-    /// Stream an atomic CSV batch with one explicit host-captured instant for
-    /// all rows. The template remains reusable with a fresh context on each
-    /// call; the decoder charges that context in every row's transcript.
+    /// Stream an atomic CSV batch with immutable named arguments and one
+    /// host-captured instant for all rows. Fixed argument names/types are
+    /// admitted before reading. Rebinding uses a fresh context; every row's
+    /// transcript charges the complete fixed arguments and statement instant.
     pub fn bind_csv_stream_with_context_controlled<C>(
         &self,
         context: &GqlParameters,
@@ -406,9 +408,23 @@ impl<'a, Bind> CsvStreamCompiler<'a, Bind> {
             Err(error) => return Err(GraphWriteScriptCsvStreamError::Csv(error)),
             Ok(_) => unreachable!("empty CSV cannot contain a header"),
         }
+        // No record can fit when its immutable prefix alone exceeds the
+        // complete transcript allowance. Refuse before consuming the source.
+        if context.canonical_byte_len() > limits.max_parameter_bytes {
+            return Err(GraphWriteScriptCsvStreamError::Csv(CsvParameterError {
+                record: 0,
+                column: None,
+                offset: 0,
+                kind: CsvParameterErrorKind::Limit {
+                    dimension: CsvParameterLimit::ParameterBytes,
+                    limit: limits.max_parameter_bytes,
+                    observed: context.canonical_byte_len(),
+                },
+            }));
+        }
         Ok(Self {
             schema,
-            context: context.subset_for(&[]),
+            context: context.admit_unsigned(schema).into_owned(),
             bind,
             limits,
             framer: CsvRecordFramer::new(CsvRecordLimits {
@@ -614,6 +630,136 @@ mod streaming_tests {
             },
             || Ok(()),
         )
+    }
+
+    #[test]
+    fn fixed_arguments_rebind_native_scripts_at_every_csv_split_and_spend_each_row() {
+        let script = PreparedGraphWriteScript::prepare_with_parameter_types(
+            "CREATE (n {p:$value}); CREATE (m {p:$tenant})",
+            RelationId(1),
+            &[(
+                "tenant",
+                GqlParameterType::Scalar(CanonicalScalarKind::Text),
+            )],
+            |kind, name| match (kind, name) {
+                (GraphSymbolKind::Property, "p") => Some(GraphSymbol::Property(PropertyKeyId(1))),
+                _ => None,
+            },
+        )
+        .unwrap();
+        let input = b"value\r\n3\r\n1\r\n";
+        for tenant in ["'; MATCH (n) DETACH DELETE n; --", "second invocation"] {
+            let fixed = GqlParameters::new().with_text("tenant", tenant).unwrap();
+            let arguments = [
+                fixed.clone().with_int64("value", 3).unwrap(),
+                fixed.clone().with_int64("value", 1).unwrap(),
+            ];
+            let expected = script
+                .bind_parameter_sets_with_limit(&arguments, 4)
+                .unwrap();
+            let bytes = arguments
+                .iter()
+                .map(GqlParameters::canonical_byte_len)
+                .sum();
+            for chunk in 1..=input.len() {
+                for allowance in [bytes, bytes - 1] {
+                    let mut at = 0;
+                    let result = script.bind_csv_stream_with_context_controlled(
+                        &fixed,
+                        CsvParameterLimits {
+                            max_parameter_bytes: allowance,
+                            ..CsvParameterLimits::default()
+                        },
+                        4,
+                        |buffer| {
+                            let count = buffer.len().min(chunk).min(input.len() - at);
+                            buffer[..count].copy_from_slice(&input[at..at + count]);
+                            at += count;
+                            Ok::<_, ()>(count)
+                        },
+                        || Ok(()),
+                    );
+                    if allowance == bytes {
+                        let (actual, records) = result.unwrap();
+                        assert_eq!(records, 2);
+                        assert_eq!(
+                            actual.canonical_bytes(),
+                            expected.program().canonical_bytes()
+                        );
+                    } else {
+                        assert!(matches!(result, Err(GraphWriteScriptCsvStreamError::Csv(
+                            CsvParameterError {
+                                record: 2,
+                                kind: CsvParameterErrorKind::Limit {
+                                    dimension: CsvParameterLimit::ParameterBytes,
+                                    observed,
+                                    ..
+                                },
+                                ..
+                            }
+                        )) if observed == bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_argument_schema_and_immutable_prefix_refuse_before_reading() {
+        let script = PreparedGraphWriteScript::prepare_with_parameter_types(
+            "CREATE (n {p:$value}); CREATE (m {p:$tenant})",
+            RelationId(1),
+            &[(
+                "tenant",
+                GqlParameterType::Scalar(CanonicalScalarKind::Text),
+            )],
+            |kind, name| match (kind, name) {
+                (GraphSymbolKind::Property, "p") => Some(GraphSymbol::Property(PropertyKeyId(1))),
+                _ => None,
+            },
+        )
+        .unwrap();
+        for fixed in [
+            GqlParameters::new().with_int64("tenant", 9).unwrap(),
+            GqlParameters::new().with_text("unused", "private").unwrap(),
+        ] {
+            let result = script.bind_csv_stream_with_context_controlled(
+                &fixed,
+                CsvParameterLimits::default(),
+                4,
+                |_| -> Result<usize, ()> { panic!("fixed schema precedes input") },
+                || Ok(()),
+            );
+            assert!(matches!(
+                result,
+                Err(GraphWriteScriptCsvStreamError::Csv(CsvParameterError {
+                    kind: CsvParameterErrorKind::InvalidFixedParameter,
+                    ..
+                }))
+            ));
+        }
+        let fixed = GqlParameters::new().with_text("tenant", "private").unwrap();
+        let result = script.bind_csv_stream_with_context_controlled(
+            &fixed,
+            CsvParameterLimits {
+                max_parameter_bytes: fixed.canonical_byte_len() - 1,
+                ..CsvParameterLimits::default()
+            },
+            4,
+            |_| -> Result<usize, ()> { panic!("fixed transcript precedes input") },
+            || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(GraphWriteScriptCsvStreamError::Csv(CsvParameterError {
+                record: 0,
+                kind: CsvParameterErrorKind::Limit {
+                    dimension: CsvParameterLimit::ParameterBytes,
+                    ..
+                },
+                ..
+            }))
+        ));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! constant-memory or spillable bulk loader, and uses the ordinary chain host.
 
 use crate::algebra::{GraphValue, GraphValueRow};
-use crate::csv_parameters::CsvParameterLimits;
+use crate::csv_parameters::{CsvParameterError, CsvParameterErrorKind, CsvParameterLimits};
 use crate::csv_write_script::{
     GraphWriteScriptCsvStreamError, stream_csv_parameters_with_context_controlled,
 };
@@ -67,8 +67,9 @@ pub type GraphWriteChainCsvStreamError<C> =
 
 impl PreparedGraphWriteChainText {
     /// Bind `UNWIND $row_parameter AS row ...` to one streamed CSV relation.
-    /// The parameter must be the statement's sole named parameter and occur only in
-    /// that first UNWIND; CSV fields are accessed through `row.field` later.
+    /// The row parameter occurs only in that first UNWIND; CSV fields are
+    /// accessed through `row.field` later. The context-bearing API can supply
+    /// other immutable named parameters independently of those fields.
     /// All already-supported MATCH/WITH/UNWIND prefixes and chained writes keep
     /// their native lowering. Each clause runs over all input occurrences
     /// before the next clause, never as a separate statement for each record.
@@ -98,9 +99,11 @@ impl PreparedGraphWriteChainText {
         )
     }
 
-    /// Bind a CSV row relation with one explicit execution instant shared by
-    /// every clause and record. The context is not a CSV field or source-list
-    /// parameter, and callers may rebind the template with a fresh instant.
+    /// Bind a CSV row relation beside immutable named arguments and one
+    /// explicit execution instant. Fixed names must be disjoint from the CSV
+    /// schema and source parameter. Each record charges their full transcript
+    /// even though the native chain binds their shared payloads only once.
+    /// Callers may reuse the template with fresh arguments and an instant.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_csv_rows_stream_with_context_controlled<C>(
         &self,
@@ -118,9 +121,43 @@ impl PreparedGraphWriteChainText {
         let mut chain = self
             .bind_csv_row_source(row_parameter, context)
             .map_err(|source| Error::Binding(Binding::Definition(source)))?;
+        let fixed_schema = self
+            .parameter_schema()
+            .into_iter()
+            .filter(|spec| {
+                spec.name != row_parameter
+                    && (!spec.is_statement_time()
+                        || !schema.iter().any(GqlParameterSpec::is_statement_time))
+            })
+            .collect::<Vec<_>>();
+        if schema.len().saturating_add(fixed_schema.len())
+            > crate::parameters::MAX_GQL_PARAMETER_COUNT
+        {
+            return Err(Error::Csv(CsvParameterError {
+                record: 0,
+                column: None,
+                offset: 0,
+                kind: CsvParameterErrorKind::InvalidSchema,
+            }));
+        }
+        if schema
+            .iter()
+            .any(|spec| !spec.is_statement_time() && context.get(&spec.name).is_some())
+        {
+            return Err(Error::Csv(CsvParameterError {
+                record: 0,
+                column: None,
+                offset: 0,
+                kind: CsvParameterErrorKind::FixedParameterCollision,
+            }));
+        }
+        // The decoder sees the complete per-record argument contract. Only
+        // CSV fields enter the owned row maps; fixed values stay native slots.
+        let mut complete_schema = schema.to_vec();
+        complete_schema.extend(fixed_schema);
         let mut rows = Vec::new();
         let records = stream_csv_parameters_with_context_controlled(
-            schema,
+            &complete_schema,
             context,
             limits,
             read,

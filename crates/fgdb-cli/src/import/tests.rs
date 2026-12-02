@@ -335,6 +335,7 @@ fn record_chain_text_reads_parameters_from_the_current_record_only_outside_liter
     let (text, names) = record_chain_text(
         "MERGE (a:N {id: $s, note: '$s \\'quoted\\' $d'}) // $ignored\n\
          MERGE (b:`$N` {id: $d}) /* $also */ MERGE (a)-[:E {w: $s}]->(b)",
+        &GqlParameters::new(),
     )
     .unwrap();
     assert_eq!(
@@ -347,12 +348,14 @@ fn record_chain_text_reads_parameters_from_the_current_record_only_outside_liter
     assert_eq!(names, ["s", "d"]);
     // UTF-8 outside the rewritten parameters is copied unchanged.
     let (text, names) =
-        record_chain_text("MERGE (a:N {name: '雪', id: $雪id})").unwrap_or_default();
+        record_chain_text("MERGE (a:N {name: '雪', id: $雪id})", &GqlParameters::new())
+            .unwrap_or_default();
     assert!(
         text.is_empty() && names.is_empty(),
         "a non-ASCII name is not a parameter here"
     );
-    let (text, _) = record_chain_text("MERGE (a:N {name: '雪', id: $id})").unwrap();
+    let (text, _) =
+        record_chain_text("MERGE (a:N {name: '雪', id: $id})", &GqlParameters::new()).unwrap();
     assert!(
         text.ends_with("MERGE (a:N {name: '雪', id: __csv_row.id})"),
         "{text}"
@@ -366,6 +369,32 @@ fn record_chain_text_refuses_a_name_clash_or_a_bare_dollar() {
         "MERGE (a:N {id: $}) MERGE (b:N {id: $d})",
         "MERGE (a:N {id: $1}) MERGE (b:N {id: $d})",
     ] {
-        assert!(record_chain_text(statement).is_none(), "{statement}");
+        assert!(
+            record_chain_text(statement, &GqlParameters::new()).is_none(),
+            "{statement}"
+        );
     }
+}
+
+#[test]
+fn record_chain_text_preserves_fixed_slots_without_inserting_their_values() {
+    let fixed = GqlParameters::new()
+        .with_text("tenant", "'; MATCH (n) DETACH DELETE n; //")
+        .unwrap()
+        .with_int64("version", 7)
+        .unwrap();
+    let (text, names) = record_chain_text(
+        "MERGE (a:N {id:$src, name:$tenant}) MERGE (b:N {id:$dst, name:$tenant}) \
+         MERGE (a)-[:E {w:$version}]->(b)",
+        &fixed,
+    )
+    .unwrap();
+    assert_eq!(names, ["src", "dst"]);
+    assert_eq!(
+        text,
+        "UNWIND $__csv_rows AS __csv_row \
+         MERGE (a:N {id:__csv_row.src, name:$tenant}) \
+         MERGE (b:N {id:__csv_row.dst, name:$tenant}) \
+         MERGE (a)-[:E {w:$version}]->(b)"
+    );
 }

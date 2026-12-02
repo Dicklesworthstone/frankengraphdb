@@ -316,7 +316,7 @@ fn csv_and_query_fed_writes_share_context_without_exposing_a_clock_column() {
         symbols,
     )
     .unwrap();
-    let context = arguments().with_int64("ignored_context_name", 99).unwrap();
+    let context = arguments();
     let input = "value\n1\n2\n";
     let rows = decode_csv_parameters_with_context(
         input,

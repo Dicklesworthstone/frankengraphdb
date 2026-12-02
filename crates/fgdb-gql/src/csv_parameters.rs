@@ -102,6 +102,10 @@ pub enum CsvParameterErrorKind {
     EmptyData,
     EmptySchema,
     InvalidSchema,
+    /// A fixed argument is unused, mistyped, or violates its declared role.
+    InvalidFixedParameter,
+    /// CSV fields cannot replace an argument supplied for the whole import.
+    FixedParameterCollision,
     UnsupportedType,
     UnknownHeader,
     DuplicateHeader,
@@ -409,11 +413,13 @@ pub fn decode_csv_parameters(
     decode_csv_parameters_with_context(input, schema, limits, &GqlParameters::new())
 }
 
-/// Decode named CSV columns while carrying an explicit statement instant to
-/// every record. Compiler-generated context requirements are not CSV columns.
-/// Only the context is copied from `context`; its named arguments are ignored.
-/// The complete per-record transcript, including context, spends the same
-/// native and cumulative byte/count allowances before any record is retained.
+/// Decode named CSV columns beside immutable fixed arguments and an optional
+/// statement instant. `schema` names the complete statement contract; fixed
+/// arguments supply a subset and the CSV header supplies exactly the rest.
+/// Unused or mistyped fixed arguments and header collisions refuse. Collection
+/// arguments may be fixed even though CSV fields admit only scalar types.
+/// Every complete per-record transcript, including fixed arguments and the
+/// instant, spends the native and cumulative bounds before a record is retained.
 pub fn decode_csv_parameters_with_context(
     input: &str,
     schema: &[GqlParameterSpec],
@@ -421,6 +427,7 @@ pub fn decode_csv_parameters_with_context(
     context: &GqlParameters,
 ) -> Result<Vec<GqlParameters>, CsvParameterError> {
     let limits = limits.effective();
+    let context = context.admit_unsigned(schema);
     if input.len() > limits.max_input_bytes {
         return Err(limit_error(
             0,
@@ -433,7 +440,7 @@ pub fn decode_csv_parameters_with_context(
     }
     let columns = schema
         .iter()
-        .filter(|spec| !spec.is_statement_time())
+        .filter(|spec| !spec.is_statement_time() && context.get(&spec.name).is_none())
         .count();
     if columns == 0 {
         return Err(error(0, None, 0, CsvParameterErrorKind::EmptySchema));
@@ -451,6 +458,7 @@ pub fn decode_csv_parameters_with_context(
     let mut names = BTreeMap::new();
     let mut name_probe = context.subset_for(&[]);
     let mut implicit = false;
+    let mut fixed = 0;
     for (index, spec) in schema.iter().enumerate() {
         if spec.is_statement_time() {
             if implicit
@@ -459,14 +467,40 @@ pub fn decode_csv_parameters_with_context(
                 return Err(error(0, None, 0, CsvParameterErrorKind::InvalidSchema));
             }
             implicit = true;
+            if context.statement_time().is_none() {
+                return Err(error(
+                    0,
+                    None,
+                    0,
+                    CsvParameterErrorKind::InvalidFixedParameter,
+                ));
+            }
             continue;
         }
+        let supplied = context.get(&spec.name);
         if spec.name.len() > crate::parameters::MAX_GQL_PARAMETER_NAME_BYTES
             || name_probe
-                .insert(spec.name.as_str(), GqlParameterValue::Int64(0))
+                .insert(
+                    spec.name.as_str(),
+                    supplied.clone().unwrap_or(GqlParameterValue::Int64(0)),
+                )
                 .is_err()
         {
             return Err(error(0, None, 0, CsvParameterErrorKind::InvalidSchema));
+        }
+        if let Some(value) = supplied {
+            if !spec.parameter_type.accepts(value.parameter_type())
+                || (spec.requires_positive && value == GqlParameterValue::UInt64(0))
+            {
+                return Err(error(
+                    0,
+                    None,
+                    0,
+                    CsvParameterErrorKind::InvalidFixedParameter,
+                ));
+            }
+            fixed += 1;
+            continue;
         }
         if !matches!(
             spec.parameter_type,
@@ -492,6 +526,14 @@ pub fn decode_csv_parameters_with_context(
         }
         names.insert(spec.name.as_str(), index);
     }
+    if fixed != context.len() {
+        return Err(error(
+            0,
+            None,
+            0,
+            CsvParameterErrorKind::InvalidFixedParameter,
+        ));
+    }
     // The temporary native map validates names without reimplementing their
     // grammar. Do not retain it alongside the whole decoded batch.
     drop(name_probe);
@@ -503,6 +545,16 @@ pub fn decode_csv_parameters_with_context(
     let header = reader
         .next(0)?
         .ok_or_else(|| error(0, None, reader.at, CsvParameterErrorKind::MissingHeader))?;
+    for (column, field) in header.iter().enumerate() {
+        if context.get(field.text.as_ref()).is_some() {
+            return Err(error(
+                0,
+                Some(column),
+                field.offset,
+                CsvParameterErrorKind::FixedParameterCollision,
+            ));
+        }
+    }
     if header.len() != columns {
         return Err(error(
             0,
@@ -564,7 +616,7 @@ pub fn decode_csv_parameters_with_context(
                 },
             ));
         }
-        let mut arguments = context.subset_for(&[]);
+        let mut arguments = context.as_ref().clone();
         for (column, field) in fields.iter().enumerate() {
             arguments = bind_field(arguments, field, &schema[order[column]], record, column)?;
         }
@@ -616,6 +668,102 @@ mod tests {
     }
     fn is_limit(error: &CsvParameterError, dimension: CsvParameterLimit) -> bool {
         matches!(error.kind, CsvParameterErrorKind::Limit { dimension: actual, .. } if actual == dimension)
+    }
+
+    #[test]
+    fn fixed_scalar_list_map_and_null_arguments_share_each_complete_transcript() {
+        use crate::algebra::GraphValue;
+        let schema = specs(&[
+            ("id", GqlParameterType::Int64),
+            (
+                "tenant",
+                GqlParameterType::Scalar(CanonicalScalarKind::Text),
+            ),
+            ("tags", GqlParameterType::List),
+            ("metadata", GqlParameterType::Map),
+            ("optional", GqlParameterType::List),
+        ]);
+        let fixed = GqlParameters::new()
+            .with_text("tenant", "'; MATCH (n) DETACH DELETE n; --")
+            .unwrap()
+            .with_list("tags", vec![GraphValue::Scalar(CanonicalScalar::Int(9))])
+            .unwrap()
+            .with_map(
+                "metadata",
+                vec![(
+                    "version".into(),
+                    GraphValue::Scalar(CanonicalScalar::Int(7)),
+                )],
+            )
+            .unwrap()
+            .with_null("optional")
+            .unwrap();
+        let expected = [
+            fixed.clone().with_int64("id", 3).unwrap(),
+            fixed.clone().with_int64("id", 1).unwrap(),
+        ];
+        let bytes = expected.iter().map(GqlParameters::canonical_byte_len).sum();
+        let limits = CsvParameterLimits {
+            max_columns: 1,
+            max_parameter_bytes: bytes,
+            ..CsvParameterLimits::default()
+        };
+        let rows =
+            decode_csv_parameters_with_context("id\n3\n1\n", &schema, limits, &fixed).unwrap();
+        assert_eq!(rows, expected);
+        let error = decode_csv_parameters_with_context(
+            "id\n3\n1\n",
+            &schema,
+            CsvParameterLimits {
+                max_parameter_bytes: bytes - 1,
+                ..limits
+            },
+            &fixed,
+        )
+        .unwrap_err();
+        assert_eq!(error.record, 2);
+        assert!(is_limit(&error, CsvParameterLimit::ParameterBytes));
+        assert_eq!(
+            fixed.len(),
+            4,
+            "binding never changes the caller's fixed map"
+        );
+    }
+
+    #[test]
+    fn fixed_argument_types_names_and_header_collisions_refuse_explicitly() {
+        let schema = specs(&[
+            ("id", GqlParameterType::Int64),
+            (
+                "tenant",
+                GqlParameterType::Scalar(CanonicalScalarKind::Text),
+            ),
+        ]);
+        for fixed in [
+            GqlParameters::new().with_int64("tenant", 7).unwrap(),
+            GqlParameters::new().with_text("unused", "secret").unwrap(),
+        ] {
+            let error = decode_csv_parameters_with_context(
+                "",
+                &schema,
+                CsvParameterLimits::default(),
+                &fixed,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, CsvParameterErrorKind::InvalidFixedParameter);
+        }
+        let fixed = GqlParameters::new().with_text("tenant", "fixed").unwrap();
+        for input in ["tenant\nreplacement\n", "id,tenant\n1,replacement\n"] {
+            let error = decode_csv_parameters_with_context(
+                input,
+                &schema,
+                CsvParameterLimits::default(),
+                &fixed,
+            )
+            .unwrap_err();
+            assert_eq!(error.record, 0);
+            assert_eq!(error.kind, CsvParameterErrorKind::FixedParameterCollision);
+        }
     }
 
     #[test]

@@ -148,12 +148,28 @@ pub(super) fn prepare(options: &Options, cx: &QueryCx) -> Result<PreparedImport,
         .as_deref()
         .map(|path| read_bounded(cx, path, MAX_TEXT_BYTES, "--types-file"))
         .transpose()?;
-    let declarations = parse_types(types.as_deref().unwrap_or(""))?;
+    let mut declarations = parse_types(types.as_deref().unwrap_or(""))?;
+    if declarations
+        .iter()
+        .any(|(name, _)| options.params.get(name).is_some())
+    {
+        return Err(Failure::usage(
+            "--types-file declares CSV columns; fixed --param/--param-file names cannot be redeclared",
+        ));
+    }
+    // The ordinary typed argument decoder owns fixed values and their types.
+    // Legacy integer roles keep native inference, including SKIP/LIMIT.
+    declarations.extend(options.params.parameter_types().filter(|(_, kind)| {
+        matches!(
+            kind,
+            GqlParameterType::Scalar(_) | GqlParameterType::List | GqlParameterType::Map
+        )
+    }));
     // Bind the import's calendar context once, after the actual statement
     // file is known and before consuming any CSV input. Both native adapters
     // carry it explicitly through every row of this atomic program.
     let context = super::statement_clock()
-        .capture_parameters(cx, &statement, &GqlParameters::new())
+        .capture_parameters(cx, &statement, &options.params)
         .map_err(Failure::query)?
         .into_owned();
     let limit = csv_options.max_input_bytes.unwrap_or(DEFAULT_INPUT_BYTES);
@@ -208,8 +224,9 @@ pub(super) fn prepare(options: &Options, cx: &QueryCx) -> Result<PreparedImport,
 /// A chained write (`MERGE (a:N {id: $s}) MERGE (b:N {id: $d})
 /// MERGE (a)-[:E]->(b)`) is not a write script, so it cannot bind once per
 /// record. It runs instead as ONE chain over all records:
-/// `UNWIND $__csv_rows AS __csv_row` ahead of it, and every `$name` read as
-/// `__csv_row.name`. Native binding replaces only that leading expansion with
+/// `UNWIND $__csv_rows AS __csv_row` ahead of it, and each CSV `$name` read as
+/// `__csv_row.name`. Fixed names keep their original native parameter slots.
+/// Native binding replaces only that leading expansion with
 /// a typed row source. A chain applies each clause to every record before the
 /// next, as openCypher's LOAD CSV does. A chain of creating MERGEs stages its
 /// creations once (fgdb-0s2pq), where a per-record script re-reads its staged
@@ -218,7 +235,7 @@ pub(super) fn prepare(options: &Options, cx: &QueryCx) -> Result<PreparedImport,
 /// Parameters are found by skipping string literals, backtick names and
 /// comments. None when the text already names the row variable, or has a
 /// `$` that does not start a parameter name.
-fn record_chain_text(statement: &str) -> Option<(String, Vec<String>)> {
+fn record_chain_text(statement: &str, fixed: &GqlParameters) -> Option<(String, Vec<String>)> {
     if statement.contains(ROW) {
         return None;
     }
@@ -264,6 +281,12 @@ fn record_chain_text(statement: &str) -> Option<(String, Vec<String>)> {
                     return None;
                 }
                 let name = &statement[start..end];
+                if fixed.get(name).is_some() {
+                    // Preserve parameter tokens verbatim. Values never enter
+                    // the rewritten source or participate in lexical decisions.
+                    at = end;
+                    continue;
+                }
                 text.push_str(&statement[copied..at]);
                 text.push_str(ROW);
                 text.push('.');
@@ -290,21 +313,27 @@ fn prepare_chain(
     if !PreparedGraphWriteChainText::is_chain(statement).unwrap_or(false) {
         return Ok(None);
     }
-    let Some((text, names)) = record_chain_text(statement) else {
+    let Some((text, names)) = record_chain_text(statement, &options.params) else {
         return Ok(None);
     };
-    if let Some((name, _)) = declarations
-        .iter()
-        .find(|(name, _)| !names.iter().any(|used| used == name))
-    {
+    if let Some((name, _)) = declarations.iter().find(|(name, _)| {
+        options.params.get(name).is_none() && !names.iter().any(|used| used == name)
+    }) {
         return Err(Failure::query(format!(
             "--types-file declares {name}, which the statement does not read"
         )));
     }
+    let mut native_declarations = vec![(ROWS, GqlParameterType::List)];
+    native_declarations.extend(
+        declarations
+            .iter()
+            .copied()
+            .filter(|(name, _)| options.params.get(name).is_some()),
+    );
     let template = PreparedGraphWriteChainText::prepare_with_parameter_types(
         &text,
         options.coordinate,
-        &[(ROWS, GqlParameterType::List)],
+        &native_declarations,
         options,
     )
     .map_err(|error| {

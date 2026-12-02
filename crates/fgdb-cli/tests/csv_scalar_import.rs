@@ -240,6 +240,141 @@ const TYPES: &str = "text\tname\nfloat\tf\ndecimal\td\nbytes\tb\n";
 const INSERT: &str = "CREATE (n:Doc {name:$name,f:$f,d:$d,b:$b})";
 
 #[test]
+fn fixed_typed_and_file_parameters_survive_atomic_csv_import_and_reopen() {
+    let db = Fixture::new();
+    let before = db.snapshot().0;
+    let metadata = db.directory.join("metadata.json");
+    let embedding = db.directory.join("embedding.json");
+    std::fs::write(&metadata, r#"{"version":7}"#).unwrap();
+    std::fs::write(&embedding, "[0.5,2]").unwrap();
+    let metadata_argument = format!("metadata={}", metadata.display());
+    let embedding_argument = format!("embedding={}", embedding.display());
+    let tenant = "'; MATCH (n) DETACH DELETE n; //";
+    let tenant_argument = format!("tenant=text:{tenant}");
+    let imported = db.import(
+        "text\tname\n",
+        "name\nfirst\nsecond\n",
+        "CREATE (:Doc {name:$name,f:$scale,d:$metadata.version, \
+         q:$tenant,embedding:$embedding})",
+        &[
+            "--param",
+            "scale=float:1.25",
+            "--param",
+            &tenant_argument,
+            "--param-file",
+            &metadata_argument,
+            "--param-file",
+            &embedding_argument,
+        ],
+    );
+    imported.success("imported_csv");
+    assert_eq!(imported.seq(), before + 1);
+    assert_eq!(number(field(imported.terminal(), "records")), 2);
+    assert_eq!(number(field(imported.terminal(), "statements")), 2);
+    let rows = db.run(
+        "query",
+        &[
+            "MATCH (n:Doc) RETURN n.name AS name,n.f AS scale,n.d AS version,n.q AS tenant, \
+         n.embedding[0] AS x,n.embedding[1] AS y ORDER BY name",
+        ],
+    );
+    rows.success("rows");
+    assert_eq!(rows.seq(), imported.seq());
+    assert_eq!(
+        rows.rows(),
+        ["first", "second"]
+            .into_iter()
+            .map(|name| vec![
+                scalar("text", name),
+                scalar("float", "1.25"),
+                scalar("int", "7"),
+                scalar("text", tenant),
+                scalar("float", "0.5"),
+                scalar("int", "2"),
+            ])
+            .collect::<Vec<_>>()
+    );
+    let sentinel = db.run("query", &["MATCH (n:Keep) RETURN n.name"]);
+    sentinel.success("rows");
+    assert_eq!(sentinel.rows(), vec![vec![scalar("text", "sentinel")]]);
+}
+
+#[test]
+fn fixed_csv_parameters_keep_chained_merge_semantics_and_late_refusals_atomic() {
+    let db = Fixture::new();
+    let before = db.snapshot();
+    let statement = "MERGE (a:Doc {name:$src,q:$tenant}) \
+                     MERGE (b:Doc {name:$dst,q:$tenant}) \
+                     MERGE (a)-[:R {f:$weight}]->(b)";
+    let types = "text\tsrc\ntext\tdst\n";
+    let fixed = [
+        "--param",
+        "tenant=text:research",
+        "--param",
+        "weight=float:0.25",
+    ];
+    for (declarations, csv, arguments, code) in [
+        (types, "src,dst,tenant\na,b,replaced\n", fixed.to_vec(), 3),
+        (
+            "text\tsrc\ntext\tdst\ntext\ttenant\n",
+            "src,dst\na,b\n",
+            fixed.to_vec(),
+            2,
+        ),
+        (types, "src,dst\na,b\nc,\"unterminated", fixed.to_vec(), 3),
+        (
+            types,
+            "src,dst\na,b\na,c\n",
+            [fixed.as_slice(), &["--max-changes", "1"]].concat(),
+            3,
+        ),
+        (
+            types,
+            "src,dst\na,b\n",
+            [fixed.as_slice(), &["--param", "unused=int:9"]].concat(),
+            3,
+        ),
+    ] {
+        db.import(declarations, csv, statement, &arguments)
+            .refused(code);
+        assert_eq!(
+            db.snapshot(),
+            before,
+            "a refused import has no graph prefix"
+        );
+    }
+    let imported = db.import(types, "src,dst\na,b\na,c\n", statement, &fixed);
+    imported.success("imported_csv");
+    assert_eq!(imported.seq(), before.0 + 1);
+    assert_eq!(number(field(imported.terminal(), "records")), 2);
+    assert_eq!(number(field(imported.terminal(), "statements")), 1);
+    let edges = db.run(
+        "query",
+        &[
+            "MATCH (a:Doc)-[r:R]->(b:Doc) RETURN a.name AS src,b.name AS dst, \
+         a.q AS tenant,b.q AS other,r.f AS weight ORDER BY dst",
+        ],
+    );
+    edges.success("rows");
+    assert_eq!(
+        edges.rows(),
+        ["b", "c"]
+            .into_iter()
+            .map(|dst| vec![
+                scalar("text", "a"),
+                scalar("text", dst),
+                scalar("text", "research"),
+                scalar("text", "research"),
+                scalar("float", "0.25"),
+            ])
+            .collect::<Vec<_>>()
+    );
+    let vertices = db.run("query", &["MATCH (n:Doc) RETURN count(*) AS total"]);
+    vertices.success("rows");
+    assert_eq!(vertices.rows(), vec![vec![scalar("count", "3")]]);
+}
+
+#[test]
 fn numeric_and_binary_csv_values_survive_reopen_compaction_and_exact_rendering() {
     let db = Fixture::new();
     let before = db.snapshot().0;

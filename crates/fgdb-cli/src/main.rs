@@ -76,7 +76,8 @@ Usage: fgdb [--robot] <command>
   query --db <dir> --key-file <file> [bindings] [--param name=value]... [limits] [--at-revision <seq>@<chain_hash> [--stream | --buffered [--spill-dir <dir>]] | --sealed [--buffered] | --stream | --buffered [--spill-dir <dir>] | --spill-dir <dir>] <gql>
   query --db <dir> --key-file <file> [bindings] [projection] [--param name=value]...
         'CALL fnx.<procedure>(<args>) YIELD <output> [AS <alias>], ...'
-  import-csv --db <dir> --key-file <file> [bindings] --input <file.csv|-> [--types-file <file>]
+  import-csv --db <dir> --key-file <file> [bindings] [--param name=value | --param-file name=path]...
+             --input <file.csv|-> [--types-file <file>]
              [--max-input-bytes N] [--max-changes N] (--query-file <file.gql|-> | <gql>)
   diff --db <dir> --key-file <file> [bindings] [--param name=value]... --before <seq> --after <seq> <gql>
   transaction --db <dir> --key-file <file> [bindings] [--if-current <seq>] [--if-head <revision>] --write <gql> --query <gql> ... [--rollback]
@@ -490,6 +491,11 @@ Only a final result AND successful exit confirm complete delivery; EOF/error is 
 import-csv binds every CSV record (header = parameter names) to the statement and
 runs the whole file as ONE atomic native program: any failure commits nothing.
 All input is read and bound before this import stages effects.
+--param and --param-file supply fixed typed arguments shared by every record.
+The CSV header supplies exactly the remaining parameters; a fixed name in the
+header or --types-file refuses, and unused fixed arguments refuse. Fixed values
+stay native arguments, including lists/maps, and spend each record's transcript
+allowance. --types-file declares only CSV columns.
 Catalog discovery may first finish publication of earlier commits.
 - reads stdin (one input only).
 --types-file lines are kind<TAB>name (int64, uint64, int, text, bool, null, float,
@@ -1381,13 +1387,7 @@ fn parse(args: &[String], command: &str) -> Result<Options, Failure> {
                     if !create
                         && !matches!(
                             command,
-                            "load"
-                                | "import-csv"
-                                | "compact"
-                                | "scrub"
-                                | "search"
-                                | "seal"
-                                | "schema"
+                            "load" | "compact" | "scrub" | "search" | "seal" | "schema"
                         ) =>
                 {
                     let (name, raw) = value
@@ -1409,7 +1409,7 @@ fn parse(args: &[String], command: &str) -> Result<Options, Failure> {
                 "--param-file"
                     if matches!(
                         command,
-                        "query" | "write" | "replay" | "diff" | "transaction"
+                        "query" | "write" | "replay" | "diff" | "transaction" | "import-csv"
                     ) =>
                 {
                     let file = parameter_file::parse(value)?;

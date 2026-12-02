@@ -12,6 +12,43 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Fixed typed arguments for atomic CSV imports — qualification pending
+
+Source review 2026-12-01: `fgdb import-csv` accepts the existing `--param` and
+`--param-file` arguments beside its streamed CSV columns. A fixed argument can
+be a native scalar, List or Map. The CSV header supplies exactly the remaining
+statement names; header collisions, unused or mistyped fixed arguments and
+fixed-name declarations in `--types-file` refuse explicitly. Fixed names and
+types and impossible fixed-prefix allowances are admitted before source reads.
+
+Both execution owners preserve whole-file atomicity. Script imports bind their
+record-major native program before execution. Chained imports retain one
+leading CSV row source and execute each clause over all records before the next
+clause. Only CSV names become row-field expressions; fixed values stay native
+parameter slots and never enter generated query text. Native transaction and
+abort behavior is unchanged.
+
+Every record spends its full canonical argument transcript, including fixed
+values and the one captured statement instant, even when collection payloads
+share immutable storage. The context-bearing decoder, script and chain APIs now
+use named context arguments as this fixed subset. Reusable templates retain
+neither the caller's arguments nor execution time.
+
+Regression sources cover native parameter equivalence, fresh argument sets,
+List/Map/null values, every input split, exact and one-short repeated transcript
+allowances, no-read refusals, literal injection-shaped text, reopened CLI values,
+chain constants and late failure with unchanged committed graph and sequence.
+The README documents both CSV constants and stored-List NDJSON loading.
+
+Independent source reviews, pinned scoped formatting and whitespace checks
+completed. The static scan remains partial because its command detector cannot
+analyze CLI callables. Its critical diagnostic names an unchanged timestamp used
+only for a test temporary-directory identifier; source review confirmed it is
+not security-token generation. Native compilation, Clippy, runtime regressions
+and integrated qualification remain UNRUN after pinned `asupersync` compilation
+was killed before first-party diagnostics. Keep `fgdb-0s2pq` and
+`fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Resumable loading of stored List properties — qualification pending
 
 Source review 2026-12-01: `fgdb load` accepts the existing typed `json:[...]`

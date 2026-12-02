@@ -64,6 +64,176 @@ fn policy() -> GqlQueryPolicy {
 }
 
 #[test]
+fn fixed_parameters_keep_native_slots_while_csv_owns_only_its_row_fields() {
+    let template = PreparedGraphWriteChainText::prepare_with_parameter_types(
+        "UNWIND $rows AS row WITH row, $destination AS fixed \
+         MERGE (a:N {id:row.src}) MERGE (b:N {id:fixed}) MERGE (a)-[:E]->(b)",
+        RelationId(1),
+        &[("rows", GqlParameterType::List)],
+        symbols,
+    )
+    .unwrap();
+    let schema = schema(GqlParameterType::Int64);
+    let input = b"src,dst\n3,30\n1,10\n3,20\n";
+    let source_values: Vec<_> = [(3, 30), (1, 10), (3, 20)]
+        .into_iter()
+        .map(|(src, dst)| {
+            GqlMapParameter::new(vec![
+                ("src".into(), GraphValue::Scalar(CanonicalScalar::Int(src))),
+                ("dst".into(), GraphValue::Scalar(CanonicalScalar::Int(dst))),
+            ])
+            .unwrap()
+            .value()
+            .clone()
+        })
+        .collect();
+    let select = |chain: &PreparedGraphWriteChain| {
+        let input = chain
+            .initial_rows_governed::<(), ()>(policy(), || Ok(()))
+            .unwrap()
+            .map(|rows| rows.value);
+        let GraphWriteChainStep::VertexMerge(merge) = &chain.steps()[0] else {
+            panic!("first MERGE");
+        };
+        merge
+            .select_governed::<(), (), ()>(
+                input,
+                policy(),
+                |_, _| panic!("source is parameter-only"),
+                || Ok(()),
+            )
+            .unwrap()
+            .value
+    };
+    for destination in [40, 50] {
+        let fixed = GqlParameters::new()
+            .with_int64("destination", destination)
+            .unwrap();
+        let native = template
+            .bind_parameters(
+                &fixed
+                    .clone()
+                    .with_list("rows", source_values.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+        let expected = select(&native);
+        let bytes = [(3, 30), (1, 10), (3, 20)]
+            .into_iter()
+            .map(|(src, dst)| {
+                fixed
+                    .clone()
+                    .with_int64("src", src)
+                    .unwrap()
+                    .with_int64("dst", dst)
+                    .unwrap()
+                    .canonical_byte_len()
+            })
+            .sum();
+        for allowance in [bytes, bytes - 1] {
+            let mut at = 0;
+            let result = template.bind_csv_rows_stream_with_context_controlled(
+                "rows",
+                &schema,
+                &fixed,
+                CsvParameterLimits {
+                    max_parameter_bytes: allowance,
+                    ..CsvParameterLimits::default()
+                },
+                |buffer| {
+                    let count = buffer.len().min(3).min(input.len() - at);
+                    buffer[..count].copy_from_slice(&input[at..at + count]);
+                    at += count;
+                    Ok::<_, ()>(count)
+                },
+                || Ok(()),
+            );
+            if allowance == bytes {
+                let (chain, count) = result.unwrap();
+                assert_eq!(count, 3);
+                assert_eq!(select(&chain), expected);
+                for row in chain.initial_rows.as_ref().unwrap().iter() {
+                    let (keys, _) = row.values()[0].as_map().unwrap();
+                    assert_eq!(keys.len(), 2, "fixed arguments are not CSV map fields");
+                }
+            } else {
+                assert!(matches!(result, Err(GraphWriteScriptCsvStreamError::Csv(
+                    CsvParameterError {
+                        record: 3,
+                        kind: CsvParameterErrorKind::Limit {
+                            dimension: CsvParameterLimit::ParameterBytes,
+                            observed, ..
+                        }, ..
+                    }
+                )) if observed == bytes));
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_chain_arguments_and_csv_namespace_admit_before_the_first_source_read() {
+    let template = PreparedGraphWriteChainText::prepare_with_parameter_types(
+        "UNWIND $rows AS row MERGE (a:N {id:row.src}) \
+         MERGE (b:N {id:$destination}) MERGE (a)-[:E]->(b)",
+        RelationId(1),
+        &[("rows", GqlParameterType::List)],
+        symbols,
+    )
+    .unwrap();
+    let schema = schema(GqlParameterType::Int64);
+    for fixed in [
+        GqlParameters::new(),
+        GqlParameters::new()
+            .with_text("destination", "wrong type")
+            .unwrap(),
+        GqlParameters::new()
+            .with_int64("destination", 9)
+            .unwrap()
+            .with_int64("unused", 8)
+            .unwrap(),
+        GqlParameters::new()
+            .with_int64("destination", 9)
+            .unwrap()
+            .with_list("rows", Vec::new())
+            .unwrap(),
+    ] {
+        let result = template.bind_csv_rows_stream_with_context_controlled(
+            "rows",
+            &schema,
+            &fixed,
+            CsvParameterLimits::default(),
+            |_| -> Result<usize, ()> { panic!("fixed binding precedes the source") },
+            || Ok(()),
+        );
+        assert!(matches!(
+            result,
+            Err(GraphWriteScriptCsvStreamError::Binding(
+                GraphWriteChainCsvBindingError::Definition(_)
+            ))
+        ));
+    }
+    let fixed = GqlParameters::new().with_int64("destination", 9).unwrap();
+    let mut collision = schema;
+    collision[1].name = "destination".into();
+    let result = template.bind_csv_rows_stream_with_context_controlled(
+        "rows",
+        &collision,
+        &fixed,
+        CsvParameterLimits::default(),
+        |_| -> Result<usize, ()> { panic!("namespace admission precedes the source") },
+        || Ok(()),
+    );
+    assert!(matches!(
+        result,
+        Err(GraphWriteScriptCsvStreamError::Csv(CsvParameterError {
+            kind: CsvParameterErrorKind::FixedParameterCollision,
+            ..
+        }))
+    ));
+}
+
+#[test]
 fn row_relation_accepts_22000_two_column_records_without_widening_list_bounds() {
     let template = template("");
     let mut input = String::from("src,dst\n");

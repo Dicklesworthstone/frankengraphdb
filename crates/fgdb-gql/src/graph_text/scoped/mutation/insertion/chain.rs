@@ -1567,10 +1567,12 @@ impl PreparedGraphWriteChainText {
             .into_iter()
             .filter(|spec| !spec.is_statement_time())
             .collect::<Vec<_>>();
-        if schema.len() != 1
-            || schema[0].name != parameter
-            || schema[0].parameter_type != GqlParameterType::List
-            || schema[0].occurrences != 1
+        if context.get(parameter).is_some()
+            || !schema.iter().any(|spec| {
+                spec.name == parameter
+                    && spec.parameter_type == GqlParameterType::List
+                    && spec.occurrences == 1
+            })
         {
             return Err(refused().into());
         }
@@ -1585,9 +1587,9 @@ impl PreparedGraphWriteChainText {
         let mut occurrences = 0;
         loop {
             match script::next_script_token(&mut lexer)?.kind {
-                TokenKind::Parameter(name) => {
+                TokenKind::Parameter(name) if name == parameter => {
                     occurrences += 1;
-                    if name != parameter || occurrences > 1 {
+                    if occurrences > 1 {
                         return Err(refused().into());
                     }
                 }
@@ -1652,8 +1654,11 @@ impl PreparedGraphWriteChainText {
             return Err(refused().into());
         }
         stages[0] = ReadStageTemplate::InputRows { name: name.clone() };
+        // Fixed arguments retain their ordinary typed binders in every step.
+        // Only the external row source gets an empty structural placeholder.
+        // Missing, unused or mistyped fixed values fail before any CSV read.
         let arguments = context
-            .subset_for(&[])
+            .clone()
             .with_list(parameter, Vec::new())
             .map_err(|_| refused())?;
         template.bind_parameters(&arguments)

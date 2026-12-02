@@ -663,8 +663,25 @@ fgdb write --db mydb.fgdbdir --key-file fgdb.keys \
 
 # Bulk CSV import, NDJSON delta load with checkpoints, compaction
 fgdb import-csv --db mydb.fgdbdir --key-file fgdb.keys --input edges.csv "<gql>"
+# Fixed typed arguments are shared by every row; CSV supplies the other names.
+# people.csv has id,name; people.types declares int64<TAB>id and text<TAB>name.
+# Fixed names cannot appear in the CSV header or the types file.
+fgdb import-csv --db mydb.fgdbdir --key-file fgdb.keys \
+  --label Person=1 --property id=1 --property name=2 --property tenant=3 \
+  --input people.csv --types-file people.types --param tenant=text:research \
+  'MERGE (:Person {id:$id, name:$name, tenant:$tenant})'
+# --param-file name=path also accepts a fixed JSON list or map, without argv copies.
 fgdb load       --db mydb.fgdbdir --key-file fgdb.keys --input batch.ndjson
 # (--input also takes a JSON array of the same row objects; a leading '[' selects it)
+# Vertex and edge props also accept typed JSON Lists, including nested Lists:
+# {"kind":"vertex","key":"doc-1","labels":["Doc"],"props":{"embedding":"json:[0.1,0.2]"}}
+# Keep the outer property value a typed string. Maps at any depth and unsigned
+# integers remain refused; NULL inside a List is retained. Endpoint property
+# lookups still require scalar values. Full input validation precedes any write.
+fgdb load --db mydb.fgdbdir --key-file fgdb.keys --input embeddings.ndjson \
+  --label Doc=1 --property embedding=1 --checkpoint embeddings.checkpoint
+# Resume with the same raw input and bindings; the saved chunk size is retained.
+# Search these stored embeddings with --vector-encoding list-rounded.
 fgdb compact    --db mydb.fgdbdir --key-file fgdb.keys
 
 # Publish a durable compressed run for relation 1, retaining its full history
