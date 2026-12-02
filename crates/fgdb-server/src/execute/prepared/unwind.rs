@@ -77,7 +77,7 @@ impl<'a, 'permit> Control<'a, 'permit> {
         self.checkpoint()?;
         Ok(source
             .map_err(|error| refusal(&error))?
-            .filter(GraphUnwindWriteText::is_source_only_vertex_merge))
+            .filter(|source| source.prepared_merge_profile().is_some()))
     }
 
     fn declarations<'p>(
@@ -167,7 +167,7 @@ impl<'a, 'permit> Control<'a, 'permit> {
         self.work(1)?;
         let bound = query.with_restriction(|| template.validate_parameters(parameters));
         self.checkpoint()?;
-        check_bound(&bound?)?;
+        check_bound(source, bound?)?;
         Ok(template)
     }
 
@@ -223,9 +223,16 @@ fn statement_limit(limit: usize) -> Result<(), Refusal> {
     }
 }
 
-pub(super) fn check_bound(bound: &Returning) -> Result<(), Refusal> {
+pub(super) fn check_bound(
+    source: &GraphUnwindWriteText,
+    bound: Returning,
+) -> Result<Returning, Refusal> {
     match bound {
-        Returning::Chain(chain) if chain.is_source_only_vertex_merge() => Ok(()),
+        Returning::Chain(chain) => source
+            .prepared_merge_profile()
+            .and_then(|profile| (*chain).into_prepared_unwind_merge(profile))
+            .map(|chain| Returning::Chain(Box::new(chain)))
+            .ok_or_else(mode_refusal),
         _ => Err(mode_refusal()),
     }
 }

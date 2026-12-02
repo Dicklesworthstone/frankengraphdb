@@ -56,7 +56,10 @@ fn reusable_source_metadata_and_native_merge_gate_preserve_the_source_contract()
     let query = "UNWIND $rows AS row MERGE (n:Entity {id:row.id}) \
         ON CREATE SET n.p=row.p ON MATCH SET n.p=n.p+row.p";
     let source = GraphUnwindWriteText::parse(query).unwrap();
-    assert!(source.is_source_only_vertex_merge());
+    assert_eq!(
+        source.prepared_merge_profile(),
+        Some(GraphUnwindMergeProfile::SourceVertex)
+    );
     assert_eq!(
         source.source_parameters().collect::<Vec<_>>(),
         [GraphUnwindSourceParameter {
@@ -77,11 +80,12 @@ fn reusable_source_metadata_and_native_merge_gate_preserve_the_source_contract()
         GqlParameters::new().with_null("rows").unwrap(),
         rows(vec![object(vec![("id", int(1)), ("p", int(2))])]),
     ] {
-        assert!(
+        assert_eq!(
             template
                 .bind_parameters(&arguments)
                 .unwrap()
-                .is_source_only_vertex_merge()
+                .prepared_unwind_merge_profile(),
+            Some(GraphUnwindMergeProfile::SourceVertex)
         );
     }
 
@@ -100,12 +104,12 @@ fn reusable_source_metadata_and_native_merge_gate_preserve_the_source_contract()
     for query in [
         "UNWIND $rows AS row MATCH (n:Entity {id:row.id}) SET n.p=row.p",
         "UNWIND $rows AS row MATCH (m:Entity {id:row.id}) MERGE (n:Other {id:row.id})",
-        "UNWIND $rows AS row MATCH (a:Entity),(b:Entity) MERGE (a)-[:R]->(b)",
     ] {
         assert!(
-            !GraphUnwindWriteText::parse(query)
+            GraphUnwindWriteText::parse(query)
                 .unwrap()
-                .is_source_only_vertex_merge(),
+                .prepared_merge_profile()
+                .is_none(),
             "{query}"
         );
     }
@@ -124,7 +128,217 @@ fn reusable_source_metadata_and_native_merge_gate_preserve_the_source_contract()
         .unwrap_or_else(|error| panic!("{query}: {error}"))
         .bind_parameters(&rows(vec![]))
         .unwrap();
-        assert!(!bound.is_source_only_vertex_merge(), "{query}");
+        assert!(bound.prepared_unwind_merge_profile().is_none(), "{query}");
+    }
+}
+
+#[test]
+fn reusable_relationship_merges_prove_vertex_only_ordered_inputs_for_every_binding() {
+    let input = rows(vec![
+        object(vec![("id", int(1)), ("p", int(2)), ("name", int(30))]),
+        object(vec![("id", int(1)), ("p", int(2)), ("name", int(10))]),
+        object(vec![("id", int(1)), ("p", int(2)), ("name", int(20))]),
+    ]);
+    for tail in [
+        "MERGE (a)-[r:R]->(b)",
+        "MERGE (a)-[r:R]-(b)",
+        "MERGE (a)-[r:R {p:row.name}]->(b)",
+        "MERGE (a)-[r:R]->(b) ON CREATE SET r.p=row.name \
+         ON MATCH SET r.p=100*r.p+row.name",
+        "MERGE (a)-[r:R]-(b) ON CREATE SET r.p=row.name \
+         ON MATCH SET r.p=100*r.p+row.name",
+    ] {
+        let query = format!(
+            "UNWIND $rows AS row MATCH (a:Entity {{id:row.id}}), \
+             (b:Entity {{id:row.p}}) {tail}"
+        );
+        let source = GraphUnwindWriteText::parse(&query).unwrap();
+        assert_eq!(
+            source.prepared_merge_profile(),
+            Some(GraphUnwindMergeProfile::MatchedVertices),
+            "{query}"
+        );
+        let template = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+            &query,
+            RelationId(1),
+            &[("rows", GqlParameterType::List)],
+            symbols,
+        )
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
+        for arguments in [
+            rows(vec![]),
+            GqlParameters::new().with_null("rows").unwrap(),
+            input.clone(),
+        ] {
+            let admitted = admit(&source, &arguments, 3).unwrap();
+            assert!(admitted.rows() <= 3);
+            let bound = template
+                .bind_parameters(&arguments)
+                .unwrap()
+                .into_prepared_unwind_merge(GraphUnwindMergeProfile::MatchedVertices)
+                .unwrap_or_else(|| panic!("refused native occurrence owner: {query}"));
+            assert!(matches!(
+                bound.steps(),
+                [crate::GraphWriteChainStep::EdgeUpsert(_)]
+            ));
+            assert_eq!(
+                bound.prepared_unwind_merge_profile(),
+                Some(GraphUnwindMergeProfile::MatchedVertices),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reusable_relationship_gate_rejects_edge_feedback_and_global_row_reordering() {
+    for query in [
+        "UNWIND $rows AS row MATCH (a:Entity {id:row.id})-[:R]->(b) \
+         MERGE (a)-[r:R]->(b) SET r.p=row.p",
+        "UNWIND $rows AS row MATCH (a:Entity {id:row.id})-->(b) \
+         MERGE (a)-[r:R]->(b) SET r.p=row.p",
+        "UNWIND $rows AS row MATCH (a:Entity {id:row.id}), (b:Entity {id:row.p}) \
+         WHERE NOT EXISTS { MATCH (a)-[:R]->(b) } \
+         MERGE (a)-[r:R]->(b) SET r.p=row.p",
+        "UNWIND $rows AS row MATCH (a:Entity {id:row.id}), (b:Entity {id:row.p}) \
+         MERGE (a)-[r:R]->(b) SET a.p=row.p",
+    ] {
+        let template = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+            query,
+            RelationId(1),
+            &[("rows", GqlParameterType::List)],
+            symbols,
+        )
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
+        for arguments in [
+            rows(vec![]),
+            rows(vec![object(vec![("id", int(1)), ("p", int(2))])]),
+        ] {
+            assert!(
+                template
+                    .bind_parameters(&arguments)
+                    .unwrap()
+                    .into_prepared_unwind_merge(GraphUnwindMergeProfile::MatchedVertices)
+                    .is_none(),
+                "{query}"
+            );
+        }
+    }
+    for query in [
+        "UNWIND $rows AS row MATCH (a), (b) WITH DISTINCT a,b \
+         MERGE (a)-[r:R]->(b) SET r.p=1",
+        "UNWIND $rows AS row MATCH (a), (b) WITH a,b ORDER BY a LIMIT 1 \
+         MERGE (a)-[r:R]->(b) SET r.p=1",
+    ] {
+        assert!(
+            GraphUnwindWriteText::parse(query)
+                .ok()
+                .is_none_or(|source| source.prepared_merge_profile().is_none()),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn reusable_vertex_input_provenance_never_hides_graph_identities_in_lazy_values() {
+    use crate::GraphSetValue;
+    use fgdb_types::{EId, VId};
+
+    let safe = object(vec![("nested", list(vec![int(1), null()]))]);
+    assert!(GraphSetValue::Value(safe).preserves_vertex_input());
+    assert!(GraphSetValue::Column(0).preserves_vertex_input());
+    assert!(!GraphSetValue::Column(0).is_input_independent());
+    for value in [
+        GraphValue::Vertex(VId(1)),
+        GraphValue::Edge(EId(1)),
+        GraphValue::Edges(vec![EId(1)].into_boxed_slice()),
+        object(vec![("nested", list(vec![GraphValue::Edge(EId(1))]))]),
+    ] {
+        let hidden = GraphSetValue::Case {
+            arms: vec![(
+                GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Bool(false))),
+                GraphSetValue::Value(value),
+            )],
+            otherwise: Some(Box::new(GraphSetValue::Value(int(1)))),
+        };
+        assert!(!hidden.preserves_vertex_input());
+        assert!(!hidden.is_input_independent());
+    }
+    // A list parameter's declared structural type is not proof of its cells.
+    let query = "UNWIND $rows AS row MATCH (a:Entity {id:row.id}), \
+        (b:Entity {id:row.p}) MERGE (a)-[r:R]->(b) SET r.p=row.p";
+    let template = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+        query,
+        RelationId(1),
+        &[("rows", GqlParameterType::List)],
+        symbols,
+    )
+    .unwrap();
+    let arguments = rows(vec![object(vec![
+        ("id", int(1)),
+        ("p", int(2)),
+        ("unused", list(vec![GraphValue::Edge(EId(7))])),
+    ])]);
+    assert!(
+        template
+            .bind_parameters(&arguments)
+            .unwrap()
+            .prepared_unwind_merge_profile()
+            .is_none()
+    );
+}
+
+#[test]
+fn reusable_relationship_actions_reject_external_edge_values_outside_the_input_relation() {
+    use fgdb_types::EId;
+
+    struct Catalog;
+    impl crate::GraphSymbolResolver for Catalog {
+        fn resolve_symbol(&mut self, kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
+            symbols(kind, name)
+        }
+        fn reverse_catalog(&self) -> Option<crate::ReverseSymbolCatalog> {
+            let mut catalog = crate::ReverseSymbolCatalog::new();
+            catalog.insert_label(LabelId(1), "Entity");
+            catalog.insert_relation(RelationId(1), "R");
+            for (id, name) in [(1, "id"), (2, "p"), (3, "name")] {
+                catalog.insert_property(PropertyKeyId(id), name);
+            }
+            Some(catalog)
+        }
+    }
+
+    for action in [
+        "SET r.p=$payload.value.p",
+        "SET r.p=CASE WHEN row.id=0 THEN $payload.value.p ELSE row.p END",
+        "SET r += $payload.value",
+    ] {
+        let query = format!(
+            "UNWIND $rows AS row MATCH (a:Entity {{id:row.id}}), \
+             (b:Entity {{id:row.p}}) MERGE (a)-[r:R]->(b) {action}"
+        );
+        let template = crate::PreparedGraphWriteChainText::prepare_statement_with_parameter_types(
+            &query,
+            RelationId(1),
+            &[
+                ("rows", GqlParameterType::List),
+                ("payload", GqlParameterType::Map),
+            ],
+            Catalog,
+        )
+        .unwrap_or_else(|error| panic!("{query}: {error}"));
+        for input in [vec![], vec![object(vec![("id", int(1)), ("p", int(2))])]] {
+            let arguments = rows(input)
+                .with_map("payload", vec![("value".into(), GraphValue::Edge(EId(7)))])
+                .unwrap();
+            let bound = template.bind_parameters(&arguments).unwrap();
+            assert!(
+                bound
+                    .into_prepared_unwind_merge(GraphUnwindMergeProfile::MatchedVertices)
+                    .is_none(),
+                "action-only graph identity must refuse, including empty input: {query}"
+            );
+        }
     }
 }
 

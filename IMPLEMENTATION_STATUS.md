@@ -12,6 +12,41 @@ The repository contains real durable mechanisms and executable cross-layer paths
 
 ## Live product verticals
 
+### Reusable prepared relationship imports — qualification pending
+
+The embedded authorized write session and FGP prepared write/batch handles now
+retain bounded `UNWIND` source contracts for `MATCH` of vertex endpoints followed
+by one relationship `MERGE`, including ON CREATE, ON MATCH and trailing edge
+actions. Empty and NULL representative samples authorize the complete definition;
+later executions rebind caller values without catalog resolver reentry.
+
+A matching lexical candidate and bound typed profile are both required. The
+typed proof follows every input expression, including lazy branches and nested
+parameter containers, and separately checks action-only parameter values.
+Endpoint selection may read vertices but cannot depend on relationships or
+vertex effects from an earlier occurrence. Unproved imported frames, procedures,
+correlated Apply, global ordering, pages, DISTINCT and joins retain their existing
+owners. Plain relationship MERGE moves its unchanged definition into the existing
+empty-action upsert owner so directed and undirected pairs retain source order,
+parallel-match multiplicity and exact identity allocation order.
+
+Every source row and every batch argument set passes admission before the native
+workspace opens. Prefix counts and expanded parameter transcripts accumulate
+across the entire batch; graph reads and effects still spend the existing live
+capability and native allowances. Read authority remains mandatory on empty
+inputs. Generation checks, transaction witnesses, one atomic completion and the
+engine's non-reclaimed runtime identity reservations remain unchanged.
+
+Regression sources compare direct and prepared edge actions, parallel matches,
+mixed-pair identities and undirected reversals; exercise reusable empty/NULL
+templates, source preflight, cumulative caps and snapshot isolation; and cross
+real FGP/TCP through ordered updates, late failures and durable reopen. Scoped
+formatting, whitespace checks and independent source reviews completed. Native
+compilation, Clippy, runtime tests and full exact-tree qualification remain unrun:
+bounded build attempts stopped during dependency acquisition or compilation under
+shared host memory pressure, without a first-party compiler verdict. Keep
+`fgdb-0s2pq` and `fgdb-qualify-integrated-nov22-maz0p` open.
+
 ### Live topology analytics across additive catalog changes — qualification pending
 
 Direct weak and strong components, directed and undirected core numbers,

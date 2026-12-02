@@ -6,8 +6,9 @@
 
 use super::{Lexer, Token, TokenKind, next_script_token, scan};
 use crate::unwind_write::{
-    GraphUnwindWriteError, GraphUnwindWriteText, MAX_UNWIND_FIELD_STEPS, MAX_UNWIND_SOURCES,
-    UnwindField, UnwindFieldAccess, UnwindSource, UnwindSourceOffset, fresh_parameter,
+    GraphUnwindMergeProfile, GraphUnwindWriteError, GraphUnwindWriteText, MAX_UNWIND_FIELD_STEPS,
+    MAX_UNWIND_SOURCES, UnwindField, UnwindFieldAccess, UnwindSource, UnwindSourceOffset,
+    fresh_parameter,
 };
 use crate::{GraphPatternTextErrorKind, GraphWriteScriptError, GraphWriteScriptErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,45 @@ fn source_only_vertex_merge(tokens: &[(Token<'_>, usize)]) -> bool {
         }
     }
     false
+}
+
+// Framing for the second reusable profile. The typed chain must independently
+// prove that the complete MATCH input is edge-independent and that MERGE has
+// no vertex effects. In particular, this scan does not certify a WHERE probe,
+// an ON action, a correlated body or a graph-dependent property expression.
+fn prepared_merge_profile(tokens: &[(Token<'_>, usize)]) -> Option<GraphUnwindMergeProfile> {
+    if source_only_vertex_merge(tokens) {
+        return Some(GraphUnwindMergeProfile::SourceVertex);
+    }
+    if !tokens
+        .first()
+        .is_some_and(|(token, _)| is_word(token, "MATCH"))
+    {
+        return None;
+    }
+    let mut depth = 0_usize;
+    for (index, (token, _)) in tokens.iter().enumerate() {
+        if depth == 0
+            && [
+                "WITH", "UNWIND", "CALL", "RETURN", "UNION", "ORDER", "SKIP", "LIMIT",
+            ]
+            .iter()
+            .any(|word| is_word(token, word))
+        {
+            return None;
+        }
+        if depth == 0 && is_word(token, "MERGE") {
+            let tail = &tokens[index..];
+            return (!source_only_vertex_merge(tail))
+                .then_some(GraphUnwindMergeProfile::MatchedVertices);
+        }
+        match token.kind {
+            TokenKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+            TokenKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
 }
 
 // The native lexer has removed comments and kept literals indivisible. A
@@ -619,7 +659,7 @@ impl GraphUnwindWriteText {
                 "MERGE or MATCH after the UNWIND sources",
             ));
         }
-        let source_only_vertex_merge = source_only_vertex_merge(tokens);
+        let prepared_merge_profile = prepared_merge_profile(tokens);
         let external_parameters: Vec<String> = statements[0]
             .parameters
             .iter()
@@ -777,7 +817,7 @@ impl GraphUnwindWriteText {
             sources: sources.into_boxed_slice(),
             external_parameters: external_parameters.into_boxed_slice(),
             fields: fields.into_boxed_slice(),
-            source_only_vertex_merge,
+            prepared_merge_profile,
         }))
     }
 }

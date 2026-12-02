@@ -1656,6 +1656,60 @@ impl PreparedGraphSet {
         }
     }
 
+    /// A closed input-domain proof for edge-only writes: every graph source
+    /// reads only vertices and every expression preserves vertices/stored
+    /// values. Consequently even a lazy `row.key` cannot read an edge. Merely
+    /// checking the pattern leaves is insufficient: a bound list may carry an
+    /// edge identity into a later property access.
+    ///
+    /// Imported/owned frames, procedures, aggregates and correlated Apply
+    /// require stronger provenance and are deliberately outside this profile.
+    /// Only row-preserving projections, filters and the left-major product
+    /// are admitted: global grouping, ordering, pages and DISTINCT could alter
+    /// source occurrence semantics. This proof supplies neither a snapshot nor
+    /// an authorization/witness shortcut.
+    pub(crate) fn is_vertex_read_input(&self) -> bool {
+        // A page or sort belongs to the complete relation. Reusing it across
+        // source occurrences would differ from the bounded row writer.
+        if !self.order.is_empty() || self.offset != 0 || self.count.is_some() {
+            return false;
+        }
+        match &self.node {
+            SetNode::Pattern(pattern) => !pattern.plan().reads_edges(),
+            SetNode::Values => true,
+            SetNode::Unwind { input, value } => {
+                input.is_vertex_read_input() && value.preserves_vertex_input()
+            }
+            SetNode::Project {
+                input,
+                projection,
+                quantifier: GraphSetQuantifier::All,
+                preserve_order,
+            } => {
+                (*preserve_order || input.preserves_row_order())
+                    && input.is_vertex_read_input()
+                    && projection
+                        .iter()
+                        .all(|column| column.value().preserves_vertex_input())
+            }
+            SetNode::Scope(input) | SetNode::Filter { input, .. } => input.is_vertex_read_input(),
+            SetNode::CrossJoin { left, right } => {
+                left.is_vertex_read_input() && right.is_vertex_read_input()
+            }
+            SetNode::Project {
+                quantifier: GraphSetQuantifier::Distinct,
+                ..
+            }
+            | SetNode::Join { .. }
+            | SetNode::Binary { .. }
+            | SetNode::Aggregate(_)
+            | SetNode::Arguments
+            | SetNode::Owned { .. }
+            | SetNode::ProcedureCall(_)
+            | SetNode::Apply { .. } => false,
+        }
+    }
+
     /// Conservative demand for a carried-element reader, including lazy value
     /// branches. Aggregate finalizers can also read carried elements, so their
     /// host must admit that capability before evaluating their input.

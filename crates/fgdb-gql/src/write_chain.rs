@@ -502,19 +502,94 @@ impl PreparedGraphWriteChain {
         &self.steps
     }
 
-    /// One vertex MERGE over its own graph-free input relation, without a
-    /// carried write row or terminal read. Hosts retaining a bounded UNWIND
-    /// source contract may use this native owner for ordered MERGE occurrences;
-    /// MATCH mutations and graph-bound MERGEs keep their distinct semantics.
-    /// This shape proof grants no operation authority or resource allowance.
+    /// Retain a bounded source's closed MERGE owner. Plain relationship MERGE
+    /// uses the existing occurrence upsert owner with no actions, so distinct
+    /// pairs allocate in source order and reversed undirected pairs observe
+    /// preceding creations. The input and MERGE definition are moved intact;
+    /// no row is copied, expanded, executed or granted new authority.
+    ///
+    /// The caller must supply the lexical source's candidate profile and keep
+    /// its complete source admission, definition authorization and allowance.
     #[must_use]
-    pub fn is_source_only_vertex_merge(&self) -> bool {
-        self.initial_rows.is_none()
-            && self.read.is_none()
-            && matches!(self.steps.as_slice(), [GraphWriteChainStep::VertexMerge(merge)]
-                if matches!(&merge.input,
-                    crate::vertex_merge::GraphVertexMergeRowsInput::Relation(input)
-                        if !input.reads_graph()))
+    pub fn into_prepared_unwind_merge(
+        mut self,
+        expected: crate::unwind_write::GraphUnwindMergeProfile,
+    ) -> Option<Self> {
+        if expected == crate::unwind_write::GraphUnwindMergeProfile::MatchedVertices
+            && let [GraphWriteChainStep::EdgeMerge(merge)] = self.steps.as_slice()
+        {
+            if self.initial_rows.is_some() || self.read.is_some() || merge.has_unbound_endpoints() {
+                return None;
+            }
+            let input = merge.input_relation()?;
+            if !input.reads_graph() || !input.is_vertex_read_input() {
+                return None;
+            }
+            let Some(GraphWriteChainStep::EdgeMerge(merge)) = self.steps.pop() else {
+                return None;
+            };
+            let upsert = crate::PreparedGraphEdgeUpsertRows::prepare(
+                *merge,
+                crate::GraphEdgeMergeRowActions::default(),
+            )
+            .ok()?;
+            self.steps
+                .push(GraphWriteChainStep::EdgeUpsert(Box::new(upsert)));
+        }
+        (self.prepared_unwind_merge_profile() == Some(expected)).then_some(self)
+    }
+
+    /// Prove a closed native MERGE owner for a retained bounded UNWIND source.
+    /// A vertex MERGE consumes graph-free rows. A relationship MERGE may read
+    /// vertices, but every input leaf must be independent of edges, including
+    /// negative/correlated patterns. Input values cannot introduce edge
+    /// identities, so lazy property reads remain vertex/map-only. Procedures,
+    /// aggregates and unproved imported frames refuse.
+    /// Both endpoints must already be bound and actions may change only the
+    /// relationship. Consequently those actions cannot affect a later source
+    /// row's endpoint selection, while the native MERGE owner still resolves
+    /// each occurrence against the preceding edge effects.
+    ///
+    /// Carried write rows, terminal reads, additional writes, vertex effects
+    /// and general MATCH mutations keep their distinct native semantics. This
+    /// proof grants no authority, budget, witness exemption or source access.
+    #[must_use]
+    pub fn prepared_unwind_merge_profile(
+        &self,
+    ) -> Option<crate::unwind_write::GraphUnwindMergeProfile> {
+        use crate::unwind_write::GraphUnwindMergeProfile;
+        if self.initial_rows.is_some() || self.read.is_some() {
+            return None;
+        }
+        if matches!(self.steps.as_slice(), [GraphWriteChainStep::VertexMerge(merge)]
+            if matches!(&merge.input,
+                crate::vertex_merge::GraphVertexMergeRowsInput::Relation(input)
+                    if !input.reads_graph()))
+        {
+            return Some(GraphUnwindMergeProfile::SourceVertex);
+        }
+        let merge = match self.steps.as_slice() {
+            [GraphWriteChainStep::EdgeUpsert(upsert)]
+                if upsert
+                    .actions()
+                    .on_create
+                    .iter()
+                    .chain(&upsert.actions().on_match)
+                    .chain(&upsert.actions().after)
+                    .all(crate::GraphEdgeMergeRowAction::is_prepared_unwind_action) =>
+            {
+                upsert.merge()
+            }
+            _ => return None,
+        };
+        if merge.has_unbound_endpoints() {
+            return None;
+        }
+        let input = merge.input_relation()?;
+        if !input.reads_graph() || !input.is_vertex_read_input() {
+            return None;
+        }
+        Some(GraphUnwindMergeProfile::MatchedVertices)
     }
 
     /// A chain of complete fresh creations whose inputs cannot observe earlier

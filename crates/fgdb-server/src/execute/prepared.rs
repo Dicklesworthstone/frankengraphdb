@@ -724,9 +724,10 @@ async fn write_chain_prepared_batch(
                     format!("argument set {index}: {}", error.message),
                 )
             })?;
-            if prepared.unwind.is_some() {
-                unwind::check_bound(&bound)?;
-            }
+            let bound = match &prepared.unwind {
+                Some(source) => unwind::check_bound(source, bound)?,
+                None => bound,
+            };
             let Returning::Chain(chain) = bound else {
                 return Err(mode_refusal());
             };
@@ -844,10 +845,10 @@ async fn write_returning_prepared(
             .checkpoint()
             .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
         prepared.generation.check().map_err(Refusal::from)?;
-        let bound = bound?;
-        if prepared.unwind.is_some() {
-            unwind::check_bound(&bound)?;
-        }
+        let bound = match &prepared.unwind {
+            Some(source) => unwind::check_bound(source, bound?)?,
+            None => bound?,
+        };
         // Carry the definition debit into the native owner's signed ceiling.
         // Appending a restriction can only narrow this verified capability.
         let execution_token = write_execution_token(&permit, token)?;

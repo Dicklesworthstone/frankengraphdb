@@ -651,17 +651,30 @@ impl GraphSetValue {
     /// preceding writes cannot change them. This does not evaluate or fold
     /// anything; lazy errors and ordinary work/scratch charges stay at runtime.
     pub(crate) fn is_input_independent(&self) -> bool {
-        fn independent(value: &GraphSetValue, locals: usize) -> bool {
-            let same_scope = |value: &GraphSetValue| independent(value, locals);
+        self.checked_vertex_input(false)
+    }
+
+    /// If every input cell contains only vertices or stored values (recursively),
+    /// this expression preserves that domain and cannot read an edge. A literal
+    /// graph identity cannot supply another origin, including in a lazy branch.
+    /// Metadata, clocks and row-ordinal draws keep their separate contracts.
+    /// The caller must prove the input domain; this is not a standalone effect
+    /// classifier for arbitrary rows.
+    pub(crate) fn preserves_vertex_input(&self) -> bool {
+        self.checked_vertex_input(true)
+    }
+
+    fn checked_vertex_input(&self, allow_row: bool) -> bool {
+        fn independent(value: &GraphSetValue, locals: usize, allow_row: bool) -> bool {
+            let same_scope = |value: &GraphSetValue| independent(value, locals, allow_row);
             match value {
-                GraphSetValue::Column(_)
-                | GraphSetValue::ElementMetadata { .. }
-                | GraphSetValue::Random { .. } => false,
+                GraphSetValue::Column(_) => allow_row,
+                GraphSetValue::ElementMetadata { .. } | GraphSetValue::Random { .. } => false,
                 GraphSetValue::Literal(_) | GraphSetValue::TypedNull(_) => true,
                 GraphSetValue::Value(value) => value.is_stored_value(),
                 GraphSetValue::Local(offset) => *offset < locals,
                 GraphSetValue::Integer(expression) => {
-                    expression.referenced_columns().next().is_none()
+                    (allow_row || expression.referenced_columns().next().is_none())
                         && expression.referenced_locals().all(|offset| offset < locals)
                 }
                 GraphSetValue::List(values) => values.iter().all(same_scope),
@@ -684,14 +697,14 @@ impl GraphSetValue {
                     same_scope(list)
                         && filter
                             .as_deref()
-                            .is_none_or(|value| independent(value, locals + 1))
+                            .is_none_or(|value| independent(value, locals + 1, allow_row))
                         && map
                             .as_deref()
-                            .is_none_or(|value| independent(value, locals + 1))
+                            .is_none_or(|value| independent(value, locals + 1, allow_row))
                 }
                 GraphSetValue::Quantifier {
                     list, predicate, ..
-                } => same_scope(list) && independent(predicate, locals + 1),
+                } => same_scope(list) && independent(predicate, locals + 1, allow_row),
                 GraphSetValue::Slice { list, from, to } => {
                     same_scope(list)
                         && from.as_deref().is_none_or(same_scope)
@@ -701,7 +714,7 @@ impl GraphSetValue {
                     same_scope(start) && same_scope(end) && step.as_deref().is_none_or(same_scope)
                 }
                 GraphSetValue::Reduce { init, list, expr } => {
-                    same_scope(init) && same_scope(list) && independent(expr, locals + 2)
+                    same_scope(init) && same_scope(list) && independent(expr, locals + 2, allow_row)
                 }
                 GraphSetValue::MapLiteral { values, guard, .. } => {
                     values.iter().all(same_scope) && guard.as_deref().is_none_or(same_scope)
@@ -710,7 +723,8 @@ impl GraphSetValue {
                     same_scope(base) && values.iter().all(same_scope)
                 }
                 GraphSetValue::Let { values, body } => {
-                    values.iter().all(same_scope) && independent(body, locals + values.len())
+                    values.iter().all(same_scope)
+                        && independent(body, locals + values.len(), allow_row)
                 }
                 GraphSetValue::Case { arms, otherwise } => {
                     arms.iter()
@@ -720,7 +734,7 @@ impl GraphSetValue {
             }
         }
 
-        independent(self, 0)
+        independent(self, 0, allow_row)
     }
 
     // A conservative preparation-time effect check. All children, including

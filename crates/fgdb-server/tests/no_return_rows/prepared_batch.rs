@@ -771,6 +771,275 @@ fn relationship_arguments(
     )]
 }
 
+fn matched_relationship_rows(rows: &[(&str, &str, i64, i64)]) -> WireValue {
+    WireValue::List(
+        rows.iter()
+            .map(|(source, target, weight, divisor)| {
+                WireValue::Map(vec![
+                    ("d".into(), WireValue::Text((*target).into())),
+                    ("divisor".into(), WireValue::Int(*divisor)),
+                    ("s".into(), WireValue::Text((*source).into())),
+                    ("w".into(), WireValue::Int(*weight)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn prepared_matched_relationship_unwind_keeps_order_authority_and_atomic_wire_batches() {
+    run(async |cx| {
+        let fixture = Fixture::start(cx, "prepared-matched-relationships", |config| {
+            config.max_statements = 4;
+        })
+        .await;
+        let mut writer = fixture.client(cx, &grant(Rights::ReadWrite, 0)).await;
+        let mut observer = fixture.client(cx, &grant(Rights::Read, 100)).await;
+        let mut write_only = fixture.client(cx, &grant(Rights::Write, 0)).await;
+        let statement = "UNWIND $rows AS row \
+            MATCH (a:Person {name:row.s}),(b:Person {name:row.d}) \
+            MERGE (a)-[r:KNOWS]->(b) \
+            ON CREATE SET r.age=row.w/row.divisor \
+            ON MATCH SET r.age=r.age*10+row.w/row.divisor";
+        for empty in [WireValue::Null, matched_relationship_rows(&[])] {
+            assert_eq!(
+                refusal(
+                    write_only
+                        .prepare_write(cx, statement, unwind_arguments(empty))
+                        .await
+                        .unwrap_err()
+                ),
+                ErrorCode::PermissionDenied,
+                "MATCH and MERGE require read authority even without source occurrences"
+            );
+        }
+        let mut narrow = grant(Rights::ReadWrite, 0);
+        narrow.properties = Scope::only([fgdb_delta_types::PropertyKeyId(1)]);
+        let mut restricted = fixture.client(cx, &narrow).await;
+        assert_eq!(
+            refusal(
+                restricted
+                    .prepare_write(cx, statement, unwind_arguments(WireValue::Null))
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::PermissionDenied,
+            "a null sample cannot conceal the relationship action's property scope"
+        );
+        restricted.close(cx).await.unwrap();
+        write_only.close(cx).await.unwrap();
+        committed(
+            writer
+                .execute(
+                    cx,
+                    ExecuteMode::Write,
+                    "CREATE (:Person {name:'Ada',age:1}), (:Person {name:'Bob',age:2}), \
+                     (:Person {name:'Cy',age:3}), (:Person {name:'Dee',age:4})",
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            1,
+            1,
+        );
+        let mut handles = Vec::new();
+        for sample in [
+            matched_relationship_rows(&[]),
+            WireValue::Null,
+            matched_relationship_rows(&[("Ada", "Bob", 99, 1)]),
+        ] {
+            handles.push(
+                writer
+                    .prepare_write(cx, statement, unwind_arguments(sample))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let initial = state(cx, &mut observer).await;
+        assert_eq!(initial.0.outcome, Outcome::Rows { seq: 1 });
+        assert_eq!(initial.0.rows.len(), 4);
+        assert!(
+            initial.1.rows.is_empty(),
+            "preparation never executes the sample"
+        );
+        for (handle, rows, seq) in [
+            (
+                handles[0],
+                matched_relationship_rows(&[
+                    ("Ada", "Bob", 3, 1),
+                    ("Ada", "Bob", 1, 1),
+                    ("Ada", "Bob", 2, 1),
+                ]),
+                2,
+            ),
+            (
+                handles[1],
+                matched_relationship_rows(&[("Bob", "Cy", 7, 1)]),
+                3,
+            ),
+            (
+                handles[2],
+                matched_relationship_rows(&[("Ada", "Bob", 4, 1)]),
+                4,
+            ),
+        ] {
+            assert_eq!(
+                writer
+                    .execute_prepared_write(cx, handle, unwind_arguments(rows))
+                    .await
+                    .unwrap(),
+                Outcome::WriteCommitted { seq, statements: 1 }
+            );
+        }
+        for empty in [WireValue::Null, matched_relationship_rows(&[])] {
+            assert_eq!(
+                writer
+                    .execute_prepared_write(cx, handles[0], unwind_arguments(empty))
+                    .await
+                    .unwrap(),
+                Outcome::ReadClosed {
+                    seq: 4,
+                    statements: 1
+                }
+            );
+        }
+        assert_eq!(
+            writer
+                .execute_prepared_batch(
+                    cx,
+                    handles[0],
+                    vec![
+                        relationship_arguments("Ada", "Bob", 5, 1),
+                        unwind_arguments(WireValue::Null),
+                        relationship_arguments("Bob", "Cy", 2, 1),
+                    ],
+                )
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 5,
+                statements: 3
+            }
+        );
+        let stable = state(cx, &mut observer).await;
+        assert_eq!(
+            stable
+                .1
+                .rows
+                .iter()
+                .map(|row| row[3].clone())
+                .collect::<Vec<_>>(),
+            [WireValue::Int(31245), WireValue::Int(72)],
+            "duplicate occurrences retain source order and see earlier edge actions"
+        );
+        let error = writer
+            .execute_prepared_batch(
+                cx,
+                handles[0],
+                vec![
+                    relationship_arguments("Cy", "Dee", 8, 1),
+                    relationship_arguments("Ada", "Bob", 9, 0),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Server { code: ErrorCode::Execution, message }
+                if message.contains("argument set 1")),
+            "a later arithmetic failure discards the earlier newly allocated edge: {error:?}"
+        );
+        assert_eq!(state(cx, &mut observer).await, stable);
+        let malformed = unwind_arguments(WireValue::List(vec![WireValue::Map(vec![
+            ("d".into(), WireValue::Text("Bob".into())),
+            ("divisor".into(), WireValue::Int(1)),
+            ("s".into(), WireValue::Text("Ada".into())),
+            ("w".into(), WireValue::List(vec![WireValue::Int(9)])),
+        ])]));
+        let error = writer
+            .execute_prepared_batch(
+                cx,
+                handles[0],
+                vec![relationship_arguments("Cy", "Dee", 8, 1), malformed],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Server { code: ErrorCode::Statement, message }
+                if message.contains("argument set 1")),
+            "all source fields are admitted before any prefix executes: {error:?}"
+        );
+        assert_eq!(
+            refusal(
+                writer
+                    .execute_prepared_batch(
+                        cx,
+                        handles[0],
+                        vec![
+                            unwind_arguments(matched_relationship_rows(&[("Cy", "Dee", 1, 1); 2])),
+                            unwind_arguments(matched_relationship_rows(&[("Ada", "Bob", 2, 1); 3])),
+                        ],
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::Budget,
+            "individually legal argument sets share one expanded source-row ceiling"
+        );
+        assert_eq!(state(cx, &mut observer).await, stable);
+        let plain = writer
+            .prepare_write(
+                cx,
+                "UNWIND $rows AS row MATCH (a:Person {name:row.s}),(b:Person {name:row.d}) \
+                 MERGE (a)-[:KNOWS]->(b)",
+                unwind_arguments(WireValue::Null),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .execute_prepared_batch(
+                    cx,
+                    plain,
+                    vec![
+                        relationship_arguments("Ada", "Bob", 1, 1),
+                        relationship_arguments("Bob", "Cy", 1, 1),
+                    ],
+                )
+                .await
+                .unwrap(),
+            Outcome::ReadClosed {
+                seq: 5,
+                statements: 2
+            },
+            "plain MERGE retains its no-effect completion after occurrence normalization"
+        );
+        assert_eq!(
+            writer
+                .execute_prepared_write(cx, plain, relationship_arguments("Cy", "Dee", 1, 1))
+                .await
+                .unwrap(),
+            Outcome::WriteCommitted {
+                seq: 6,
+                statements: 1
+            }
+        );
+        let final_state = state(cx, &mut observer).await;
+        assert_eq!(final_state.1.rows.len(), 3);
+        assert_eq!(
+            final_state.1.rows[2][2],
+            WireValue::Edge(u128::from(
+                fgdb::IdentityPermutation::edges(&keys())
+                    .permute(4)
+                    .unwrap()
+            )),
+            "the runtime failure reserved one identity; source preflight refusals reserved none"
+        );
+        observer.close(cx).await.unwrap();
+        writer.close(cx).await.unwrap();
+        fixture.stop(cx, 6, 4, 3).await;
+    });
+}
+
 #[test]
 fn prepared_chain_batches_preserve_input_order_atomicity_and_zero_row_grants() {
     run(async |cx| {

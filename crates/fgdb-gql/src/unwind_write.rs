@@ -249,6 +249,19 @@ pub struct GraphUnwindSourceParameter<'a> {
     pub offset: usize,
 }
 
+/// Closed native-owner profiles for a reusable, bounded UNWIND source.
+/// The lexical candidate and the bound typed program must name the same
+/// profile. Neither one supplies authorization or an execution allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphUnwindMergeProfile {
+    /// A single vertex MERGE over parameter-only rows.
+    SourceVertex,
+    /// A single relationship MERGE between already matched vertices. Its
+    /// input reads no relationships and its actions change only the edge, so
+    /// an earlier occurrence cannot change a later endpoint selection.
+    MatchedVertices,
+}
+
 /// Lexically admitted UNWIND text. Parsing uses the native lexer. Binding also
 /// runs the native write compiler: this object alone is not a validated query,
 /// an authorization grant, or an executable program.
@@ -267,7 +280,7 @@ pub struct GraphUnwindWriteText {
     pub(crate) sources: Box<[UnwindSource]>,
     pub(crate) external_parameters: Box<[String]>,
     pub(crate) fields: Box<[UnwindField]>,
-    pub(crate) source_only_vertex_merge: bool,
+    pub(crate) prepared_merge_profile: Option<GraphUnwindMergeProfile>,
 }
 impl core::fmt::Debug for GraphUnwindWriteText {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -286,13 +299,13 @@ impl GraphUnwindWriteText {
         &self.original
     }
 
-    /// The parsed source prefix is followed immediately by a single-vertex
-    /// MERGE pattern. This is a routing fact, not definition admission: the
-    /// native compiler must still validate the complete statement, and a host
-    /// choosing a row owner must verify its resolved operation and input.
+    /// The source prefix and write framing identify a candidate native MERGE
+    /// owner. This is a routing fact, not definition admission: the compiler
+    /// must still validate the complete statement, and the bound typed chain
+    /// must prove the same profile before a host executes it.
     #[must_use]
-    pub fn is_source_only_vertex_merge(&self) -> bool {
-        self.source_only_vertex_merge
+    pub fn prepared_merge_profile(&self) -> Option<GraphUnwindMergeProfile> {
+        self.prepared_merge_profile
     }
 
     /// Static metadata for the root and independent parameter sources, in

@@ -1,4 +1,4 @@
-//! Reusable parameter-only UNWIND vertex MERGE through the capability session.
+//! Reusable bounded UNWIND vertex and relationship MERGE through the capability session.
 //! Preparation retains a definition, while every new argument set must pass
 //! complete source admission before any graph access or identity allocation.
 
@@ -824,6 +824,375 @@ fn full_source_binding_spends_live_work_and_observes_cancellation_and_expiry() {
     });
 }
 
+const RELATIONSHIP_COUNTER: &str = "UNWIND $rows AS row MATCH (a:Visible {p:row.p}), (b:Visible {p:row.q}) \
+     MERGE (a)-[r:R]->(b) ON CREATE SET r.p=0, r.q=1 ON MATCH SET r.q=2 \
+     SET r.p=100*r.p+row.weight";
+
+fn relationship_rows(weights: &[i64]) -> GqlParameters {
+    GqlParameters::new()
+        .with_list(
+            "rows",
+            weights
+                .iter()
+                .map(|&weight| {
+                    GraphValue::map(vec![
+                        ("p".into(), GraphValue::Scalar(CanonicalScalar::Int(1))),
+                        ("q".into(), GraphValue::Scalar(CanonicalScalar::Int(2))),
+                        (
+                            "weight".into(),
+                            GraphValue::Scalar(CanonicalScalar::Int(weight)),
+                        ),
+                    ])
+                    .unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn prepared_relationship_occurrences_match_direct_writes_and_parallel_edge_actions() {
+    lab(0xad0a, |contexts| async move {
+        let (commit, query, txn) = (contexts.commit(), contexts.query(), contexts.txn());
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), NOW).unwrap();
+        for parallel in [false, true] {
+            let mut baseline = None;
+            for mode in 0..3 {
+                let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+                {
+                    let mut seed = db
+                        .authorized_write_session(
+                            &txn,
+                            &commit,
+                            &issuer,
+                            &token,
+                            BRANCH,
+                            symbols,
+                            R,
+                            policy(),
+                            8,
+                            || NOW,
+                        )
+                        .unwrap();
+                    seed.query_stats(&query, COUNTER, &rows(&[(1, 0), (2, 0)]))
+                        .await
+                        .unwrap();
+                    if parallel {
+                        seed.query_stats(
+                            &query,
+                            "MATCH (a:Visible {p:1}), (b:Visible {p:2}) \
+                             CREATE (a)-[:R {p:7}]->(b), (a)-[:R {p:7}]->(b)",
+                            &GqlParameters::new(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                let before = db.frontier().unwrap();
+                let pinned = db.read_session().unwrap();
+                let catalog_open = AtomicBool::new(true);
+                let mut session = db
+                    .authorized_write_session(
+                        &txn,
+                        &commit,
+                        &issuer,
+                        &token,
+                        BRANCH,
+                        |kind, name: &str| {
+                            assert!(catalog_open.load(Ordering::Relaxed));
+                            symbols(kind, name)
+                        },
+                        R,
+                        policy(),
+                        3,
+                        || NOW,
+                    )
+                    .unwrap();
+                let prepared = if mode == 0 {
+                    None
+                } else {
+                    let sample = if mode == 1 {
+                        relationship_rows(&[])
+                    } else {
+                        null_rows()
+                    };
+                    Some(
+                        session
+                            .prepare(&query, RELATIONSHIP_COUNTER, &sample)
+                            .unwrap(),
+                    )
+                };
+                if let Some(prepared) = &prepared {
+                    catalog_open.store(false, Ordering::Relaxed);
+                    for empty in [relationship_rows(&[]), null_rows()] {
+                        let (stats, completion) = session
+                            .execute_stats(&query, prepared, &empty)
+                            .await
+                            .unwrap();
+                        assert_eq!(stats.created_edges, 0);
+                        assert_eq!(stats.mutation_effects, 0);
+                        assert_eq!(
+                            completion,
+                            EmbeddedTxnCompletion::ReadClosed {
+                                snapshot_seq: before,
+                                validated_through: before,
+                            }
+                        );
+                    }
+                }
+                let arguments = relationship_rows(&[30, 10, 20]);
+                let original = arguments.canonical_bytes();
+                let (stats, completion) = match &prepared {
+                    Some(prepared) => session.execute_stats(&query, prepared, &arguments).await,
+                    None => {
+                        session
+                            .query_stats(&query, RELATIONSHIP_COUNTER, &arguments)
+                            .await
+                    }
+                }
+                .unwrap();
+                assert_eq!(stats.created_vertices, 0);
+                assert_eq!(stats.created_edges, if parallel { 0 } else { 1 });
+                assert_eq!(
+                    completion,
+                    EmbeddedTxnCompletion::WriteCommitted {
+                        commit_seq: CommitSeq(before.0 + 1),
+                    }
+                );
+                let later = relationship_rows(&[9]);
+                match &prepared {
+                    Some(prepared) => session.execute_stats(&query, prepared, &later).await,
+                    None => {
+                        session
+                            .query_stats(&query, RELATIONSHIP_COUNTER, &later)
+                            .await
+                    }
+                }
+                .unwrap();
+                assert_eq!(arguments.canonical_bytes(), original);
+                drop(session);
+                let expected = if parallel { 730_102_009 } else { 30_102_009 };
+                let edges = db.edges().unwrap();
+                assert_eq!(edges.len(), if parallel { 2 } else { 1 });
+                for edge in &edges {
+                    assert_eq!(
+                        edge.props,
+                        vec![
+                            (P, CanonicalScalar::Int(expected).into()),
+                            (Q, CanonicalScalar::Int(2).into()),
+                        ],
+                        "each occurrence keeps source order and sees the previous edge action"
+                    );
+                }
+                assert_eq!(pinned.edges().unwrap().len(), if parallel { 2 } else { 0 });
+                if parallel {
+                    assert!(
+                        pinned.edges().unwrap().iter().all(|edge| {
+                            edge.props == vec![(P, CanonicalScalar::Int(7).into())]
+                        })
+                    );
+                }
+                let observed = (db.vertices().unwrap(), edges, stats.mutation_effects);
+                if let Some(baseline) = &baseline {
+                    assert_eq!(&observed, baseline, "mode {mode}, parallel {parallel}");
+                } else {
+                    baseline = Some(observed);
+                }
+                assert_eq!(txn.outstanding_obligations(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn plain_prepared_relationship_merges_preserve_mixed_pair_identity_order() {
+    lab(0xad0c, |contexts| async move {
+        let (commit, query, txn) = (contexts.commit(), contexts.query(), contexts.txn());
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), NOW).unwrap();
+        for directed in [true, false] {
+            let mut baseline = None;
+            for prepared in [false, true] {
+                let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+                let text = format!(
+                    "UNWIND $rows AS row MATCH (a:Visible {{p:row.p}}), \
+                     (b:Visible {{p:row.q}}) MERGE (a)-[r:R]{}(b)",
+                    if directed { "->" } else { "-" }
+                );
+                {
+                    let mut session = db
+                        .authorized_write_session(
+                            &txn,
+                            &commit,
+                            &issuer,
+                            &token,
+                            BRANCH,
+                            symbols,
+                            R,
+                            policy(),
+                            4,
+                            || NOW,
+                        )
+                        .unwrap();
+                    session
+                        .query_stats(&query, COUNTER, &rows(&[(1, 0), (2, 0)]))
+                        .await
+                        .unwrap();
+                    // This deliberately mixes distinct pairs with duplicates;
+                    // the direct scalar writer must keep occurrence order.
+                    let input = rows(&[(2, 1), (1, 2), (2, 1), (1, 1)]);
+                    let (stats, _) = if prepared {
+                        let handle = session.prepare(&query, &text, &null_rows()).unwrap();
+                        session
+                            .execute_stats(&query, &handle, &input)
+                            .await
+                            .unwrap()
+                    } else {
+                        session.query_stats(&query, &text, &input).await.unwrap()
+                    };
+                    assert_eq!(stats.created_edges, if directed { 3 } else { 2 });
+                    assert_eq!(stats.mutation_effects, 0);
+                }
+                let first = fgdb_types::EId(u128::from(
+                    IdentityPermutation::edges(&keys()).permute(1).unwrap(),
+                ));
+                let edge = db.edge(first).unwrap().unwrap();
+                assert_eq!(
+                    (edge.entry.src, edge.entry.dst),
+                    (engine_vertex(2), engine_vertex(1))
+                );
+                let observed = db.edges().unwrap();
+                if let Some(baseline) = &baseline {
+                    assert_eq!(
+                        &observed, baseline,
+                        "native normalization must retain exact identities and orientations"
+                    );
+                } else {
+                    baseline = Some(observed);
+                }
+                assert_eq!(txn.outstanding_obligations(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn prepared_relationships_reject_late_input_and_cumulative_rows_before_identity_allocation() {
+    lab(0xad0b, |contexts| async move {
+        let (commit, query, txn) = (contexts.commit(), contexts.query(), contexts.txn());
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), NOW).unwrap();
+        for malformed in [false, true] {
+            let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+            {
+                let mut seed = db
+                    .authorized_write_session(
+                        &txn,
+                        &commit,
+                        &issuer,
+                        &token,
+                        BRANCH,
+                        symbols,
+                        R,
+                        policy(),
+                        3,
+                        || NOW,
+                    )
+                    .unwrap();
+                seed.query_stats(&query, COUNTER, &rows(&[(1, 0), (2, 0)]))
+                    .await
+                    .unwrap();
+            }
+            let before = db.frontier().unwrap();
+            let vertices = db.vertices().unwrap();
+            let mut session = db
+                .authorized_write_session(
+                    &txn,
+                    &commit,
+                    &issuer,
+                    &token,
+                    BRANCH,
+                    symbols,
+                    R,
+                    policy(),
+                    3,
+                    || NOW,
+                )
+                .unwrap();
+            let prepared = session
+                .prepare(&query, RELATIONSHIP_COUNTER, &relationship_rows(&[]))
+                .unwrap();
+            let arguments = if malformed {
+                vec![
+                    relationship_rows(&[30]),
+                    GqlParameters::new()
+                        .with_list(
+                            "rows",
+                            vec![
+                                GraphValue::map(vec![
+                                    ("p".into(), GraphValue::Scalar(CanonicalScalar::Int(1))),
+                                    ("q".into(), GraphValue::Scalar(CanonicalScalar::Int(2))),
+                                    (
+                                        "weight".into(),
+                                        GraphValue::Scalar(CanonicalScalar::Int(10)),
+                                    ),
+                                ])
+                                .unwrap(),
+                                GraphValue::map(vec![
+                                    ("p".into(), GraphValue::Scalar(CanonicalScalar::Int(1))),
+                                    ("q".into(), GraphValue::Scalar(CanonicalScalar::Int(2))),
+                                    (
+                                        "weight".into(),
+                                        GraphValue::Scalar(CanonicalScalar::Bool(true)),
+                                    ),
+                                ])
+                                .unwrap(),
+                            ],
+                        )
+                        .unwrap(),
+                ]
+            } else {
+                vec![relationship_rows(&[30, 10]), relationship_rows(&[20, 9])]
+            };
+            let error = session
+                .execute_batch_stats(&query, &prepared, &arguments)
+                .await
+                .unwrap_err();
+            if malformed {
+                assert!(
+                    matches!(
+                        cause::<GraphUnwindWriteError>(&error),
+                        Some(GraphUnwindWriteError::Row {
+                            row: 1,
+                            kind: GraphUnwindRowError::IncompatibleFieldTypes,
+                            ..
+                        })
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                assert_row_limit(&error, 3, 4);
+            }
+            assert!(session.is_closed());
+            drop(session);
+            assert_eq!(db.frontier().unwrap(), before);
+            assert_eq!(db.vertices().unwrap(), vertices);
+            assert!(db.edges().unwrap().is_empty());
+            let expected = fgdb_types::EId(u128::from(
+                IdentityPermutation::edges(&keys()).permute(1).unwrap(),
+            ));
+            assert_eq!(
+                db.allocate_identity(&query, GraphInsertRequest::Edge { row: 0, edge: 0 })
+                    .unwrap(),
+                ElementId::Edge(expected),
+                "all argument sets must bind before the first relationship identity is allocated"
+            );
+            assert_eq!(txn.outstanding_obligations(), 0);
+        }
+    });
+}
+
 #[test]
 fn prepared_merge_does_not_enable_flat_match_feedback_deletion_or_multiple_statements() {
     lab(0xad09, |contexts| async move {
@@ -833,8 +1202,10 @@ fn prepared_merge_does_not_enable_flat_match_feedback_deletion_or_multiple_state
         for text in [
             "UNWIND $rows AS row MATCH (n:Visible {p:row.p}) SET n.p=row.q",
             "UNWIND $rows AS row MATCH (n:Visible {p:row.p}) DETACH DELETE n",
-            "UNWIND $rows AS row MATCH (a:Visible {p:row.p}),(b:Visible {p:row.q}) \
+            "UNWIND $rows AS row MATCH (a:Visible {p:row.p})-[:R]->(b) \
              MERGE (a)-[r:R]->(b) ON MATCH SET r.q=row.q",
+            "UNWIND $rows AS row MATCH (a:Visible {p:row.p}),(b:Visible {p:row.q}) \
+             MERGE (a)-[r:R]->(b) SET a.q=row.q",
             "UNWIND $rows AS row MERGE (n:Visible {p:row.p}); CREATE (:Visible {p:99})",
         ] {
             for arguments in [rows(&[]), rows(&[(1, 2), (1, 3)])] {

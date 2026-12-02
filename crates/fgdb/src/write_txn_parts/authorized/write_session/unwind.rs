@@ -1,4 +1,4 @@
-//! Retained source contracts for prepared parameter-only vertex MERGE.
+//! Retained source contracts for prepared vertex and relationship MERGE.
 //! Source admission is independent of graph execution, but shares its permit.
 
 use super::{
@@ -25,7 +25,7 @@ pub(super) fn candidate<Clock: FnMut() -> u64>(
     checkpoint(cx, execution).map_err(admission)?;
     Ok(parsed
         .map_err(Fault::UnwindBinding)?
-        .filter(GraphUnwindWriteText::is_source_only_vertex_merge))
+        .filter(|source| source.prepared_merge_profile().is_some()))
 }
 
 #[allow(clippy::result_large_err)]

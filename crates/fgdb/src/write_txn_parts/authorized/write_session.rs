@@ -99,7 +99,7 @@ struct PreparedChain {
     // derives fresh operands from its own caller-supplied map values.
     lowered: Option<GqlMapArgumentText>,
     source_len: usize,
-    // Only the approved source-only vertex MERGE family retains this contract.
+    // Only a proved reusable MERGE profile retains this source contract.
     // Native chains and frozen MATCH batches keep their existing semantics.
     unwind: Option<GraphUnwindWriteText>,
 }
@@ -192,9 +192,13 @@ impl PreparedChain {
                 derived.as_ref().unwrap_or(params),
             )
             .map_err(|fault| super::restored(self.lowered.as_ref(), fault))?;
-            if unwind.is_some() && !chain.is_source_only_vertex_merge() {
-                return Err(admission(WriteTxnError::AuthorizedMutationRefused));
-            }
+            let chain = match &self.unwind {
+                Some(source) => source
+                    .prepared_merge_profile()
+                    .and_then(|profile| chain.into_prepared_unwind_merge(profile))
+                    .ok_or_else(|| admission(WriteTxnError::AuthorizedMutationRefused))?,
+                None => chain,
+            };
             Ok(ChainInput { chain, unwind })
         })
     }
@@ -564,11 +568,13 @@ where
     /// All sample arguments and operation rights are checked, but there is no
     /// database read or graph ID reservation. Later execute calls never resolve
     /// these names again and cannot substitute another session's template.
-    /// Parameter-only UNWIND followed by one vertex MERGE retains its source
-    /// contract, including ON CREATE/ON MATCH and trailing SET actions. An empty
-    /// or NULL sample still compiles and authorizes the complete definition;
-    /// each later binding admits all nested prefixes and expanded arguments.
-    /// MATCH-based batches retain their separate frozen-selection semantics.
+    /// Bounded UNWIND retains its source contract for one vertex MERGE or a
+    /// relationship MERGE between matched vertices with edge-only actions.
+    /// Relationship input and action values must prove independence from other
+    /// edges; edge-dependent selection and vertex effects remain refused.
+    /// An empty or NULL sample still compiles and authorizes the complete
+    /// definition; each later binding admits all nested source prefixes and
+    /// expanded arguments before the native occurrence owner can write.
     #[allow(clippy::result_large_err)]
     pub fn prepare(
         &mut self,

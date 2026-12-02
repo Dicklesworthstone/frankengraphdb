@@ -123,6 +123,25 @@ pub enum GraphEdgeMergeRowAction {
 }
 
 impl GraphEdgeMergeRowAction {
+    /// After the complete input relation proves vertex/stored-value origins,
+    /// action frames contain only those columns and the selected edge's stored
+    /// properties at the current clause cut. Constants embedded only in an
+    /// action still need the same recursive proof, including lazy branches.
+    /// A vertex assignment could change later endpoint selection and refuses.
+    pub(crate) fn is_prepared_unwind_action(&self) -> bool {
+        match self {
+            Self::Edge(action) => matches!(
+                action.value,
+                GraphEdgeUpsertValue::Literal(_) | GraphEdgeUpsertValue::Stored(_)
+            ),
+            Self::ClearProperties { .. } | Self::Expression { .. } => true,
+            Self::Value { value, .. } | Self::Properties { value, .. } => {
+                value.0.0.preserves_vertex_input()
+            }
+            Self::RowVertex { .. } => false,
+        }
+    }
+
     #[must_use]
     pub const fn key(&self) -> Option<PropertyKeyId> {
         match self {
