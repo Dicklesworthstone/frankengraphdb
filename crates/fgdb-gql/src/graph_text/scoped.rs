@@ -2179,10 +2179,18 @@ pub(super) fn pattern_predicate_follows(
         return Ok(false);
     }
     let mut map_depth = 0_usize;
+    let mut after_binding = false;
     loop {
-        match lookahead.next()?.kind {
+        let token = lookahead.next()?.kind;
+        match token {
             TokenKind::End => return Ok(false),
             TokenKind::Punct(b')') if map_depth == 0 => break,
+            TokenKind::Word(word) if after_binding && word.eq_ignore_ascii_case("WHERE") => {
+                // A node-local predicate can contain parenthesized expressions.
+                // Its parser validates the expression if an edge follows.
+                mutation::return_projection::skip_group(lookahead)?;
+                break;
+            }
             TokenKind::Punct(b'{') => map_depth += 1,
             TokenKind::Punct(b'}') => {
                 let Some(outer) = map_depth.checked_sub(1) else {
@@ -2191,9 +2199,16 @@ pub(super) fn pattern_predicate_follows(
                 map_depth = outer;
             }
             _ if map_depth > 0 => {}
-            TokenKind::Word(_) | TokenKind::Punct(b':' | b'|' | b'&' | b'!') => {}
+            TokenKind::Word(_)
+            | TokenKind::DelimitedKeyword(_)
+            | TokenKind::Punct(b':' | b'|' | b'&' | b'!') => {}
             _ => return Ok(false),
         }
+        after_binding = map_depth == 0
+            && matches!(
+                token,
+                TokenKind::Word(_) | TokenKind::DelimitedKeyword(_) | TokenKind::Punct(b'}')
+            );
     }
     Ok(match (lookahead.next()?.kind, lookahead.next()?.kind) {
         (TokenKind::Punct(b'-'), TokenKind::Punct(b'[' | b'-' | b'>')) => true,

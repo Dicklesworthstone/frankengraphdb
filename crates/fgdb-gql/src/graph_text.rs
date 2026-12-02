@@ -1967,6 +1967,11 @@ impl<'a> Parser<'a> {
 
     fn finish_node(&mut self, name: Name<'a>) -> Result<(), GraphPatternTextError> {
         self.property_map(name, false)?;
+        if self.take_word("WHERE")? {
+            // Attach to the positive pattern before OPTIONAL null extension or
+            // EXISTS witness selection. Only already-visible bindings resolve.
+            self.boolean_predicates()?;
+        }
         self.punct(b')', ")")
     }
 

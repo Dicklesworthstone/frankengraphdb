@@ -323,6 +323,56 @@ fn inline_maps_compare_properties_of_already_bound_elements() {
 }
 
 #[test]
+fn vertex_guards_apply_to_their_match_before_optional_and_exists() {
+    let v = |id| GraphValue::Vertex(VId(id));
+    let null = GraphValue::Scalar(CanonicalScalar::Null);
+    for (text, expected) in [
+        (
+            "MATCH (a {p:5} WHERE NOT (a.p < 5))-[r:R]->(b WHERE b.p IS NULL OR b.p > a.p) RETURN a,b",
+            vec![vec![v(1), v(2)], vec![v(1), v(3)]],
+        ),
+        (
+            "MATCH (a)-[r:R]->(b WHERE b.p = r.p) RETURN a,b",
+            vec![vec![v(3), v(1)]],
+        ),
+        (
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b WHERE b.p = r.p) RETURN a,b",
+            vec![vec![v(1), null.clone()], vec![v(2), null], vec![v(3), v(1)]],
+        ),
+        (
+            "MATCH (a) WHERE (a WHERE (a.p = 5 OR a.p IS NULL))-[:R]->() RETURN a",
+            vec![vec![v(1)]],
+        ),
+    ] {
+        assert_eq!(inline_rows(text), expected, "{text}");
+    }
+
+    let prepared =
+        PreparedGraphText::prepare("MATCH (a WHERE a.p >= $floor) RETURN a", symbols).unwrap();
+    for (floor, expected) in [(5, vec![vec![v(1)], vec![v(3)]]), (6, vec![vec![v(3)]])] {
+        let args = GqlParameters::new().with_int64("floor", floor).unwrap();
+        assert_eq!(
+            inline_pattern_rows(&prepared.bind_parameters(&args).unwrap()),
+            expected
+        );
+    }
+
+    for text in [
+        "MATCH (a WHERE later.p = a.p)-[:R]->(later) RETURN a LIMIT 0",
+        "MATCH (a WHERE a.p >) RETURN a LIMIT 0",
+        "MATCH (a WHERE a.p = 5 OR) RETURN a",
+    ] {
+        assert!(
+            PreparedGraphText::prepare(text, |_, _: &str| {
+                panic!("invalid vertex guard reached catalog resolution")
+            })
+            .is_err(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn destination_map_can_read_its_incoming_pattern_binding() {
     let v = |id| GraphValue::Vertex(VId(id));
     let null = GraphValue::Scalar(CanonicalScalar::Null);

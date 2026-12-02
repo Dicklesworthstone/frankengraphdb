@@ -265,6 +265,49 @@ fn pattern_aggregate_pipeline_and_set_each_match_two_specific_facade_queries() {
 }
 
 #[test]
+fn native_vertex_guards_preserve_optional_rows_and_filter_aggregate_inputs() {
+    let ((), report) = run_async_under_lab(0x7d14_0061, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let db = seeded(&contexts.commit()).await;
+        let cx = contexts.query();
+        let args = GqlParameters::new().with_int64("ceiling", 2).unwrap();
+        let text = "MATCH (a:Person WHERE a.p <= $ceiling) OPTIONAL MATCH \
+                    (a)-[r:R]->(b WHERE r.q IS NOT NULL AND b.p > a.p) \
+                    RETURN a,b ORDER BY a";
+        let got = db.query(&cx, text, &args, symbols, policy()).unwrap();
+        let vertex = |id| GraphAggregateValue::Value(GraphValue::Vertex(VId(id)));
+        assert_eq!(
+            got,
+            QueryResult::Rows {
+                columns: vec!["a".to_owned(), "b".to_owned()],
+                rows: vec![
+                    vec![vertex(1), vertex(2)],
+                    vec![
+                        vertex(2),
+                        GraphAggregateValue::Value(GraphValue::Scalar(CanonicalScalar::Null))
+                    ],
+                ],
+            }
+        );
+        assert_eq!(
+            db.query(
+                &cx,
+                "MATCH (a:Person WHERE a.p <= $ceiling)-[:R]->(b WHERE b.p=2) RETURN count(*) AS n",
+                &args,
+                symbols,
+                policy(),
+            )
+            .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["n".to_owned()],
+                rows: vec![vec![GraphAggregateValue::Count(1)]],
+            }
+        );
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn temporal_pattern_set_and_aggregate_each_match_two_historical_facade_queries() {
     let ((), report) = run_async_under_lab(0x7d14_0002, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
