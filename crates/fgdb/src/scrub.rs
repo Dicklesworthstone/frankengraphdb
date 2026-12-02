@@ -576,6 +576,9 @@ impl<V: Vfs + Clone> Database<V> {
     /// Verify every capsule named by the published history and restore damaged
     /// redundancy without changing object, ciphertext, or encoding identity.
     /// Lost objects are reported individually and are never overwritten.
+    /// First verify the journal on disk against the writer's complete admitted
+    /// history. A changed marker, missing commit or unexpected tail fences the
+    /// handle before any object repair.
     /// Also re-read the admitted generation's manifest, partition root, V4
     /// segments, FGSB blocks, hosted FGSP properties, FGVP vertex patches and
     /// attached FGRN adjacency runs, the selected name catalog and the schema
@@ -609,7 +612,7 @@ impl<V: Vfs + Clone> Database<V> {
             published_frontier: self.snapshot.frontier,
             failed_stage: crate::DerivedPublicationStage::FoldCommittedTemplate,
         });
-        checkpoint(cx)?;
+        self.coordinator.scrub_journal(cx).await?;
         let segments = self
             .receipts
             .root_segment_ids(

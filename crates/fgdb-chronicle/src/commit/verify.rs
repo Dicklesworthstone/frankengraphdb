@@ -80,6 +80,80 @@ impl From<CommitError> for HistoryVerificationError {
 }
 
 impl<V: Vfs> CommitCoordinator<V> {
+    /// Re-read the live writer's complete journal before a maintenance sweep.
+    /// Every physical frame must match the canonical bytes already admitted by
+    /// this writer. Under its exclusive lease even a partial trailing frame is
+    /// unexpected. Leave the journal untouched and fence further commits on
+    /// error, cancellation or a dropped in-flight verification.
+    pub async fn scrub_journal(&mut self, cx: &CommitCx) -> Result<(), CommitError> {
+        if self.poisoned {
+            return Err(CommitError::Poisoned);
+        }
+        self.poisoned = true;
+        cx.with_restriction_async(async {
+            scan_checkpoint(cx)?;
+            let path = self.dir.join(COMMIT_LOG_NAME);
+            let metadata = match self.vfs.symlink_metadata(&path).await {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && self.chain.is_empty() =>
+                {
+                    return scan_checkpoint(cx);
+                }
+                Err(error) => return Err(CommitError::Io(error)),
+            };
+            let invalid_file = || {
+                CommitError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "history journal is not a regular file",
+                ))
+            };
+            if !metadata.file_type().is_file() {
+                return Err(invalid_file());
+            }
+            let mut file = self.vfs.open_read(&path).await?;
+            let opened = file.metadata().await?;
+            if !opened.file_type().is_file() {
+                return Err(invalid_file());
+            }
+            let mut observed = Vec::new();
+            for admitted in self.chain.entries() {
+                scan_checkpoint(cx)?;
+                let expected = Self::encode_entry(&admitted.marker, admitted.chain_hash)?;
+                observed.clear();
+                if !Self::read_until_len(&mut file, &mut observed, expected.len()).await?
+                    || observed != expected
+                {
+                    return Err(CommitError::ChainDiverged {
+                        commit_seq: admitted.marker.commit_seq,
+                    });
+                }
+            }
+            observed.clear();
+            if Self::read_until_len(&mut file, &mut observed, 1).await? {
+                return Err(CommitError::CorruptLogEntry {
+                    commit_seq: self.chain.next_commit_seq()?.0,
+                });
+            }
+            // A truncate after the final expected read can also look like EOF.
+            // Check the captured extent on both the open file and its name.
+            let named = self.vfs.symlink_metadata(&path).await?;
+            if !named.file_type().is_file()
+                || named.len() != opened.len()
+                || file.metadata().await?.len() != opened.len()
+            {
+                return Err(CommitError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "journal changed during scrub",
+                )));
+            }
+            scan_checkpoint(cx)
+        })
+        .await?;
+        self.poisoned = false;
+        Ok(())
+    }
+
     /// Verify the complete marker ancestry, recover each referenced capsule
     /// with the supplied keys, and check each marker's logical template digest
     /// using its payload owner's digest function. Return the chain commitment

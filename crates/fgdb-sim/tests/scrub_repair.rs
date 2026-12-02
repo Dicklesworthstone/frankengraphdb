@@ -294,6 +294,68 @@ fn scrub_enumerates_every_committed_capsule_and_repairs_within_budget() {
 }
 
 #[test]
+fn scrub_fences_a_changed_journal_before_repairing_any_capsule() {
+    let ((), report) = run_async_under_lab(0xbe72, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        let dir = scratch("live-journal");
+        let path = dir.join(fgdb_chronicle::commit::COMMIT_LOG_NAME);
+        let mut db = Database::create(&cx, &dir, engine_keys()).await.unwrap();
+        assert_eq!(db.scrub(&cx).await.unwrap().objects, 0);
+        commit_four(&mut db, &cx).await;
+        let admitted = std::fs::read(&path).unwrap();
+        drop(db);
+        let ids = committed_ids(&cx, &dir).await;
+        let capsule = capsule_disk_path(&dir, ids[0]);
+        let pristine = std::fs::read(&capsule).unwrap();
+        let degraded = flip_distinct_symbols(&pristine, ids[0], 1, 0x51);
+
+        // A separately committed replacement passes ordinary framing, chain and
+        // sequence checks through the very same frontier.
+        let fork = scratch("live-journal-fork");
+        let mut other = Database::create(&cx, &fork, engine_keys()).await.unwrap();
+        let mut batches = four_batches();
+        batches[0].create_vertex(VId(42), vec![], vec![]);
+        for batch in batches {
+            other.write(&cx, batch).await.unwrap();
+        }
+        let fork_bytes = std::fs::read(fork.join(fgdb_chronicle::commit::COMMIT_LOG_NAME)).unwrap();
+        assert_ne!(fork_bytes, admitted);
+        drop(other);
+
+        let mut tail = admitted.clone();
+        tail.extend_from_slice(&fgdb_chronicle::commit::ENTRY_MAGIC[..2]);
+        for replacement in [
+            Some(&admitted[..admitted.len() - 1]),
+            Some(&fork_bytes[..]),
+            Some(&tail[..]),
+            None,
+        ] {
+            let mut db = Database::open(&cx, &dir, engine_keys()).await.unwrap();
+            std::fs::write(&capsule, &degraded).unwrap();
+            match replacement {
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            assert!(db.scrub(&cx).await.is_err());
+            assert!(matches!(db.frontier(), Err(ReadError::RecoveryRequired(_))));
+            assert!(matches!(db.scrub(&cx).await, Err(CommitError::Poisoned)));
+            assert_eq!(std::fs::read(&capsule).unwrap(), degraded);
+            assert_eq!(std::fs::read(&path).ok().as_deref(), replacement);
+            drop(db);
+            std::fs::write(&path, &admitted).unwrap();
+        }
+        let mut db = Database::open(&cx, &dir, engine_keys()).await.unwrap();
+        let clean = [ids[1], ids[2], ids[3]];
+        assert_summary(&db.scrub(&cx).await.unwrap(), &clean, &[ids[0]], &[]);
+        assert_eq!(db.frontier().unwrap(), CommitSeq(COMMITS as u64));
+        assert_eq!(std::fs::read(&capsule).unwrap(), pristine);
+        assert_eq!(std::fs::read(&path).unwrap(), admitted);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn scrub_repairs_missing_repair_symbol_inventory_after_truncation() {
     let dir = scratch("missing-symbols");
     let ((), report) = run_async_under_lab(0xbe02, |root| async move {
