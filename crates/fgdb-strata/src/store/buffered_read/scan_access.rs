@@ -68,6 +68,45 @@ impl<V: Vfs> BufferedPartition<V> {
             .map(|summary| summary.first_edge)
     }
 
+    /// Prove that complete selected EId histories occupy disjoint, ascending
+    /// publication ranges. The summaries were authenticated during admission;
+    /// this never decodes payloads or treats a sequence fence as an EId fence.
+    /// An empty block, overlap or inversion keeps the ordinary history merge.
+    /// Copying the allocation-free relation position leaves the real scan at
+    /// its first block, and every inspected descriptor spends its work budget.
+    pub(crate) fn edge_scan_publication_order<C>(
+        &self,
+        mut selected: Option<RelationBlocks>,
+        cx: &QueryCx,
+        work: &mut EdgeScanWork,
+        observe: &mut impl FnMut(BufferedEdgeScanEvent) -> Result<(), C>,
+    ) -> Result<bool, BufferedScanError<C>> {
+        let mut all = 0..self.blocks.len();
+        let mut previous = None;
+        loop {
+            let block = if let Some(selected) = selected.as_mut() {
+                self.edge_scan_next_relation_block(selected, cx, work, observe)?
+            } else if let Some(block) = all.next() {
+                work.step(cx, observe)?;
+                Some(block)
+            } else {
+                None
+            };
+            let Some(block) = block else {
+                return Ok(true);
+            };
+            let Some(summary) = self.blocks[block].summary else {
+                return Ok(false);
+            };
+            if summary.first_edge.0 > summary.last_edge
+                || previous.is_some_and(|last| last >= summary.first_edge.0)
+            {
+                return Ok(false);
+            }
+            previous = Some(summary.last_edge);
+        }
+    }
+
     pub(crate) fn edge_scan_relation_blocks<C>(
         &self,
         relation: RelationId,

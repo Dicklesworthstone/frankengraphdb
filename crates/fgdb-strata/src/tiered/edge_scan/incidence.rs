@@ -1047,6 +1047,7 @@ impl<V: Vfs> Driver<'_, V> {
         // before heap insertion. Root heads and their position stay unchanged.
         let mut state = State {
             run: None,
+            publication: None,
             heads: Vec::new(),
             orders: Vec::new(),
             order_bytes: 0,

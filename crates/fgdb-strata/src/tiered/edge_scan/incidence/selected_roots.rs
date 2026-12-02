@@ -117,6 +117,7 @@ impl<V: Vfs> Driver<'_, V> {
         let charge = self.root.partition.reserve_scan_bytes(cx, bytes)?;
         let mut state = State {
             run: None,
+            publication: None,
             heads: Vec::new(),
             orders: Vec::new(),
             order_bytes: 0,

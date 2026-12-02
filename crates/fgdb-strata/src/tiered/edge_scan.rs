@@ -2,8 +2,9 @@
 //!
 //! Blocks are adjacency-ordered. A first fault sorts a bounded permutation of
 //! original row positions; property locators ALWAYS use the original position.
-//! One head and a compact position memo per block, one active decoded block
-//! and one winning edge suffice. Refaults authenticate the same immutable
+//! Proved disjoint publication ranges need one head; overlapping histories
+//! use one head and a compact position memo per block. Both retain one active
+//! decoded block and one winning edge. Refaults authenticate the same immutable
 //! bytes but need not sort a block's positions again.
 //! The ordinary history merge keeps no full edge directory or result table.
 //! The opt-in complete-run profile instead owns a charged EId/version locator
@@ -13,8 +14,8 @@
 use crate::AdjacencyEntry;
 use crate::edge_props::BlockProps;
 use crate::store::{
-    BufferedEdge, BufferedPartition, BufferedReadError, BufferedScanError, BufferedValue,
-    BufferedVertexProperties, BufferedVertexTopology,
+    BufferedEdge, BufferedPartition, BufferedReadError, BufferedRelationBlocks, BufferedScanError,
+    BufferedValue, BufferedVertexProperties, BufferedVertexTopology,
 };
 use crate::tiered::buffer::BufferError;
 use crate::tiered::memory::{MemoryCharge, MemoryError};
@@ -293,6 +294,45 @@ struct WinningLocation {
 }
 
 type Key = (EId, CommitSeq, usize);
+
+/// A proved disjoint publication needs one active block rather than one head
+/// per descriptor. Relation positions still seek only their selected directory.
+enum PublicationBlocks {
+    All(core::ops::Range<usize>),
+    Relation(BufferedRelationBlocks),
+}
+
+impl PublicationBlocks {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::All(blocks) => blocks.is_empty(),
+            Self::Relation(blocks) => blocks.len() == 0,
+        }
+    }
+
+    fn next<V: Vfs, C>(
+        &mut self,
+        partition: &BufferedPartition<V>,
+        cx: &QueryCx,
+        work: &mut EdgeScanWork,
+        observe: &mut impl FnMut(BufferedEdgeScanEvent) -> Result<(), C>,
+    ) -> Result<Option<usize>, BufferedScanError<C>> {
+        match self {
+            Self::All(blocks) => {
+                if let Some(block) = blocks.next() {
+                    work.step(cx, observe)?;
+                    Ok(Some(block))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Relation(blocks) => {
+                partition.edge_scan_next_relation_block(blocks, cx, work, observe)
+            }
+        }
+    }
+}
+
 struct ActiveBlock {
     block: usize,
     slot: Option<usize>,
@@ -305,6 +345,7 @@ struct ActiveBlock {
 }
 struct State {
     run: Option<published::RunCursor>,
+    publication: Option<PublicationBlocks>,
     heads: Vec<Reverse<Head>>,
     // Only original positions, never identities or properties. Allocate a
     // memo only when an unfinished block is displaced. One- and two-row
@@ -324,9 +365,16 @@ struct State {
 
 impl State {
     fn has_more(&self) -> bool {
-        self.run
-            .as_ref()
-            .map_or(!self.heads.is_empty(), |run| !run.finished)
+        self.run.as_ref().map_or_else(
+            || {
+                !self.heads.is_empty()
+                    || self
+                        .publication
+                        .as_ref()
+                        .is_some_and(|blocks| !blocks.is_empty())
+            },
+            |run| !run.finished,
+        )
     }
 
     /// Both directory capacities and every memo capacity share the existing
@@ -427,9 +475,12 @@ fn restore_positions<C>(
     Ok(())
 }
 
-/// A canonical k-way merge of immutable edge histories. Construction creates
-/// an empty position without reserving its O(block count) root heap. First root
-/// pull reserves that heap and inserts each authenticated minimum key.
+/// An ordered scan of immutable edge histories. Construction creates an empty
+/// position without reserving a root heap. First demand checks authenticated
+/// EId ranges. Disjoint ascending publication ranges need only one active head,
+/// with later blocks seeded lazily; all other layouts use the canonical k-way
+/// merge and reserve one head per selected block. Root descriptors remain
+/// resident. This changes scan workspace, not initial root admission.
 /// Each refault decodes at most one
 /// format-bounded block. Its first load sorts original positions with controls
 /// before comparisons; subsequent loads rebuild keys from a compact memo.
@@ -561,6 +612,7 @@ impl<'source, V: Vfs> BufferedEdgeScan<'source, V> {
             relation,
             state: Some(State {
                 run: None,
+                publication: None,
                 heads: Vec::new(),
                 orders: Vec::new(),
                 order_bytes: 0,
@@ -728,26 +780,33 @@ impl<'source, V: Vfs> BufferedEdgeScan<'source, V> {
                 })
                 .transpose()?;
             let capacity = selected.as_ref().map_or(self.blocks, |blocks| blocks.len());
+            let publication = self.partition.edge_scan_publication_order(
+                selected,
+                cx,
+                &mut self.work,
+                observe,
+            )?;
+            let head_capacity = if publication {
+                capacity.min(1)
+            } else {
+                capacity
+            };
             if capacity != 0 {
-                // A caller may convert this position into a selective
-                // incidence stream without ever using the global root heap.
-                // Admit its complete backing only on actual root demand,
-                // before allocation or any authenticated head is consumed.
-                // The admitted directory gives the exact selected head count
-                // before one cache-aware reservation.
-                // Growing a MemoryCharge directly would bypass reclamation of
-                // unpinned extent frames and falsely refuse under cache pressure.
-                let bytes = capacity
+                // Initial root demand admits the complete head backing before
+                // allocation or payload access. A proved publication needs one
+                // head; overlapping histories retain one per selected block.
+                // Cache-aware admission may reclaim unpinned extent frames.
+                let bytes = head_capacity
                     .checked_mul(512)
                     .and_then(|n| n.checked_add(1024))
                     .ok_or(BufferedReadError::SizeOverflow)?;
                 let charge = self.partition.reserve_scan_bytes(cx, bytes)?;
                 let mut heads: Vec<Reverse<Head>> = Vec::new();
-                heads.try_reserve_exact(capacity).map_err(|_| {
+                heads.try_reserve_exact(head_capacity).map_err(|_| {
                     BufferedReadError::Memory(MemoryError::AllocationFailed { requested: bytes })
                 })?;
                 let mut orders = Vec::new();
-                orders.try_reserve_exact(capacity).map_err(|_| {
+                orders.try_reserve_exact(head_capacity).map_err(|_| {
                     BufferedReadError::Memory(MemoryError::AllocationFailed { requested: bytes })
                 })?;
                 state.heads = heads;
@@ -755,44 +814,76 @@ impl<'source, V: Vfs> BufferedEdgeScan<'source, V> {
                 state._head_charge = Some(charge);
                 state.check_retained_bytes()?;
             }
-            let mut all = 0..self.blocks;
-            loop {
-                let block = if let Some(selected) = selected.as_mut() {
-                    self.partition.edge_scan_next_relation_block(
-                        selected,
-                        cx,
-                        &mut self.work,
-                        observe,
-                    )?
-                } else if let Some(block) = all.next() {
-                    self.work.step(cx, observe)?;
-                    Some(block)
-                } else {
-                    None
-                };
-                let Some(block) = block else {
-                    break;
-                };
-                if let Some((eid, created)) = self.partition.edge_scan_first(block, self.relation) {
-                    // Exclude unrelated relations before heap insertion or any
-                    // payload/property refault. Every matching block remains
-                    // present even when its history is invisible at this cut.
-                    let slot = state.orders.len();
-                    state.orders.push(None);
-                    heap_push(
-                        &mut state.heads,
-                        Reverse(Head {
-                            eid,
-                            created,
-                            block,
-                            ordinal: 0,
-                            slot,
-                        }),
-                        &mut || self.work.step(cx, observe),
-                    )?;
+            if publication {
+                state.publication = Some(match selected {
+                    Some(blocks) => PublicationBlocks::Relation(blocks),
+                    None => PublicationBlocks::All(0..self.blocks),
+                });
+                // A completed block cannot be revisited by this disjoint
+                // root. Independent incidence positions retain their own
+                // ordinary merge and memo owners.
+                state.retain_orders = false;
+            } else {
+                let mut all = 0..self.blocks;
+                loop {
+                    let block = if let Some(selected) = selected.as_mut() {
+                        self.partition.edge_scan_next_relation_block(
+                            selected,
+                            cx,
+                            &mut self.work,
+                            observe,
+                        )?
+                    } else if let Some(block) = all.next() {
+                        self.work.step(cx, observe)?;
+                        Some(block)
+                    } else {
+                        None
+                    };
+                    let Some(block) = block else {
+                        break;
+                    };
+                    if let Some((eid, created)) =
+                        self.partition.edge_scan_first(block, self.relation)
+                    {
+                        // Every matching history remains present even when
+                        // invisible at this cut. Other relations stay unopened.
+                        let slot = state.orders.len();
+                        state.orders.push(None);
+                        heap_push(
+                            &mut state.heads,
+                            Reverse(Head {
+                                eid,
+                                created,
+                                block,
+                                ordinal: 0,
+                                slot,
+                            }),
+                            &mut || self.work.step(cx, observe),
+                        )?;
+                    }
                 }
             }
             state.initialized = true;
+        }
+        if state.heads.is_empty()
+            && let Some(blocks) = state.publication.as_mut()
+            && let Some(block) = blocks.next(self.partition, cx, &mut self.work, observe)?
+        {
+            let (eid, created) = self
+                .partition
+                .edge_scan_first(block, self.relation)
+                .ok_or_else(invalid_load)?;
+            heap_push(
+                &mut state.heads,
+                Reverse(Head {
+                    eid,
+                    created,
+                    block,
+                    ordinal: 0,
+                    slot: 0,
+                }),
+                &mut || self.work.step(cx, observe),
+            )?;
         }
         self.work.step(cx, observe)?;
         let Some(Reverse(first)) = state.heads.first().copied() else {

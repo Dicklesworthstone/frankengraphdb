@@ -322,11 +322,8 @@ fn cold_complete_metadata_composes_at_historical_cuts_after_clear_and_restore() 
                 distinct_fields.dedup();
                 // A computed keys() argument retains the complete source row
                 // as its leading key: properties first, then the identity.
-                let mut computed_source: Vec<_> = vertex_fields
-                    .iter()
-                    .cloned()
-                    .zip(1_u128..=5)
-                    .collect();
+                let mut computed_source: Vec<_> =
+                    vertex_fields.iter().cloned().zip(1_u128..=5).collect();
                 computed_source.sort();
                 for (text, expected) in [
                     (
@@ -524,14 +521,20 @@ fn cold_metadata_aggregate_inputs_keep_cumulative_allowances_and_empty_page_effe
                             assert_eq!(actual, expected, "{text}");
                         }
                     } else if nodes == 9 {
-                        assert!(matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
+                        assert!(
+                            matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
                             if matches!(*error, QueryError::Authorization(
-                                Error::LimitExceeded(LimitDimension::Nodes)))), "{text}");
+                                Error::LimitExceeded(LimitDimension::Nodes)))),
+                            "{text}"
+                        );
                     } else {
-                        assert!(matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
+                        assert!(
+                            matches!(result.unwrap_err(), NativeSpoolError::Authorized(error)
                             if matches!(*error, QueryError::Set(fgdb_gql::GqlQueryError::Rows(error))
                                 if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
-                                    && error.limit == 9 && error.observed == 10)), "{text}");
+                                    && error.limit == 9 && error.observed == 10)),
+                            "{text}"
+                        );
                     }
                     assert!(!ordered.is_closed());
                     drop(ordered);
@@ -564,10 +567,13 @@ fn cold_metadata_aggregate_inputs_keep_cumulative_allowances_and_empty_page_effe
             let prepared = ordered.prepare(&cx, text, &selected).unwrap();
             let before = observations(&files);
             vfs.reset();
-            assert!(matches!(ordered.execute_ordered_aggregate(&cx, &prepared, &selected),
+            assert!(
+                matches!(ordered.execute_ordered_aggregate(&cx, &prepared, &selected),
                 Err(NativeSpoolError::BufferedSession(error))
                     if matches!(*error, AuthorizedBufferedError::DifferentCut { requested, bound }
-                        if requested == current && bound == old)), "{text}");
+                        if requested == current && bound == old)),
+                "{text}"
+            );
             assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
             assert_eq!(observations(&files), before, "{text}");
             assert!(!ordered.is_closed());
@@ -972,8 +978,11 @@ fn cold_keys_keep_large_property_values_out_of_the_bounded_output_row() {
                 .unwrap()
                 .await
                 .unwrap_err();
-            assert!(matches!(error,
-                NativeSpoolError::RowTooLarge { bytes, limit: 512 } if bytes > 512), "{text}");
+            assert!(
+                matches!(error,
+                NativeSpoolError::RowTooLarge { bytes, limit: 512 } if bytes > 512),
+                "{text}"
+            );
             assert!(!ordered.is_closed());
         }
         drop(ordered);

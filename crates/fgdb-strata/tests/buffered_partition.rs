@@ -329,6 +329,308 @@ fn disjoint_vertex_patches_open_below_the_global_history_allowance() {
     });
 }
 
+#[test]
+fn publication_order_vertex_scan_streams_history_with_one_head_and_resumes() {
+    const COUNT: usize = 256;
+    run(|contexts, dir| async move {
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+        let mut patches = Vec::new();
+        let mut source_bytes = 0;
+        for ordinal in 1..=COUNT {
+            // Every low half is identical. Only full-width VID comparison
+            // proves the ordering used to consume these patches one at a time.
+            let vid = (1_u128 << 127) | ((ordinal as u128) << 64) | 7;
+            let rows = [
+                VertexRow {
+                    birth_ordinal: ordinal as u64,
+                    ..scan_vertex(vid, 1, Some(2), ordinal as i64)
+                },
+                VertexRow {
+                    birth_ordinal: ordinal as u64,
+                    ..scan_vertex(vid, 2, None, 10_000 + ordinal as i64)
+                },
+            ];
+            let bytes = encode_patch(&rows).unwrap();
+            source_bytes += bytes.len();
+            let patch = store.put_patch(&commit, &bytes).await.unwrap();
+            patches.push(PatchRef {
+                patch_id: patch.0,
+                first_seq: CommitSeq(1),
+                last_seq: CommitSeq(2),
+            });
+        }
+        let root = store
+            .put_root(
+                &commit,
+                &PartitionRoot {
+                    graph: GraphId(1),
+                    branch: BranchId(2),
+                    partition: 0,
+                    published_at: CommitSeq(2),
+                    blocks: Vec::new(),
+                    vertex_patches: patches,
+                },
+            )
+            .await
+            .unwrap();
+        // Retained root descriptors plus two decode/output workspaces fit.
+        // A head reservation for all 256 patches would exceed this scan cap.
+        let pool = MemoryPool::new(2_350_000, 0).unwrap();
+        let bounded = BufferedReadLimits {
+            max_root_bytes: 64 * 1024,
+            max_source_bytes: source_bytes,
+            max_vertex_patches: COUNT,
+            max_work: 100_000,
+            ..limits()
+        };
+        let mut view = store
+            .open_buffered_root(&query, root, pool.clone(), bounded)
+            .await
+            .unwrap();
+        let baseline = pool.used();
+        let mut complete_work = 0;
+        for cut in [1, 2] {
+            let mut scan = view.vertex_scan(&query, CommitSeq(cut)).unwrap();
+            assert!(
+                pool.used() - baseline <= 2048,
+                "disjoint publication ranges must not retain a head per patch"
+            );
+            let mut previous_work = 0;
+            for ordinal in 1..=COUNT {
+                let row = scan.next(&query).await.unwrap().unwrap();
+                let vid = (1_u128 << 127) | ((ordinal as u128) << 64) | 7;
+                let expected = VertexRow {
+                    birth_ordinal: ordinal as u64,
+                    ..scan_vertex(
+                        vid,
+                        cut,
+                        (cut == 1).then_some(2),
+                        if cut == 1 {
+                            ordinal as i64
+                        } else {
+                            10_000 + ordinal as i64
+                        },
+                    )
+                };
+                assert_eq!(row.as_ref(), &expected, "cut {cut}, row {ordinal}");
+                drop(row);
+                let work = scan.work_used();
+                assert!(work > previous_work);
+                // The current head is empty at every patch boundary. The
+                // detached state must still remember the next admitted patch.
+                let state = scan.into_state();
+                scan = view.resume_vertex_scan(&query, state).unwrap();
+                assert_eq!(scan.work_used(), work);
+                previous_work = work;
+            }
+            assert!(scan.next(&query).await.unwrap().is_none());
+            complete_work = scan.work_used();
+            drop(scan);
+            assert_eq!(pool.used(), baseline);
+        }
+        let mut before_birth = view.vertex_scan(&query, CommitSeq(0)).unwrap();
+        assert!(before_birth.next(&query).await.unwrap().is_none());
+        drop(before_birth);
+        assert_eq!(pool.used(), baseline);
+
+        // A shared query allowance remains cumulative across every detached
+        // position, including the last output's affine retention callbacks.
+        let allowance = complete_work - 1;
+        let mut observed = 0usize;
+        let mut observe = |event| {
+            if event == BufferedScanEvent::Work {
+                if observed == allowance {
+                    return Err(allowance);
+                }
+                observed += 1;
+            }
+            Ok(())
+        };
+        let mut scan = view.vertex_scan(&query, CommitSeq(2)).unwrap();
+        for ordinal in 1..=COUNT {
+            let result = scan.next_candidate_with(&query, &mut observe).await;
+            if ordinal == COUNT {
+                assert!(matches!(
+                    result,
+                    Err(BufferedScanError::Control(at)) if at == allowance
+                ));
+                assert_eq!(scan.work_used(), allowance);
+            } else {
+                let candidate = result.unwrap().unwrap();
+                let vid = (1_u128 << 127) | ((ordinal as u128) << 64) | 7;
+                assert_eq!(candidate.vid, VId(vid));
+                assert_eq!(
+                    candidate.row.unwrap().props,
+                    vec![(
+                        PropertyKeyId(11),
+                        CanonicalScalar::Int(10_000 + ordinal as i64).into()
+                    )]
+                );
+            }
+            let work = scan.work_used();
+            let state = scan.into_state();
+            scan = view.resume_vertex_scan(&query, state).unwrap();
+            assert_eq!(scan.work_used(), work);
+        }
+        assert_eq!(observed, allowance);
+        assert!(scan.next(&query).await.unwrap().is_none());
+        drop(scan);
+        assert_eq!(pool.used(), baseline);
+
+        // The next range's checksum is still verified on refault. A late
+        // damaged patch cannot return a candidate or revive after detachment.
+        let path = store.path(view.root().vertex_patches[COUNT - 1].patch_id);
+        let mut scan = view.vertex_scan(&query, CommitSeq(2)).unwrap();
+        for _ in 1..COUNT {
+            drop(scan.next(&query).await.unwrap().unwrap());
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        assert!(matches!(
+            scan.next(&query).await,
+            Err(BufferedReadError::Buffer(BufferError::ChecksumMismatch))
+        ));
+        let state = scan.into_state();
+        let mut scan = view.resume_vertex_scan(&query, state).unwrap();
+        assert!(scan.next(&query).await.unwrap().is_none());
+        drop(scan);
+        assert_eq!(pool.used(), baseline);
+        drop(view);
+        assert_eq!(pool.used(), 0);
+    });
+}
+
+#[test]
+fn publication_order_vertex_scan_keeps_selected_admission_and_unordered_fallback() {
+    run(|contexts, dir| async move {
+        let commit = contexts.commit();
+        let query = contexts.query();
+        let store = BlockStore::open(&commit, &dir, KEY, NS).await.unwrap();
+        let mut patches = Vec::new();
+        for ordinal in 1..=3_u128 {
+            let vid = (ordinal << 64) | 19;
+            let rows = [
+                VertexRow {
+                    birth_ordinal: ordinal as u64,
+                    ..scan_vertex(vid, 1, Some(2), ordinal as i64)
+                },
+                VertexRow {
+                    birth_ordinal: ordinal as u64,
+                    ..scan_vertex(vid, 2, None, 100 + ordinal as i64)
+                },
+            ];
+            let patch = store
+                .put_patch(&commit, &encode_patch(&rows).unwrap())
+                .await
+                .unwrap();
+            patches.push(PatchRef {
+                patch_id: patch.0,
+                first_seq: CommitSeq(1),
+                last_seq: CommitSeq(2),
+            });
+        }
+        let pool = MemoryPool::new(4 * 1024 * 1024, 0).unwrap();
+        for reverse in [false, true] {
+            let mut references = patches.clone();
+            if reverse {
+                references.reverse();
+            }
+            let root = store
+                .put_root(
+                    &commit,
+                    &PartitionRoot {
+                        graph: GraphId(1),
+                        branch: BranchId(2),
+                        partition: 0,
+                        published_at: CommitSeq(2),
+                        blocks: Vec::new(),
+                        vertex_patches: references,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut view = store
+                .open_buffered_root(&query, root, pool.clone(), limits())
+                .await
+                .unwrap();
+            let baseline = pool.used();
+            let mut scan = view.vertex_scan(&query, CommitSeq(2)).unwrap();
+            let mut admit = |vid, labels: &[LabelId]| {
+                assert_eq!(labels, &[LabelId(9)]);
+                Ok::<_, ()>(vid != VId((1_u128 << 64) | 19))
+            };
+            let mut observe = |_| Ok::<_, ()>(());
+            for ordinal in 1..=3_u128 {
+                let candidate = scan
+                    .next_admitted_properties_candidate_with(
+                        &query,
+                        PropertySelection::one(PropertyKeyId(11)),
+                        &mut admit,
+                        &mut observe,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(candidate.vid, VId((ordinal << 64) | 19));
+                if ordinal == 1 {
+                    assert!(candidate.row.is_none());
+                } else {
+                    let row = candidate.row.unwrap();
+                    assert_eq!(row.created_at(), CommitSeq(2));
+                    assert_eq!(
+                        row.properties(),
+                        &[(
+                            PropertyKeyId(11),
+                            CanonicalScalar::Int(100 + ordinal as i64).into()
+                        )]
+                    );
+                }
+                let state = scan.into_state();
+                scan = view.resume_vertex_scan(&query, state).unwrap();
+            }
+            assert!(scan.next(&query).await.unwrap().is_none());
+            drop(scan);
+            assert_eq!(pool.used(), baseline);
+            drop(view);
+            assert_eq!(pool.used(), 0);
+        }
+
+        let empty = store
+            .put_root(
+                &commit,
+                &PartitionRoot {
+                    graph: GraphId(1),
+                    branch: BranchId(2),
+                    partition: 0,
+                    published_at: CommitSeq(2),
+                    blocks: Vec::new(),
+                    vertex_patches: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut view = store
+            .open_buffered_root(&query, empty, pool.clone(), limits())
+            .await
+            .unwrap();
+        let baseline = pool.used();
+        let mut scan = view.vertex_scan(&query, CommitSeq(2)).unwrap();
+        assert!(scan.next(&query).await.unwrap().is_none());
+        assert_eq!(scan.work_used(), 0);
+        let state = scan.into_state();
+        let mut scan = view.resume_vertex_scan(&query, state).unwrap();
+        assert!(scan.next(&query).await.unwrap().is_none());
+        drop(scan);
+        assert_eq!(pool.used(), baseline);
+        drop(view);
+        assert_eq!(pool.used(), 0);
+    });
+}
+
 async fn vertex_scan_fixture(
     contexts: &PurposeContexts,
     dir: &std::path::Path,

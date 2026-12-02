@@ -1,3 +1,5 @@
+mod publication;
+
 use super::*;
 use crate::edge_props::encode_property_patch;
 use crate::root::{BlockRef, PartitionRoot, PatchRef};

@@ -22,6 +22,7 @@ mod edge_counts;
 mod patch_directory;
 mod scan_access;
 
+pub(crate) use block_directory::RelationBlocks as BufferedRelationBlocks;
 pub(crate) use scan_access::native_runs::{NativeRunRow, NativeRunSuffix};
 
 use super::{BlockStore, ExtentError, RootReadEvent, StoreError};
@@ -804,10 +805,11 @@ impl VertexScanImages {
     }
 }
 
-/// A canonical k-way merge over an authenticated immutable patch generation.
+/// A canonical merge over an authenticated immutable patch generation.
 ///
-/// The cursor retains one small head per patch. Selected-property scans may
-/// retain topology and authenticated bytes for up to sixteen live images in
+/// Strictly disjoint VID ranges in authenticated publication order need only
+/// one head; other layouts retain one small head per patch. Selected-property
+/// scans may retain topology and authenticated bytes for up to sixteen live images in
 /// the cursor's fixed decode workspace, with a separate transient extent pin.
 /// They never construct the full vertex directory or retain all graph properties.
 /// A changed winning patch may refault, but every patch has at most
@@ -824,6 +826,9 @@ pub struct BufferedVertexScan<'source, V: Vfs> {
     as_of: CommitSeq,
     heads: BinaryHeap<Reverse<VertexScanHead>>,
     head_charge: Option<MemoryCharge>,
+    // Present only when the admitted directory proves strictly ascending,
+    // disjoint full-width VID ranges. No identity can cross a patch boundary.
+    next_disjoint_patch: Option<usize>,
     images: VertexScanImages,
     initialized: bool,
     done: bool,
@@ -843,6 +848,9 @@ pub struct BufferedVertexScanState {
     as_of: CommitSeq,
     heads: BinaryHeap<Reverse<VertexScanHead>>,
     head_charge: Option<MemoryCharge>,
+    // Present only when the admitted directory proves strictly ascending,
+    // disjoint full-width VID ranges. No identity can cross a patch boundary.
+    next_disjoint_patch: Option<usize>,
     images: VertexScanImages,
     initialized: bool,
     done: bool,
@@ -2318,16 +2326,26 @@ impl<V: Vfs> BufferedPartition<V> {
         as_of: CommitSeq,
     ) -> Result<BufferedVertexScan<'_, V>, BufferedReadError> {
         self.begin(cx, as_of)?;
-        let bytes = self
-            .patches
-            .len()
+        // This is the directory's already authenticated full-width range
+        // proof, not a guess from publication order or a runtime heuristic.
+        let next_disjoint_patch = matches!(
+            &self.patch_directory,
+            patch_directory::PatchDirectory::PublicationOrder { .. }
+        )
+        .then_some(0);
+        let head_capacity = if next_disjoint_patch.is_some() {
+            self.patches.len().min(1)
+        } else {
+            self.patches.len()
+        };
+        let bytes = head_capacity
             .checked_mul(HISTORY_ENTRY_BYTES)
             .and_then(|bytes| bytes.checked_add(1024))
             .ok_or(BufferedReadError::SizeOverflow)?;
         let head_charge = self.buffer.reserve_scratch(cx, bytes)?;
         let mut heads = BinaryHeap::new();
         heads
-            .try_reserve_exact(self.patches.len())
+            .try_reserve_exact(head_capacity)
             .map_err(|_| MemoryError::AllocationFailed { requested: bytes })?;
         let allocated = heads
             .capacity()
@@ -2340,6 +2358,7 @@ impl<V: Vfs> BufferedPartition<V> {
             as_of,
             heads,
             head_charge: Some(head_charge),
+            next_disjoint_patch,
             images: VertexScanImages::default(),
             initialized: false,
             done: false,
@@ -2384,6 +2403,7 @@ impl<V: Vfs> BufferedPartition<V> {
             as_of,
             heads: state.heads,
             head_charge: state.head_charge,
+            next_disjoint_patch: state.next_disjoint_patch,
             images: state.images,
             initialized: state.initialized,
             done: state.done,
@@ -3185,6 +3205,7 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
             as_of: self.as_of,
             heads: self.heads,
             head_charge: self.head_charge,
+            next_disjoint_patch: self.next_disjoint_patch,
             images: self.images,
             initialized: self.initialized,
             done: self.done,
@@ -3202,12 +3223,20 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
         self.work
     }
 
+    fn has_more(&self) -> bool {
+        !self.heads.is_empty()
+            || self
+                .next_disjoint_patch
+                .is_some_and(|at| at < self.partition.patches.len())
+    }
+
     fn finish(&mut self) {
         self.done = true;
         self.images = VertexScanImages::default();
         // Release the actual capacity before refunding its affine charge.
         self.heads = BinaryHeap::new();
         self.head_charge = None;
+        self.next_disjoint_patch = None;
     }
 
     fn observe<C: Send>(
@@ -3410,7 +3439,25 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
             }
         };
         let retain_frame = matches!(access, VertexPointAccess::Properties(Some(_)));
-        if !self.initialized {
+        if let Some(at) = self.next_disjoint_patch {
+            if self.heads.is_empty() && at < self.partition.patches.len() {
+                // The directory proved every patch nonempty and strictly
+                // beyond its predecessor's last VID. Seed only when the
+                // preceding patch is exhausted, keeping the ordinary history
+                // winner and property-locator logic below unchanged.
+                self.observe(cx, observe)?;
+                let (vid, created_at) = self.partition.patches[at]
+                    .first
+                    .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
+                self.heads.push(Reverse(VertexScanHead {
+                    vid,
+                    created_at,
+                    patch: at,
+                    row: 0,
+                }));
+                self.next_disjoint_patch = Some(at + 1);
+            }
+        } else if !self.initialized {
             for at in 0..self.partition.patches.len() {
                 self.observe(cx, observe)?;
                 if let Some((vid, created_at)) = self.partition.patches[at].first {
@@ -3422,8 +3469,8 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
                     }));
                 }
             }
-            self.initialized = true;
         }
+        self.initialized = true;
         cx.checkpoint().map_err(BufferedReadError::Interrupted)?;
         let Some(Reverse(first)) = self.heads.peek().copied() else {
             return Ok(None);
@@ -3597,7 +3644,7 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
         let result = self
             .next_candidate_inner(cx, access, &mut |_, _| Ok(true), observe)
             .await;
-        if matches!(result, Ok(Some(_))) && !self.heads.is_empty() {
+        if matches!(result, Ok(Some(_))) && self.has_more() {
             self.done = false;
         } else {
             self.finish();
@@ -3630,7 +3677,7 @@ impl<V: Vfs> BufferedVertexScan<'_, V> {
             VertexPointAccess::Properties(Some(keys))
         };
         let result = self.next_candidate_inner(cx, access, admit, observe).await;
-        if matches!(result, Ok(Some(_))) && !self.heads.is_empty() {
+        if matches!(result, Ok(Some(_))) && self.has_more() {
             self.done = false;
         } else {
             self.finish();
