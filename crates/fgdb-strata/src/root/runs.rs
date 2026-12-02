@@ -109,19 +109,14 @@ fn digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     hash.finalize().0
 }
 
-fn base_publication(bytes: &[u8]) -> Result<CommitSeq, RootError> {
+fn decode_base_frame(bytes: &[u8]) -> Result<RootFrame, RootError> {
     if bytes.len() < 6 || bytes[..4] != ROOT_MAGIC {
         return Err(RootError::InvalidRunRoot);
     }
     if !(3..=6).contains(&u16::from_be_bytes([bytes[4], bytes[5]])) {
         return Err(RootError::InvalidRunRoot);
     }
-    Ok(match decode_root_frame(bytes)? {
-        RootFrame::V3(root) => root.published_at,
-        RootFrame::V4(frame) => frame.published_at,
-        RootFrame::V5(frame) => frame.published_at,
-        RootFrame::V6(frame) => frame.membership.published_at,
-    })
+    decode_root_frame(bytes)
 }
 
 fn validate_refs_v7(runs: &[AdjRunRef], publication: CommitSeq) -> Result<(), RootError> {
@@ -183,7 +178,7 @@ fn encode_root_runs_inner(
     base_root_id: Option<ObjectId>,
     runs: &[AdjRunRef],
 ) -> Result<Vec<u8>, RootError> {
-    let publication = base_publication(base_frame)?;
+    let publication = decode_base_frame(base_frame)?.header().3;
     if runs.is_empty() || runs.len() > MAX_ROOT_RUNS {
         return Err(RootError::InvalidRunRoot);
     }
@@ -247,6 +242,15 @@ fn encode_root_runs_inner(
 /// Recognize V7 and V8 without changing the interpretation of earlier root frames.
 /// Every declared length is bounded and checked before allocation or slicing.
 pub fn decode_root_runs(bytes: &[u8]) -> Result<Option<RootRuns<'_>>, RootError> {
+    Ok(decode_root_runs_with_membership(bytes)?.map(|(attached, _)| attached))
+}
+
+/// Share the exact membership already decoded to check run lineage. Consumers
+/// needing either the graph header or the membership itself must not allocate,
+/// validate and hash that same embedded frame a second time.
+pub(crate) fn decode_root_runs_with_membership(
+    bytes: &[u8],
+) -> Result<Option<(RootRuns<'_>, RootFrame)>, RootError> {
     if bytes.len() < 6 || bytes[..4] != ROOT_MAGIC {
         return Err(RootError::NotARoot);
     }
@@ -279,7 +283,8 @@ pub fn decode_root_runs(bytes: &[u8]) -> Result<Option<RootRuns<'_>>, RootError>
         return Err(RootError::InvalidRunRoot);
     }
     let base_frame = &bytes[HEADER..base_end];
-    let publication = base_publication(base_frame)?;
+    let membership = decode_base_frame(base_frame)?;
+    let publication = membership.header().3;
     let mut runs = Vec::new();
     runs.try_reserve_exact(count)
         .map_err(|_| RootError::InvalidRunRoot)?;
@@ -311,7 +316,7 @@ pub fn decode_root_runs(bytes: &[u8]) -> Result<Option<RootRuns<'_>>, RootError>
             runs.push(reference);
         }
     }
-    Ok(Some(RootRuns { base_frame, runs }))
+    Ok(Some((RootRuns { base_frame, runs }, membership)))
 }
 
 #[cfg(test)]

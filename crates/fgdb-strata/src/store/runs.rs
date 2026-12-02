@@ -4,9 +4,8 @@
 
 use super::{BlockStore, PublishReceipts, StoreError, StoredObjectKind};
 use crate::PartitionRootVersion;
-use crate::root::{
-    RootFrame,
-    runs::{AdjRunRef, decode_root_runs, encode_root_runs_with_source},
+use crate::root::runs::{
+    AdjRunRef, decode_root_runs, decode_root_runs_with_membership, encode_root_runs_with_source,
 };
 use crate::tiered::sealed::{
     AdjRunError, AdjRunReadAdmission, AdjRunSegment, AdjRunSegmentVersion, MAX_ADJ_RUN_BYTES,
@@ -16,38 +15,10 @@ use crate::tiered::sealed::{
 use asupersync::fs::Vfs;
 use fgdb_crypto::Digest;
 use fgdb_delta_types::RelationId;
-use fgdb_types::{BranchId, CommitCx, CommitSeq, GraphId, QueryCx, StorageReadCx};
+use fgdb_types::{CommitCx, CommitSeq, QueryCx, StorageReadCx};
 
 fn malformed(error: AdjRunError) -> StoreError {
     StoreError::MalformedAdjRun(Box::new(error))
-}
-
-fn coordinate(bytes: &[u8]) -> Result<(GraphId, BranchId, u64, CommitSeq), StoreError> {
-    let tuple = match crate::root::decode_root_frame(bytes).map_err(StoreError::MalformedRoot)? {
-        RootFrame::V3(root) => (root.graph, root.branch, root.partition, root.published_at),
-        RootFrame::V4(frame) => (
-            frame.graph,
-            frame.branch,
-            frame.partition,
-            frame.published_at,
-        ),
-        RootFrame::V5(frame) => (
-            frame.graph,
-            frame.branch,
-            frame.partition,
-            frame.published_at,
-        ),
-        RootFrame::V6(frame) => {
-            let frame = frame.membership;
-            (
-                frame.graph,
-                frame.branch,
-                frame.partition,
-                frame.published_at,
-            )
-        }
-    };
-    Ok(tuple)
 }
 
 impl<V: Vfs> BlockStore<V> {
@@ -180,7 +151,9 @@ impl<V: Vfs> BlockStore<V> {
                 max_root_bytes.min(crate::root::MAX_ENCODED_ROOT_BYTES) as u64,
             )
             .await?;
-        let Some(attached) = decode_root_runs(&bytes).map_err(StoreError::MalformedRoot)? else {
+        let Some((attached, membership)) =
+            decode_root_runs_with_membership(&bytes).map_err(StoreError::MalformedRoot)?
+        else {
             crate::root::decode_root_frame(&bytes).map_err(StoreError::MalformedRoot)?;
             self.note_root_run_presence(root, false);
             return Ok(None);
@@ -189,7 +162,8 @@ impl<V: Vfs> BlockStore<V> {
         let Some(reference) = attached.runs.iter().find(|run| run.relation == relation) else {
             return Ok(None);
         };
-        let (graph, branch, partition, base_publication) = coordinate(attached.base_frame)?;
+        let (graph, branch, partition, base_publication) = membership.header();
+        drop(membership);
         if as_of > base_publication {
             return Err(malformed(AdjRunError::ScopeMismatch));
         }
@@ -276,7 +250,9 @@ impl<V: Vfs> BlockStore<V> {
                 max_root_bytes.min(crate::root::MAX_ENCODED_ROOT_BYTES) as u64,
             )
             .await?;
-        let Some(attached) = decode_root_runs(&bytes).map_err(StoreError::MalformedRoot)? else {
+        let Some((attached, membership)) =
+            decode_root_runs_with_membership(&bytes).map_err(StoreError::MalformedRoot)?
+        else {
             crate::root::decode_root_frame(&bytes).map_err(StoreError::MalformedRoot)?;
             self.note_root_run_presence(root, false);
             return Ok(None);
@@ -285,7 +261,8 @@ impl<V: Vfs> BlockStore<V> {
         let Some(reference) = attached.runs.iter().find(|run| run.relation == relation) else {
             return Ok(None);
         };
-        let (graph, branch, partition, base_publication) = coordinate(attached.base_frame)?;
+        let (graph, branch, partition, base_publication) = membership.header();
+        drop(membership);
         if as_of > base_publication {
             return Err(malformed(AdjRunError::ScopeMismatch));
         }
@@ -364,7 +341,7 @@ impl<V: Vfs> BlockStore<V> {
             )
             .await
             .map_err(map_error)?;
-        let Some(attached) = decode_root_runs(&bytes)
+        let Some((attached, membership)) = decode_root_runs_with_membership(&bytes)
             .map_err(StoreError::MalformedRoot)
             .map_err(map_error)?
         else {
@@ -378,8 +355,8 @@ impl<V: Vfs> BlockStore<V> {
         let Some(reference) = attached.runs.iter().find(|run| run.relation == relation) else {
             return Ok(None);
         };
-        let (graph, branch, partition, publication) =
-            coordinate(attached.base_frame).map_err(map_error)?;
+        let (graph, branch, partition, publication) = membership.header();
+        drop(membership);
         if as_of > publication {
             return Err(map_error(malformed(AdjRunError::ScopeMismatch)));
         }
@@ -548,16 +525,26 @@ impl<V: Vfs> BlockStore<V> {
         StoreError,
     > {
         let selected_bytes = self.get_root_bytes(cx, selected).await?;
-        let attached = decode_root_runs(&selected_bytes).map_err(StoreError::MalformedRoot)?;
-        let base = attached
-            .as_ref()
-            .map_or(selected_bytes.as_slice(), |root| root.base_frame);
+        let (base, mut refs, (graph, branch, partition, publication)) =
+            match decode_root_runs_with_membership(&selected_bytes)
+                .map_err(StoreError::MalformedRoot)?
+            {
+                Some((attached, membership)) => {
+                    (attached.base_frame, attached.runs, membership.header())
+                }
+                None => (
+                    selected_bytes.as_slice(),
+                    Vec::new(),
+                    crate::root::decode_root_frame(&selected_bytes)
+                        .map_err(StoreError::MalformedRoot)?
+                        .header(),
+                ),
+            };
         let source_root = PartitionRootVersion(crate::root::root_id(
             self.k_oid.expose(),
             self.namespace,
             base,
         ));
-        let (graph, branch, partition, publication) = coordinate(base)?;
         let header = run.header();
         if header.scope.source_root != source_root
             || (
@@ -572,7 +559,6 @@ impl<V: Vfs> BlockStore<V> {
         }
         let run_bytes = run.encode_dual_face(query_cx, limits).map_err(malformed)?;
         let run_id = adj_run_id(self.k_oid.expose(), self.namespace, &run_bytes);
-        let mut refs = attached.map_or_else(Vec::new, |root| root.runs);
         let reference = AdjRunRef::v7(header.relation, run_id, header.scope.floor);
         match refs.binary_search_by_key(&header.relation, |reference| reference.relation) {
             Ok(at) => refs[at] = reference,

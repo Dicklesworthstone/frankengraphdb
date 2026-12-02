@@ -1071,6 +1071,29 @@ pub enum RootFrame {
     V6(RootFrameV6),
 }
 
+impl RootFrame {
+    pub(crate) fn header(&self) -> (GraphId, BranchId, u64, CommitSeq) {
+        match self {
+            Self::V3(root) => (root.graph, root.branch, root.partition, root.published_at),
+            Self::V4(frame) => (
+                frame.graph,
+                frame.branch,
+                frame.partition,
+                frame.published_at,
+            ),
+            Self::V5(frame)
+            | Self::V6(RootFrameV6 {
+                membership: frame, ..
+            }) => (
+                frame.graph,
+                frame.branch,
+                frame.partition,
+                frame.published_at,
+            ),
+        }
+    }
+}
+
 /// V6 membership and authenticated inline descriptor tails. The store compares
 /// these with fully admitted payloads; an exact live admission receipt is
 /// required before they can exclude payload I/O. Root identity alone is not
@@ -1454,12 +1477,22 @@ fn encode_segmented(
 /// are the caller's to read (a V5 frame's index segments first, then
 /// [`RootFrameV5::flatten`]) and [`assemble_root`].
 pub fn decode_root_frame(bytes: &[u8]) -> Result<RootFrame, RootError> {
-    if let Some(attached) = runs::decode_root_runs(bytes)? {
-        return decode_root_frame(attached.base_frame);
+    if let Some((_, membership)) = runs::decode_root_runs_with_membership(bytes)? {
+        // The envelope's lineage checks already needed the fully validated
+        // membership. Move it to the caller instead of decoding it again.
+        return Ok(membership);
     }
     if bytes.len() < HEADER_LEN || bytes[..4] != ROOT_MAGIC {
         return Err(RootError::NotARoot);
     }
+    #[cfg(test)]
+    BASE_FRAME_DECODE_WORK.with(|work| {
+        let (frames, total_bytes) = work.get();
+        work.set((
+            frames.saturating_add(1),
+            total_bytes.saturating_add(bytes.len()),
+        ));
+    });
     let format = u16::from_be_bytes([bytes[4], bytes[5]]);
     if format == ROOT_FORMAT_V6 {
         return decode_root_v6(bytes).map(RootFrame::V6);
@@ -1472,6 +1505,29 @@ pub fn decode_root_frame(bytes: &[u8]) -> Result<RootFrame, RootError> {
         ROOT_FORMAT_V5 => Segmented::V5,
         _ => return Err(RootError::UnsupportedFormat { format }),
     };
+    let declared = bytes[OFF_DIGEST..OFF_DIGEST + 32]
+        .try_into()
+        .expect("root header");
+    decode_segmented_frame(bytes, format, declared)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // A per-invocation engagement witness for the duplicate full-frame
+    // materialization regression. No observer exists in production builds.
+    static BASE_FRAME_DECODE_WORK: std::cell::Cell<(usize, usize)> = const {
+        std::cell::Cell::new((0, 0))
+    };
+}
+
+/// Decode the common V4/V5 membership body. V6 supplies its separately stored
+/// base digest after authenticating the descriptor transcript, so it can use
+/// the original bytes without copying and rewriting an artificial V5 frame.
+fn decode_segmented_frame(
+    bytes: &[u8],
+    format: Segmented,
+    declared: [u8; 32],
+) -> Result<RootFrame, RootError> {
     let u128_at = |at: usize| -> u128 {
         let mut buf = [0u8; 16];
         buf.copy_from_slice(&bytes[at..at + 16]);
@@ -1576,7 +1632,6 @@ pub fn decode_root_frame(bytes: &[u8]) -> Result<RootFrame, RootError> {
     let published_at = CommitSeq(u64_at(OFF_PUBLISHED));
     // The digest binds counts, index and segment digests and spans, and the
     // tails: a frame whose objects later resolve still cannot have been edited.
-    let declared = bytes32_at(OFF_DIGEST);
     let domain = match format {
         Segmented::V4 => ROOT_LOGICAL_DIGEST_DOMAIN_V4,
         Segmented::V5 => ROOT_LOGICAL_DIGEST_DOMAIN_V5,
@@ -1689,10 +1744,9 @@ fn decode_root_v6(bytes: &[u8]) -> Result<RootFrameV6, RootError> {
             recomputed,
         });
     }
-    let mut original = bytes[..base_len].to_vec();
-    original[4..6].copy_from_slice(&ROOT_FORMAT_V5.to_be_bytes());
-    original[OFF_DIGEST..OFF_DIGEST + 32].copy_from_slice(&base);
-    let RootFrame::V5(membership) = decode_root_frame(&original)? else {
+    let RootFrame::V5(membership) =
+        decode_segmented_frame(&bytes[..base_len], Segmented::V5, base)?
+    else {
         unreachable!("V5 framing")
     };
     let entries: Vec<_> = membership

@@ -168,6 +168,144 @@ fn descriptors(root: &PartitionRoot) -> descriptor::RootDescriptors {
     }
 }
 
+fn encoded_base_frames(root: &PartitionRoot) -> [Vec<u8>; 4] {
+    [
+        encode_root(root).unwrap(),
+        encode_root_v4(root, &KEY, NAMESPACE, &mut SegmentCache::default())
+            .unwrap()
+            .bytes,
+        encode_root_v5(root, &KEY, NAMESPACE, &mut SegmentCache::default())
+            .unwrap()
+            .bytes,
+        encode_root_v6_append(
+            root.into(),
+            (0, 0),
+            &descriptors(root),
+            (&KEY, NAMESPACE),
+            &mut SegmentCache::default(),
+        )
+        .unwrap()
+        .bytes,
+    ]
+}
+
+#[test]
+fn run_envelopes_materialize_each_base_once_across_all_membership_formats() {
+    use runs::{AdjRunRef, decode_root_runs, encode_root_runs_with_source};
+
+    for count in [0, 1, SEGMENT_REFS - 1, SEGMENT_REFS, INDEX_COVERS + 1] {
+        let root = root(count, count);
+        for base in encoded_base_frames(&root) {
+            let expected = decode_root_frame(&base).unwrap();
+            let source = root_id(&KEY, NAMESPACE, &base);
+            let native = AdjRunRef::v7(
+                fgdb_delta_types::RelationId(u64::MAX),
+                reference_id(3, count),
+                CommitSeq(0),
+            );
+            let carried = AdjRunRef::carried(
+                native.relation,
+                native.run,
+                source,
+                native.floor,
+                root.published_at,
+                root.published_at,
+            );
+            for reference in [native, carried] {
+                let bytes = encode_root_runs_with_source(&base, source, &[reference]).unwrap();
+                BASE_FRAME_DECODE_WORK.with(|work| work.set((0, 0)));
+                assert_eq!(decode_root_frame(&bytes).unwrap(), expected);
+                assert_eq!(
+                    BASE_FRAME_DECODE_WORK.with(std::cell::Cell::get),
+                    (1, base.len()),
+                    "one base-frame dispatch, including V6; no discarded second decode"
+                );
+                BASE_FRAME_DECODE_WORK.with(|work| work.set((0, 0)));
+                let attached = decode_root_runs(&bytes).unwrap().unwrap();
+                assert_eq!(attached.base_frame, base);
+                assert_eq!(attached.runs, [reference]);
+                assert_eq!(
+                    BASE_FRAME_DECODE_WORK.with(std::cell::Cell::get),
+                    (1, base.len()),
+                    "the public inventory decoder retains complete base validation"
+                );
+                assert_eq!(
+                    encode_root_runs_with_source(attached.base_frame, source, &attached.runs)
+                        .unwrap(),
+                    bytes,
+                    "canonical bytes and keyed object identities do not change"
+                );
+            }
+        }
+    }
+}
+
+fn reauthenticate_run_envelope(bytes: &mut [u8]) {
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let domain: &[u8] = match version {
+        runs::ROOT_FORMAT_V7 => b"fgdb.strata.root-runs.v7",
+        runs::ROOT_FORMAT_V8 => b"fgdb.strata.root-runs.v8",
+        _ => unreachable!("test constructs only run envelopes"),
+    };
+    let end = bytes.len() - 32;
+    let mut hash = fgdb_crypto::Hasher::new();
+    hash.update(domain);
+    hash.update(&bytes[..end]);
+    bytes[end..].copy_from_slice(&hash.finalize().0);
+}
+
+#[test]
+fn reauthenticated_run_envelopes_preserve_every_base_digest_refusal() {
+    use runs::{AdjRunRef, decode_root_runs, encode_root_runs_with_source};
+
+    let root = root(SEGMENT_REFS + 1, 3);
+    for base in encoded_base_frames(&root) {
+        let source = root_id(&KEY, NAMESPACE, &base);
+        for reference in [
+            AdjRunRef::v7(
+                fgdb_delta_types::RelationId(1),
+                reference_id(3, 0),
+                CommitSeq(0),
+            ),
+            AdjRunRef::carried(
+                fgdb_delta_types::RelationId(1),
+                reference_id(3, 0),
+                source,
+                CommitSeq(0),
+                root.published_at,
+                root.published_at,
+            ),
+        ] {
+            let mut bytes = encode_root_runs_with_source(&base, source, &[reference]).unwrap();
+            let mut malformed_base = base.clone();
+            malformed_base[OFF_DIGEST] ^= 1;
+            let expected = decode_root_frame(&malformed_base).unwrap_err();
+            assert!(matches!(expected, RootError::DigestMismatch { .. }));
+            let base_offset = 4 + 2 + 8 + 4;
+            bytes[base_offset..base_offset + base.len()].copy_from_slice(&malformed_base);
+            reauthenticate_run_envelope(&mut bytes);
+            assert_eq!(decode_root_frame(&bytes).unwrap_err(), expected);
+            assert_eq!(decode_root_runs(&bytes).unwrap_err(), expected);
+        }
+    }
+}
+
+#[test]
+fn described_membership_keeps_its_independent_digest_check_without_a_copied_frame() {
+    let root = root(1, 1);
+    let mut bytes = encoded_base_frames(&root)[3].clone();
+    let base_len = HEADER_LEN + 2 * REF_LEN;
+    let mut base: [u8; 32] = bytes[base_len..base_len + 32].try_into().unwrap();
+    base[0] ^= 1;
+    bytes[base_len..base_len + 32].copy_from_slice(&base);
+    let described = described_root_digest(base, &bytes[base_len + 32..]);
+    bytes[OFF_DIGEST..OFF_DIGEST + 32].copy_from_slice(&described);
+    assert!(matches!(
+        decode_root_frame(&bytes),
+        Err(RootError::DigestMismatch { declared, .. }) if declared == base
+    ));
+}
+
 #[test]
 fn described_append_matches_cold_v6_and_roundtrips_every_metadata_family() {
     for (before, after) in [
