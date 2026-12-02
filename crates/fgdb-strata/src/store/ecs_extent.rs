@@ -312,10 +312,68 @@ struct ExtentGeometry {
     total_encoded_bytes: usize,
 }
 
-fn aligned_symbol_size(stripe_bytes: usize, k: usize) -> usize {
+fn aligned_symbol_size(stripe_bytes: usize, k: usize) -> Result<usize, ExtentError> {
     let raw = stripe_bytes.div_ceil(k).max(4);
     // Align to 4 bytes for clean RaptorQ word operations.
-    (raw + 3) & !3
+    raw.checked_add(3)
+        .map(|bytes| bytes & !3)
+        .ok_or(ExtentError::InvalidParameters("symbol size overflow"))
+}
+
+fn stripe_trailer_bytes(k: usize, r: usize, symbol_bytes: usize) -> Result<usize, ExtentError> {
+    k.checked_mul(SYMBOL_MAC_BYTES)
+        .and_then(|source| {
+            SYMBOL_MAC_BYTES
+                .checked_add(symbol_bytes)?
+                .checked_mul(r)?
+                .checked_add(source)
+        })
+        .ok_or(ExtentError::InvalidParameters(
+            "stripe trailer size overflow",
+        ))
+}
+
+/// Admit complete physical geometry before touching plaintext. The temporary
+/// zero Merkle field is not encoded; the encoder fills it only after hashing
+/// the admitted frames. The same geometry validator serves authenticated
+/// readers, so a writer cannot publish a profile its reader rejects.
+fn encoding_geometry(
+    config: &StrataEcsConfig,
+    plaintext_len: usize,
+) -> Result<(ValidatedHeader, ExtentGeometry), ExtentError> {
+    let frame_count = plaintext_len.div_ceil(config.frame_size.bytes()).max(1);
+    let stripe_count = frame_count.div_ceil(usize::from(config.stripe_frames.max(1)));
+    let header = ValidatedHeader {
+        frame_size: config.frame_size,
+        stripe_frames: config.stripe_frames,
+        stripe_k: config.stripe_k,
+        stripe_r: config.stripe_r,
+        epoch: config.epoch,
+        plaintext_len: plaintext_len as u64,
+        frame_count: u32::try_from(frame_count)
+            .map_err(|_| ExtentError::InvalidParameters("frame_count exceeds u32::MAX"))?,
+        stripe_count: u32::try_from(stripe_count)
+            .map_err(|_| ExtentError::InvalidParameters("stripe_count exceeds u32::MAX"))?,
+        merkle_root: [0; 32],
+    };
+    let geometry = ExtentGeometry::compute(&header)?;
+    Ok((header, geometry))
+}
+
+/// Convert a refused native buffer allocation into the existing resource
+/// error domain. This is fallible capacity reservation, not a MemoryPool or
+/// whole-operation resident-memory limit; bounded readers own those charges.
+fn extent_buffer<T>(capacity: usize) -> Result<Vec<T>, ExtentError> {
+    let requested = capacity
+        .checked_mul(size_of::<T>())
+        .ok_or(ExtentError::Memory(
+            crate::tiered::memory::MemoryError::SizeOverflow,
+        ))?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(capacity).map_err(|_| {
+        ExtentError::Memory(crate::tiered::memory::MemoryError::AllocationFailed { requested })
+    })?;
+    Ok(buffer)
 }
 
 impl ExtentGeometry {
@@ -326,7 +384,7 @@ impl ExtentGeometry {
         let stripe_r = usize::from(header.stripe_r);
         if stripe_frames == 0 || stripe_k == 0 || stripe_k > 1024 || stripe_r > 1024 {
             return Err(ExtentError::InvalidParameters(
-                "stripe_frames and stripe_k must be within 1..=1024",
+                "stripe_frames must be nonzero, stripe_k within 1..=1024, and stripe_r at most 1024",
             ));
         }
         let plaintext_len = usize::try_from(header.plaintext_len)
@@ -363,16 +421,19 @@ impl ExtentGeometry {
                 "frames_total_bytes overflow",
             ))?;
 
-        let full_stripe_bytes = stripe_frames * full_record_bytes;
-        let full_sym_bytes = aligned_symbol_size(full_stripe_bytes, stripe_k);
-        let full_trailer_bytes =
-            stripe_k * SYMBOL_MAC_BYTES + stripe_r * (SYMBOL_MAC_BYTES + full_sym_bytes);
+        let full_stripe_bytes = stripe_frames
+            .checked_mul(full_record_bytes)
+            .ok_or(ExtentError::InvalidParameters("full stripe size overflow"))?;
+        let full_sym_bytes = aligned_symbol_size(full_stripe_bytes, stripe_k)?;
+        let full_trailer_bytes = stripe_trailer_bytes(stripe_k, stripe_r, full_sym_bytes)?;
 
         let frames_in_last_stripe = frame_count - (stripe_count - 1) * stripe_frames;
-        let last_stripe_bytes = (frames_in_last_stripe - 1) * full_record_bytes + last_record_bytes;
-        let last_sym_bytes = aligned_symbol_size(last_stripe_bytes, stripe_k);
-        let last_trailer_bytes =
-            stripe_k * SYMBOL_MAC_BYTES + stripe_r * (SYMBOL_MAC_BYTES + last_sym_bytes);
+        let last_stripe_bytes = (frames_in_last_stripe - 1)
+            .checked_mul(full_record_bytes)
+            .and_then(|bytes| bytes.checked_add(last_record_bytes))
+            .ok_or(ExtentError::InvalidParameters("last stripe size overflow"))?;
+        let last_sym_bytes = aligned_symbol_size(last_stripe_bytes, stripe_k)?;
+        let last_trailer_bytes = stripe_trailer_bytes(stripe_k, stripe_r, last_sym_bytes)?;
 
         let trailers_total_bytes = (stripe_count - 1)
             .checked_mul(full_trailer_bytes)
@@ -661,28 +722,20 @@ pub fn encode_extent(
     object_id: ObjectId,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, ExtentError> {
+    let (mut header, geom) = encoding_geometry(config, plaintext.len())?;
+    // Reserve the major encoding buffers before encryption begins. Refusal
+    // here never encrypts a plaintext prefix.
+    let mut leaves = extent_buffer(geom.frame_count)?;
+    let mut frame_records = extent_buffer(geom.frames_total_bytes)?;
+    let mut out = extent_buffer(geom.total_encoded_bytes)?;
     let coords = coord_transcript(config, namespace, kind, object_id);
     let frame_key = object_subkey("fgdb:strata-ecs:frame-key:v1", config, &coords);
     let nonce_key = object_subkey("fgdb:strata-ecs:frame-nonce:v1", config, &coords);
     let sym_key = object_subkey("fgdb:strata-ecs:sym-key:v1", config, &coords);
     let hdr_key = object_subkey("fgdb:strata-ecs:hdr-key:v1", config, &coords);
 
-    let frame_bytes = config.frame_size.bytes();
-    let frame_count_usize = if plaintext.is_empty() {
-        1
-    } else {
-        plaintext.len().div_ceil(frame_bytes)
-    };
-    let stripe_frames_usize = usize::from(config.stripe_frames.max(1));
-    let stripe_count_usize = frame_count_usize.div_ceil(stripe_frames_usize);
-    let frame_count = u32::try_from(frame_count_usize)
-        .map_err(|_| ExtentError::InvalidParameters("frame_count exceeds u32::MAX"))?;
-    let stripe_count = u32::try_from(stripe_count_usize)
-        .map_err(|_| ExtentError::InvalidParameters("stripe_count exceeds u32::MAX"))?;
-
-    let mut leaves = Vec::with_capacity(frame_count_usize);
-    let mut frame_records = Vec::new();
-    for ordinal_usize in 0..frame_count_usize {
+    let frame_bytes = geom.frame_bytes;
+    for ordinal_usize in 0..geom.frame_count {
         let start = ordinal_usize * frame_bytes;
         let end = (start + frame_bytes).min(plaintext.len());
         let plain_slice = if plaintext.is_empty() {
@@ -700,22 +753,9 @@ pub fn encode_extent(
         frame_records.extend_from_slice(&sealed);
     }
 
-    let merkle_root = compute_merkle_root(&leaves);
-    let header = ValidatedHeader {
-        frame_size: config.frame_size,
-        stripe_frames: config.stripe_frames,
-        stripe_k: config.stripe_k,
-        stripe_r: config.stripe_r,
-        epoch: config.epoch,
-        plaintext_len: plaintext.len() as u64,
-        frame_count,
-        stripe_count,
-        merkle_root,
-    };
-    let geom = ExtentGeometry::compute(&header)?;
+    header.merkle_root = compute_merkle_root(&leaves);
     debug_assert_eq!(frame_records.len(), geom.frames_total_bytes);
 
-    let mut out = Vec::with_capacity(geom.total_encoded_bytes);
     out.extend_from_slice(&encode_header_bytes(&header, kind, &hdr_key, false));
 
     for stripe in 0..geom.stripe_count {
@@ -1308,14 +1348,14 @@ pub async fn read_extent_range_with_len_from_file<F: VfsFile>(
     let fut: ExtentIoFuture<'_, (u64, Vec<u8>)> = Box::pin(async move {
         let (header, geom) =
             read_validated_header_from_file(&mut file, config, kind, &hdr_key).await?;
-        if byte_len == 0 {
-            return Ok((header.plaintext_len, Vec::new()));
-        }
         let end = byte_offset
             .checked_add(byte_len as u64)
             .ok_or(Ok(ExtentError::MalformedHeader))?;
         if end > header.plaintext_len {
             return Err(Ok(ExtentError::MalformedHeader));
+        }
+        if byte_len == 0 {
+            return Ok((header.plaintext_len, Vec::new()));
         }
         let first_frame = usize::try_from(byte_offset / geom.frame_bytes as u64)
             .map_err(|_| Ok(ExtentError::MalformedHeader))?;
@@ -1522,6 +1562,120 @@ pub fn open_key_envelope_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoding_geometry_rejects_invalid_profiles_without_a_plaintext_buffer() {
+        let mut config = StrataEcsConfig::new([0x24; 32]);
+        for (frames, k, r) in [(0, 8, 4), (4, 0, 4), (4, 1025, 4), (4, 8, 1025)] {
+            config.stripe_frames = frames;
+            config.stripe_k = k;
+            config.stripe_r = r;
+            for length in [0, 1, 65_537] {
+                assert!(matches!(
+                    encoding_geometry(&config, length),
+                    Err(ExtentError::InvalidParameters(_))
+                ));
+            }
+            assert!(matches!(
+                encode_extent(
+                    &config,
+                    DatabaseSecurityNamespaceId([0x17; 32]),
+                    ExtentObjectKind::Pack,
+                    ObjectId([0x42; 32]),
+                    b"invalid profiles cannot reach frame encoding",
+                ),
+                Err(ExtentError::InvalidParameters(_))
+            ));
+        }
+        let config = StrataEcsConfig::new([0x24; 32]);
+        // Counts and physical extents are checked using only the requested
+        // length: no impossible input slice or giant allocation is needed.
+        assert!(matches!(
+            encoding_geometry(&config, usize::MAX),
+            Err(ExtentError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            aligned_symbol_size(usize::MAX, 1),
+            Err(ExtentError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            stripe_trailer_bytes(1, 1, usize::MAX),
+            Err(ExtentError::InvalidParameters(_))
+        ));
+        assert!(matches!(
+            extent_buffer::<[u8; 2]>(usize::MAX),
+            Err(ExtentError::Memory(
+                crate::tiered::memory::MemoryError::SizeOverflow
+            ))
+        ));
+        assert!(matches!(
+            extent_buffer::<u8>(usize::MAX),
+            Err(ExtentError::Memory(
+                crate::tiered::memory::MemoryError::AllocationFailed { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn encoding_preflight_preserves_wire_geometry_and_supported_profiles() {
+        let config = StrataEcsConfig::new([0x24; 32]);
+        let namespace = DatabaseSecurityNamespaceId([0x17; 32]);
+        let id = ObjectId([0x42; 32]);
+        // Independent framing totals: 256 header bytes, 48 bytes per frame,
+        // plus 8 source MACs and 4 aligned repair records per stripe.
+        for (length, encoded_length, frames, stripes) in [
+            (0, 528, 1, 1),
+            (1, 529, 1, 1),
+            (16_384, 25_104, 1, 1),
+            (65_536, 99_040, 4, 1),
+            (65_537, 99_313, 5, 2),
+        ] {
+            let (header, geom) = encoding_geometry(&config, length).unwrap();
+            assert_eq!(header.frame_count, frames);
+            assert_eq!(header.stripe_count, stripes);
+            assert_eq!(geom.total_encoded_bytes, encoded_length);
+            let plaintext = vec![0x57; length];
+            let encoded =
+                encode_extent(&config, namespace, ExtentObjectKind::Pack, id, &plaintext).unwrap();
+            assert_eq!(encoded.len(), encoded_length);
+            let decoded = decode_extent(
+                &config,
+                namespace,
+                ExtentObjectKind::Pack,
+                id,
+                length as u64,
+                &encoded,
+                true,
+            )
+            .unwrap();
+            assert_eq!(decoded.plaintext, plaintext);
+            assert!(!decoded.needs_rewrite);
+        }
+
+        // V1 stores a nonzero u16 frame count per stripe. The diagnostic's old
+        // wording was not a 1024-frame wire ceiling. Reader configuration may
+        // differ; its authenticated header remains the geometry authority.
+        for (frames, k, r) in [(1, 1, 0), (1024, 8, 4), (1025, 8, 4), (u16::MAX, 1024, 0)] {
+            let mut writer = config.clone();
+            writer.stripe_frames = frames;
+            writer.stripe_k = k;
+            writer.stripe_r = r;
+            let encoded =
+                encode_extent(&writer, namespace, ExtentObjectKind::Pack, id, b"geometry").unwrap();
+            let decoded = decode_extent(
+                &config,
+                namespace,
+                ExtentObjectKind::Pack,
+                id,
+                8,
+                &encoded,
+                true,
+            )
+            .unwrap();
+            assert_eq!(decoded.plaintext, b"geometry");
+            assert!(!decoded.needs_rewrite);
+        }
+    }
 
     #[test]
     fn catalog_extent_kinds_are_distinct_and_bound_into_authentication() {

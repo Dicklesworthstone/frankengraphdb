@@ -33,6 +33,89 @@ fn geometry(config: &StrataEcsConfig, kind: ExtentObjectKind, bytes: &[u8]) -> E
     .unwrap()
 }
 
+#[test]
+fn empty_ranges_obey_the_same_authenticated_bounds_as_nonempty_ranges() {
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root).query();
+    let config = StrataEcsConfig::new([0x83; 32]);
+    let vfs = UnixVfs::new();
+    let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
+    for plaintext in [&b""[..], &b"one range"[..]] {
+        let encoded = encode_extent(&config, NS, ExtentObjectKind::Pack, ID, plaintext).unwrap();
+        let path = fixture(&encoded);
+        runtime.block_on(async {
+            for offset in [0, plaintext.len() as u64] {
+                let direct = read_extent_range_with_len_from_file(
+                    &cx,
+                    vfs.open_read(&path).await.unwrap(),
+                    &config,
+                    NS,
+                    ExtentObjectKind::Pack,
+                    ID,
+                    offset,
+                    0,
+                )
+                .await
+                .unwrap();
+                let admitted = read_admitted_range_with_len(
+                    &cx,
+                    vfs.open_read(&path).await.unwrap(),
+                    &config,
+                    NS,
+                    ExtentObjectKind::Pack,
+                    ID,
+                    offset,
+                    0,
+                    &pool,
+                )
+                .await
+                .unwrap();
+                assert_eq!(direct, (plaintext.len() as u64, Vec::new()));
+                assert_eq!(admitted, direct);
+                assert_eq!(pool.used(), 0);
+            }
+            for (offset, length) in [
+                (plaintext.len() as u64 + 1, 0),
+                (u64::MAX, 0),
+                (u64::MAX, 1),
+                (plaintext.len() as u64, 1),
+            ] {
+                assert!(matches!(
+                    read_extent_range_with_len_from_file(
+                        &cx,
+                        vfs.open_read(&path).await.unwrap(),
+                        &config,
+                        NS,
+                        ExtentObjectKind::Pack,
+                        ID,
+                        offset,
+                        length,
+                    )
+                    .await,
+                    Err(Ok(ExtentError::MalformedHeader))
+                ));
+                assert!(matches!(
+                    read_admitted_range_with_len(
+                        &cx,
+                        vfs.open_read(&path).await.unwrap(),
+                        &config,
+                        NS,
+                        ExtentObjectKind::Pack,
+                        ID,
+                        offset,
+                        length,
+                        &pool,
+                    )
+                    .await,
+                    Err(Ok(ExtentError::MalformedHeader))
+                ));
+                assert_eq!(pool.used(), 0);
+            }
+        });
+    }
+}
+
 // Like the pack reader's HeldFile, but park at one selected seek offset so
 // header admission can finish before the frame or repair I/O becomes pending.
 struct HeldRead {
@@ -106,6 +189,93 @@ impl VfsFile for HeldRead {
     }
     async fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
         self.inner.set_permissions(perm).await
+    }
+}
+
+#[test]
+fn authenticated_invalid_profiles_refuse_before_payload_io_and_refund_admission() {
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root).query();
+    let config = StrataEcsConfig::new([0x88; 32]);
+    let encoded = encode_extent(&config, NS, ExtentObjectKind::AdjRun, ID, b"payload").unwrap();
+    let geom = geometry(&config, ExtentObjectKind::AdjRun, &encoded);
+    let coords = coord_transcript(&config, NS, ExtentObjectKind::AdjRun, ID);
+    let key = object_subkey("fgdb:strata-ecs:hdr-key:v1", &config, &coords);
+    let original_header = verify_header_bytes(
+        &encoded[..HEADER_BYTES],
+        ExtentObjectKind::AdjRun,
+        config.epoch,
+        &key,
+        false,
+    )
+    .unwrap();
+    let path = fixture(&encoded);
+    let vfs = UnixVfs::new();
+    let pool = MemoryPool::new(1024 * 1024, 0).unwrap();
+    for (frames, k, r) in [(0, 8, 4), (4, 0, 4), (4, 1025, 4), (4, 8, 1025)] {
+        let header = ValidatedHeader {
+            stripe_frames: frames,
+            stripe_k: k,
+            stripe_r: r,
+            ..original_header
+        };
+        let mut damaged = encoded.clone();
+        damaged[..HEADER_BYTES].copy_from_slice(&encode_header_bytes(
+            &header,
+            ExtentObjectKind::AdjRun,
+            &key,
+            false,
+        ));
+        std::fs::write(&path, damaged).unwrap();
+        for admitted in [false, true] {
+            let reached = Arc::new(AtomicBool::new(false));
+            let file = HeldRead {
+                inner: runtime.block_on(vfs.open_read(&path)).unwrap(),
+                offset: geom.frame_offset(0) as u64,
+                park: false,
+                reached: Arc::clone(&reached),
+            };
+            let mut read = Box::pin(async {
+                if admitted {
+                    read_admitted_object(
+                        &cx,
+                        file,
+                        &config,
+                        NS,
+                        ExtentObjectKind::AdjRun,
+                        ID,
+                        7,
+                        &pool,
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    read_extent_frame_from_file(
+                        &cx,
+                        file,
+                        &config,
+                        NS,
+                        ExtentObjectKind::AdjRun,
+                        ID,
+                        0,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            });
+            let result = runtime.block_on(poll_fn(|task| {
+                let result = read.as_mut().poll(task);
+                assert!(
+                    !reached.load(Ordering::SeqCst),
+                    "an authenticated invalid profile reached payload I/O"
+                );
+                result
+            }));
+            assert!(matches!(result, Err(Ok(ExtentError::InvalidParameters(_)))));
+            drop(read);
+            assert_eq!(pool.used(), 0);
+        }
     }
 }
 
