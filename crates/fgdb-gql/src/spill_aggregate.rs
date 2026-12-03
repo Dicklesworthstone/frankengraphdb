@@ -180,7 +180,7 @@ impl AsyncSpillAggregatePlan {
             let physical = aggregate
                 .prepare_complete_group_output()
                 .ok_or(SpillAggregateBuildError::Unsupported)?;
-            let definition = SpillAggregateDefinition::from_physical(physical)?;
+            let definition = SpillAggregateDefinition::from_physical_output(physical, true)?;
             return Ok(Self::Relation {
                 input: Box::new(input),
                 definition,
@@ -194,13 +194,15 @@ impl AsyncSpillAggregatePlan {
 
     /// Source-aware counterpart for terminal aggregates over complete cold
     /// relations. The selected source and point-reader stages share one cut;
-    /// completed groups keep their exact numeric and collection cells.
+    /// completed groups keep their exact numeric and collection cells. Visible
+    /// output and private rank expressions share the same governed reader;
+    /// ranking never narrows those exact cells into ordinary row values.
     pub fn compile_relation_with_cold_element_metadata(
         aggregate: &PreparedGraphSetAggregate,
     ) -> Result<Self, SpillAggregateBuildError> {
         let input = AsyncSpillSetPlan::compile_with_cold_element_metadata(aggregate.input())
             .map_err(SpillAggregateBuildError::Relation)?;
-        let definition = SpillAggregateDefinition::from_relation(aggregate)?;
+        let definition = SpillAggregateDefinition::from_relation_with_element_reads(aggregate)?;
         Ok(Self::Relation {
             input: Box::new(input),
             definition,
@@ -625,6 +627,18 @@ impl SpillAggregateDefinition {
             .prepare_spill_output()
             .ok_or(SpillAggregateBuildError::Unsupported)?;
         Self::from_physical(physical)
+    }
+
+    /// The host retains the same governed element reader after the complete
+    /// input finishes. This admits graph-dependent private ordering as well as
+    /// visible output, without granting that capability to reader-free owners.
+    pub(crate) fn from_relation_with_element_reads(
+        aggregate: &PreparedGraphSetAggregate,
+    ) -> Result<Self, SpillAggregateBuildError> {
+        let physical = aggregate
+            .prepare_spill_output()
+            .ok_or(SpillAggregateBuildError::Unsupported)?;
+        Self::from_physical_output(physical, true)
     }
 
     fn compile(aggregate: &PreparedGraphAggregate) -> Result<Self, SpillAggregateBuildError> {

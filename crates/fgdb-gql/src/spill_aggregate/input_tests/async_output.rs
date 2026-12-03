@@ -173,6 +173,14 @@ fn plan(value: Value, ranked: bool) -> SpillAggregatePlan {
 
 #[test]
 fn awaited_output_and_rank_retain_all_native_number_domains_without_replay() {
+    let query = output_query(output_property(), true);
+    let relation = query.complete_cold_group_relation().unwrap();
+    let relational = relation.prepare_spill_output().unwrap();
+    // A cold source's explicit reader capability must not widen any ordinary
+    // compiler, including a definition whose complete input is already bound.
+    assert!(AsyncSpillAggregatePlan::compile(&query).is_err());
+    assert!(AsyncSpillAggregatePlan::compile(&relational).is_err());
+    assert!(AsyncSpillAggregatePlan::compile_relation(&relation).is_err());
     let plan = plan(output_property(), true);
     let expected = plan
         .definition()
@@ -182,9 +190,59 @@ fn awaited_output_and_rank_retain_all_native_number_domains_without_replay() {
             &mut |_| Ok::<_, OutputError>(()),
         )
         .unwrap();
+    let definitions = [
+        plan.definition().clone(),
+        AsyncSpillAggregatePlan::compile_with_cold_element_metadata(&query)
+            .unwrap()
+            .definition()
+            .clone(),
+        AsyncSpillAggregatePlan::compile_with_cold_element_metadata(&relational)
+            .unwrap()
+            .definition()
+            .clone(),
+        AsyncSpillAggregatePlan::compile_relation_with_cold_element_metadata(&relation)
+            .unwrap()
+            .definition()
+            .clone(),
+    ];
+    for definition in definitions {
+        let reservations = Reservations::default();
+        let mut source = AwaitedElements::new(&reservations);
+        let actual = complete(
+            definition.project_output_with_rank_with_async_elements(
+                complete_output_group(),
+                &mut source,
+                &mut |_| Ok::<_, OutputError>(()),
+                &|bytes| reservations.reserve(bytes),
+            ),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.0.values()[1], GraphAggregateValue::Count(u64::MAX));
+        assert_eq!(
+            actual.0.values()[2],
+            GraphAggregateValue::Integer(i128::MAX - 7)
+        );
+        assert_eq!(
+            actual.0.values()[3],
+            GraphAggregateValue::Average(crate::GraphExactAverage::new(i128::MAX - 12, 3).unwrap())
+        );
+        assert_eq!(source.count(), 2);
+        assert!(reservations.peak.load(Ordering::SeqCst) > 0);
+        source.retired();
+    }
+}
+
+#[test]
+fn cold_hidden_rank_preserves_source_refusals_and_pending_drop_ownership() {
+    // Visible output contains only exact aggregate cells. The sole graph read
+    // belongs to the private rank, after that visible output has been computed.
+    let query = output_query(Value::Column(1), true);
+    let plan = AsyncSpillAggregatePlan::compile_with_cold_element_metadata(&query).unwrap();
     let reservations = Reservations::default();
     let mut source = AwaitedElements::new(&reservations);
-    let actual = complete(
+    source.failure = Some(GqlQueryError::Interrupted(91));
+    let result = complete(
         plan.definition()
             .project_output_with_rank_with_async_elements(
                 complete_output_group(),
@@ -192,17 +250,46 @@ fn awaited_output_and_rank_retain_all_native_number_domains_without_replay() {
                 &mut |_| Ok::<_, OutputError>(()),
                 &|bytes| reservations.reserve(bytes),
             ),
-    )
-    .unwrap();
-    assert_eq!(actual, expected);
-    assert_eq!(actual.0.values()[1], GraphAggregateValue::Count(u64::MAX));
-    assert_eq!(
-        actual.0.values()[2],
-        GraphAggregateValue::Integer(i128::MAX - 7)
     );
-    assert_eq!(source.count(), 2);
-    assert!(reservations.peak.load(Ordering::SeqCst) > 0);
+    assert!(matches!(result, Err(GqlQueryError::Interrupted(91))));
+    assert_eq!(source.count(), 1);
     source.retired();
+
+    for poll in [false, true] {
+        let reservations = Reservations::default();
+        let mut source = AwaitedElements::new(&reservations);
+        source.pending = true;
+        let live = source.live.clone();
+        let reads = source.reads.clone();
+        let mut control = |_| Ok::<_, OutputError>(());
+        let reserve = |bytes| reservations.reserve(bytes);
+        let mut future = Box::pin(
+            plan.definition()
+                .project_output_with_rank_with_async_elements(
+                    complete_output_group(),
+                    &mut source,
+                    &mut control,
+                    &reserve,
+                ),
+        );
+        if poll {
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(reservations.live.load(Ordering::SeqCst) > 0);
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            assert_eq!(reads.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(reservations.live.load(Ordering::SeqCst), 0);
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            assert!(reads.lock().unwrap().is_empty());
+        }
+        drop(future);
+        source.retired();
+    }
 }
 
 fn local_property() -> Value {
