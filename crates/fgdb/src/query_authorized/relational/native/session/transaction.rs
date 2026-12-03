@@ -336,7 +336,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64> AuthorizedReadTransaction<'_, R,
         })?;
         // deliver settled every deferred charge. Move exactly this permit back
         // into idle storage, without retaining the just-finished request Cx.
-        let permit = execution.into_inner().permit;
+        let permit = execution.into_inner().permit.into_owned();
         self.state = Some(State {
             view,
             permit,
@@ -460,7 +460,7 @@ fn admit<'issuer, R: GraphSymbolResolver, C: FnMut() -> u64>(
             execution.checkpoint()?;
             let view = pin().map_err(QueryError::Read)?;
             execution.deliver(0)?;
-            (view, execution.permit)
+            (view, execution.permit.into_owned())
         };
         let basis = view.frontier();
         Ok(AuthorizedReadTransaction {

@@ -29,7 +29,8 @@ pub use asynchronous::AuthorizedAsyncRowCursor;
 mod buffered;
 pub use buffered::{
     AuthorizedBufferedError, AuthorizedBufferedGraphOutput, AuthorizedBufferedOutputGuard,
-    AuthorizedBufferedQueryRow, AuthorizedBufferedReadSource, AuthorizedBufferedRowCursor,
+    AuthorizedBufferedQueryRow, AuthorizedBufferedReadSource, AuthorizedBufferedReadStatement,
+    AuthorizedBufferedReadTransaction, AuthorizedBufferedRowCursor,
 };
 
 #[path = "stream/ordered.rs"]

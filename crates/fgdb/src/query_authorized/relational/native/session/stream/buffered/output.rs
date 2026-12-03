@@ -13,8 +13,13 @@ use fgdb_delta_types::ElementId;
 use fgdb_gql::algebra::GraphValue;
 use fgdb_gql::spill_set::AsyncSpillElementSource;
 use fgdb_gql::{GlaExecutionStats, GlaLimitDimension, GlaLimitExceeded, GraphElementMetadata};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 type Result<T> = core::result::Result<T, NativeSpoolError>;
+
+// Only a successfully consumed output phase can return a transaction's
+// affine statement. A cursor drop or swallowed output failure never sets it.
+pub(super) type OutputCompletion = Arc<AtomicBool>;
 
 fn authorized(error: QueryError) -> NativeSpoolError {
     NativeSpoolError::Authorized(Box::new(error))
@@ -28,6 +33,7 @@ pub(in super::super) trait Access: Send {
     fn statistics(&mut self, records: u64, evaluator: GlaExecutionStats);
     fn point_state(&mut self, state: Option<BufferedEdgeScanState>);
     fn work(&mut self, units: u64) -> Result<()>;
+    fn complete(&mut self);
     fn metadata(
         &mut self,
         element: ElementId,
@@ -47,6 +53,7 @@ struct ColdAccess<'q, V: Vfs, C> {
     records: u64,
     evaluator: GlaExecutionStats,
     future_bytes: usize,
+    completion: Option<OutputCompletion>,
     catalog: ReverseSymbolCatalog,
     pool: MemoryPool,
     // All owned reader/catalog fields precede their allocation reservation.
@@ -62,6 +69,7 @@ pub(super) fn access<'q, R, V, C>(
     cx: &'q QueryCx,
     at: CommitSeq,
     policy: GqlQueryPolicy,
+    completion: Option<OutputCompletion>,
 ) -> core::result::Result<OutputAccess<'q>, AuthorizedBufferedError>
 where
     R: GraphSymbolResolver,
@@ -98,6 +106,7 @@ where
         records: 0,
         evaluator: GlaExecutionStats::default(),
         future_bytes: 0,
+        completion,
         catalog,
         pool,
         _memory: charge,
@@ -141,6 +150,12 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Access for ColdAccess<'_, V, C> {
         execution.poll_fresh().map_err(authorized)?;
         self.evaluator.work_units = used;
         Ok(())
+    }
+
+    fn complete(&mut self) {
+        if let Some(completion) = &self.completion {
+            completion.store(true, Ordering::Release);
+        }
     }
 
     fn metadata(
@@ -285,6 +300,15 @@ impl<'q, V: Vfs> AuthorizedBufferedGraphOutput<'q, V> {
 
     pub fn snapshot_seq(&self) -> CommitSeq {
         self.at
+    }
+
+    /// Finish every metadata read and host conversion before returning an
+    /// explicit transaction statement. This consumes the output owner and
+    /// freshly checks its original signed ledger; dropping it is not success.
+    pub fn finish(mut self) -> Result<()> {
+        self.reserve_output_work(0)?;
+        self.access.complete();
+        Ok(())
     }
 
     /// Even zero units perform a fresh cancellation/authority/clock check.

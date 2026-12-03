@@ -30,7 +30,7 @@ mod procedure;
 
 type Result<T> = core::result::Result<T, NativeSpoolError>;
 
-fn buffered_error(error: AuthorizedBufferedError) -> NativeSpoolError {
+pub(super) fn buffered_error(error: AuthorizedBufferedError) -> NativeSpoolError {
     match error {
         // Keep lifetime failures in the canonical terminal classification.
         AuthorizedBufferedError::Query(error) => authorized(error),
@@ -327,7 +327,7 @@ fn admit(plan: &AsyncSpillSetPlan, facade: crate::NativeReadClass) -> Result<()>
     }
 }
 
-fn bind_relation(
+pub(super) fn bind_relation(
     prepared: &PreparedNativeRead,
     params: &GqlParameters,
     default: CommitSeq,
@@ -382,7 +382,7 @@ fn bind_relation(
     Ok((plan, at))
 }
 
-fn bind_aggregate(
+pub(super) fn bind_aggregate(
     prepared: &PreparedNativeRead,
     params: &GqlParameters,
     default: CommitSeq,
@@ -393,7 +393,7 @@ fn bind_aggregate(
     Ok((bound, at))
 }
 
-struct Opened<'q, V: Vfs, C, T> {
+pub(super) struct Opened<'q, V: Vfs, C, T> {
     bound: T,
     returned: Returned<V>,
     at: CommitSeq,
@@ -431,103 +431,152 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
             last_now_ms,
             ..
         } = state;
-        let returned = Arc::new(Mutex::new(None));
-        let mut guard = ReturnGuard {
-            pin: view,
-            returned: Some(returned.clone()),
-            armed: true,
-        };
-        let result = (|| {
-            let backend = guard.pin.as_ref().ok_or_else(|| {
-                authorized(QueryError::Authorization(
-                    AuthorizationError::ExecutionStopped,
-                ))
-            })?;
-            let now = clock();
-            if now < *last_now_ms {
-                return Err(authorized(QueryError::Authorization(
-                    AuthorizationError::ClockWentBackwards,
-                )));
-            }
-            *last_now_ms = now;
-            let permit = capability
-                .begin_read_at(branch, now)
-                .map_err(QueryError::Authorization)
-                .map_err(authorized)?;
-            let execution = Shared(Arc::new(Mutex::new(Some(Execution::tracking(
-                cx,
-                permit,
-                clock,
-                last_now_ms,
-            )))));
-            execution.borrow_mut().poll_fresh().map_err(authorized)?;
-            let selected = (|| {
+        let branch = branch.as_str();
+        open_external_with(
+            owner,
+            view,
+            resolver,
+            branch,
+            *policy,
+            cx,
+            prepared,
+            params,
+            limits,
+            true,
+            graph_output,
+            None,
+            bind,
+            move || {
+                let now = clock();
+                if now < *last_now_ms {
+                    return Err(QueryError::Authorization(
+                        AuthorizationError::ClockWentBackwards,
+                    ));
+                }
+                *last_now_ms = now;
+                let permit = capability
+                    .begin_read_at(branch, now)
+                    .map_err(QueryError::Authorization)?;
+                Ok(Shared(Arc::new(Mutex::new(Some(Execution::tracking(
+                    cx,
+                    permit,
+                    clock,
+                    last_now_ms,
+                ))))))
+            },
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_external_with<'q, R, C, V, T>(
+    owner: &Arc<()>,
+    view: &'q mut Option<AuthorizedBufferedReadSource<V>>,
+    resolver: &R,
+    branch: &str,
+    policy: GqlQueryPolicy,
+    cx: &'q QueryCx,
+    prepared: &AuthorizedPreparedRead,
+    params: &GqlParameters,
+    limits: AuthorizedSortLimits,
+    admit_parameters: bool,
+    graph_output: bool,
+    completion: Option<output::OutputCompletion>,
+    bind: impl FnOnce(&PreparedNativeRead, &GqlParameters, CommitSeq) -> Result<(T, CommitSeq)>,
+    make_execution: impl FnOnce() -> core::result::Result<Shared<'q, C>, QueryError>,
+) -> Result<Opened<'q, V, C, T>>
+where
+    R: GraphSymbolResolver,
+    C: FnMut() -> u64 + Send + 'q,
+    V: Vfs + Clone + 'q,
+{
+    let returned = Arc::new(Mutex::new(None));
+    let mut guard = ReturnGuard {
+        pin: view,
+        returned: Some(returned.clone()),
+        armed: true,
+    };
+    let result = (|| {
+        let backend = guard.pin.as_ref().ok_or_else(|| {
+            authorized(QueryError::Authorization(
+                AuthorizationError::ExecutionStopped,
+            ))
+        })?;
+        let execution = make_execution().map_err(authorized)?;
+        execution.borrow_mut().poll_fresh().map_err(authorized)?;
+        let selected = (|| {
+            if admit_parameters {
                 prepared
                     .admit_input(owner, params, &mut execution.borrow_mut())
                     .map_err(authorized)?;
-                let selected = prepared
-                    .selector
-                    .bind_parameters(params)
-                    .map_err(selector_error)
-                    .map_err(authorized)?;
-                check_branch(&selected, branch).map_err(authorized)?;
-                let params = prepared
-                    .parameters(selected.parameters())
-                    .map_err(authorized)?;
-                bind(&prepared.native, &params, backend.at)
-            })();
-            execution.borrow_mut().poll_fresh().map_err(authorized)?;
-            let (bound, at) = selected?;
-            if at != backend.at {
-                return Err(buffered_error(AuthorizedBufferedError::DifferentCut {
-                    requested: at,
-                    bound: backend.at,
-                }));
+            } else if !Arc::ptr_eq(owner, &prepared.owner) {
+                return Err(authorized(QueryError::Authorization(
+                    AuthorizationError::WrongAuthority,
+                )));
             }
-            execution
-                .borrow_mut()
-                .reserve_work(limits.max_sort_work)
+            let selected = prepared
+                .selector
+                .bind_parameters(params)
+                .map_err(selector_error)
                 .map_err(authorized)?;
-            execution.borrow_mut().poll_fresh().map_err(authorized)?;
-            let output = if graph_output {
-                Some(
-                    output::access(
-                        resolver,
-                        &backend.view,
-                        returned.clone(),
-                        execution.clone(),
-                        cx,
-                        at,
-                        *policy,
-                    )
-                    .map_err(buffered_error)?,
-                )
-            } else {
-                None
-            };
-            // An unpolled future owns no scan or scratch operation. Its guard
-            // simply restores this exact backend from the affine return slot.
-            let backend = guard.pin.take().expect("admitted backend is pinned");
-            *returned.lock().unwrap_or_else(|error| error.into_inner()) = Some(backend);
-            Ok((bound, at, execution, output))
+            check_branch(&selected, branch).map_err(authorized)?;
+            let params = prepared
+                .parameters(selected.parameters())
+                .map_err(authorized)?;
+            bind(&prepared.native, &params, backend.at)
         })();
-        match result {
-            Ok((bound, at, execution, graph_output)) => {
-                guard.armed = false;
-                Ok(Opened {
-                    bound,
-                    returned,
+        execution.borrow_mut().poll_fresh().map_err(authorized)?;
+        let (bound, at) = selected?;
+        if at != backend.at {
+            return Err(buffered_error(AuthorizedBufferedError::DifferentCut {
+                requested: at,
+                bound: backend.at,
+            }));
+        }
+        execution
+            .borrow_mut()
+            .reserve_work(limits.max_sort_work)
+            .map_err(authorized)?;
+        execution.borrow_mut().poll_fresh().map_err(authorized)?;
+        let output = if graph_output {
+            Some(
+                output::access(
+                    resolver,
+                    &backend.view,
+                    returned.clone(),
+                    execution.clone(),
+                    cx,
                     at,
-                    policy: *policy,
-                    execution,
-                    graph_output,
-                    guard,
-                })
-            }
-            Err(error) => {
-                guard.armed = terminal_spool(&error);
-                Err(error)
-            }
+                    policy,
+                    completion,
+                )
+                .map_err(buffered_error)?,
+            )
+        } else {
+            None
+        };
+        // An unpolled future owns no scan or scratch operation. Its guard
+        // simply restores this exact backend from the affine return slot.
+        let backend = guard.pin.take().expect("admitted backend is pinned");
+        *returned.lock().unwrap_or_else(|error| error.into_inner()) = Some(backend);
+        Ok((bound, at, execution, output))
+    })();
+    match result {
+        Ok((bound, at, execution, graph_output)) => {
+            guard.armed = false;
+            Ok(Opened {
+                bound,
+                returned,
+                at,
+                policy,
+                execution,
+                graph_output,
+                guard,
+            })
+        }
+        Err(error) => {
+            guard.armed = terminal_spool(&error);
+            Err(error)
         }
     }
 }
@@ -986,94 +1035,122 @@ where
         let limits = *limits;
         let opened =
             session.open_external(cx, prepared, params, limits, graph_output, bind_relation)?;
-        let columns = opened.bound.columns().to_vec();
-        let at = opened.at;
-        let future = Box::pin(async move {
-            let Opened {
-                bound,
+        execute_opened(opened, cx, scratch, destination, auxiliary, limits)
+    }
+}
+
+pub(super) fn execute_opened<'q, C, A, B, D, V>(
+    opened: Opened<'q, V, C, AsyncSpillSetPlan>,
+    cx: &'q QueryCx,
+    scratch: &'q mut SpillFile<A>,
+    destination: &'q mut SpillFile<B>,
+    auxiliary: &'q mut SpillFile<D>,
+    limits: AuthorizedSortLimits,
+) -> Result<AuthorizedOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>>
+where
+    C: FnMut() -> u64 + Send + 'q,
+    A: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    B: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    D: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    V: Vfs + Clone + 'q,
+{
+    let columns = opened.bound.columns().to_vec();
+    let at = opened.at;
+    let future = Box::pin(async move {
+        let Opened {
+            bound,
+            returned,
+            at,
+            policy,
+            execution,
+            mut graph_output,
+            mut guard,
+        } = opened;
+        // The inner future owns all active sources and drops before guard.
+        // A Source parks its backend before the guard restores/discards it.
+        let future = async {
+            let mut host = Host {
+                points: None,
                 returned,
-                at,
-                policy,
-                execution,
-                mut graph_output,
-                mut guard,
-            } = opened;
-            // The inner future owns all active sources and drops before guard.
-            // A Source parks its backend before the guard restores/discards it.
-            let future = async {
-                let mut host = Host {
-                    points: None,
-                    returned,
-                    cx,
-                    at,
-                    execution: execution.clone(),
-                };
-                let result = execute_relation(
-                    &bound,
-                    None,
-                    at,
-                    &mut host,
-                    cx,
-                    policy,
-                    scratch,
-                    destination,
-                    auxiliary,
-                    limits.external(),
-                    None,
-                )
-                .await
-                .map_err(stage_error)?;
-                Ok((result, host.points.take()))
-            };
-            let ((spool, _), points) =
-                checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
-            if let Some(output) = &mut graph_output {
-                output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
-                output.point_state(points);
-            }
-            guard.armed = true;
-            let admitted = (|| {
-                let bytes =
-                    u64::try_from(spool.encoded_len()).map_err(|_| SpillError::SizeOverflow)?;
-                execution
-                    .borrow_mut()
-                    .reserve_work(bytes)
-                    .map_err(authorized)?;
-                execution.borrow_mut().poll_fresh().map_err(authorized)
-            })();
-            if let Err(error) = admitted {
-                guard.armed = terminal_spool(&error);
-                return Err(error);
-            }
-            guard.armed = false;
-            let columns = spool.columns().to_vec();
-            let reader = spool.reader(destination);
-            let control: LiveControl<'q> = Box::new(move |action| {
-                let mut execution = execution.borrow_mut();
-                match action {
-                    Control::Checkpoint => execution.poll_fresh(),
-                    Control::Deliver(rows) => execution.deliver(rows),
-                }
-            });
-            Ok(AuthorizedSpoolCursor {
-                reader: Some(reader),
-                control: Some(control),
-                graph_output,
-                guard: Some(guard),
                 cx,
-                columns,
                 at,
-                state: ScanState::Open,
-                rows_admitted: false,
-            })
+                execution: execution.clone(),
+            };
+            let result = execute_relation(
+                &bound,
+                None,
+                at,
+                &mut host,
+                cx,
+                policy,
+                scratch,
+                destination,
+                auxiliary,
+                limits.external(),
+                None,
+            )
+            .await
+            .map_err(stage_error)?;
+            Ok((result, host.points.take()))
+        };
+        let ((spool, _), points) =
+            checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
+        if let Some(output) = &mut graph_output {
+            output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
+            output.point_state(points);
+        }
+        guard.armed = true;
+        let admitted = (|| {
+            let bytes = u64::try_from(spool.encoded_len()).map_err(|_| SpillError::SizeOverflow)?;
+            execution
+                .borrow_mut()
+                .reserve_work(bytes)
+                .map_err(authorized)?;
+            execution.borrow_mut().poll_fresh().map_err(authorized)
+        })();
+        if let Err(error) = admitted {
+            guard.armed = terminal_spool(&error);
+            return Err(error);
+        }
+        guard.armed = false;
+        let columns = spool.columns().to_vec();
+        let reader = spool.reader(destination);
+        let control: LiveControl<'q> = Box::new(move |action| {
+            let mut execution = execution.borrow_mut();
+            match action {
+                Control::Checkpoint => execution.poll_fresh(),
+                Control::Deliver(rows) => execution.deliver(rows),
+            }
         });
-        Ok(AuthorizedOrderExecution {
-            future,
+        Ok(AuthorizedSpoolCursor {
+            reader: Some(reader),
+            control: Some(control),
+            graph_output,
+            guard: Some(guard),
+            cx,
             columns,
             at,
+            state: ScanState::Open,
+            rows_admitted: false,
         })
-    }
+    });
+    Ok(AuthorizedOrderExecution {
+        future,
+        columns,
+        at,
+    })
+}
 
+impl<'a, R, C, A, B, D, V>
+    AuthorizedOrderedReadSession<'a, R, C, A, B, D, AuthorizedBufferedReadSource<V>>
+where
+    R: GraphSymbolResolver,
+    C: FnMut() -> u64 + Send,
+    A: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send,
+    B: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send,
+    D: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send,
+    V: Vfs + Clone,
+{
     /// Complete exact terminal aggregates over the same scoped cold relation.
     /// Numeric cells and collection occurrence semantics stay in the native
     /// external aggregate owner. Only delivered groups spend signed rows.
@@ -1118,100 +1195,117 @@ where
         let limits = *limits;
         let opened =
             session.open_external(cx, prepared, params, limits, graph_output, bind_aggregate)?;
-        let columns = opened.bound.columns.clone();
-        let at = opened.at;
-        let future = Box::pin(async move {
-            let Opened {
-                bound,
-                returned,
-                at,
-                policy,
-                execution,
-                mut graph_output,
-                mut guard,
-            } = opened;
-            let future = async {
-                let mut host = Host {
-                    points: None,
-                    returned,
-                    cx,
-                    at,
-                    execution: execution.clone(),
-                };
-                let result = spool_terminal_aggregate_with_host(
-                    &bound.input,
-                    &bound.definition,
-                    &bound.columns,
-                    &bound.slots,
-                    at,
-                    &mut host,
-                    cx,
-                    policy,
-                    scratch,
-                    destination,
-                    auxiliary,
-                    limits.external(),
-                    None,
-                )
-                .await
-                .map_err(NativeSpoolError::from)
-                .map_err(stage_error)?;
-                Ok((result, host.points.take()))
-            };
-            let ((spool, _), points) =
-                checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
-            if let Some(output) = &mut graph_output {
-                output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
-                output.point_state(points);
-            }
-            guard.armed = true;
-            let admitted = (|| {
-                let bytes =
-                    u64::try_from(spool.encoded_len()).map_err(|_| SpillError::SizeOverflow)?;
-                execution
-                    .borrow_mut()
-                    .reserve_work(bytes)
-                    .map_err(authorized)?;
-                execution.borrow_mut().poll_fresh().map_err(authorized)
-            })();
-            if let Err(error) = admitted {
-                guard.armed = terminal_spool(&error);
-                return Err(error);
-            }
-            guard.armed = false;
-            let columns = spool.columns().to_vec();
-            let slots = spool.output_slots().to_vec();
-            let keys = spool.key_columns().to_vec();
-            let aggregates = spool.aggregate_columns().to_vec();
-            let reader = spool.reader(destination, None);
-            let control: LiveControl<'q> = Box::new(move |action| {
-                let mut execution = execution.borrow_mut();
-                match action {
-                    Control::Checkpoint => execution.poll_fresh(),
-                    Control::Deliver(rows) => execution.deliver(rows),
-                }
-            });
-            Ok(AuthorizedAggregateSpoolCursor {
-                reader: Some(reader),
-                control: Some(control),
-                graph_output,
-                guard: Some(guard),
-                cx,
-                columns,
-                slots,
-                keys,
-                aggregates,
-                at,
-                state: ScanState::Open,
-                rows_admitted: false,
-            })
-        });
-        Ok(AuthorizedAggregateOrderExecution {
-            future,
-            columns,
-            at,
-        })
+        execute_aggregate_opened(opened, cx, scratch, destination, auxiliary, limits)
     }
+}
+
+pub(super) fn execute_aggregate_opened<'q, C, A, B, D, V>(
+    opened: Opened<'q, V, C, BoundAggregateOrder>,
+    cx: &'q QueryCx,
+    scratch: &'q mut SpillFile<A>,
+    destination: &'q mut SpillFile<B>,
+    auxiliary: &'q mut SpillFile<D>,
+    limits: AuthorizedSortLimits,
+) -> Result<AuthorizedAggregateOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>>
+where
+    C: FnMut() -> u64 + Send + 'q,
+    A: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    B: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    D: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    V: Vfs + Clone + 'q,
+{
+    let columns = opened.bound.columns.clone();
+    let at = opened.at;
+    let future = Box::pin(async move {
+        let Opened {
+            bound,
+            returned,
+            at,
+            policy,
+            execution,
+            mut graph_output,
+            mut guard,
+        } = opened;
+        let future = async {
+            let mut host = Host {
+                points: None,
+                returned,
+                cx,
+                at,
+                execution: execution.clone(),
+            };
+            let result = spool_terminal_aggregate_with_host(
+                &bound.input,
+                &bound.definition,
+                &bound.columns,
+                &bound.slots,
+                at,
+                &mut host,
+                cx,
+                policy,
+                scratch,
+                destination,
+                auxiliary,
+                limits.external(),
+                None,
+            )
+            .await
+            .map_err(NativeSpoolError::from)
+            .map_err(stage_error)?;
+            Ok((result, host.points.take()))
+        };
+        let ((spool, _), points) =
+            checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
+        if let Some(output) = &mut graph_output {
+            output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
+            output.point_state(points);
+        }
+        guard.armed = true;
+        let admitted = (|| {
+            let bytes = u64::try_from(spool.encoded_len()).map_err(|_| SpillError::SizeOverflow)?;
+            execution
+                .borrow_mut()
+                .reserve_work(bytes)
+                .map_err(authorized)?;
+            execution.borrow_mut().poll_fresh().map_err(authorized)
+        })();
+        if let Err(error) = admitted {
+            guard.armed = terminal_spool(&error);
+            return Err(error);
+        }
+        guard.armed = false;
+        let columns = spool.columns().to_vec();
+        let slots = spool.output_slots().to_vec();
+        let keys = spool.key_columns().to_vec();
+        let aggregates = spool.aggregate_columns().to_vec();
+        let reader = spool.reader(destination, None);
+        let control: LiveControl<'q> = Box::new(move |action| {
+            let mut execution = execution.borrow_mut();
+            match action {
+                Control::Checkpoint => execution.poll_fresh(),
+                Control::Deliver(rows) => execution.deliver(rows),
+            }
+        });
+        Ok(AuthorizedAggregateSpoolCursor {
+            reader: Some(reader),
+            control: Some(control),
+            graph_output,
+            guard: Some(guard),
+            cx,
+            columns,
+            slots,
+            keys,
+            aggregates,
+            at,
+            state: ScanState::Open,
+            rows_admitted: false,
+        })
+    });
+    Ok(AuthorizedAggregateOrderExecution {
+        future,
+        columns,
+        at,
+    })
 }
 
 impl<'q, F, V: Vfs> AuthorizedSpoolCursor<'q, F, AuthorizedBufferedReadSource<V>> {

@@ -2731,3 +2731,730 @@ fn zero_output_work_rechecks_late_expiry_and_releases_the_cold_pin() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn cold_transaction<'a, C: FnMut() -> u64 + Send>(
+    commit: &CommitCx,
+    cx: &QueryCx,
+    vfs: &GateVfs,
+    pool: &MemoryPool,
+    authority: &'a Authority,
+    token: &CapabilityToken,
+    at: CommitSeq,
+    clock: C,
+) -> fgdb::AuthorizedBufferedReadTransaction<'a, impl GraphSymbolResolver + use<C>, C, GateVfs> {
+    Database::open_buffered_publication_with_vfs(
+        commit,
+        vfs.clone(),
+        vfs.memory.database_dir(),
+        keys(),
+        pool.clone(),
+        limits(),
+    )
+    .await
+    .unwrap()
+    .into_authorized_read_transaction(
+        commit,
+        cx,
+        authority,
+        token,
+        "main",
+        at,
+        GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+        clock,
+    )
+    .await
+    .unwrap()
+}
+
+async fn complete_cold_transaction_source<R: GraphSymbolResolver, C: FnMut() -> u64 + Send>(
+    owner: &mut fgdb::AuthorizedBufferedReadTransaction<'_, R, C, GateVfs>,
+    cx: &QueryCx,
+    text: &str,
+    args: &GqlParameters,
+    output_work: u64,
+) -> Vec<GraphValueRow> {
+    let mut statement = owner.statement(cx, text, args).unwrap();
+    let mut cursor = statement.stream().unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next().await {
+        rows.push(row.unwrap().as_ref().clone());
+    }
+    let mut output = cursor.into_graph_output().unwrap();
+    output.reserve_output_work(output_work).unwrap();
+    output.finish().unwrap();
+    statement.complete().unwrap();
+    rows
+}
+
+#[test]
+fn cold_transactions_keep_the_begin_cut_catalog_masks_and_owned_output_reservations() {
+    use GraphElementMetadata::{EndNode, Labels, Properties, StartNode, Type};
+
+    let ((), report) = run_async_under_lab(0xa6_d001, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, mut db, old, _) = fixture(&commit, true).await;
+        let expected_catalog = db.symbol_catalog_at(old).unwrap();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200), 100).unwrap();
+        let args = GqlParameters::new();
+        let pool = memory();
+        let publication = Database::open_buffered_publication_with_vfs(
+            &commit,
+            vfs.clone(),
+            vfs.memory.database_dir(),
+            keys(),
+            pool.clone(),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let publication_bytes = pool.used();
+        let catalog_bytes = CatalogSymbolResolver::new(&expected_catalog)
+            .reverse_catalog_allocation_bytes()
+            .unwrap();
+        assert!(catalog_bytes > 0);
+        let mut owner = publication
+            .into_authorized_read_transaction_with_resolver(
+                &commit,
+                &cx,
+                &authority,
+                &token,
+                "main",
+                old,
+                GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+                || 100,
+                |catalog| {
+                    // The handed-off catalog already exists at this boundary.
+                    // Its declared storage must be reserved before host binding,
+                    // independently of the publication's existing reservation.
+                    assert!(pool.used() >= publication_bytes + catalog_bytes);
+                    assert_eq!(catalog, expected_catalog);
+                    Ok(HostCatalog {
+                        catalog,
+                        lookups: Arc::default(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.basis(), old);
+        assert_eq!(owner.completed_statements(), 0);
+        assert!(owner.is_active());
+        assert_eq!(
+            complete_cold_transaction_source(
+                &mut owner,
+                &cx,
+                "MATCH (n:Visible) RETURN n,n.score,n.secret",
+                &args,
+                0,
+            )
+            .await,
+            [1, 2].map(|id| GraphValueRow::from_owned_values(vec![
+                GraphValue::Vertex(VId(id)),
+                GraphValue::Scalar(CanonicalScalar::Int(id as i64)),
+                GraphValue::Scalar(CanonicalScalar::Null),
+            ])),
+        );
+        assert_eq!(owner.completed_statements(), 1);
+
+        // A newer publication changes both symbol knowledge and graph data.
+        // The second statement must keep the original immutable read basis.
+        let mut later = SymbolCatalog::default();
+        later
+            .bind_all([("later", CatalogSymbol::Property(PropertyKeyId(3)))])
+            .unwrap();
+        db.register_symbols(&commit, &later).await.unwrap();
+        let mut update = WriteBatch::new(R);
+        update.set_vertex_label(VId(1), L, false);
+        update.set_vertex_property(VId(1), P, Some(CanonicalScalar::Int(99)));
+        update.set_edge_property(EId(101), P, Some(CanonicalScalar::Int(88)));
+        db.write(&commit, update).await.unwrap();
+        drop(db);
+
+        let historical = GqlParameters::new().with_uint64("cut", old.0).unwrap();
+        let mut statement = owner
+            .statement(
+                &cx,
+                "MATCH (a)-[r:R]->(b) FOR SYSTEM_TIME AS OF SEQ $cut RETURN r,a,b",
+                &historical,
+            )
+            .unwrap();
+        let mut cursor = statement.stream().unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = cursor.next().await {
+            rows.push(row.unwrap().as_ref().clone());
+        }
+        assert_eq!(
+            rows,
+            vec![GraphValueRow::from_owned_values(vec![
+                GraphValue::Edge(EId(101)),
+                GraphValue::Vertex(VId(1)),
+                GraphValue::Vertex(VId(2)),
+            ])],
+        );
+        let mut output = cursor.into_graph_output().unwrap();
+        assert_eq!(output.snapshot_seq(), old);
+        for (element, kind, expected) in [
+            (
+                ElementId::Vertex(VId(1)),
+                Labels,
+                Some(GraphValue::List(
+                    vec![graph_output_text("L")].into_boxed_slice(),
+                )),
+            ),
+            (
+                ElementId::Vertex(VId(1)),
+                Properties,
+                Some(graph_output_properties(1)),
+            ),
+            (
+                ElementId::Edge(EId(101)),
+                Type,
+                Some(graph_output_text("R")),
+            ),
+            (
+                ElementId::Edge(EId(101)),
+                Properties,
+                Some(graph_output_properties(7)),
+            ),
+            (
+                ElementId::Edge(EId(101)),
+                StartNode,
+                Some(GraphValue::Vertex(VId(1))),
+            ),
+            (
+                ElementId::Edge(EId(101)),
+                EndNode,
+                Some(GraphValue::Vertex(VId(2))),
+            ),
+            (ElementId::Vertex(VId(10)), Labels, None),
+            (ElementId::Edge(EId(10)), Type, None),
+            (ElementId::Edge(EId(201)), Type, None),
+        ] {
+            let actual = output.metadata(element, kind).await.unwrap();
+            assert_eq!(
+                actual.as_ref().map(|value| value.as_ref()),
+                expected.as_ref(),
+                "element={element:?}, kind={kind:?}",
+            );
+        }
+        let held = output
+            .metadata(ElementId::Vertex(VId(1)), Properties)
+            .await
+            .unwrap()
+            .unwrap();
+        output.finish().unwrap();
+        statement.complete().unwrap();
+        assert_eq!(owner.completed_statements(), 2);
+        assert_eq!(owner.close(&cx).unwrap(), old);
+        assert!(pool.used() > 0, "retained metadata owns its reservation");
+        assert_eq!(held.as_ref(), &graph_output_properties(1));
+        drop(held);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transactions_share_signed_node_row_and_output_work_allowances() {
+    let ((), report) = run_async_under_lab(0xa6_d002, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, true).await;
+        let authority = issuer();
+        let args = GqlParameters::new();
+        for dimension in [
+            LimitDimension::Nodes,
+            LimitDimension::Rows,
+            LimitDimension::Work,
+        ] {
+            let mut allowed = grant(if dimension == LimitDimension::Nodes {
+                4
+            } else {
+                100
+            });
+            allowed.limits.max_work = 10_000;
+            allowed.limits.max_rows = if dimension == LimitDimension::Rows {
+                3
+            } else {
+                10
+            };
+            let token = authority.issue_at(&allowed, 100).unwrap();
+            let pool = memory();
+            let mut owner =
+                cold_transaction(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
+            assert_eq!(
+                complete_cold_transaction_source(
+                    &mut owner,
+                    &cx,
+                    "MATCH (n:L) RETURN n",
+                    &args,
+                    if dimension == LimitDimension::Work {
+                        6_000
+                    } else {
+                        0
+                    },
+                )
+                .await
+                .len(),
+                2,
+                "hidden candidates do not consume the visible allowance",
+            );
+            let mut statement = owner.statement(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+            let mut cursor = statement.stream().unwrap();
+            if dimension == LimitDimension::Rows {
+                assert!(cursor.next().await.unwrap().is_ok());
+                assert!(matches!(
+                    cursor.next().await.unwrap(),
+                    Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                        Error::LimitExceeded(LimitDimension::Rows)
+                    )))
+                ));
+                assert!(cursor.next().await.is_none());
+                drop(cursor);
+            } else {
+                let mut rows = 0;
+                while let Some(row) = cursor.next().await {
+                    row.unwrap();
+                    rows += 1;
+                }
+                assert_eq!(rows, 2);
+                let mut output = cursor.into_graph_output().unwrap();
+                let error = if dimension == LimitDimension::Nodes {
+                    output
+                        .metadata(ElementId::Vertex(VId(1)), GraphElementMetadata::Labels)
+                        .await
+                        .map(|_| ())
+                        .unwrap_err()
+                } else {
+                    output.reserve_output_work(6_000).unwrap_err()
+                };
+                assert!(matches!(
+                    error,
+                    NativeSpoolError::Authorized(error)
+                        if matches!(error.as_ref(),
+                            QueryError::Authorization(Error::LimitExceeded(actual))
+                                if *actual == dimension)
+                ));
+                // Catching the refusal must not turn failure into a successful
+                // completion or restore the transaction's original source.
+                assert!(output.finish().is_err());
+            }
+            assert!(statement.complete().is_err());
+            assert_eq!(owner.completed_statements(), 1);
+            assert!(!owner.is_active());
+            assert!(matches!(
+                owner.statement(&cx, "MATCH (n:L) RETURN n", &args),
+                Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                    Error::ExecutionStopped
+                )))
+            ));
+            drop(owner);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_input_uses_the_original_allowance_before_catalog_or_payload_reads() {
+    let ((), report) = run_async_under_lab(0xa6_d003, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let mut allowed = grant(100);
+        allowed.limits.max_work = 10_000;
+        let token = authority.issue_at(&allowed, 100).unwrap();
+        let empty = GqlParameters::new();
+        let text = format!("/*{}*/ MATCH (n:Visible) RETURN n", "雪".repeat(2_048));
+        let payload = GqlParameters::new()
+            .with_text("payload", &"雪".repeat(2_048))
+            .unwrap();
+        for (text, args) in [
+            (text.as_str(), &empty),
+            ("MATCH (n:Visible) RETURN n,$payload AS value", &payload),
+        ] {
+            let pool = memory();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let calls = lookups.clone();
+            let mut owner = Database::open_buffered_publication_with_vfs(
+                &commit,
+                vfs.clone(),
+                vfs.memory.database_dir(),
+                keys(),
+                pool.clone(),
+                limits(),
+            )
+            .await
+            .unwrap()
+            .into_authorized_read_transaction_with_resolver(
+                &commit,
+                &cx,
+                &authority,
+                &token,
+                "main",
+                at,
+                GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+                || 100,
+                move |catalog| {
+                    Ok(HostCatalog {
+                        catalog,
+                        lookups: calls,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            complete_cold_transaction_source(
+                &mut owner,
+                &cx,
+                "MATCH (n:Visible) RETURN n",
+                &empty,
+                6_000,
+            )
+            .await;
+            assert!(lookups.load(Ordering::SeqCst) > 0);
+            lookups.store(0, Ordering::SeqCst);
+            vfs.reset();
+            assert!(matches!(
+                owner.statement(&cx, text, args),
+                Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                    Error::LimitExceeded(LimitDimension::Work)
+                )))
+            ));
+            assert_eq!(lookups.load(Ordering::SeqCst), 0);
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+            assert_eq!(owner.completed_statements(), 1);
+            assert!(!owner.is_active());
+            drop(owner);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_scopes_require_exhaustion_and_both_completion_handoffs() {
+    let ((), report) = run_async_under_lab(0xa6_d004, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let args = GqlParameters::new();
+        for stop in ["prepared", "unpolled", "partial", "output", "statement"] {
+            let pool = memory();
+            let mut owner =
+                cold_transaction(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
+            let mut statement = owner.statement(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+            if stop == "prepared" {
+                drop(statement);
+            } else {
+                let mut cursor = statement.stream().unwrap();
+                if stop == "unpolled" || stop == "partial" {
+                    if stop == "partial" {
+                        cursor.next().await.unwrap().unwrap();
+                    }
+                    assert!(matches!(
+                        cursor.into_graph_output(),
+                        Err(NativeSpoolError::IncompleteCursor)
+                    ));
+                    assert!(statement.complete().is_err());
+                } else {
+                    while let Some(row) = cursor.next().await {
+                        row.unwrap();
+                    }
+                    let output = cursor.into_graph_output().unwrap();
+                    if stop == "output" {
+                        drop(output);
+                        assert!(statement.complete().is_err());
+                    } else {
+                        output.finish().unwrap();
+                        drop(statement);
+                    }
+                }
+            }
+            assert!(!owner.is_active(), "abandoned at {stop}");
+            assert_eq!(owner.completed_statements(), 0);
+            assert!(owner.statement(&cx, "MATCH (n:L) RETURN n", &args).is_err());
+            drop(owner);
+            assert_eq!(pool.used(), 0, "abandoned at {stop}");
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_completion_and_close_use_fresh_authority_checks() {
+    let ((), report) = run_async_under_lab(0xa6_d005, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts
+            .query()
+            .with_host_clock_interval(std::num::NonZeroU32::new(1_024).unwrap());
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let args = GqlParameters::new();
+        for boundary in ["output", "statement", "close"] {
+            let authority = issuer();
+            let token = authority.issue_at(&grant(100), 100).unwrap();
+            let now = Arc::new(AtomicUsize::new(100));
+            let clock = now.clone();
+            let pool = memory();
+            let mut owner = cold_transaction(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                at,
+                move || clock.load(Ordering::SeqCst) as u64,
+            )
+            .await;
+            let mut statement = owner.statement(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+            let mut cursor = statement.stream().unwrap();
+            while let Some(row) = cursor.next().await {
+                row.unwrap();
+            }
+            let output = cursor.into_graph_output().unwrap();
+            vfs.reset();
+            if boundary == "output" {
+                now.store(1_001, Ordering::SeqCst);
+                assert!(matches!(
+                    output.finish(),
+                    Err(NativeSpoolError::Authorized(error))
+                        if matches!(error.as_ref(), QueryError::Authorization(Error::Expired))
+                ));
+                assert!(statement.complete().is_err());
+            } else {
+                output.finish().unwrap();
+                if boundary == "statement" {
+                    now.store(1_001, Ordering::SeqCst);
+                    assert!(matches!(
+                        statement.complete(),
+                        Err(NativeSpoolError::Authorized(error))
+                            if matches!(error.as_ref(), QueryError::Authorization(Error::Expired))
+                    ));
+                } else {
+                    statement.complete().unwrap();
+                    assert_eq!(owner.completed_statements(), 1);
+                    now.store(1_001, Ordering::SeqCst);
+                    assert!(matches!(
+                        owner.close(&cx),
+                        Err(QueryError::Authorization(Error::Expired))
+                    ));
+                    assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+                    assert_eq!(pool.used(), 0);
+                    continue;
+                }
+            }
+            assert!(!owner.is_active());
+            assert_eq!(owner.completed_statements(), 0);
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+            drop(owner);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_statement_boundaries_reject_expiry_retirement_and_clock_rewind() {
+    let ((), report) = run_async_under_lab(0xa6_d006, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts
+            .query()
+            .with_host_clock_interval(std::num::NonZeroU32::new(1_024).unwrap());
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let args = GqlParameters::new();
+        for expected in [
+            Error::Expired,
+            Error::AuthorityRetired,
+            Error::ClockWentBackwards,
+        ] {
+            let authority = issuer();
+            let token = authority.issue_at(&grant(100), 100).unwrap();
+            let now = Arc::new(AtomicUsize::new(100));
+            let clock = now.clone();
+            let pool = memory();
+            let mut owner = cold_transaction(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                at,
+                move || clock.load(Ordering::SeqCst) as u64,
+            )
+            .await;
+            complete_cold_transaction_source(&mut owner, &cx, "MATCH (n:L) RETURN n", &args, 0)
+                .await;
+            match expected {
+                Error::Expired => now.store(1_001, Ordering::SeqCst),
+                Error::AuthorityRetired => {
+                    authority.retire();
+                }
+                Error::ClockWentBackwards => now.store(99, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            vfs.reset();
+            assert!(matches!(
+                owner.statement(&cx, "MATCH (n:L) RETURN n", &args),
+                Err(AuthorizedBufferedError::Query(QueryError::Authorization(actual)))
+                    if actual == expected
+            ));
+            assert_eq!(owner.completed_statements(), 1);
+            assert!(!owner.is_active());
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+            drop(owner);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_prepare_and_exact_cut_refusals_are_terminal_before_payload_reads() {
+    let ((), report) = run_async_under_lab(0xa6_d007, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, mut db, old, current) = fixture(&commit, false).await;
+        let mut later = SymbolCatalog::default();
+        later
+            .bind_all([("later", CatalogSymbol::Property(PropertyKeyId(3)))])
+            .unwrap();
+        db.register_symbols(&commit, &later).await.unwrap();
+        drop(db);
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let args = GqlParameters::new().with_uint64("cut", current.0).unwrap();
+        for text in [
+            "MATCH (n:L) RETURN n,n.later",
+            "MATCH (n:L) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n",
+            "MATCH (n:L) RETURN",
+        ] {
+            let pool = memory();
+            let mut owner =
+                cold_transaction(&commit, &cx, &vfs, &pool, &authority, &token, old, || 100).await;
+            vfs.reset();
+            match owner.statement(&cx, text, &args) {
+                Err(_) => {}
+                Ok(mut statement) => {
+                    assert!(statement.stream().is_err(), "{text}");
+                    assert!(statement.complete().is_err());
+                }
+            }
+            assert_eq!(owner.completed_statements(), 0);
+            assert!(!owner.is_active(), "{text}");
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
+            assert!(owner.statement(&cx, "MATCH (n:L) RETURN n", &args).is_err());
+            drop(owner);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn dropped_pending_cold_transaction_reads_release_the_source_and_fail_completion() {
+    let ((), report) = run_async_under_lab(0xa6_d008, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let args = GqlParameters::new();
+        let pool = memory();
+        let mut owner =
+            cold_transaction(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
+        let mut statement = owner.statement(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+        let mut cursor = statement.stream().unwrap();
+        vfs.reset();
+        vfs.pause.store(true, Ordering::SeqCst);
+        let mut pending = Box::pin(cursor.next());
+        poll_fn(|task| {
+            assert!(pending.as_mut().poll(task).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(vfs.reads.load(Ordering::SeqCst) > 0);
+        drop(pending);
+        assert_eq!(cursor.state(), VertexScanState::Failed);
+        assert!(cursor.next().await.is_none());
+        drop(cursor);
+        assert!(statement.complete().is_err());
+        assert!(!owner.is_active());
+        assert_eq!(owner.completed_statements(), 0);
+        drop(owner);
+        assert_eq!(pool.used(), 0);
+        vfs.pause.store(false, Ordering::SeqCst);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_transaction_cancellation_rejects_new_statements_and_unused_close() {
+    let ((), report) = run_async_under_lab(0xa6_d009, |root| async move {
+        for close in [false, true] {
+            let mut child = root
+                .spawn(move |child| async move {
+                    let contexts = PurposeContexts::narrow_runtime_root(&child);
+                    let commit = contexts.commit();
+                    let cx = contexts.query();
+                    let (vfs, db, _, at) = fixture(&commit, false).await;
+                    drop(db);
+                    let authority = issuer();
+                    let token = authority.issue_at(&grant(100), 100).unwrap();
+                    let args = GqlParameters::new();
+                    let pool = memory();
+                    let mut owner =
+                        cold_transaction(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100)
+                            .await;
+                    if !close {
+                        complete_cold_transaction_source(
+                            &mut owner,
+                            &cx,
+                            "MATCH (n:L) RETURN n",
+                            &args,
+                            0,
+                        )
+                        .await;
+                    }
+                    child.set_cancel_reason(asupersync::CancelReason::user("cancel cold owner"));
+                    vfs.reset();
+                    if close {
+                        assert!(matches!(
+                            owner.close(&cx),
+                            Err(QueryError::Pattern(fgdb_gql::GqlQueryError::Interrupted(_)))
+                        ));
+                    } else {
+                        assert!(matches!(
+                            owner.statement(&cx, "MATCH (n:L) RETURN n", &args),
+                            Err(AuthorizedBufferedError::Query(QueryError::Pattern(
+                                fgdb_gql::GqlQueryError::Interrupted(_)
+                            )))
+                        ));
+                        assert_eq!(owner.completed_statements(), 1);
+                        assert!(!owner.is_active());
+                        drop(owner);
+                    }
+                    assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+                    assert_eq!(pool.used(), 0);
+                })
+                .unwrap();
+            assert_eq!(child.join(&root).await, Ok(()));
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

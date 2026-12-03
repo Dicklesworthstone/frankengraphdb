@@ -183,6 +183,13 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
         self.namespace
     }
 
+    pub(crate) fn memory_pool(&self) -> &MemoryPool {
+        match &self.source {
+            BufferedReadSource::Selected(selection) => selection.memory_pool(),
+            BufferedReadSource::Deferred { pool, .. } => pool,
+        }
+    }
+
     /// Frontier of the exact catalog/graph publication selected at open.
     pub fn frontier(&self) -> CommitSeq {
         self.published.published_at

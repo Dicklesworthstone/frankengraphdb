@@ -10,7 +10,8 @@ pub use stream::{
     AuthorizedAggregateCursor, AuthorizedAggregateOrderExecution, AuthorizedAggregateSpoolCursor,
     AuthorizedAsyncAggregateCursor, AuthorizedAsyncRowCursor, AuthorizedBufferedError,
     AuthorizedBufferedGraphOutput, AuthorizedBufferedOutputGuard, AuthorizedBufferedQueryRow,
-    AuthorizedBufferedReadSource, AuthorizedBufferedRowCursor, AuthorizedDifferenceCursor,
+    AuthorizedBufferedReadSource, AuthorizedBufferedReadStatement,
+    AuthorizedBufferedReadTransaction, AuthorizedBufferedRowCursor, AuthorizedDifferenceCursor,
     AuthorizedDifferenceExecution, AuthorizedOrderExecution, AuthorizedOrderedReadSession,
     AuthorizedRowCursor, AuthorizedSendAggregateCursor, AuthorizedSendRowCursor,
     AuthorizedSortLimits, AuthorizedSpoolCursor,
@@ -211,6 +212,62 @@ fn result_rows(
     Ok(((result, snapshot_seq), count))
 }
 
+// Both a per-execution session and an explicit transaction prepare through
+// this boundary. The caller supplies its existing live ledger; preparation
+// cannot verify a token again or mint a fresh input allowance.
+fn prepare_read<R: GraphSymbolResolver, C: FnMut() -> u64>(
+    owner: Arc<()>,
+    branch: &str,
+    resolver: &mut R,
+    execution: &RefCell<Execution<'_, '_, C>>,
+    text: &str,
+    params: &GqlParameters,
+) -> Result<AuthorizedPreparedRead, QueryError> {
+    admit_text_input(&mut execution.borrow_mut(), text, params)?;
+    prepare_admitted_read(owner, branch, resolver, execution, text, params)
+}
+
+fn prepare_admitted_read<R: GraphSymbolResolver, C: FnMut() -> u64>(
+    owner: Arc<()>,
+    branch: &str,
+    resolver: &mut R,
+    execution: &RefCell<Execution<'_, '_, C>>,
+    text: &str,
+    params: &GqlParameters,
+) -> Result<AuthorizedPreparedRead, QueryError> {
+    let lowered = fgdb_gql::GqlMapArgumentText::lower_fields(text, params);
+    let (text, params) = lowered
+        .as_ref()
+        .map_or((text, params), |(lowered, derived)| {
+            (lowered.text(), derived)
+        });
+    let selector = PreparedGraphBranchText::prepare(text).map_err(selector_error)?;
+    let selected = selector.bind_parameters(params).map_err(selector_error)?;
+    check_branch(&selected, branch)?;
+    refuse_element_identity(selected.statement())?;
+    execution.borrow_mut().checkpoint()?;
+    let native = PreparedNativeRead::prepare(
+        selected.statement(),
+        selected.parameters(),
+        BorrowedResolver(resolver),
+    );
+    execution.borrow_mut().checkpoint()?;
+    let native = native?;
+    let lowered = lowered.map(|(lowered, _)| Arc::new(lowered));
+    let parameter_schema = lowered.as_ref().map(|lowered| {
+        lowered
+            .field_parameter_schema(native.parameter_schema())
+            .into_boxed_slice()
+    });
+    Ok(AuthorizedPreparedRead {
+        owner,
+        selector: Arc::new(selector),
+        native: Arc::new(native),
+        lowered,
+        parameter_schema,
+    })
+}
+
 impl<R: GraphSymbolResolver, C: FnMut() -> u64, B> AuthorizedReadSession<'_, R, C, B> {
     // Typed composition errors retain the SAME permit, lifecycle, post-error
     // validity check and delivery boundary. The mapper changes only the error
@@ -325,41 +382,8 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64, B> AuthorizedReadSession<'_, R, 
             cx,
             None,
             |_, branch, _, resolver, _, execution| {
-                admit_text_input(&mut execution.borrow_mut(), text, params)?;
-                let lowered = fgdb_gql::GqlMapArgumentText::lower_fields(text, params);
-                let (text, params) = lowered
-                    .as_ref()
-                    .map_or((text, params), |(lowered, derived)| {
-                        (lowered.text(), derived)
-                    });
-                let selector = PreparedGraphBranchText::prepare(text).map_err(selector_error)?;
-                let selected = selector.bind_parameters(params).map_err(selector_error)?;
-                check_branch(&selected, branch)?;
-                refuse_element_identity(selected.statement())?;
-                execution.borrow_mut().checkpoint()?;
-                let native = PreparedNativeRead::prepare(
-                    selected.statement(),
-                    selected.parameters(),
-                    BorrowedResolver(resolver),
-                );
-                execution.borrow_mut().checkpoint()?;
-                let native = native?;
-                let lowered = lowered.map(|(lowered, _)| Arc::new(lowered));
-                let parameter_schema = lowered.as_ref().map(|lowered| {
-                    lowered
-                        .field_parameter_schema(native.parameter_schema())
-                        .into_boxed_slice()
-                });
-                Ok((
-                    AuthorizedPreparedRead {
-                        owner,
-                        selector: Arc::new(selector),
-                        native: Arc::new(native),
-                        lowered,
-                        parameter_schema,
-                    },
-                    0,
-                ))
+                prepare_read(owner, branch, resolver, execution, text, params)
+                    .map(|prepared| (prepared, 0))
             },
             |error| error,
             terminal,

@@ -1106,6 +1106,13 @@ impl<V: Vfs + Clone> BufferedRootSelection<V> {
         &self.decoded.root
     }
 
+    /// The physical pool already retaining this selected root's metadata.
+    /// Catalog and other publication-owned copies can reserve from the same
+    /// budget before graph payload admission starts.
+    pub fn memory_pool(&self) -> &MemoryPool {
+        self.decoded.metadata.pool()
+    }
+
     pub async fn into_partition(
         self,
         cx: &impl BufferedReadCx,

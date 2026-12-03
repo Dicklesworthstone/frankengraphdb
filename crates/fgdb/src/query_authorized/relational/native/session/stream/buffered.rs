@@ -42,6 +42,10 @@ mod output;
 pub use output::AuthorizedBufferedGraphOutput;
 pub(super) use output::OutputAccess;
 
+#[path = "buffered/transaction.rs"]
+mod transaction;
+pub use transaction::{AuthorizedBufferedReadStatement, AuthorizedBufferedReadTransaction};
+
 /// Typed refusal at the authorized buffered boundary. Query/credential failures
 /// retain the canonical QueryError; opening, catalog and cold storage failures
 /// remain distinguishable and are never represented as missing graph rows.
@@ -1212,87 +1216,132 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
             last_now_ms,
             ..
         } = state;
-        let returned = Arc::new(Mutex::new(None));
-        let mut guard = ReturnGuard {
-            pin: view,
-            returned: Some(returned.clone()),
-            armed: true,
-        };
-        let mut open = |clock: &'q mut C, last_now_ms: &'q mut u64| {
-            let backend = guard.pin.as_ref().ok_or(QueryError::Authorization(
-                AuthorizationError::ExecutionStopped,
-            ))?;
-            let now = clock();
-            if now < *last_now_ms {
-                return Err(
-                    QueryError::Authorization(AuthorizationError::ClockWentBackwards).into(),
-                );
-            }
-            *last_now_ms = now;
-            let permit = capability
-                .begin_read_at(branch, now)
-                .map_err(QueryError::Authorization)?;
-            let execution = Shared(Arc::new(Mutex::new(Some(Execution::tracking(
-                cx,
-                permit,
-                clock,
-                last_now_ms,
-            )))));
-            execution.borrow_mut().checkpoint()?;
-            let selected = (|| {
+        let branch = branch.as_str();
+        open_stream(
+            owner,
+            view,
+            resolver,
+            branch,
+            *policy,
+            cx,
+            prepared,
+            params,
+            true,
+            graph_output,
+            None,
+            move || {
+                let now = clock();
+                if now < *last_now_ms {
+                    return Err(QueryError::Authorization(
+                        AuthorizationError::ClockWentBackwards,
+                    ));
+                }
+                *last_now_ms = now;
+                let permit = capability
+                    .begin_read_at(branch, now)
+                    .map_err(QueryError::Authorization)?;
+                Ok(Shared(Arc::new(Mutex::new(Some(Execution::tracking(
+                    cx,
+                    permit,
+                    clock,
+                    last_now_ms,
+                ))))))
+            },
+        )
+    }
+}
+
+// The physical opener is shared by fresh-per-execution sessions and a
+// transaction's exclusive ledger loan. Only the caller constructs authority.
+#[allow(clippy::too_many_arguments)]
+fn open_stream<'q, R, C, V>(
+    owner: &Arc<()>,
+    view: &'q mut Option<AuthorizedBufferedReadSource<V>>,
+    resolver: &R,
+    branch: &str,
+    policy: GqlQueryPolicy,
+    cx: &'q QueryCx,
+    prepared: &AuthorizedPreparedRead,
+    params: &GqlParameters,
+    admit_parameters: bool,
+    graph_output: bool,
+    completion: Option<output::OutputCompletion>,
+    make_execution: impl FnOnce() -> Result<Shared<'q, C>, QueryError>,
+) -> Result<AuthorizedBufferedRowCursor<'q, V, C>, AuthorizedBufferedError>
+where
+    R: GraphSymbolResolver,
+    C: FnMut() -> u64 + Send + 'q,
+    V: Vfs + Clone + 'q,
+{
+    let returned = Arc::new(Mutex::new(None));
+    let mut guard = ReturnGuard {
+        pin: view,
+        returned: Some(returned.clone()),
+        armed: true,
+    };
+    let outcome: Result<_, AuthorizedBufferedError> = (|| {
+        let backend = guard.pin.as_ref().ok_or(QueryError::Authorization(
+            AuthorizationError::ExecutionStopped,
+        ))?;
+        let execution = make_execution()?;
+        execution.borrow_mut().checkpoint()?;
+        let selected = (|| {
+            if admit_parameters {
                 prepared.admit_input(owner, params, &mut execution.borrow_mut())?;
-                let selected = prepared
-                    .selector
-                    .bind_parameters(params)
-                    .map_err(selector_error)?;
-                check_branch(&selected, branch)?;
-                let params = prepared.parameters(selected.parameters())?;
-                bind(
-                    &prepared.native,
-                    &params,
-                    backend.at,
-                    capability.predicates(),
-                )
-            })();
-            execution.borrow_mut().checkpoint()?;
-            let (plan, columns) = selected?;
-            let at = backend.at;
-            let output = if graph_output {
-                Some(output::access(
-                    resolver,
-                    &backend.view,
-                    returned.clone(),
-                    execution.clone(),
-                    cx,
-                    at,
-                    *policy,
-                )?)
-            } else {
-                None
-            };
-            let (inner, metadata) = plan.open(guard.pin, &returned, cx, &execution, *policy)?;
-            Ok((inner, execution, columns, at, metadata, output))
+            } else if !Arc::ptr_eq(owner, &prepared.owner) {
+                return Err(QueryError::Authorization(AuthorizationError::WrongAuthority).into());
+            }
+            let selected = prepared
+                .selector
+                .bind_parameters(params)
+                .map_err(selector_error)?;
+            check_branch(&selected, branch)?;
+            let params = prepared.parameters(selected.parameters())?;
+            bind(
+                &prepared.native,
+                &params,
+                backend.at,
+                execution.borrow().permit.predicates(),
+            )
+        })();
+        execution.borrow_mut().checkpoint()?;
+        let (plan, columns) = selected?;
+        let at = backend.at;
+        let output = if graph_output {
+            Some(output::access(
+                resolver,
+                &backend.view,
+                returned.clone(),
+                execution.clone(),
+                cx,
+                at,
+                policy,
+                completion,
+            )?)
+        } else {
+            None
         };
-        let outcome: Result<_, AuthorizedBufferedError> = open(clock, last_now_ms);
-        match outcome {
-            Ok((inner, execution, columns, at, metadata, output)) => {
-                guard.armed = false;
-                Ok(AuthorizedBufferedRowCursor {
-                    inner: Some(inner),
-                    graph_output: output,
-                    guard,
-                    execution,
-                    cx,
-                    columns,
-                    at,
-                    state: VertexScanState::Open,
-                    _metadata: metadata,
-                })
-            }
-            Err(error) => {
-                guard.armed = error.terminal();
-                Err(error)
-            }
+        let (inner, metadata) = plan.open(guard.pin, &returned, cx, &execution, policy)?;
+        Ok((inner, execution, columns, at, metadata, output))
+    })();
+    match outcome {
+        Ok((inner, execution, columns, at, metadata, output)) => {
+            guard.armed = false;
+            Ok(AuthorizedBufferedRowCursor {
+                inner: Some(inner),
+                graph_output: output,
+                guard,
+                execution,
+                cx,
+                columns,
+                at,
+                state: VertexScanState::Open,
+                _metadata: metadata,
+            })
+        }
+        Err(error) => {
+            guard.armed = error.terminal();
+            Err(error)
         }
     }
 }

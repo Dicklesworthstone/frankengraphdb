@@ -26,7 +26,10 @@ use fgdb_gql::{
     GraphPatternFactorExecution, PreparedGraphPatternFactors,
 };
 use fgdb_types::{CanonicalScalar, CommitSeq, EId, QueryCx, VId};
-use fgdb_warden::{Authority, CapabilityToken, ExecutionPermit, PlannerPredicates, ReadAccess};
+use fgdb_warden::{
+    Authority, CapabilityToken, Error as AuthorizationError, ExecutionPermit, PlannerPredicates,
+    ReadAccess,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -51,12 +54,13 @@ pub use relational::{
     AuthorizedAggregateCursor, AuthorizedAggregateOrderExecution, AuthorizedAggregateSpoolCursor,
     AuthorizedAsyncAggregateCursor, AuthorizedAsyncRowCursor, AuthorizedBeaconIndex,
     AuthorizedBufferedError, AuthorizedBufferedGraphOutput, AuthorizedBufferedOutputGuard,
-    AuthorizedBufferedQueryRow, AuthorizedBufferedReadSource, AuthorizedBufferedRowCursor,
-    AuthorizedDifferenceCursor, AuthorizedDifferenceExecution, AuthorizedOrderExecution,
-    AuthorizedOrderedReadSession, AuthorizedPreparedFnxCall, AuthorizedPreparedRead,
-    AuthorizedReadOutput, AuthorizedReadSession, AuthorizedReadTransaction, AuthorizedRowCursor,
-    AuthorizedSealedReadSession, AuthorizedSendAggregateCursor, AuthorizedSendRowCursor,
-    AuthorizedSortLimits, AuthorizedSpoolCursor,
+    AuthorizedBufferedQueryRow, AuthorizedBufferedReadSource, AuthorizedBufferedReadStatement,
+    AuthorizedBufferedReadTransaction, AuthorizedBufferedRowCursor, AuthorizedDifferenceCursor,
+    AuthorizedDifferenceExecution, AuthorizedOrderExecution, AuthorizedOrderedReadSession,
+    AuthorizedPreparedFnxCall, AuthorizedPreparedRead, AuthorizedReadOutput, AuthorizedReadSession,
+    AuthorizedReadTransaction, AuthorizedRowCursor, AuthorizedSealedReadSession,
+    AuthorizedSendAggregateCursor, AuthorizedSendRowCursor, AuthorizedSortLimits,
+    AuthorizedSpoolCursor,
 };
 
 pub(crate) use admission::{ADMITTED_BYTES, AdmittedCache};
@@ -76,12 +80,79 @@ type Edge<'a> = (
     &'a [(PropertyKeyId, fgdb_types::CanonicalPropertyValue)],
 );
 
+// A statement may exclusively borrow a transaction's original ledger. The
+// interface erases only the issuer lifetime, never its counters or stopped
+// state; no new capability verification or allowance is involved.
+trait ReadPermitLedger: Send {
+    fn predicates(&self) -> &PlannerPredicates;
+    fn usage(&self) -> fgdb_warden::Usage;
+    fn checkpoint_at(&mut self, now_ms: u64) -> Result<(), AuthorizationError>;
+    fn charge_work_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError>;
+    fn charge_nodes_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError>;
+    fn charge_rows_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError>;
+}
+
+impl ReadPermitLedger for ExecutionPermit<'_, ReadAccess> {
+    fn predicates(&self) -> &PlannerPredicates {
+        self.predicates()
+    }
+    fn usage(&self) -> fgdb_warden::Usage {
+        self.usage()
+    }
+    fn checkpoint_at(&mut self, now_ms: u64) -> Result<(), AuthorizationError> {
+        self.checkpoint_at(now_ms)
+    }
+    fn charge_work_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError> {
+        self.charge_work_at(now_ms, units)
+    }
+    fn charge_nodes_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError> {
+        self.charge_nodes_at(now_ms, units)
+    }
+    fn charge_rows_at(&mut self, now_ms: u64, units: u64) -> Result<(), AuthorizationError> {
+        self.charge_rows_at(now_ms, units)
+    }
+}
+
+enum ReadPermit<'a> {
+    Owned(ExecutionPermit<'a, ReadAccess>),
+    Borrowed(&'a mut dyn ReadPermitLedger),
+}
+
+impl<'a> ReadPermit<'a> {
+    fn into_owned(self) -> ExecutionPermit<'a, ReadAccess> {
+        match self {
+            Self::Owned(permit) => permit,
+            Self::Borrowed(_) => unreachable!("only an owning execution returns its permit"),
+        }
+    }
+}
+
+impl<'a> core::ops::Deref for ReadPermit<'a> {
+    type Target = dyn ReadPermitLedger + 'a;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(permit) => permit,
+            Self::Borrowed(permit) => *permit,
+        }
+    }
+}
+
+impl core::ops::DerefMut for ReadPermit<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(permit) => permit,
+            Self::Borrowed(permit) => *permit,
+        }
+    }
+}
+
 // The sole live permit spans source admission, evaluation and final delivery.
 // RefCell permits sequential callbacks to share it, never concurrent borrowing
 // or independent per-operand allowance resets. Neither it nor its data escapes.
 struct Execution<'cx, 'permit, Clock> {
     cx: &'cx QueryCx,
-    permit: ExecutionPermit<'permit, ReadAccess>,
+    permit: ReadPermit<'permit>,
     clock: Clock,
     // Pull cursors borrow the actual clock type so a Send clock can remain
     // Send across suspension. The session still remembers every sampled time.
@@ -133,6 +204,14 @@ thread_local! {
 
 impl<'cx, 'permit, Clock: FnMut() -> u64> Execution<'cx, 'permit, Clock> {
     fn new(cx: &'cx QueryCx, permit: ExecutionPermit<'permit, ReadAccess>, clock: Clock) -> Self {
+        Self::with_permit(cx, ReadPermit::Owned(permit), clock)
+    }
+
+    fn borrowed(cx: &'cx QueryCx, permit: &'permit mut dyn ReadPermitLedger, clock: Clock) -> Self {
+        Self::with_permit(cx, ReadPermit::Borrowed(permit), clock)
+    }
+
+    fn with_permit(cx: &'cx QueryCx, permit: ReadPermit<'permit>, clock: Clock) -> Self {
         Self {
             cx,
             permit,
@@ -160,6 +239,18 @@ impl<'cx, 'permit, Clock: FnMut() -> u64> Execution<'cx, 'permit, Clock> {
         Self {
             clock_floor: Some(floor),
             ..Self::new(cx, permit, clock)
+        }
+    }
+
+    fn tracking_borrowed(
+        cx: &'cx QueryCx,
+        permit: &'permit mut dyn ReadPermitLedger,
+        clock: Clock,
+        floor: &'cx mut u64,
+    ) -> Self {
+        Self {
+            clock_floor: Some(floor),
+            ..Self::borrowed(cx, permit, clock)
         }
     }
     /// The time a charge is judged at: the newest sample while the host's
