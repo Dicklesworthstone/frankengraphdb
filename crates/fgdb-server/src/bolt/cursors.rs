@@ -79,6 +79,13 @@ impl<T> Cursors<T> {
         Ok(())
     }
 
+    /// Reserve no state: a checked output callback may admit this exact ID
+    /// into its RUN metadata before insert publishes the completed result.
+    pub(super) fn admitted_qid(&self) -> Result<i64, Failure> {
+        self.check_admission()?;
+        self.next_qid()
+    }
+
     fn admit_bytes(&self, bytes: usize) -> Result<usize, Failure> {
         self.retained_bytes
             .checked_add(bytes)
@@ -142,6 +149,22 @@ impl<T> Cursors<T> {
 }
 
 impl Cursors<Pending<'_>> {
+    /// Attach only after every fallible result admission succeeds. The caller
+    /// keeps the original answer owner alive until this exact transfer, so a
+    /// refused insertion cannot refund separately owned RUN metadata early.
+    pub(super) fn retain_cold_output(
+        &mut self,
+        qid: i64,
+        retained: crate::execute::buffered::BufferedOutput,
+    ) {
+        let (pending, _) = self
+            .results
+            .get_mut(&qid)
+            .expect("successful cold insertion retained its cursor");
+        assert!(pending.retained.is_none(), "cold output already retained");
+        pending.retained = Some(retained);
+    }
+
     /// Fill the fixed scalar slots reserved by the write-output callback.
     /// No payload allocation can grow after native authority is released.
     /// Zero counters are removed without shrinking the retained capacity
@@ -250,10 +273,10 @@ impl<'s> Connection<'s> {
         let (id, pending, bytes) = transaction.cursors.take(qid)?;
         self.pending = Some(pending);
         let outcome = self.pull_pending(cx, io, n, discard).await;
-        // On error, drop this result. handle() drops all remaining cursors
-        // and the pinned transaction before entering FAILED.
-        if let Some(pending) = self.pending.take()
-            && outcome.is_ok()
+        // On error or cancellation, keep the active result occupied until
+        // handle()/RESET retires transport capacity before its cold guard.
+        if outcome.is_ok()
+            && let Some(pending) = self.pending.take()
         {
             self.transaction
                 .as_mut()

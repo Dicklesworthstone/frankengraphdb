@@ -44,7 +44,9 @@
 //!   and flush, including delayed PULLs and partial writes. This is the existing
 //!   cooperative Warden fence, not durable audit or revocation evidence.
 //! - Fixed cold mounts use their configured Source/Ordered read policy for
-//!   autocommit results, including nested nodes, relationships and paths.
+//!   autocommit and explicit read transactions, including nested nodes,
+//!   relationships and paths. BEGIN pins the publication and one cumulative
+//!   permit across RUNs; each result retains its own query slots.
 //!   Metadata hydration keeps the original execution permit, exact snapshot
 //!   and catalog. Output charges and admission slots survive through the
 //!   final physical flush.
@@ -377,6 +379,9 @@ struct Pending<'s> {
     /// A deferred autocommit or the summary of its already-admitted rows.
     /// Only the deferred state can execute; partial delivery retains completion.
     write: Option<autocommit::PendingWrite>,
+    /// Cold transaction results own their admission independently of the
+    /// active delivery slot. Payload fields must drop before this charge.
+    retained: Option<crate::execute::buffered::BufferedOutput>,
 }
 
 enum TransactionSession<'s> {
@@ -384,6 +389,9 @@ enum TransactionSession<'s> {
         owner: Box<fgdb::AuthorizedReadTransaction<'s, crate::Symbols, fn() -> u64>>,
         generation: Generation,
         symbols: crate::Symbols,
+    },
+    ColdRead {
+        owner: crate::execute::buffered::BufferedReadTransaction<'s>,
     },
     Write {
         owner: Box<AuthorizedWriteTransaction<'s, fn() -> u64>>,
@@ -396,7 +404,12 @@ impl TransactionSession<'_> {
     fn generation(&self) -> Generation {
         match self {
             Self::Read { generation, .. } | Self::Write { generation, .. } => generation.clone(),
+            Self::ColdRead { owner } => owner.generation(),
         }
+    }
+
+    fn is_cold(&self) -> bool {
+        matches!(self, Self::ColdRead { .. })
     }
 }
 
@@ -535,8 +548,8 @@ struct Connection<'s> {
     /// retained through final metadata after PULL/COMMIT consumes its owner.
     output_database: Option<&'s Served>,
     output_generation: Option<Generation>,
-    /// One cold autocommit result, retained across partial PULLs and through
-    /// the final physical flush. Explicit transactions keep their own owners.
+    /// A cold autocommit or completed transaction result stays admitted
+    /// through its final physical flush. Live cursors own their guards.
     buffered_output: Option<crate::execute::buffered::BufferedOutput>,
     id: u64,
 }
@@ -548,16 +561,32 @@ impl<'s> Connection<'s> {
             .map(|(database, token)| (&database.authority, token))
     }
 
+    fn has_cold_output(&self) -> bool {
+        self.buffered_output.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.retained.is_some())
+            || self
+                .transaction
+                .as_ref()
+                .is_some_and(|transaction| transaction.session.is_cold())
+    }
+
     /// Final PULL may retire Pending while its last records remain in io.out.
     /// Keep their cold reservation and execution slots until the transport
     /// has completed the same authority- and generation-checked flush.
     async fn flush(&mut self, cx: &Cx, io: &mut Io) -> Result<(), Closed> {
         io.flush(cx, self.output_authority(), self.output_generation.as_ref())
             .await?;
-        if self.pending.is_none() && self.buffered_output.is_some() {
+        if self.has_cold_output() {
             // The transport normally clears, but retains, its allocation.
-            // Cold output must free that capacity before refunding its pool.
+            // Free cold capacity even after a partial transaction PULL: a
+            // later refused RUN can drop the taken transaction and all its
+            // cursor guards before returning to handle().
             io.out = Vec::new();
+        }
+        if self.pending.is_none() {
             self.buffered_output = None;
         }
         Ok(())
@@ -569,11 +598,11 @@ impl<'s> Connection<'s> {
         self.output_generation = None;
         match request {
             Request::Goodbye => {
-                self.pending = None;
-                self.transaction = None;
-                if self.buffered_output.is_some() {
+                if self.has_cold_output() {
                     io.out = Vec::new();
                 }
+                self.pending = None;
+                self.transaction = None;
                 self.buffered_output = None;
                 return true;
             }
@@ -586,11 +615,11 @@ impl<'s> Connection<'s> {
             }
             Request::Reset => {
                 self.failed = false;
-                self.pending = None;
-                self.transaction = None;
-                if self.buffered_output.is_some() {
+                if self.has_cold_output() {
                     io.out = Vec::new();
                 }
+                self.pending = None;
+                self.transaction = None;
                 self.buffered_output = None;
                 io.respond(&Response::Success(Vec::new()));
                 return false;
@@ -686,14 +715,19 @@ impl<'s> Connection<'s> {
                 ))
             }
             Request::Commit => self.commit_transaction(cx).await,
-            Request::Rollback => match self.transaction.take() {
-                Some(transaction) => {
-                    self.output_database = Some(transaction.db);
-                    self.pending = None;
-                    Ok(Vec::new())
+            Request::Rollback => {
+                if self.has_cold_output() {
+                    io.out = Vec::new();
                 }
-                None => Err(Failure::invalid("ROLLBACK outside a transaction")),
-            },
+                match self.transaction.take() {
+                    Some(transaction) => {
+                        self.output_database = Some(transaction.db);
+                        self.pending = None;
+                        Ok(Vec::new())
+                    }
+                    None => Err(Failure::invalid("ROLLBACK outside a transaction")),
+                }
+            }
             Request::Route { routing, extra, .. } => self.route(io, &routing, &extra),
             Request::Hello { .. }
             | Request::Logon { .. }
@@ -708,8 +742,12 @@ impl<'s> Connection<'s> {
             Err(refusal) => {
                 // A failure ends any transaction and drops buffered rows.
                 self.failed = true;
+                if self.has_cold_output() {
+                    io.out = Vec::new();
+                }
                 self.pending = None;
                 self.transaction = None;
+                self.buffered_output = None;
                 if refusal.generation_independent {
                     self.output_generation = None;
                 }
@@ -916,6 +954,9 @@ impl<'s> Connection<'s> {
                     .close(&crate::query_cx(&contexts))
                     .map_err(|error| Failure::from_refusal(query_refusal(error)))?
             }
+            TransactionSession::ColdRead { owner } => {
+                owner.close(cx).map_err(Failure::from_refusal)?
+            }
             TransactionSession::Write { owner, .. } => {
                 let mut guard = transaction
                     .db
@@ -1119,6 +1160,7 @@ impl<'s> Connection<'s> {
                             seq: None,
                             generation: generation.clone(),
                             write: Some(autocommit::PendingWrite::Completed(summary)),
+                            retained: None,
                         },
                         retained,
                     )?;
@@ -1256,6 +1298,11 @@ impl<'s> Connection<'s> {
                     )
                     .await;
             }
+            if transaction.session.is_cold() {
+                return self
+                    .run_cold_read_transaction_statement(cx, transaction, query, wire, &arguments)
+                    .await;
+            }
             return self.run_read_transaction_statement(cx, transaction, query, wire, &arguments);
         }
         // Retain the legacy standalone schema response's lack of a bookmark.
@@ -1341,6 +1388,7 @@ impl<'s> Connection<'s> {
                 seq: (!schema_metadata).then_some(selected),
                 generation,
                 write: None,
+                retained: None,
             },
         )?;
         debug_assert!(qid.is_none(), "autocommit has no transaction cursor");
@@ -1365,6 +1413,11 @@ impl<'s> Connection<'s> {
         let Some(pending) = self.pending.as_mut() else {
             return Err(Failure::invalid("no result to PULL or DISCARD"));
         };
+        if pending.retained.is_some() && self.buffered_output.is_some() {
+            return Err(Failure::invalid(
+                "the previous cold result must finish its physical flush",
+            ));
+        }
         let db = pending.db;
         self.output_database = Some(db);
         pending
@@ -1404,7 +1457,12 @@ impl<'s> Connection<'s> {
         if !pending.rows.is_empty() {
             return Ok(vec![("has_more".to_owned(), Value::Bool(true))]);
         }
-        let pending = self.pending.take().expect("checked above");
+        let mut pending = self.pending.take().expect("checked above");
+        if let Some(retained) = pending.retained.take() {
+            // A completed cursor leaves the map before its last records and
+            // summary reach the socket. Keep its reservation until flush().
+            self.buffered_output = Some(retained);
+        }
         match pending.write {
             Some(autocommit::PendingWrite::Completed(summary)) => return Ok(summary),
             Some(autocommit::PendingWrite::Deferred(_)) => {

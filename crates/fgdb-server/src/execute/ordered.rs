@@ -727,7 +727,29 @@ impl<'q> OrderedExecution<'q> {
 }
 
 impl<'q> OrderedCursor<'q> {
-    fn into_graph_output(
+    pub(super) fn buffered_rows(
+        native: fgdb::AuthorizedSpoolCursor<'q, File, BufferedSource>,
+        generation: Generation,
+    ) -> Self {
+        Self {
+            native: OrderSource::BufferedRows(native),
+            generation,
+            failed: false,
+        }
+    }
+
+    pub(super) fn buffered_aggregate(
+        native: fgdb::AuthorizedAggregateSpoolCursor<'q, File, BufferedSource>,
+        generation: Generation,
+    ) -> Self {
+        Self {
+            native: OrderSource::BufferedAggregate(native),
+            generation,
+            failed: false,
+        }
+    }
+
+    pub(super) fn into_graph_output(
         self,
     ) -> Result<fgdb::AuthorizedBufferedGraphOutput<'q, UnixVfs>, Refusal> {
         self.generation.check().map_err(Refusal::from)?;
@@ -770,7 +792,7 @@ impl<'q> OrderedCursor<'q> {
         self.next_with_copies(None).await
     }
 
-    async fn next_collected(
+    pub(super) async fn next_collected(
         &mut self,
         query: &QueryCx,
         copies: &mut super::buffered::CopyAllowance,

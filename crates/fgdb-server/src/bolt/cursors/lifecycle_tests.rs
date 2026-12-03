@@ -94,6 +94,7 @@ fn buffer(cx: &Cx, client: &mut Connection<'_>, values: &[i64]) -> i64 {
         seq: Some(transaction.seq),
         generation: transaction.session.generation(),
         write: None,
+        retained: None,
     };
     client.buffer_result(cx, pending).unwrap().unwrap()
 }

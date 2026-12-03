@@ -15,6 +15,19 @@ pub(super) async fn begin<'s>(
         .db
         .enter()
         .map_err(|error| Failure::from_refusal(error.into()))?;
+    if let Some(fixed) = db.db.fixed_buffered() {
+        let generation = crate::execute::ordered::ordered_generation(db, token)
+            .map_err(Failure::from_refusal)?;
+        *output_generation = Some(generation.clone());
+        causal::require_frontier(fixed.publication.frontier(), minimum)?;
+        let owner =
+            crate::execute::buffered::BufferedReadTransaction::begin(cx, db, token, generation)
+                .map_err(Failure::from_refusal)?
+                .await
+                .map_err(Failure::from_refusal)?;
+        let basis = owner.basis();
+        return Ok((TransactionSession::ColdRead { owner }, basis));
+    }
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let (view, generation) = db
         .db
@@ -61,6 +74,97 @@ pub(super) async fn begin<'s>(
 }
 
 impl<'s> Connection<'s> {
+    pub(super) async fn run_cold_read_transaction_statement(
+        &mut self,
+        cx: &Cx,
+        mut transaction: Transaction<'s>,
+        text: &str,
+        wire: Vec<(String, WireValue)>,
+        parameters: &GqlParameters,
+    ) -> Result<Map, Failure> {
+        let db = transaction.db;
+        let generation = transaction.session.generation();
+        let _operation = generation
+            .enter()
+            .map_err(|error| Failure::from_refusal(error.into()))?;
+        let TransactionSession::ColdRead { owner } = &mut transaction.session else {
+            unreachable!("cold read owner selected");
+        };
+        if owner.completed_statements() >= db.max_statements as u64 {
+            return Err(Failure::from_refusal(Refusal::new(
+                ErrorCode::Budget,
+                "the explicit transaction statement limit was exceeded",
+            )));
+        }
+        Execute {
+            mode: ExecuteMode::Read,
+            statement: text.to_owned(),
+            parameters: wire,
+        }
+        .encode()
+        .map_err(|error| Failure::invalid(error.to_string()))?;
+        let qid = transaction.cursors.admitted_qid()?;
+        let mut answer = owner
+            .collect(
+                cx,
+                db,
+                text,
+                parameters,
+                autocommit::cold::Collector {
+                    database: &transaction.name,
+                    max_frame_len: self.server.limits.max_frame_len as usize,
+                    qid: Some(qid),
+                },
+            )
+            .map_err(Failure::from_refusal)?
+            .await
+            .map_err(|refusal| {
+                if refusal.code == ErrorCode::Statement && looks_like_write(text) {
+                    read_only()
+                } else {
+                    Failure::from_refusal(refusal)
+                }
+            })?;
+        generation
+            .check()
+            .map_err(|error| Failure::from_refusal(error.into()))?;
+        // Keep the answer's physical allowance alive until insertion has
+        // admitted every retained row and the already-validated RUN metadata.
+        // Its collector admitted the database copy under the same permit.
+        let database = transaction.name.clone();
+        let retained = answer
+            .output
+            .retained_bytes
+            .checked_add(std::mem::size_of::<Pending<'_>>())
+            .and_then(|bytes| bytes.checked_add(database.capacity()))
+            .ok_or_else(|| {
+                Failure::from_refusal(Refusal::new(
+                    ErrorCode::Budget,
+                    "Bolt transaction retained-result budget exceeded",
+                ))
+            })?;
+        let metadata = std::mem::take(&mut answer.output.metadata);
+        let rows = std::mem::take(&mut answer.output.rows);
+        let inserted = transaction.cursors.insert(
+            Pending {
+                rows,
+                database,
+                db,
+                seq: Some(transaction.seq),
+                generation,
+                write: None,
+                retained: None,
+            },
+            retained,
+        )?;
+        debug_assert_eq!(inserted, qid);
+        // Infallible after insertion: a refused RUN cannot release the cold
+        // guard while separately owned metadata is still waiting to drop.
+        transaction.cursors.retain_cold_output(qid, answer.retained);
+        self.transaction = Some(transaction);
+        Ok(metadata)
+    }
+
     pub(super) fn run_read_transaction_statement(
         &mut self,
         cx: &Cx,
@@ -132,6 +236,7 @@ impl<'s> Connection<'s> {
                         seq: Some(transaction.seq),
                         generation: generation.clone(),
                         write: None,
+                        retained: None,
                     },
                     retained,
                 )?;

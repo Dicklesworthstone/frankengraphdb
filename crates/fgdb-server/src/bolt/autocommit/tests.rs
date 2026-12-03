@@ -891,6 +891,15 @@ async fn fixed_cold_database(
     name: &str,
     policy: crate::BufferedDefaultRead,
 ) -> (Server, Server, CapabilityToken) {
+    fixed_cold_database_with_slots(cx, name, policy, 1).await
+}
+
+async fn fixed_cold_database_with_slots(
+    cx: &Cx,
+    name: &str,
+    policy: crate::BufferedDefaultRead,
+    slots: usize,
+) -> (Server, Server, CapabilityToken) {
     use asupersync::security::key::AuthKey;
     use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
     use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
@@ -970,7 +979,7 @@ async fn fixed_cold_database(
     let directory = path.join("cold-bolt-scratch");
     asupersync::fs::create_dir(&directory).await.unwrap();
     let mut order = crate::OrderedReadConfig::new(&directory);
-    order.max_concurrent = 1;
+    order.max_concurrent = slots;
     order.memory_bytes = 64 * 1024;
     order.sort.run_rows = 2;
     order.sort.group_capacity = 2;
@@ -987,7 +996,7 @@ async fn fixed_cold_database(
     let mut config = crate::DatabaseConfig::new("test", keys, AuthKey::from_seed(791));
     let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
     buffered.default_reads = policy;
-    buffered.max_concurrent = 1;
+    buffered.max_concurrent = slots;
     config.buffered_reads = Some(buffered);
     config.buffered_read_only = true;
     // Source policy must remain Source even with trusted scratch available.
@@ -1281,7 +1290,12 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
                 .await
                 .unwrap();
             finish_cold_read(&root, &mut client).await;
-            assert!(client.begin(&root, &cold_options(3)).await.is_err());
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            let closed = client.commit_transaction(&root).await.unwrap();
+            assert_eq!(
+                get(&closed, "bookmark").and_then(Value::as_str),
+                Some("fgdb:test:3")
+            );
             assert!(client.transaction.is_none());
             assert_eq!(pool.used(), baseline);
             server.finish_shutdown(&root).await;
@@ -1856,4 +1870,593 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
     })
     .expect_err("control failure wins before result allocation");
     assert_eq!(refusal.code, ErrorCode::Cancelled);
+}
+
+fn cold_messages(wire: &Io) -> Vec<Value> {
+    let mut decoder = Dechunker::new(1 << 20);
+    decoder.push(&wire.out);
+    let mut messages = Vec::new();
+    while let Some(message) = decoder.next_message().unwrap() {
+        messages.push(fgdb_bolt::packstream::decode(&message).unwrap());
+    }
+    messages
+}
+
+fn cold_records(wire: &Io) -> Vec<Vec<Value>> {
+    cold_messages(wire)
+        .into_iter()
+        .filter_map(|message| match message {
+            Value::Struct {
+                tag: 0x71,
+                mut fields,
+            } => {
+                assert_eq!(fields.len(), 1);
+                match fields.pop().unwrap() {
+                    Value::List(row) => Some(row),
+                    _ => panic!("RECORD must contain its field list"),
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn cold_transaction_run(
+    cx: &Cx,
+    client: &mut Connection<'_>,
+    wire: &mut Io,
+    statement: &str,
+) -> i64 {
+    let metadata = client.run(cx, statement, &vec![], &vec![]).await.unwrap();
+    let Some(Value::Int(qid)) = get(&metadata, "qid") else {
+        panic!("explicit RUN must name its cursor: {metadata:?}");
+    };
+    let qid = *qid;
+    wire.respond(&Response::Success(metadata));
+    client.flush(cx, wire).await.unwrap();
+    assert_eq!(wire.out.capacity(), 0);
+    qid
+}
+
+async fn cold_transaction_pull(
+    cx: &Cx,
+    client: &mut Connection<'_>,
+    wire: &mut Io,
+    qid: i64,
+    n: i64,
+    discard: bool,
+) -> (Vec<Vec<Value>>, Map) {
+    let metadata = client
+        .pull_selected(cx, wire, n, qid, discard)
+        .await
+        .unwrap();
+    assert!(get(&metadata, "bookmark").is_none());
+    let rows = cold_records(wire);
+    wire.respond(&Response::Success(metadata.clone()));
+    client.flush(cx, wire).await.unwrap();
+    assert_eq!(wire.out.capacity(), 0);
+    (rows, metadata)
+}
+
+#[test]
+fn cold_bolt_transactions_pin_graph_metadata_and_multiplex_result_owners() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_delta_types::{PropertyKeyId, RelationId};
+    use fgdb_types::CanonicalScalar;
+
+    let ((), report) = run_async_under_lab(0xb017_c030, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-transaction-source"),
+            (Ordered, "bolt-cold-transaction-ordered"),
+        ] {
+            let (server, writer, token) =
+                fixed_cold_database_with_slots(&root, name, policy, 2).await;
+            let db = &server.databases["test"];
+            let buffered = db.buffered_reads.as_ref().unwrap();
+            let ordered = db.ordered_reads.as_ref().unwrap();
+            let pool = buffered.pool();
+            let baseline = pool.used();
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let query = crate::query_cx(&contexts);
+            let mut client = connection(&server, token);
+            let mut wire = io();
+            let opened = client.begin(&root, &cold_options(3)).await.unwrap();
+            wire.respond(&Response::Success(opened));
+            client.flush(&root, &mut wire).await.unwrap();
+            assert_eq!(client.transaction.as_ref().unwrap().seq, CommitSeq(3));
+
+            let mut update = fgdb::WriteBatch::new(RelationId(1));
+            update.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(90)));
+            update.set_edge_property(
+                fgdb_types::EId(101),
+                PropertyKeyId(1),
+                Some(CanonicalScalar::Int(110)),
+            );
+            assert_eq!(
+                writer.databases["test"]
+                    .db
+                    .write(&root)
+                    .await
+                    .unwrap()
+                    .write(&contexts.commit(), update)
+                    .await
+                    .unwrap(),
+                CommitSeq(4)
+            );
+
+            assert_eq!(
+                cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n")
+                    .await,
+                0
+            );
+            assert_eq!(
+                cold_transaction_run(
+                    &root,
+                    &mut client,
+                    &mut wire,
+                    "MATCH (a)-[r:R]->(b) RETURN r,a,b",
+                )
+                .await,
+                1
+            );
+            let charged = pool.used();
+            assert!(charged > baseline);
+            assert!(buffered.admit().is_err(), "both result slots remain owned");
+            if policy == Ordered {
+                assert!(ordered.files(&root, &query).await.is_err());
+            }
+            let (rows, partial) =
+                cold_transaction_pull(&root, &mut client, &mut wire, 0, 1, false).await;
+            assert_eq!(rows, vec![vec![cold_node(1, 9)]]);
+            assert_eq!(get(&partial, "has_more"), Some(&Value::Bool(true)));
+            assert_eq!(pool.used(), charged, "partial queues retain their capacity");
+            assert!(buffered.admit().is_err());
+
+            // Exhaust the newest result while its final socket flush stalls.
+            let (stream, state) = WireIo::new([], true);
+            wire.stream = Box::new(stream);
+            let metadata = client
+                .pull_selected(&root, &mut wire, -1, -1, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                cold_records(&wire),
+                vec![vec![
+                    cold_relationship(11, false),
+                    cold_node(1, 9),
+                    cold_node(2, 7)
+                ]]
+            );
+            wire.respond(&Response::Success(metadata));
+            assert!(client.buffered_output.is_some());
+            let mut flush = Box::pin(client.flush(&root, &mut wire));
+            assert!(
+                flush
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(!state.bytes().is_empty());
+            assert_eq!(pool.used(), charged);
+            assert!(buffered.admit().is_err());
+            if policy == Ordered {
+                assert!(ordered.files(&root, &query).await.is_err());
+            }
+            flush.await.unwrap();
+            assert_eq!(wire.out.capacity(), 0);
+            assert!(client.buffered_output.is_none());
+            assert!(pool.used() < charged);
+            let available = buffered
+                .admit()
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            assert!(
+                buffered.admit().is_err(),
+                "the older cursor still owns one slot"
+            );
+            drop(available);
+            assert!(
+                client
+                    .pull_selected(&root, &mut wire, -1, -1, false)
+                    .await
+                    .is_err(),
+                "consuming qid 1 must not make -1 alias the older qid 0"
+            );
+            let (rows, done) =
+                cold_transaction_pull(&root, &mut client, &mut wire, 0, -1, false).await;
+            assert_eq!(rows, vec![vec![cold_node(2, 7)]]);
+            assert!(get(&done, "has_more").is_none());
+
+            // Explicit historical syntax is legal only at this same BEGIN cut.
+            assert_eq!(
+                cold_transaction_run(
+                    &root,
+                    &mut client,
+                    &mut wire,
+                    "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ 3 RETURN n.score AS score ORDER BY n",
+                )
+                .await,
+                2
+            );
+            let (rows, _) =
+                cold_transaction_pull(&root, &mut client, &mut wire, 2, -1, false).await;
+            assert_eq!(rows, vec![vec![Value::Int(9)], vec![Value::Int(7)]]);
+            if policy == Ordered {
+                assert_eq!(
+                    cold_transaction_run(
+                        &root,
+                        &mut client,
+                        &mut wire,
+                        "MATCH (n:Person) RETURN collect(n) AS nodes",
+                    )
+                    .await,
+                    3
+                );
+                let (rows, _) =
+                    cold_transaction_pull(&root, &mut client, &mut wire, 3, -1, false).await;
+                assert_eq!(
+                    rows,
+                    vec![vec![Value::List(vec![cold_node(1, 9), cold_node(2, 7)])]]
+                );
+            }
+            let closed = client.commit_transaction(&root).await.unwrap();
+            assert_eq!(
+                get(&closed, "bookmark").and_then(Value::as_str),
+                Some("fgdb:test:3")
+            );
+            assert!(client.transaction.is_none());
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_transactions_keep_nodes_cumulative_through_graph_hydration_and_failed_run() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_warden::Restriction;
+
+    let ((), report) = run_async_under_lab(0xb017_c031, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-transaction-nodes-source"),
+            (Ordered, "bolt-cold-transaction-nodes-ordered"),
+        ] {
+            let (server, writer, token) =
+                fixed_cold_database_with_slots(&root, name, policy, 2).await;
+            let db = &server.databases["test"];
+            let pool = db.buffered_reads.as_ref().unwrap().pool();
+            let baseline = pool.used();
+            let limited = token.attenuate(Restriction::MaxNodes(7)).unwrap();
+            let mut client = connection(&server, limited);
+            let mut wire = io();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            let scalar = "MATCH (n:Person) RETURN n.score AS score ORDER BY n";
+            assert_eq!(
+                cold_transaction_run(&root, &mut client, &mut wire, scalar).await,
+                0
+            );
+            let (rows, partial) =
+                cold_transaction_pull(&root, &mut client, &mut wire, 0, 1, false).await;
+            assert_eq!(rows, vec![vec![Value::Int(9)]]);
+            assert_eq!(get(&partial, "has_more"), Some(&Value::Bool(true)));
+            assert_eq!(
+                cold_transaction_run(&root, &mut client, &mut wire, scalar).await,
+                1
+            );
+            cold_transaction_pull(&root, &mut client, &mut wire, 1, -1, true).await;
+
+            // Two scans spent four nodes. The next scan spends two more;
+            // labels for its first node use the seventh. Properties must
+            // refuse under that SAME permit, before any graph row escapes.
+            assert!(
+                !client
+                    .handle(
+                        &root,
+                        &mut wire,
+                        Request::Run {
+                            query: "MATCH (n:Person) RETURN n".into(),
+                            parameters: vec![],
+                            extra: vec![],
+                        }
+                    )
+                    .await
+            );
+            let messages = cold_messages(&wire);
+            let [Value::Struct { tag: 0x7f, fields }] = messages.as_slice() else {
+                panic!("expected an atomic budget FAILURE: {messages:?}");
+            };
+            let [Value::Map(error)] = fields.as_slice() else {
+                panic!("invalid FAILURE");
+            };
+            assert!(
+                get(error, "message")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .contains("Warden execution budget exceeded")
+            );
+            assert!(cold_records(&wire).is_empty());
+            assert!(client.failed);
+            assert!(client.pending.is_none());
+            assert!(
+                client.transaction.is_none(),
+                "a failed RUN also retires the older cursor"
+            );
+            assert!(client.buffered_output.is_none());
+            assert_eq!(pool.used(), baseline);
+            client.flush(&root, &mut wire).await.unwrap();
+
+            assert!(!client.handle(&root, &mut wire, Request::Reset).await);
+            client.flush(&root, &mut wire).await.unwrap();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            assert_eq!(
+                cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n")
+                    .await,
+                0
+            );
+            let (rows, _) =
+                cold_transaction_pull(&root, &mut client, &mut wire, 0, -1, false).await;
+            assert_eq!(rows, vec![vec![cold_node(1, 9)], vec![cold_node(2, 7)]]);
+            client.commit_transaction(&root).await.unwrap();
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_transactions_never_mint_a_new_work_allowance_for_the_next_statement() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_warden::Restriction;
+
+    let ((), report) = run_async_under_lab(0xb017_c032, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-transaction-work-source"),
+            (Ordered, "bolt-cold-transaction-work-ordered"),
+        ] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let pool = db.buffered_reads.as_ref().unwrap().pool();
+            let baseline = pool.used();
+            let statement = "MATCH (n:Person) RETURN n.score AS score ORDER BY n";
+            // Find the real checked adapter's minimum successful allowance;
+            // preparation, query, metadata and conversion all participate.
+            let (mut refused, mut admitted) = (0, 20_000_000);
+            while admitted - refused > 1 {
+                let middle = refused + (admitted - refused) / 2;
+                let limited = token.attenuate(Restriction::MaxWork(middle)).unwrap();
+                let mut trial = connection(&server, limited);
+                let result = match trial.begin(&root, &cold_options(3)).await {
+                    Ok(_) => trial.run(&root, statement, &vec![], &vec![]).await,
+                    Err(error) => Err(error),
+                };
+                match &result {
+                    Ok(_) => admitted = middle,
+                    Err(error) => {
+                        assert_eq!(
+                            error.code, "Neo.ClientError.Statement.ExecutionFailed",
+                            "{}",
+                            error.message
+                        );
+                        refused = middle;
+                    }
+                }
+                drop(result);
+                drop(trial);
+                assert_eq!(pool.used(), baseline);
+            }
+            let limited = token.attenuate(Restriction::MaxWork(admitted)).unwrap();
+            let mut client = connection(&server, limited);
+            let mut wire = io();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            assert_eq!(
+                cold_transaction_run(&root, &mut client, &mut wire, statement).await,
+                0
+            );
+            cold_transaction_pull(&root, &mut client, &mut wire, 0, -1, true).await;
+            let error = client
+                .run(&root, statement, &vec![], &vec![])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.code, "Neo.ClientError.Statement.ExecutionFailed",
+                "{}",
+                error.message
+            );
+            assert!(client.transaction.is_none());
+            assert!(client.pending.is_none());
+            assert_eq!(pool.used(), baseline);
+
+            let mut retry = connection(&server, token);
+            retry.begin(&root, &cold_options(3)).await.unwrap();
+            for qid in 0..2 {
+                assert_eq!(
+                    cold_transaction_run(&root, &mut retry, &mut wire, statement).await,
+                    qid
+                );
+                cold_transaction_pull(&root, &mut retry, &mut wire, qid, -1, true).await;
+            }
+            retry.commit_transaction(&root).await.unwrap();
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_transaction_reset_retires_a_cancelled_final_flush_before_its_guards() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+
+    let ((), report) = run_async_under_lab(0xb017_c033, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-transaction-reset-source"),
+            (Ordered, "bolt-cold-transaction-reset-ordered"),
+        ] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let buffered = db.buffered_reads.as_ref().unwrap();
+            let ordered = db.ordered_reads.as_ref().unwrap();
+            let pool = buffered.pool();
+            let baseline = pool.used();
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let query = crate::query_cx(&contexts);
+            let mut client = connection(&server, token.clone());
+            let mut wire = io();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n").await;
+            cold_transaction_pull(&root, &mut client, &mut wire, 0, 1, false).await;
+            assert!(buffered.admit().is_err());
+
+            let (stream, state) = WireIo::new([], true);
+            wire.stream = Box::new(stream);
+            let metadata = client
+                .pull_selected(&root, &mut wire, -1, 0, false)
+                .await
+                .unwrap();
+            wire.respond(&Response::Success(metadata));
+            let charged = pool.used();
+            let mut flush = Box::pin(client.flush(&root, &mut wire));
+            assert!(
+                flush
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(!state.bytes().is_empty());
+            drop(flush);
+            assert!(client.pending.is_none());
+            assert!(client.buffered_output.is_some());
+            assert!(wire.out.capacity() > 0);
+            assert_eq!(pool.used(), charged);
+            assert!(buffered.admit().is_err());
+            if policy == Ordered {
+                assert!(ordered.files(&root, &query).await.is_err());
+            }
+
+            assert!(!client.handle(&root, &mut wire, Request::Reset).await);
+            assert!(client.transaction.is_none());
+            assert!(client.buffered_output.is_none());
+            assert_eq!(pool.used(), baseline);
+            assert!(client.flush(&root, &mut wire).await.is_err());
+            assert!(
+                wire.failed,
+                "a cancelled physical flush permanently closes its stream"
+            );
+            drop(
+                buffered
+                    .admit()
+                    .unwrap_or_else(|error| panic!("{}", error.message)),
+            );
+            drop(
+                ordered
+                    .files(&root, &query)
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.message)),
+            );
+
+            // The damaged stream cannot be replayed. Reconnect to reuse the
+            // released slot, then disconnect with a live partial cursor.
+            drop(client);
+            let mut client = connection(&server, token);
+            let mut wire = io();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n").await;
+            cold_transaction_pull(&root, &mut client, &mut wire, 0, 1, false).await;
+            assert_eq!(wire.out.capacity(), 0);
+            drop(client);
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_transactions_refuse_cut_changes_writes_and_retired_authority() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+
+    let ((), report) = run_async_under_lab(0xb017_c034, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-transaction-refusals-source"),
+            (Ordered, "bolt-cold-transaction-refusals-ordered"),
+        ] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let pool = db.buffered_reads.as_ref().unwrap().pool();
+            let baseline = pool.used();
+            let mut client = connection(&server, token.clone());
+            let mut wire = io();
+            let error = client.begin(&root, &cold_options(4)).await.unwrap_err();
+            assert_eq!(error.code, "Neo.TransientError.General.DatabaseUnavailable");
+            assert!(client.transaction.is_none());
+            assert_eq!(pool.used(), baseline);
+
+            for statement in [
+                "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ 2 RETURN n",
+                "CREATE (n:Person)",
+            ] {
+                client.begin(&root, &cold_options(3)).await.unwrap();
+                assert!(
+                    client
+                        .run(&root, statement, &vec![], &vec![])
+                        .await
+                        .is_err()
+                );
+                assert!(client.transaction.is_none());
+                assert!(client.pending.is_none());
+                assert_eq!(pool.used(), baseline);
+            }
+
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n").await;
+            cold_transaction_pull(&root, &mut client, &mut wire, 0, 1, false).await;
+            let error = client
+                .run(
+                    &root,
+                    "MATCH (n:Person) RETURN n",
+                    &vec![],
+                    &cold_options(4),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("newer than the fixed transaction snapshot")
+            );
+            assert!(client.transaction.is_none());
+            assert!(client.pending.is_none());
+            assert_eq!(pool.used(), baseline);
+
+            // Open an idle owner while the sole execution slot is available.
+            // Both owners must recheck the original authority after it retires.
+            let mut idle = connection(&server, token);
+            idle.begin(&root, &cold_options(3)).await.unwrap();
+            client.begin(&root, &cold_options(3)).await.unwrap();
+            cold_transaction_run(&root, &mut client, &mut wire, "MATCH (n:Person) RETURN n").await;
+            assert!(db.buffered_reads.as_ref().unwrap().admit().is_err());
+            db.authority.retire();
+            let error = client
+                .run(&root, "MATCH (n:Person) RETURN n", &vec![], &vec![])
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
+            assert!(error.message.contains("authority retired"));
+            assert!(client.transaction.is_none());
+            assert!(client.pending.is_none());
+            let error = idle.commit_transaction(&root).await.unwrap_err();
+            assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
+            assert!(error.message.contains("authority retired"));
+            assert!(idle.transaction.is_none());
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
 }

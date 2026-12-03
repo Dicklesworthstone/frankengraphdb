@@ -11,14 +11,16 @@ use fgdb_types::{EId, QueryCx, VId};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-pub(super) struct Collector<'a> {
-    pub(super) database: &'a str,
-    pub(super) max_frame_len: usize,
+pub(in crate::bolt) struct Collector<'a> {
+    pub(in crate::bolt) database: &'a str,
+    pub(in crate::bolt) max_frame_len: usize,
+    pub(in crate::bolt) qid: Option<i64>,
 }
 
-pub(super) struct Output {
-    pub(super) rows: VecDeque<Vec<Value>>,
-    pub(super) metadata: Map,
+pub(in crate::bolt) struct Output {
+    pub(in crate::bolt) rows: VecDeque<Vec<Value>>,
+    pub(in crate::bolt) metadata: Map,
+    pub(in crate::bolt) retained_bytes: usize,
 }
 
 fn unavailable() -> Refusal {
@@ -204,26 +206,30 @@ impl GraphCollector for Collector<'_> {
                 )?;
                 Ok(Some(value.as_ref().clone()))
             };
-            let (rows, _) = collect_graph_output(
+            let (rows, retained_bytes) = collect_graph_output(
                 rows,
                 self.max_frame_len,
                 &mut work,
                 &mut metadata,
                 &ReverseSymbolCatalog::default(),
             )?;
-            let (metadata, _) = admit_metadata(
-                vec![
-                    (
-                        "fields".to_owned(),
-                        Value::List(columns.into_iter().map(Value::String).collect()),
-                    ),
-                    ("t_first".to_owned(), Value::Int(0)),
-                ],
-                self.max_frame_len,
-                &mut work,
-            )?;
+            let mut metadata = vec![
+                (
+                    "fields".to_owned(),
+                    Value::List(columns.into_iter().map(Value::String).collect()),
+                ),
+                ("t_first".to_owned(), Value::Int(0)),
+            ];
+            if let Some(qid) = self.qid {
+                metadata.push(("qid".to_owned(), Value::Int(qid)));
+            }
+            let (metadata, _) = admit_metadata(metadata, self.max_frame_len, &mut work)?;
             work(0)?;
-            Ok(Output { rows, metadata })
+            Ok(Output {
+                rows,
+                metadata,
+                retained_bytes,
+            })
         };
         GraphCollection::new(query, &pool, future)
     }

@@ -389,8 +389,25 @@ cut. This phase retains the original signed execution allowance and exact
 catalog; capability masking precedes every metadata lookup. Conversion uses
 the ordinary Bolt graph encoder, preserving full-width identities, path
 direction and repeated elements. A metadata, budget or representation refusal
-rejects the complete result before RUN succeeds. Explicit Bolt transactions
-retain their existing resident-owner requirement.
+rejects the complete result before RUN succeeds.
+
+Explicit Bolt read transactions use this cold owner as well. BEGIN with
+`mode: "r"` or a read-only capability pins the publication and catalog once.
+Every RUN borrows the original signed permit: preparation, source admission,
+rows, graph metadata and conversion spend cumulative allowances. A statement
+must finish collection and graph output before the transaction accepts another
+RUN. A refused or abandoned statement closes the transaction and its earlier
+results. COMMIT performs a fresh native cancellation, clock and authority check
+and returns the BEGIN snapshot bookmark; it never advances the pinned cut.
+An explicit historical selector is accepted only when it names that same cut.
+Read transactions cannot mutate the cold mount.
+
+Each cold transaction result has an independent query ID and retains its own
+cold slot, ordered slot when applicable, and output reservation. Multiple
+outstanding results therefore require enough configured concurrent query
+slots. Partial PULL keeps that result's reservation; finishing one cursor does
+not release another cursor's resources. Idle transactions retain their native
+snapshot/catalog memory but do not occupy a query slot between RUNs.
 
 The local bookmark floor is checked against the fixed publication before
 execution. An explicit historical selector may still select an older cut;
@@ -445,6 +462,9 @@ successful row prefix.
 Regression sources cover fixed and historical cuts, capability masking,
 exact aggregates, default prepared execution, quota refusals without a row
 prefix, cancellation, generation fencing and query-slot reuse after delivery.
+Cold transaction sources also cover cumulative allowances, graph hydration,
+multiple outstanding cursors, final-flush retention, fixed cuts after a writer
+advances, and terminal preparation, cancellation and authority failures.
 Compilation and runtime qualification of the collected routes remain open.
 
 ### Explicit native transactions

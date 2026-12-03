@@ -43,7 +43,12 @@ the write.
 
 BEGIN in write/default mode with signed Write or ReadWrite authority creates
 one `AuthorizedWriteTransaction`. A read-only capability, or BEGIN with
-`mode: "r"`, retains the existing pinned read session. A routing option never
+`mode: "r"`, retains one pinned native read transaction. Fixed cold mounts use
+their configured Source or Ordered read policy with the same cumulative
+permit across RUNs; graph hydration remains at the BEGIN snapshot and catalog.
+Each cold result independently retains its memory and query slots through
+physical delivery. The [cold mount contract](FABRIC_PROTOCOL.md#ordinary-reads-on-fixed-cold-mounts)
+describes cursor admission and failure behavior. A routing option never
 confers additional authority.
 
 Each RUN in a writable transaction prepares and stages one native statement.
@@ -124,7 +129,7 @@ sequence against the native owner's actual basis. Future bookmarks refuse
 promptly; the adapter has no causal wait queue. A RUN cannot switch databases
 or use a newer bookmark to advance an existing transaction snapshot.
 
-The current native owner conservatively refuses a subsequent statement if
+The current native write owner conservatively refuses a subsequent statement if
 another commit has advanced its basis. Final COMMIT uses the existing native
 conflict/completion validator. This is the implemented bounded transaction
 model, not a full SSI or concurrent-snapshot qualification.

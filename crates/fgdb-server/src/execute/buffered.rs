@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 mod graph;
 pub(crate) use graph::{GraphAnswer, GraphCollection, GraphCollector, collect_with_graph_output};
+mod transaction;
+pub(crate) use transaction::BufferedReadTransaction;
 
 pub(crate) struct BufferedSession<'a> {
     native: fgdb::AuthorizedReadSession<

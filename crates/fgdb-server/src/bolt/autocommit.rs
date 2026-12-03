@@ -11,7 +11,7 @@ use fgdb_gql::{BoundNativeGraphWrite, GraphSymbol, PreparedGraphWriteChainText};
 use fgdb_protocol::body::{Body, Execute, ExecuteMode, Outcome};
 use fgdb_warden::{PlannerPredicates, Rights};
 
-mod cold;
+pub(super) mod cold;
 mod graph_return;
 
 #[cfg(test)]
@@ -566,6 +566,7 @@ impl<'s> Connection<'s> {
             cold::Collector {
                 database: name,
                 max_frame_len: self.server.limits.max_frame_len as usize,
+                qid: None,
             },
         )
         .await
@@ -592,6 +593,7 @@ impl<'s> Connection<'s> {
                 seq: (!schema_metadata).then_some(CommitSeq(answer.seq)),
                 generation,
                 write: None,
+                retained: None,
             },
         )?;
         debug_assert!(qid.is_none(), "cold autocommit has no transaction cursor");
@@ -726,6 +728,7 @@ impl<'s> Connection<'s> {
                 request,
                 minimum_seq,
             })),
+            retained: None,
         });
         Ok(Some(vec![
             (
