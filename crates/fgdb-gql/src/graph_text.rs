@@ -1727,7 +1727,7 @@ impl<'a> Parser<'a> {
     /// lexer's identifier grammar admits it and `name()` refuses it for
     /// user-written identifiers, making the names unreferenceable public
     /// syntax while remaining ordinary validated builder variables.
-    const ANONYMOUS_PREFIX: &str = "__fgdb_anonymous_";
+    const ANONYMOUS_PREFIX: &'static str = "__fgdb_anonymous_";
 
     fn anonymous_name(ordinal: usize) -> &'static str {
         const ANONYMOUS_NAMES: [&str; MAX_PATTERN_VERTICES] = [
