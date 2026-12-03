@@ -906,6 +906,7 @@ async fn fixed_cold_database(
                 ("Person", CatalogSymbol::Label(LabelId(1))),
                 ("Hidden", CatalogSymbol::Label(LabelId(2))),
                 ("R", CatalogSymbol::Relation(RelationId(1))),
+                ("S", CatalogSymbol::Relation(RelationId(2))),
                 ("score", CatalogSymbol::Property(PropertyKeyId(1))),
                 ("secret", CatalogSymbol::Property(PropertyKeyId(2))),
             ])
@@ -919,9 +920,25 @@ async fn fixed_cold_database(
         );
         let mut graph = fgdb::WriteBatch::new(RelationId(1));
         for (id, label, score) in [(1, 1, 2), (2, 1, 7), (3, 2, 1000)] {
+            let labels = if id == 1 {
+                vec![LabelId(1), LabelId(2)]
+            } else {
+                vec![LabelId(label)]
+            };
             graph.create_vertex(
                 VId(id),
-                vec![LabelId(label)],
+                labels,
+                vec![
+                    (PropertyKeyId(1), CanonicalScalar::Int(score)),
+                    (PropertyKeyId(2), CanonicalScalar::Int(999)),
+                ],
+            );
+        }
+        for (id, target, score) in [(101, 2, 5), (102, 3, 1000)] {
+            graph.add_edge(
+                fgdb_types::EId(id),
+                VId(1),
+                VId(target),
                 vec![
                     (PropertyKeyId(1), CanonicalScalar::Int(score)),
                     (PropertyKeyId(2), CanonicalScalar::Int(999)),
@@ -932,8 +949,19 @@ async fn fixed_cold_database(
             database.write(&contexts.commit(), graph).await.unwrap(),
             CommitSeq(2)
         );
-        let mut update = fgdb::WriteBatch::new(RelationId(1));
+        let mut update = fgdb::WriteBatch::new(RelationId(2));
         update.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(9)));
+        update.set_edge_property(
+            fgdb_types::EId(101),
+            PropertyKeyId(1),
+            Some(CanonicalScalar::Int(11)),
+        );
+        update.add_edge(
+            fgdb_types::EId(103),
+            VId(1),
+            VId(2),
+            vec![(PropertyKeyId(1), CanonicalScalar::Int(2000))],
+        );
         assert_eq!(
             database.write(&contexts.commit(), update).await.unwrap(),
             CommitSeq(3)
@@ -996,6 +1024,58 @@ fn cold_options(minimum: u64) -> Map {
     ]
 }
 
+fn cold_node(id: u128, score: i64) -> Value {
+    Value::Struct {
+        tag: 0x4e,
+        fields: vec![
+            Value::Int(i64::try_from(id).unwrap()),
+            Value::List(vec![Value::string("Person")]),
+            Value::Map(vec![("score".into(), Value::Int(score))]),
+            Value::String(id.to_string()),
+        ],
+    }
+}
+
+fn cold_relationship(score: i64, unbound: bool) -> Value {
+    let properties = Value::Map(vec![("score".into(), Value::Int(score))]);
+    if unbound {
+        Value::Struct {
+            tag: 0x72,
+            fields: vec![
+                Value::Int(101),
+                Value::string("R"),
+                properties,
+                Value::string("101"),
+            ],
+        }
+    } else {
+        Value::Struct {
+            tag: 0x52,
+            fields: vec![
+                Value::Int(101),
+                Value::Int(1),
+                Value::Int(2),
+                Value::string("R"),
+                properties,
+                Value::string("101"),
+                Value::string("1"),
+                Value::string("2"),
+            ],
+        }
+    }
+}
+
+fn cold_path(nodes: Vec<Value>, score: i64, indices: &[i64]) -> Value {
+    Value::Struct {
+        tag: 0x50,
+        fields: vec![
+            Value::List(nodes),
+            Value::List(vec![cold_relationship(score, true)]),
+            Value::List(indices.iter().copied().map(Value::Int).collect()),
+        ],
+    }
+}
+
 async fn finish_cold_read(cx: &Cx, client: &mut Connection<'_>) -> Map {
     let mut wire = io();
     let metadata = client.pull(cx, &mut wire, -1, false).await.unwrap();
@@ -1038,7 +1118,7 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
                 CommitSeq(4),
             );
             let mut client = connection(&server, token.clone());
-            let query = "MATCH (n:Person) RETURN n.score AS score,n.secret AS hidden";
+            let query = "MATCH (n:Person) RETURN n.score AS score,n.secret AS hidden ORDER BY n";
             let metadata = client
                 .run(&root, query, &vec![], &cold_options(3))
                 .await
@@ -1071,8 +1151,7 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
             );
             assert_eq!(pool.used(), baseline);
 
-            let historical =
-                "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.score AS score";
+            let historical = "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.score AS score ORDER BY n";
             client
                 .run(
                     &root,
@@ -1137,6 +1216,20 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
                     VecDeque::from([vec![Value::Int(9)], vec![Value::Int(7)]])
                 );
                 finish_cold_read(&root, &mut client).await;
+                client
+                    .run(
+                        &root,
+                        "MATCH (n:Person) RETURN collect(n) AS nodes",
+                        &vec![],
+                        &cold_options(3),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([vec![Value::List(vec![cold_node(1, 9), cold_node(2, 7)])]])
+                );
+                finish_cold_read(&root, &mut client).await;
             } else {
                 assert_eq!(
                     answer.unwrap_err().code,
@@ -1144,24 +1237,45 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
                 );
                 assert!(client.pending.is_none());
             }
-            for statement in [
-                "MATCH (n:Person) RETURN n",
-                "MATCH (n:Person) RETURN [n] AS nodes",
+            for (statement, nested) in [
+                ("MATCH (n:Person) RETURN n", false),
+                ("MATCH (n:Person) RETURN [n] AS nodes ORDER BY n", true),
             ] {
-                let error = client
+                client
                     .run(&root, statement, &vec![], &cold_options(3))
                     .await
-                    .unwrap_err();
-                assert!(
-                    error.message.contains("graph-valued cells"),
-                    "{}",
-                    error.message
+                    .unwrap();
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([cold_node(1, 9), cold_node(2, 7)].map(|node| {
+                        vec![if nested {
+                            Value::List(vec![node])
+                        } else {
+                            node
+                        }]
+                    })),
                 );
-                assert!(client.pending.is_none());
-                assert!(client.buffered_output.is_none());
+                finish_cold_read(&root, &mut client).await;
                 assert_eq!(pool.used(), baseline);
             }
-            // The same scalar route remains usable after an output refusal.
+            client
+                .run(
+                    &root,
+                    "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n",
+                    &vec![("cut".into(), Value::Int(2))],
+                    &cold_options(3),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                client.pending.as_ref().unwrap().rows,
+                VecDeque::from([vec![cold_node(1, 2)], vec![cold_node(2, 7)]])
+            );
+            let summary = finish_cold_read(&root, &mut client).await;
+            assert_eq!(
+                get(&summary, "bookmark").and_then(Value::as_str),
+                Some("fgdb:test:2")
+            );
             client
                 .run(&root, query, &vec![], &cold_options(3))
                 .await
@@ -1169,6 +1283,314 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
             finish_cold_read(&root, &mut client).await;
             assert!(client.begin(&root, &cold_options(3)).await.is_err());
             assert!(client.transaction.is_none());
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_graph_metadata_keeps_the_selected_cut_scope_and_physical_endpoints() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
+    use fgdb_types::{CanonicalScalar, EId};
+
+    let ((), report) = run_async_under_lab(0xb017_c020, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-graph-source"),
+            (Ordered, "bolt-cold-graph-ordered"),
+        ] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let pool = db.buffered_reads.as_ref().unwrap().pool();
+            let baseline = pool.used();
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let mut advance = fgdb::WriteBatch::new(RelationId(1));
+            advance.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(700)));
+            advance.set_vertex_label(VId(1), LabelId(1), false);
+            advance.set_edge_property(EId(101), PropertyKeyId(1), Some(CanonicalScalar::Int(701)));
+            assert_eq!(
+                writer.databases["test"]
+                    .db
+                    .write(&root)
+                    .await
+                    .unwrap()
+                    .write(&contexts.commit(), advance)
+                    .await
+                    .unwrap(),
+                CommitSeq(4),
+            );
+            let mut client = connection(&server, token);
+            for (cut, score, edge_score) in [(3, 9, 11), (2, 2, 5)] {
+                let parameters = vec![("cut".into(), Value::Int(cut))];
+                client
+                    .run(
+                        &root,
+                        "MATCH (a)-[r:R]->(b) FOR SYSTEM_TIME AS OF SEQ $cut \
+                     RETURN r,a,b,{again:[a,r,b],empty:[]} AS nested",
+                        &parameters,
+                        &cold_options(3),
+                    )
+                    .await
+                    .unwrap();
+                let a = cold_node(1, score);
+                let b = cold_node(2, 7);
+                let relationship = cold_relationship(edge_score, false);
+                assert_eq!(
+                    client.pending.as_ref().unwrap().seq,
+                    Some(CommitSeq(cut as u64))
+                );
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([vec![
+                        relationship.clone(),
+                        a.clone(),
+                        b.clone(),
+                        Value::Map(vec![
+                            (
+                                "again".into(),
+                                Value::List(vec![a.clone(), relationship.clone(), b.clone()])
+                            ),
+                            ("empty".into(), Value::List(vec![])),
+                        ]),
+                    ]]),
+                    "hidden labels, properties and endpoints must never enter graph metadata",
+                );
+                let summary = finish_cold_read(&root, &mut client).await;
+                assert_eq!(
+                    get(&summary, "bookmark"),
+                    Some(&Value::string(format!("fgdb:test:{cut}")))
+                );
+                assert_eq!(pool.used(), baseline);
+
+                // Both traversal orientations retain the edge's stored 1 -> 2
+                // endpoints. Neither the hidden endpoint nor hidden S edge is
+                // eligible, even when the query selects every relation type.
+                client
+                    .run(
+                        &root,
+                        "MATCH (a)-[r]-(b) FOR SYSTEM_TIME AS OF SEQ $cut RETURN r,a,b",
+                        &parameters,
+                        &cold_options(3),
+                    )
+                    .await
+                    .unwrap();
+                let rows = &client.pending.as_ref().unwrap().rows;
+                assert_eq!(rows.len(), 2);
+                assert!(rows.contains(&vec![relationship.clone(), a.clone(), b.clone()]));
+                assert!(rows.contains(&vec![relationship, b.clone(), a.clone()]));
+                finish_cold_read(&root, &mut client).await;
+
+                // Source's bounded walk cursor proves path-value order; the
+                // same query also exercises the external Ordered collector.
+                for (pattern, nodes, indices) in [
+                    ("-[:R*1..1]->", vec![a.clone(), b.clone()], [1, 1]),
+                    ("<-[:R*1..1]-", vec![b.clone(), a.clone()], [-1, 1]),
+                ] {
+                    let text = format!(
+                        "MATCH p=(a){pattern}(b) FOR SYSTEM_TIME AS OF SEQ $cut \
+                         RETURN p AS route ORDER BY route"
+                    );
+                    client
+                        .run(&root, &text, &parameters, &cold_options(3))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        client.pending.as_ref().unwrap().rows,
+                        VecDeque::from([vec![cold_path(nodes, edge_score, &indices)]]),
+                    );
+                    finish_cold_read(&root, &mut client).await;
+                    assert_eq!(pool.used(), baseline);
+                }
+            }
+            if policy == Ordered {
+                client
+                    .run(
+                        &root,
+                        "MATCH REPEATABLE ELEMENTS p = WALK (a)-[:R*2..2]-(b) \
+                     RETURN p AS route ORDER BY route",
+                        &vec![],
+                        &cold_options(3),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([
+                        vec![cold_path(
+                            vec![cold_node(1, 9), cold_node(2, 7)],
+                            11,
+                            &[1, 1, -1, 0]
+                        )],
+                        vec![cold_path(
+                            vec![cold_node(2, 7), cold_node(1, 9)],
+                            11,
+                            &[-1, 1, 1, 0]
+                        )],
+                    ]),
+                    "repeated path identities use one node/edge entry and signed traversal indices",
+                );
+                finish_cold_read(&root, &mut client).await;
+            }
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_graph_output_spends_the_original_signed_nodes_and_work() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_warden::Restriction;
+
+    let ((), report) = run_async_under_lab(0xb017_c021, |root| async move {
+        for (policy, name) in [
+            (Source, "bolt-cold-budget-source"),
+            (Ordered, "bolt-cold-budget-ordered"),
+        ] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let buffered = db.buffered_reads.as_ref().unwrap();
+            let pool = buffered.pool();
+            let baseline = pool.used();
+            let statement = "MATCH (n:Person) RETURN n";
+            let parameters = GqlParameters::new();
+            let nodes = token.attenuate(Restriction::MaxNodes(4)).unwrap();
+            let prefix =
+                crate::execute::buffered::collect(&root, db, &nodes, None, statement, &parameters)
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.message));
+            assert_eq!(
+                prefix.rows,
+                vec![vec![WireValue::Vertex(1)], vec![WireValue::Vertex(2)]]
+            );
+            drop(prefix);
+            assert_eq!(pool.used(), baseline);
+
+            // The scan spends two nodes. Labels + properties spend two more
+            // for the first result, so the second result's metadata refuses.
+            // A fresh four-node hydration permit would incorrectly succeed.
+            let mut client = connection(&server, nodes);
+            let error = client
+                .run(&root, statement, &vec![], &cold_options(3))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "Neo.ClientError.Statement.ExecutionFailed");
+            assert!(
+                error.message.contains("Warden execution budget exceeded"),
+                "{}",
+                error.message
+            );
+            assert!(
+                client.pending.is_none(),
+                "a hydrated prefix is never published"
+            );
+            assert!(client.buffered_output.is_none());
+            assert_eq!(pool.used(), baseline);
+            drop(
+                buffered
+                    .admit()
+                    .unwrap_or_else(|error| panic!("{}", error.message)),
+            );
+
+            // The same connection remains usable after refusal, under its
+            // original limited token, for a result requiring no graph metadata.
+            client
+                .run(
+                    &root,
+                    "MATCH (n:Person) RETURN 1 AS value ORDER BY n",
+                    &vec![],
+                    &cold_options(3),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                client.pending.as_ref().unwrap().rows,
+                VecDeque::from([vec![Value::Int(1)], vec![Value::Int(1)]])
+            );
+            finish_cold_read(&root, &mut client).await;
+
+            // Find the complete native identity-read budget without copying
+            // the implementation's work formula into this regression. Its
+            // exact successful budget cannot also fund Bolt output work.
+            let (mut refused, mut admitted) = (0, 20_000_000);
+            while admitted - refused > 1 {
+                let middle = refused + (admitted - refused) / 2;
+                let limited = token.attenuate(Restriction::MaxWork(middle)).unwrap();
+                match crate::execute::buffered::collect(
+                    &root,
+                    db,
+                    &limited,
+                    None,
+                    statement,
+                    &parameters,
+                )
+                .await
+                {
+                    Ok(answer) => {
+                        assert_eq!(answer.rows.len(), 2);
+                        drop(answer);
+                        admitted = middle;
+                    }
+                    Err(error) => {
+                        assert_eq!(error.code, ErrorCode::Budget, "{}", error.message);
+                        refused = middle;
+                    }
+                }
+                assert_eq!(pool.used(), baseline);
+            }
+            let limited = token.attenuate(Restriction::MaxWork(admitted)).unwrap();
+            let prefix = crate::execute::buffered::collect(
+                &root,
+                db,
+                &limited,
+                None,
+                statement,
+                &parameters,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+            assert_eq!(prefix.rows.len(), 2);
+            drop(prefix);
+            let mut client = connection(&server, limited);
+            let error = client
+                .run(&root, statement, &vec![], &cold_options(3))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "Neo.ClientError.Statement.ExecutionFailed");
+            assert!(client.pending.is_none());
+            assert!(client.buffered_output.is_none());
+            assert_eq!(pool.used(), baseline);
+
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let query = crate::query_cx(&contexts);
+            drop(
+                buffered
+                    .admit()
+                    .unwrap_or_else(|error| panic!("{}", error.message)),
+            );
+            drop(
+                db.ordered_reads
+                    .as_ref()
+                    .unwrap()
+                    .files(&root, &query)
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", error.message)),
+            );
+            let mut retry = connection(&server, token);
+            retry
+                .run(&root, statement, &vec![], &cold_options(3))
+                .await
+                .unwrap();
+            assert_eq!(
+                retry.pending.as_ref().unwrap().rows,
+                VecDeque::from([vec![cold_node(1, 9)], vec![cold_node(2, 7)]])
+            );
+            finish_cold_read(&root, &mut retry).await;
             assert_eq!(pool.used(), baseline);
             server.finish_shutdown(&root).await;
             writer.finish_shutdown(&root).await;
@@ -1193,12 +1615,16 @@ fn cold_bolt_result_retains_both_slots_until_final_physical_flush() {
         let baseline = pool.used();
         let contexts = PurposeContexts::narrow_runtime_root(&root);
         let query = crate::query_cx(&contexts);
-        let statement = "MATCH (n:Person) RETURN n.score AS score ORDER BY score";
+        let statement = "MATCH (n:Person) RETURN n ORDER BY n";
         let mut client = connection(&server, token.clone());
         client
             .run(&root, statement, &vec![], &cold_options(3))
             .await
             .unwrap();
+        assert_eq!(
+            client.pending.as_ref().unwrap().rows,
+            VecDeque::from([vec![cold_node(1, 9)], vec![cold_node(2, 7)]])
+        );
         assert!(pool.used() > baseline);
         assert!(buffered.admit().is_err());
         assert!(ordered.files(&root, &query).await.is_err());
@@ -1363,7 +1789,7 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
     for graph in [
         WireValue::Vertex(1),
         WireValue::Edge(2),
-        WireValue::Vertices(vec![]),
+        WireValue::Vertices(vec![1]),
         WireValue::Edges(vec![2]),
         WireValue::Path {
             start: 1,
@@ -1377,11 +1803,47 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
                 WireValue::List(vec![graph]),
             )])],
         ];
-        let refusal = buffered_copy_bytes(&["value".into()], &rows, "test", &mut |_| Ok(()))
-            .expect_err("no scalar prefix can escape an unsupported later graph value");
-        assert_eq!(refusal.code, ErrorCode::Statement);
-        assert!(refusal.message.contains("graph-valued cells"));
+        let bytes = buffered_copy_bytes(&["value".into()], &rows, "test", &mut |_| Ok(()))
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(
+            bytes > 4096,
+            "the graph representation is admitted before hydration"
+        );
+        let mut reads = 0;
+        let refusal = collect_graph_output(
+            rows,
+            4096,
+            &mut |_| Ok(()),
+            &mut |_, _, _| {
+                reads += 1;
+                Ok(None)
+            },
+            &fgdb_gql::ReverseSymbolCatalog::default(),
+        )
+        .expect_err("a missing later graph value must discard the converted scalar prefix");
+        assert_eq!(refusal.code, ErrorCode::Execution);
+        assert_eq!(reads, 1, "the first unavailable metadata stops conversion");
     }
+    let empty_graph_lists = vec![vec![WireValue::Vertices(vec![]), WireValue::Edges(vec![])]];
+    buffered_copy_bytes(
+        &["nodes".into(), "edges".into()],
+        &empty_graph_lists,
+        "test",
+        &mut |_| Ok(()),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    let (empty, _) = collect_graph_output(
+        empty_graph_lists,
+        4096,
+        &mut |_| Ok(()),
+        &mut |_, _, _| panic!("empty identity lists do not read metadata"),
+        &fgdb_gql::ReverseSymbolCatalog::default(),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(
+        empty,
+        VecDeque::from([vec![Value::List(vec![]), Value::List(vec![])]])
+    );
     let mut nested = WireValue::Int(1);
     for _ in 0..fgdb_bolt::packstream::MAX_DEPTH {
         nested = WireValue::List(vec![nested]);

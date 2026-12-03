@@ -381,11 +381,16 @@ advancing the database does not advance the mount. Writable mounts with
 optional buffered reads retain their existing default resident-read behavior.
 
 Bolt autocommit `RUN`/`PULL`/`DISCARD` also selects this cold owner on a fixed
-mount. It supports the existing Bolt scalar and temporal mappings, including
-nested lists and maps. A graph-valued cell at any nesting depth refuses the
-complete result: cold node, relationship and path metadata hydration is not
-yet connected, and no resident snapshot is consulted as a fallback. Explicit
-Bolt transactions retain their existing resident-owner requirement.
+mount. It supports the existing Bolt scalar and temporal mappings and graph
+nodes, relationships and paths, including graph values nested in lists and
+maps. After collecting the result, the native owner hydrates labels, types,
+endpoints and properties from the same publication and effective historical
+cut. This phase retains the original signed execution allowance and exact
+catalog; capability masking precedes every metadata lookup. Conversion uses
+the ordinary Bolt graph encoder, preserving full-width identities, path
+direction and repeated elements. A metadata, budget or representation refusal
+rejects the complete result before RUN succeeds. Explicit Bolt transactions
+retain their existing resident-owner requirement.
 
 The local bookmark floor is checked against the fixed publication before
 execution. An explicit historical selector may still select an older cut;

@@ -44,9 +44,10 @@
 //!   and flush, including delayed PULLs and partial writes. This is the existing
 //!   cooperative Warden fence, not durable audit or revocation evidence.
 //! - Fixed cold mounts use their configured Source/Ordered read policy for
-//!   autocommit scalar, temporal, list and map results. Graph-valued cells
-//!   refuse explicitly until cold metadata hydration is available. Output
-//!   charges and admission slots survive through the final physical flush.
+//!   autocommit results, including nested nodes, relationships and paths.
+//!   Metadata hydration keeps the original execution permit, exact snapshot
+//!   and catalog. Output charges and admission slots survive through the
+//!   final physical flush.
 
 mod autocommit;
 mod causal;
@@ -1263,8 +1264,8 @@ impl<'s> Connection<'s> {
         let schema_metadata = schema_procedure(query).is_some();
         let (name, db) = self.database(extra)?;
         let (wire, arguments) = statement_parameters(db, parameters)?;
-        // A fixed cold publication has no resident graph to hydrate. Select
-        // its native read owner before the write-keyword hint, so a legal
+        // Select the fixed publication's native read and metadata owner
+        // before the write-keyword hint, so a legal
         // read containing e.g. a CREATE alias still reaches the compiler.
         if db.db.fixed_buffered().is_some() {
             return self

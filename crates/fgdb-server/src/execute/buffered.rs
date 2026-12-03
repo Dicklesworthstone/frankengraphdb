@@ -12,6 +12,9 @@ use fgdb_strata::tiered::memory::{MemoryCharge, MemoryPool};
 use fgdb_types::QueryCx;
 use std::sync::Arc;
 
+mod graph;
+pub(crate) use graph::{GraphAnswer, GraphCollection, GraphCollector, collect_with_graph_output};
+
 pub(crate) struct BufferedSession<'a> {
     native: fgdb::AuthorizedReadSession<
         'a,
@@ -36,6 +39,7 @@ impl BufferedOutput {
     /// Admit another adapter-owned representation before allocating it. Its
     /// reservation and both execution slots follow the result through the
     /// final physical transport flush.
+    #[cfg(test)]
     pub(crate) fn charge_copy(&mut self, query: &QueryCx, bytes: usize) -> Result<(), Refusal> {
         self._memory.grow(query, bytes).map_err(|_| output_budget())
     }
@@ -44,12 +48,16 @@ impl BufferedOutput {
 /// Additional adapter-owned representations, charged before copying. The
 /// same cold pool owns the native input, decoded workspace and retained wire
 /// result; ordered scratch retains its separate physical admission.
-pub(super) struct CopyAllowance {
+pub(crate) struct CopyAllowance {
     pool: MemoryPool,
     memory: MemoryCharge,
 }
 
 impl CopyAllowance {
+    pub(crate) fn memory_pool(&self) -> MemoryPool {
+        self.pool.clone()
+    }
+
     pub(super) fn new(query: &QueryCx, pool: MemoryPool) -> Result<Self, Refusal> {
         let memory = pool.reserve(query, 0).map_err(|_| output_budget())?;
         Ok(Self { pool, memory })
@@ -83,14 +91,33 @@ impl CopyAllowance {
         self.memory.grow(query, bytes).map_err(|_| output_budget())
     }
 
-    pub(super) fn graph(
+    pub(crate) fn reserve(&mut self, query: &QueryCx, bytes: usize) -> Result<(), Refusal> {
+        query
+            .checkpoint()
+            .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
+        self.memory.grow(query, bytes).map_err(|_| output_budget())
+    }
+
+    pub(crate) fn graph(
         &mut self,
         query: &QueryCx,
         cells: &[fgdb_gql::algebra::GraphValue],
     ) -> Result<(), Refusal> {
+        self.graph_with_work(query, cells, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn graph_with_work(
+        &mut self,
+        query: &QueryCx,
+        cells: &[fgdb_gql::algebra::GraphValue],
+        work: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
         // One unit admits a node/key or 64 payload bytes. This conservative
         // bound includes container capacity, escaping and cell encoding.
-        super::edge_upsert_output::admit_graph_output(cells, &mut |units| self.charge(query, units))
+        super::edge_upsert_output::admit_graph_output(cells, &mut |units| {
+            work(units)?;
+            self.charge(query, units)
+        })
     }
 
     pub(super) fn aggregate(

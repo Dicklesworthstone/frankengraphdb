@@ -190,6 +190,10 @@ impl GraphSymbolResolver for Symbols {
         Some((*self.reverse).clone())
     }
 
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        CatalogSymbolResolver::new(&self.catalog).reverse_catalog_allocation_bytes()
+    }
+
     fn reverse_label(&self, id: LabelId) -> Option<String> {
         CatalogSymbolResolver::new(&self.catalog).reverse_label(id)
     }

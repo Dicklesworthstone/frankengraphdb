@@ -11,6 +11,7 @@ use fgdb_gql::{BoundNativeGraphWrite, GraphSymbol, PreparedGraphWriteChainText};
 use fgdb_protocol::body::{Body, Execute, ExecuteMode, Outcome};
 use fgdb_warden::{PlannerPredicates, Rights};
 
+mod cold;
 mod graph_return;
 
 #[cfg(test)]
@@ -237,16 +238,9 @@ pub(super) fn collect_read(
     )
 }
 
-fn cold_graph_output() -> Refusal {
-    Refusal::new(
-        ErrorCode::Statement,
-        "cold Bolt results require scalar projections; graph-valued cells are not supported",
-    )
-}
-
 /// Borrow the entire collected result before allocating the Bolt copy. A
-/// graph identity, including one nested in a collection, cannot be hydrated
-/// through a different resident snapshot or exposed as an incomplete value.
+/// graph identity reserves its structural representation here; the same-permit
+/// hydration phase separately prepays each metadata copy before conversion.
 fn admit_buffered_cell(
     cell: &WireValue,
     depth: usize,
@@ -258,11 +252,34 @@ fn admit_buffered_cell(
         return Err(output_budget());
     }
     match cell {
-        WireValue::Vertex(_)
-        | WireValue::Edge(_)
-        | WireValue::Vertices(_)
-        | WireValue::Edges(_)
-        | WireValue::Path { .. } => Err(cold_graph_output()),
+        WireValue::Vertex(_) => output_bytes(bytes, 4096),
+        WireValue::Edge(_) => output_bytes(bytes, 8192),
+        WireValue::Vertices(ids) => {
+            output_slots::<Value>(bytes, ids.len())?;
+            for _ in ids {
+                output_work(control, 1)?;
+                output_bytes(bytes, 4096)?;
+            }
+            Ok(())
+        }
+        WireValue::Edges(ids) => {
+            output_slots::<Value>(bytes, ids.len())?;
+            for _ in ids {
+                output_work(control, 1)?;
+                output_bytes(bytes, 8192)?;
+            }
+            Ok(())
+        }
+        WireValue::Path { steps, .. } => {
+            // The existing path encoder also owns temporary identity maps,
+            // node/relationship lists and signed traversal indices. Bound
+            // their capacity before any of those allocations can occur.
+            let capacity = steps.len().checked_add(1).ok_or_else(output_budget)?;
+            output_bytes(
+                bytes,
+                capacity.checked_mul(32768).ok_or_else(output_budget)?,
+            )
+        }
         WireValue::List(items) => {
             output_slots::<Value>(bytes, items.len())?;
             for item in items {
@@ -539,89 +556,46 @@ impl<'s> Connection<'s> {
         generation
             .check()
             .map_err(|error| Failure::from_refusal(error.into()))?;
-        let mut answer = crate::execute::buffered::collect(cx, db, token, None, text, parameters)
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::Statement && looks_like_write(text) {
-                    read_only()
-                } else {
-                    Failure::from_refusal(error)
-                }
-            })?;
-        let seq = match &answer.outcome {
-            Outcome::Rows { seq } => *seq,
-            _ => return Err(Failure::invalid("a cold read produced a non-row result")),
-        };
+        let mut answer = crate::execute::buffered::collect_with_graph_output(
+            cx,
+            db,
+            token,
+            None,
+            text,
+            parameters,
+            cold::Collector {
+                database: name,
+                max_frame_len: self.server.limits.max_frame_len as usize,
+            },
+        )
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::Statement && looks_like_write(text) {
+                read_only()
+            } else {
+                Failure::from_refusal(error)
+            }
+        })?;
         // Answer drops its payload fields before its retained charge. Keep
         // that ordering intact on every borrowed-preflight/refusal path;
         // converted values declared below also retire before this owner.
         let generation = answer.generation.clone();
         self.output_generation = Some(generation.clone());
-        let contexts = PurposeContexts::narrow_runtime_root(cx);
-        let query = crate::query_cx(&contexts);
-        let verified = db
-            .authority
-            .verify_at(token, crate::TRUNK, crate::unix_millis())
-            .map_err(|error| {
-                Failure::from_refusal(query_refusal(QueryError::Authorization(error)))
-            })?;
-        let mut control = |_: u64| {
-            query
-                .checkpoint()
-                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
-            generation.check().map_err(Refusal::from)?;
-            db.authority
-                .recheck_at(&verified, crate::TRUNK, crate::unix_millis())
-                .map_err(|error| query_refusal(QueryError::Authorization(error)))
-        };
-        let bytes = buffered_copy_bytes(&answer.columns, &answer.rows, name, &mut control)
-            .map_err(Failure::from_refusal)?;
-        answer
-            .retained
-            .as_mut()
-            .ok_or_else(|| Failure::invalid("a cold read did not retain its output allowance"))?
-            .charge_copy(&query, bytes)
-            .map_err(Failure::from_refusal)?;
-        let max_frame_len = self.server.limits.max_frame_len as usize;
-        let (rows, _) = collect_graph_output(
-            std::mem::take(&mut answer.rows),
-            max_frame_len,
-            &mut control,
-            &mut |_, _, _| Err(cold_graph_output()),
-            &fgdb_gql::ReverseSymbolCatalog::default(),
-        )
-        .map_err(Failure::from_refusal)?;
-        let (metadata, _) = admit_metadata(
-            vec![
-                (
-                    "fields".to_owned(),
-                    Value::List(
-                        std::mem::take(&mut answer.columns)
-                            .into_iter()
-                            .map(Value::String)
-                            .collect(),
-                    ),
-                ),
-                ("t_first".to_owned(), Value::Int(0)),
-            ],
-            max_frame_len,
-            &mut control,
-        )
-        .map_err(Failure::from_refusal)?;
-        control(0).map_err(Failure::from_refusal)?;
+        let rows = std::mem::take(&mut answer.output.rows);
+        let metadata = std::mem::take(&mut answer.output.metadata);
         let qid = self.buffer_result(
             cx,
             Pending {
                 rows,
                 database: name.to_owned(),
                 db,
-                seq: (!schema_metadata).then_some(CommitSeq(seq)),
+                seq: (!schema_metadata).then_some(CommitSeq(answer.seq)),
                 generation,
                 write: None,
             },
         )?;
         debug_assert!(qid.is_none(), "cold autocommit has no transaction cursor");
-        self.buffered_output = answer.retained.take();
+        self.buffered_output = Some(answer.retained);
         Ok(metadata)
     }
 

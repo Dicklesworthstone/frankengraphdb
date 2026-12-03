@@ -227,6 +227,66 @@ pub(super) async fn collect_buffered(
     })
 }
 
+/// Finish graph hydration and adapter conversion under the same ordered
+/// execution that built and delivered the private result spool.
+pub(super) async fn collect_buffered_with_graph_output<C: super::buffered::GraphCollector>(
+    cx: &Cx,
+    db: &Served,
+    token: &CapabilityToken,
+    definition: Option<&PreparedRead>,
+    text: &str,
+    parameters: &fgdb_gql::GqlParameters,
+    collector: C,
+) -> Result<super::buffered::GraphAnswer<C::Output>, Refusal> {
+    let contexts = PurposeContexts::narrow_runtime_root(cx);
+    let query = crate::query_cx(&contexts);
+    let generation = ordered_generation(db, token)?;
+    let (mut session, prepared) = read_ordered_session_for(
+        cx,
+        db,
+        token,
+        definition,
+        generation.clone(),
+        (text, parameters),
+    )
+    .await?;
+    let pool = session
+        .pool
+        .clone()
+        .ok_or_else(|| Refusal::new(ErrorCode::Execution, "graph output requires a cold owner"))?;
+    let prepared = prepared.ok_or_else(|| {
+        Refusal::new(
+            ErrorCode::Execution,
+            "graph output requires a bound template",
+        )
+    })?;
+    let mut copies = super::buffered::CopyAllowance::new(&query, pool)?;
+    let execution = session.start_selected(&query, &prepared, parameters, true)?;
+    let columns = copies.columns(&query, execution.columns())?;
+    let mut cursor = execution.finish().await?;
+    let seq = cursor.snapshot_seq();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next_collected(&query, &mut copies).await? {
+        copies.append(&query, &mut rows, row)?;
+    }
+    let mut native = cursor.into_graph_output()?;
+    let output = in_generation(
+        &generation,
+        collector.collect(&query, &generation, columns, rows, &mut copies, &mut native)?,
+    )
+    .await?;
+    native.reserve_output_work(0).map_err(spool_refusal)?;
+    generation.check().map_err(Refusal::from)?;
+    drop(native);
+    let retained = session.into_buffered_output(copies)?;
+    Ok(super::buffered::GraphAnswer {
+        output,
+        seq,
+        generation,
+        retained,
+    })
+}
+
 /// The configured cold route consumes the same publication/catalog capture
 /// as ReadStream and the same private scratch admission as resident ordering.
 /// Difference keeps its separate resident multi-cut route.
@@ -535,8 +595,24 @@ impl OrderedSession<'_> {
         prepared: &fgdb::AuthorizedPreparedRead,
         parameters: &fgdb_gql::GqlParameters,
     ) -> Result<OrderedExecution<'q>, Refusal> {
+        self.start_selected(cx, prepared, parameters, false)
+    }
+
+    fn start_selected<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &fgdb::AuthorizedPreparedRead,
+        parameters: &fgdb_gql::GqlParameters,
+        graph_output: bool,
+    ) -> Result<OrderedExecution<'q>, Refusal> {
         let generation = self.generation.clone();
         let _operation = generation.enter().map_err(Refusal::from)?;
+        if graph_output && !matches!(&self.native, OrderSession::Buffered(_)) {
+            return Err(Refusal::new(
+                ErrorCode::Execution,
+                "cold graph output cannot attach to a resident execution",
+            ));
+        }
         // Select one admitted compiler before opening a source. Aggregate
         // results retain their exact numeric domain through typed scratch rows.
         let aggregate = matches!(
@@ -552,12 +628,18 @@ impl OrderedSession<'_> {
             (OrderSession::Resident(native), false) => native
                 .execute_ordered(cx, prepared, parameters)
                 .map(OrderExecution::Rows),
-            (OrderSession::Buffered(native), true) => native
-                .execute_ordered_aggregate(cx, prepared, parameters)
-                .map(OrderExecution::BufferedAggregate),
-            (OrderSession::Buffered(native), false) => native
-                .execute_ordered(cx, prepared, parameters)
-                .map(OrderExecution::BufferedRows),
+            (OrderSession::Buffered(native), true) => if graph_output {
+                native.execute_ordered_aggregate_with_graph_output(cx, prepared, parameters)
+            } else {
+                native.execute_ordered_aggregate(cx, prepared, parameters)
+            }
+            .map(OrderExecution::BufferedAggregate),
+            (OrderSession::Buffered(native), false) => if graph_output {
+                native.execute_ordered_with_graph_output(cx, prepared, parameters)
+            } else {
+                native.execute_ordered(cx, prepared, parameters)
+            }
+            .map(OrderExecution::BufferedRows),
         };
         generation.check().map_err(Refusal::from)?;
         Ok(OrderedExecution {
@@ -644,7 +726,29 @@ impl<'q> OrderedExecution<'q> {
     }
 }
 
-impl OrderedCursor<'_> {
+impl<'q> OrderedCursor<'q> {
+    fn into_graph_output(
+        self,
+    ) -> Result<fgdb::AuthorizedBufferedGraphOutput<'q, UnixVfs>, Refusal> {
+        self.generation.check().map_err(Refusal::from)?;
+        if !self.exhausted() {
+            return Err(Refusal::new(
+                ErrorCode::Execution,
+                "graph output requires a completely drained cold result",
+            ));
+        }
+        match self.native {
+            OrderSource::BufferedRows(cursor) => cursor.into_graph_output().map_err(spool_refusal),
+            OrderSource::BufferedAggregate(cursor) => {
+                cursor.into_graph_output().map_err(spool_refusal)
+            }
+            OrderSource::Rows(_) | OrderSource::Aggregate(_) => Err(Refusal::new(
+                ErrorCode::Execution,
+                "graph output requires the original cold execution",
+            )),
+        }
+    }
+
     pub(crate) fn snapshot_seq(&self) -> u64 {
         match &self.native {
             OrderSource::Rows(cursor) => cursor.snapshot_seq().0,

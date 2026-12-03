@@ -1307,6 +1307,24 @@ fn grouped_summary_refusals_do_not_release_partial_groups() {
             .into_iter()
             .map(|(_, relation, _)| (VId(u128::MAX), relation, VId(u128::MAX))),
     );
+    let consumed = Cell::new(0);
+    let refused = query.execute_governed(
+        edges.len() as u64,
+        [],
+        edges
+            .iter()
+            .copied()
+            .inspect(|_| consumed.set(consumed.get() + 1)),
+        |_, _| Ok::<_, Infallible>(true),
+        |_, _| Ok(None),
+        GqlQueryPolicy::new(edges.len() as u64, 2, u64::MAX, 16),
+        || Ok::<_, usize>(()),
+    );
+    assert!(matches!(refused, Err(GqlQueryError::Evaluator(_))));
+    // The selected FreeJoin compiler reserves its covered-relation metadata
+    // before reading any record. The old weighted fallback starts reading
+    // after its six access descriptors, so this also checks actual dispatch.
+    assert_eq!(consumed.get(), 0);
     let mut checkpoints = 0;
     let complete = run_counts(&query, &edges, wide(edges.len()), || {
         checkpoints += 1;
