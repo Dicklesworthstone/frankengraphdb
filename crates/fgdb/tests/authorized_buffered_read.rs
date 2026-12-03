@@ -9,16 +9,16 @@ use asupersync::security::key::AuthKey;
 use fgdb::{
     AuthorizedBufferedError, AuthorizedBufferedReadSource, AuthorizedReadSession, BufferLimits,
     BufferedOpenError, BufferedReadLimits, Database, DatabaseKeys, DerivedPublicationStage, MemVfs,
-    MemVfsFile, MemoryPool, PreparedNativeRead, QueryError, WriteBatch,
+    MemVfsFile, MemoryPool, NativeSpoolError, PreparedNativeRead, QueryError, WriteBatch,
 };
 use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
-use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId, SchemaEpoch};
+use fgdb_delta_types::{ElementId, LabelId, PropertyKeyId, RelationId, SchemaEpoch};
 use fgdb_gql::algebra::{GraphValue, GraphValueRow};
 use fgdb_gql::stream::VertexScanState;
 use fgdb_gql::symbol_bindings::CatalogSymbolResolver;
 use fgdb_gql::{
-    GqlMapArgumentText, GqlParameters, GqlQueryPolicy, GraphSymbol, GraphSymbolKind,
-    GraphSymbolResolver, PreparedGraphBranchText, ReverseSymbolCatalog,
+    GqlMapArgumentText, GqlParameters, GqlQueryPolicy, GraphElementMetadata, GraphSymbol,
+    GraphSymbolKind, GraphSymbolResolver, PreparedGraphBranchText, ReverseSymbolCatalog,
 };
 use fgdb_strata::store::BlockStore;
 use fgdb_types::{
@@ -113,6 +113,9 @@ impl GraphSymbolResolver for HostCatalog {
     }
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {
         CatalogSymbolResolver::new(&self.catalog).reverse_catalog()
+    }
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        CatalogSymbolResolver::new(&self.catalog).reverse_catalog_allocation_bytes()
     }
     fn reverse_label(&self, id: LabelId) -> Option<String> {
         CatalogSymbolResolver::new(&self.catalog).reverse_label(id)
@@ -2349,6 +2352,382 @@ fn cold_edge_probe_node_limit_is_exact_and_refusal_allows_retry() {
                 assert_eq!(pool.used(), 0);
             }
         }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn graph_output_session<'a, C: FnMut() -> u64 + Send>(
+    commit: &CommitCx,
+    cx: &QueryCx,
+    vfs: &GateVfs,
+    pool: &MemoryPool,
+    authority: &'a Authority,
+    token: &CapabilityToken,
+    at: CommitSeq,
+    clock: C,
+) -> AuthorizedReadSession<
+    'a,
+    impl GraphSymbolResolver + use<C>,
+    C,
+    AuthorizedBufferedReadSource<GateVfs>,
+> {
+    Database::open_buffered_publication_with_vfs(
+        commit,
+        vfs.clone(),
+        vfs.memory.database_dir(),
+        keys(),
+        pool.clone(),
+        limits(),
+    )
+    .await
+    .unwrap()
+    .into_authorized_read_session(
+        commit,
+        cx,
+        authority,
+        token,
+        "main",
+        at,
+        GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+        clock,
+    )
+    .await
+    .unwrap()
+}
+
+fn graph_output_text(value: &str) -> GraphValue {
+    GraphValue::Scalar(CanonicalScalar::ucs_basic_text(value).unwrap())
+}
+
+fn graph_output_properties(score: i64) -> GraphValue {
+    GraphValue::map(vec![(
+        "score".into(),
+        GraphValue::Scalar(CanonicalScalar::Int(score)),
+    )])
+    .unwrap()
+}
+
+#[test]
+fn completed_cold_graph_output_keeps_its_cut_masks_and_owned_metadata_charges() {
+    use GraphElementMetadata::{EndNode, Keys, Labels, Properties, StartNode, Type};
+
+    let ((), report) = run_async_under_lab(0xa6_c001, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, mut db, old, current) = fixture(&commit, true).await;
+        let old_catalog = db.symbol_catalog_at(old).unwrap();
+        let current_catalog = db.symbol_catalog_at(current).unwrap();
+        let mut later = SymbolCatalog::default();
+        later
+            .bind_all([("later", CatalogSymbol::Property(PropertyKeyId(3)))])
+            .unwrap();
+        db.register_symbols(&commit, &later).await.unwrap();
+        assert_ne!(db.symbol_catalog().unwrap(), current_catalog);
+        // Reopen the durable publication; graph hydration has no resident owner.
+        drop(db);
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200), 100).unwrap();
+        let args = GqlParameters::new();
+        for (at, vertex_score, edge_score) in [(old, 1, 7), (current, 11, 17), (old, 1, 7)] {
+            let pool = memory();
+            let expected_catalog = if at == old {
+                &old_catalog
+            } else {
+                &current_catalog
+            };
+            let mut reader = Database::open_buffered_publication_with_vfs(
+                &commit,
+                vfs.clone(),
+                vfs.memory.database_dir(),
+                keys(),
+                pool.clone(),
+                limits(),
+            )
+            .await
+            .unwrap()
+            .into_authorized_read_session_with_resolver(
+                &commit,
+                &cx,
+                &authority,
+                &token,
+                "main",
+                at,
+                GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+                || 100,
+                |catalog| {
+                    assert_eq!(&catalog, expected_catalog);
+                    Ok(HostCatalog {
+                        catalog,
+                        lookups: Arc::default(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                reader
+                    .prepare(&cx, "MATCH (n:L) RETURN n.later", &args)
+                    .is_err()
+            );
+            let prepared = reader.prepare(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+            let mut cursor = reader
+                .stream_with_graph_output(&cx, &prepared, &args)
+                .unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next().await {
+                rows.push(row.unwrap().as_ref().clone());
+            }
+            assert_eq!(
+                rows,
+                [1, 2]
+                    .map(|id| GraphValueRow::from_owned_values(vec![GraphValue::Vertex(VId(id))])),
+            );
+            let mut output = cursor.into_graph_output().unwrap();
+            assert_eq!(output.snapshot_seq(), at);
+            for (element, kind, expected) in [
+                (
+                    ElementId::Vertex(VId(1)),
+                    Labels,
+                    Some(GraphValue::List(
+                        vec![graph_output_text("L")].into_boxed_slice(),
+                    )),
+                ),
+                (
+                    ElementId::Vertex(VId(1)),
+                    Properties,
+                    Some(graph_output_properties(vertex_score)),
+                ),
+                (
+                    ElementId::Vertex(VId(1)),
+                    Keys,
+                    Some(GraphValue::List(
+                        vec![graph_output_text("score")].into_boxed_slice(),
+                    )),
+                ),
+                (
+                    ElementId::Edge(EId(101)),
+                    Type,
+                    Some(graph_output_text("R")),
+                ),
+                (
+                    ElementId::Edge(EId(101)),
+                    Properties,
+                    Some(graph_output_properties(edge_score)),
+                ),
+                (
+                    ElementId::Edge(EId(101)),
+                    StartNode,
+                    Some(GraphValue::Vertex(VId(1))),
+                ),
+                (
+                    ElementId::Edge(EId(101)),
+                    EndNode,
+                    Some(GraphValue::Vertex(VId(2))),
+                ),
+                (ElementId::Vertex(VId(10)), Labels, None),
+                (ElementId::Vertex(VId(999)), Properties, None),
+                (ElementId::Edge(EId(10)), Type, None),
+                (ElementId::Edge(EId(201)), Type, None),
+            ] {
+                let actual = output.metadata(element, kind).await.unwrap();
+                assert_eq!(
+                    actual.as_ref().map(|value| value.as_ref()),
+                    expected.as_ref(),
+                    "at={at:?}, element={element:?}, kind={kind:?}"
+                );
+            }
+            let held = output
+                .metadata(ElementId::Vertex(VId(1)), Properties)
+                .await
+                .unwrap()
+                .unwrap();
+            output.reserve_output_work(0).unwrap();
+            drop(output);
+            assert!(!reader.is_closed());
+            drop(reader);
+            assert!(
+                pool.used() > 0,
+                "owned metadata retains its independent reservation"
+            );
+            assert_eq!(held.as_ref(), &graph_output_properties(vertex_score));
+            drop(held);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_graph_output_requires_successful_exhaustion_and_explicit_opt_in() {
+    let ((), report) = run_async_under_lab(0xa6_c002, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let pool = memory();
+        let mut reader =
+            graph_output_session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100).await;
+        let args = GqlParameters::new();
+        let prepared = reader.prepare(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+        let cursor = reader
+            .stream_with_graph_output(&cx, &prepared, &args)
+            .unwrap();
+        assert!(matches!(
+            cursor.into_graph_output(),
+            Err(NativeSpoolError::IncompleteCursor)
+        ));
+        assert!(
+            !reader.is_closed(),
+            "an unpolled output cursor returns its source"
+        );
+
+        let mut cursor = reader.stream(&cx, &prepared, &args).unwrap();
+        while let Some(row) = cursor.next().await {
+            row.unwrap();
+        }
+        assert!(matches!(
+            cursor.into_graph_output(),
+            Err(NativeSpoolError::IncompleteCursor)
+        ));
+        assert!(!reader.is_closed());
+
+        let mut cursor = reader
+            .stream_with_graph_output(&cx, &prepared, &args)
+            .unwrap();
+        while let Some(row) = cursor.next().await {
+            row.unwrap();
+        }
+        let mut output = cursor.into_graph_output().unwrap();
+        output.reserve_output_work(0).unwrap();
+        drop(output);
+        drop(reader);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_graph_output_spends_the_rows_original_signed_node_and_work_allowance() {
+    let ((), report) = run_async_under_lab(0xa6_c003, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, _db, _, at) = fixture(&commit, true).await;
+        let authority = issuer();
+        let args = GqlParameters::new();
+        for nodes in [true, false] {
+            let mut allowed = grant(if nodes { 2 } else { 100 });
+            allowed.limits.max_work = 10_000;
+            let token = authority.issue_at(&allowed, 100).unwrap();
+            let pool = memory();
+            let mut reader =
+                graph_output_session(&commit, &cx, &vfs, &pool, &authority, &token, at, || 100)
+                    .await;
+            let prepared = reader.prepare(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+            let mut cursor = reader
+                .stream_with_graph_output(&cx, &prepared, &args)
+                .unwrap();
+            let mut rows = 0;
+            while let Some(row) = cursor.next().await {
+                row.unwrap();
+                rows += 1;
+            }
+            assert_eq!(
+                rows, 2,
+                "hidden candidates do not consume the signed allowance"
+            );
+            let mut output = cursor.into_graph_output().unwrap();
+            let error = if nodes {
+                output
+                    .metadata(ElementId::Vertex(VId(1)), GraphElementMetadata::Properties)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+            } else {
+                // A fresh permit would admit its full limit; this execution
+                // already spent work admitting and collecting the two rows.
+                output.reserve_output_work(10_000).unwrap_err()
+            };
+            let NativeSpoolError::Authorized(error) = error else {
+                panic!("expected the shared signed budget, got {error:?}");
+            };
+            assert!(matches!(
+                error.as_ref(),
+                QueryError::Authorization(Error::LimitExceeded(dimension))
+                    if *dimension == if nodes { LimitDimension::Nodes } else { LimitDimension::Work }
+            ));
+            assert!(matches!(
+                output.reserve_output_work(0),
+                Err(NativeSpoolError::IncompleteCursor)
+            ));
+            drop(output);
+            assert!(
+                !reader.is_closed(),
+                "an ordinary quota refusal permits a new execution"
+            );
+            drop(reader);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn zero_output_work_rechecks_late_expiry_and_releases_the_cold_pin() {
+    let ((), report) = run_async_under_lab(0xa6_c004, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts
+            .query()
+            .with_host_clock_interval(std::num::NonZeroU32::new(1024).unwrap());
+        let (vfs, _db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100), 100).unwrap();
+        let now = Arc::new(AtomicUsize::new(100));
+        let clock = now.clone();
+        let pool = memory();
+        let mut reader = graph_output_session(
+            &commit,
+            &cx,
+            &vfs,
+            &pool,
+            &authority,
+            &token,
+            at,
+            move || clock.load(Ordering::SeqCst) as u64,
+        )
+        .await;
+        let args = GqlParameters::new();
+        let prepared = reader.prepare(&cx, "MATCH (n:L) RETURN n", &args).unwrap();
+        let mut cursor = reader
+            .stream_with_graph_output(&cx, &prepared, &args)
+            .unwrap();
+        while let Some(row) = cursor.next().await {
+            row.unwrap();
+        }
+        let mut output = cursor.into_graph_output().unwrap();
+        now.store(1001, Ordering::SeqCst);
+        vfs.reset();
+        assert!(matches!(
+            output.reserve_output_work(0),
+            Err(NativeSpoolError::Authorized(error))
+                if matches!(error.as_ref(), QueryError::Authorization(Error::Expired))
+        ));
+        assert!(matches!(
+            output
+                .metadata(ElementId::Vertex(VId(1)), GraphElementMetadata::Labels)
+                .await,
+            Err(NativeSpoolError::IncompleteCursor)
+        ));
+        assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+        drop(output);
+        assert!(reader.is_closed());
+        drop(reader);
+        assert_eq!(pool.used(), 0);
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }

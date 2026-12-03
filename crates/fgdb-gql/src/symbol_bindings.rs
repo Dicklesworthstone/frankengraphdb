@@ -100,6 +100,18 @@ impl crate::GraphSymbolResolver for CatalogSymbolResolver<'_> {
         Some(catalog)
     }
 
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        self.catalog
+            .bindings()
+            .try_fold(1024usize, |bytes, (symbol, name)| {
+                if self.admits(symbol) {
+                    bytes.checked_add(512)?.checked_add(name.len())
+                } else {
+                    Some(bytes)
+                }
+            })
+    }
+
     fn reverse_label(&self, id: fgdb_delta_types::LabelId) -> Option<String> {
         let symbol = CatalogSymbol::Label(id);
         self.admits(symbol)

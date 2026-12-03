@@ -201,6 +201,12 @@ pub trait GraphSymbolResolver {
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {
         None
     }
+    /// A conservative heap bound for the catalog returned by `reverse_catalog`.
+    /// Physical adapters reserve it before asking a trusted resolver to clone
+    /// names. A resolver without this bound cannot opt into cold graph output.
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        None
+    }
     fn reverse_label(&self, _id: LabelId) -> Option<String> {
         None
     }
@@ -234,6 +240,10 @@ impl<R: GraphSymbolResolver + ?Sized> GraphSymbolResolver for LentResolver<'_, R
 
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {
         self.0.reverse_catalog()
+    }
+
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        self.0.reverse_catalog_allocation_bytes()
     }
 
     fn reverse_label(&self, id: LabelId) -> Option<String> {

@@ -24,7 +24,7 @@ use fgdb_types::{CanonicalPropertyValue, CanonicalScalarResolver};
 #[path = "ordered/aggregate_output.rs"]
 mod aggregate_output;
 #[path = "ordered/elements.rs"]
-mod elements;
+pub(super) mod elements;
 #[path = "ordered/procedure.rs"]
 mod procedure;
 
@@ -399,6 +399,7 @@ struct Opened<'q, V: Vfs, C, T> {
     at: CommitSeq,
     policy: GqlQueryPolicy,
     execution: Shared<'q, C>,
+    graph_output: Option<OutputAccess<'q>>,
     guard: ReturnGuard<'q, V>,
 }
 
@@ -411,6 +412,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
         prepared: &AuthorizedPreparedRead,
         params: &GqlParameters,
         limits: AuthorizedSortLimits,
+        graph_output: bool,
         bind: impl FnOnce(&PreparedNativeRead, &GqlParameters, CommitSeq) -> Result<(T, CommitSeq)>,
     ) -> Result<Opened<'q, V, C, T>> {
         let owner = &self.owner;
@@ -424,6 +426,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
             capability,
             branch,
             policy,
+            resolver,
             clock,
             last_now_ms,
             ..
@@ -486,14 +489,30 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
                 .reserve_work(limits.max_sort_work)
                 .map_err(authorized)?;
             execution.borrow_mut().poll_fresh().map_err(authorized)?;
+            let output = if graph_output {
+                Some(
+                    output::access(
+                        resolver,
+                        &backend.view,
+                        returned.clone(),
+                        execution.clone(),
+                        cx,
+                        at,
+                        *policy,
+                    )
+                    .map_err(buffered_error)?,
+                )
+            } else {
+                None
+            };
             // An unpolled future owns no scan or scratch operation. Its guard
             // simply restores this exact backend from the affine return slot.
             let backend = guard.pin.take().expect("admitted backend is pinned");
             *returned.lock().unwrap_or_else(|error| error.into_inner()) = Some(backend);
-            Ok((bound, at, execution))
+            Ok((bound, at, execution, output))
         })();
         match result {
-            Ok((bound, at, execution)) => {
+            Ok((bound, at, execution, graph_output)) => {
                 guard.armed = false;
                 Ok(Opened {
                     bound,
@@ -501,6 +520,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
                     at,
                     policy: *policy,
                     execution,
+                    graph_output,
                     guard,
                 })
             }
@@ -935,6 +955,27 @@ where
         prepared: &AuthorizedPreparedRead,
         params: &GqlParameters,
     ) -> Result<AuthorizedOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
+        self.execute_ordered_output(cx, prepared, params, false)
+    }
+
+    /// Retain the original execution after final-row delivery for exact-cut
+    /// graph metadata. Ordinary ordered cursors still release at their EOF.
+    pub fn execute_ordered_with_graph_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+    ) -> Result<AuthorizedOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
+        self.execute_ordered_output(cx, prepared, params, true)
+    }
+
+    fn execute_ordered_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+        graph_output: bool,
+    ) -> Result<AuthorizedOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
         let Self {
             session,
             scratch,
@@ -943,7 +984,8 @@ where
             limits,
         } = self;
         let limits = *limits;
-        let opened = session.open_external(cx, prepared, params, limits, bind_relation)?;
+        let opened =
+            session.open_external(cx, prepared, params, limits, graph_output, bind_relation)?;
         let columns = opened.bound.columns().to_vec();
         let at = opened.at;
         let future = Box::pin(async move {
@@ -953,6 +995,7 @@ where
                 at,
                 policy,
                 execution,
+                mut graph_output,
                 mut guard,
             } = opened;
             // The inner future owns all active sources and drops before guard.
@@ -965,7 +1008,7 @@ where
                     at,
                     execution: execution.clone(),
                 };
-                execute_relation(
+                let result = execute_relation(
                     &bound,
                     None,
                     at,
@@ -979,10 +1022,15 @@ where
                     None,
                 )
                 .await
-                .map_err(stage_error)
+                .map_err(stage_error)?;
+                Ok((result, host.points.take()))
             };
-            let (spool, _) =
+            let ((spool, _), points) =
                 checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
+            if let Some(output) = &mut graph_output {
+                output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
+                output.point_state(points);
+            }
             guard.armed = true;
             let admitted = (|| {
                 let bytes =
@@ -1010,6 +1058,7 @@ where
             Ok(AuthorizedSpoolCursor {
                 reader: Some(reader),
                 control: Some(control),
+                graph_output,
                 guard: Some(guard),
                 cx,
                 columns,
@@ -1038,6 +1087,27 @@ where
         prepared: &AuthorizedPreparedRead,
         params: &GqlParameters,
     ) -> Result<AuthorizedAggregateOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
+        self.execute_ordered_aggregate_output(cx, prepared, params, false)
+    }
+
+    /// Aggregate output identities use the same post-collection metadata
+    /// phase as ordinary rows, with the aggregate's cumulative counters.
+    pub fn execute_ordered_aggregate_with_graph_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+    ) -> Result<AuthorizedAggregateOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
+        self.execute_ordered_aggregate_output(cx, prepared, params, true)
+    }
+
+    fn execute_ordered_aggregate_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+        graph_output: bool,
+    ) -> Result<AuthorizedAggregateOrderExecution<'q, B, AuthorizedBufferedReadSource<V>>> {
         let Self {
             session,
             scratch,
@@ -1046,7 +1116,8 @@ where
             limits,
         } = self;
         let limits = *limits;
-        let opened = session.open_external(cx, prepared, params, limits, bind_aggregate)?;
+        let opened =
+            session.open_external(cx, prepared, params, limits, graph_output, bind_aggregate)?;
         let columns = opened.bound.columns.clone();
         let at = opened.at;
         let future = Box::pin(async move {
@@ -1056,6 +1127,7 @@ where
                 at,
                 policy,
                 execution,
+                mut graph_output,
                 mut guard,
             } = opened;
             let future = async {
@@ -1066,7 +1138,7 @@ where
                     at,
                     execution: execution.clone(),
                 };
-                spool_terminal_aggregate_with_host(
+                let result = spool_terminal_aggregate_with_host(
                     &bound.input,
                     &bound.definition,
                     &bound.columns,
@@ -1083,10 +1155,15 @@ where
                 )
                 .await
                 .map_err(NativeSpoolError::from)
-                .map_err(stage_error)
+                .map_err(stage_error)?;
+                Ok((result, host.points.take()))
             };
-            let (spool, _) =
+            let ((spool, _), points) =
                 checked_future(&mut guard, || execution.borrow_mut().poll_fresh(), future).await?;
+            if let Some(output) = &mut graph_output {
+                output.statistics(spool.row_stats().snapshot_records, spool.evaluator_stats());
+                output.point_state(points);
+            }
             guard.armed = true;
             let admitted = (|| {
                 let bytes =
@@ -1117,6 +1194,7 @@ where
             Ok(AuthorizedAggregateSpoolCursor {
                 reader: Some(reader),
                 control: Some(control),
+                graph_output,
                 guard: Some(guard),
                 cx,
                 columns,
@@ -1133,5 +1211,43 @@ where
             columns,
             at,
         })
+    }
+}
+
+impl<'q, F, V: Vfs> AuthorizedSpoolCursor<'q, F, AuthorizedBufferedReadSource<V>> {
+    /// Consume a successfully exhausted graph-aware cursor without creating
+    /// another execution allowance or reopening the publication.
+    pub fn into_graph_output(mut self) -> Result<AuthorizedBufferedGraphOutput<'q, V>> {
+        if self.state != ScanState::Exhausted {
+            return Err(NativeSpoolError::IncompleteCursor);
+        }
+        let access = self
+            .graph_output
+            .take()
+            .ok_or(NativeSpoolError::IncompleteCursor)?;
+        let guard = self
+            .guard
+            .take()
+            .ok_or(NativeSpoolError::IncompleteCursor)?;
+        self.control.take();
+        Ok(AuthorizedBufferedGraphOutput::new(access, guard, self.at))
+    }
+}
+
+impl<'q, F, V: Vfs> AuthorizedAggregateSpoolCursor<'q, F, AuthorizedBufferedReadSource<V>> {
+    pub fn into_graph_output(mut self) -> Result<AuthorizedBufferedGraphOutput<'q, V>> {
+        if self.state != ScanState::Exhausted {
+            return Err(NativeSpoolError::IncompleteCursor);
+        }
+        let access = self
+            .graph_output
+            .take()
+            .ok_or(NativeSpoolError::IncompleteCursor)?;
+        let guard = self
+            .guard
+            .take()
+            .ok_or(NativeSpoolError::IncompleteCursor)?;
+        self.control.take();
+        Ok(AuthorizedBufferedGraphOutput::new(access, guard, self.at))
     }
 }

@@ -23,6 +23,7 @@ use fgdb_gql::stream::{
     VertexScanPropertyDemand,
 };
 use fgdb_gql::symbol_bindings::CatalogSymbolResolver;
+use fgdb_gql::{GlaExecutionStats, GqlExecutionStats};
 use fgdb_strata::tiered::memory::MemoryCharge;
 use fgdb_types::CommitCx;
 
@@ -35,6 +36,11 @@ use source::Source;
 
 #[path = "buffered/ordered.rs"]
 mod ordered;
+
+#[path = "buffered/output.rs"]
+mod output;
+pub use output::AuthorizedBufferedGraphOutput;
+pub(super) use output::OutputAccess;
 
 /// Typed refusal at the authorized buffered boundary. Query/credential failures
 /// retain the canonical QueryError; opening, catalog and cold storage failures
@@ -127,6 +133,9 @@ impl GraphSymbolResolver for Catalog {
     }
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {
         CatalogSymbolResolver::new(&self.0).reverse_catalog()
+    }
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        CatalogSymbolResolver::new(&self.0).reverse_catalog_allocation_bytes()
     }
     fn reverse_label(&self, id: fgdb_delta_types::LabelId) -> Option<String> {
         CatalogSymbolResolver::new(&self.0).reverse_label(id)
@@ -404,6 +413,20 @@ enum Native<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
 }
 
 impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
+    fn statistics(&self) -> (GqlExecutionStats, GlaExecutionStats) {
+        match self {
+            Self::Vertex(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::ProjectedVertex(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::Edge(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::ProjectedEdge(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::Join(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::ProjectedJoin(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::ProjectedWalk(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::VertexProbe(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+            Self::Walk(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
+        }
+    }
+
     fn state(&self) -> VertexScanState {
         match self {
             Self::Vertex(cursor) => cursor.state(),
@@ -513,6 +536,7 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
 pub struct AuthorizedBufferedRowCursor<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
     // Source must park its backend before ReturnGuard restores/discards it.
     inner: Option<Native<'q, V, C>>,
+    graph_output: Option<OutputAccess<'q>>,
     guard: ReturnGuard<'q, V>,
     execution: Shared<'q, C>,
     cx: &'q QueryCx,
@@ -592,6 +616,10 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AuthorizedBufferedRowCursor<'_, V
                 } else {
                     VertexScanState::Open
                 };
+                if let Some(output) = &mut self.graph_output {
+                    let (rows, evaluator) = inner.statistics();
+                    output.statistics(rows.snapshot_records, evaluator);
+                }
                 if self.state == VertexScanState::Open {
                     self.inner = Some(inner);
                 }
@@ -602,6 +630,26 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> AuthorizedBufferedRowCursor<'_, V
                 Some(Err(error))
             }
         }
+    }
+}
+
+impl<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> AuthorizedBufferedRowCursor<'q, V, C> {
+    /// Enter metadata conversion only after the complete native result was
+    /// collected successfully. This consumes the original cursor and permit.
+    pub fn into_graph_output(
+        mut self,
+    ) -> Result<AuthorizedBufferedGraphOutput<'q, V>, crate::NativeSpoolError> {
+        if self.state != VertexScanState::Exhausted {
+            return Err(crate::NativeSpoolError::IncompleteCursor);
+        }
+        let output = self
+            .graph_output
+            .take()
+            .ok_or(crate::NativeSpoolError::IncompleteCursor)?;
+        self.inner.take();
+        Ok(AuthorizedBufferedGraphOutput::new(
+            output, self.guard, self.at,
+        ))
     }
 }
 
@@ -1129,6 +1177,27 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
         prepared: &AuthorizedPreparedRead,
         params: &GqlParameters,
     ) -> Result<AuthorizedBufferedRowCursor<'q, V, C>, AuthorizedBufferedError> {
+        self.stream_output(cx, prepared, params, false)
+    }
+
+    /// Collect identities under the ordinary source policy, retaining the
+    /// original execution for exact-cut metadata after successful exhaustion.
+    pub fn stream_with_graph_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+    ) -> Result<AuthorizedBufferedRowCursor<'q, V, C>, AuthorizedBufferedError> {
+        self.stream_output(cx, prepared, params, true)
+    }
+
+    fn stream_output<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        prepared: &AuthorizedPreparedRead,
+        params: &GqlParameters,
+        graph_output: bool,
+    ) -> Result<AuthorizedBufferedRowCursor<'q, V, C>, AuthorizedBufferedError> {
         let owner = &self.owner;
         let state = self.state.as_mut().ok_or(QueryError::Authorization(
             AuthorizationError::ExecutionStopped,
@@ -1138,6 +1207,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
             capability,
             branch,
             policy,
+            resolver,
             clock,
             last_now_ms,
             ..
@@ -1187,15 +1257,29 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
             execution.borrow_mut().checkpoint()?;
             let (plan, columns) = selected?;
             let at = backend.at;
+            let output = if graph_output {
+                Some(output::access(
+                    resolver,
+                    &backend.view,
+                    returned.clone(),
+                    execution.clone(),
+                    cx,
+                    at,
+                    *policy,
+                )?)
+            } else {
+                None
+            };
             let (inner, metadata) = plan.open(guard.pin, &returned, cx, &execution, *policy)?;
-            Ok((inner, execution, columns, at, metadata))
+            Ok((inner, execution, columns, at, metadata, output))
         };
         let outcome: Result<_, AuthorizedBufferedError> = open(clock, last_now_ms);
         match outcome {
-            Ok((inner, execution, columns, at, metadata)) => {
+            Ok((inner, execution, columns, at, metadata, output)) => {
                 guard.armed = false;
                 Ok(AuthorizedBufferedRowCursor {
                     inner: Some(inner),
+                    graph_output: output,
                     guard,
                     execution,
                     cx,

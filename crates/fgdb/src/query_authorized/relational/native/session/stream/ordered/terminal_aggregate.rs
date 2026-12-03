@@ -469,6 +469,7 @@ where
             Ok(AuthorizedAggregateSpoolCursor {
                 reader: Some(reader),
                 control: Some(control),
+                graph_output: None,
                 guard: Some(guard),
                 cx,
                 columns,
@@ -529,6 +530,7 @@ impl<'q, F, Backend> Future for AuthorizedAggregateOrderExecution<'q, F, Backend
 pub struct AuthorizedAggregateSpoolCursor<'q, F, Backend = EmbeddedReadView> {
     pub(in super::super) reader: Option<NativeAggregateSpoolCursor<'q, F>>,
     pub(in super::super) control: Option<LiveControl<'q>>,
+    pub(in super::super) graph_output: Option<super::super::buffered::OutputAccess<'q>>,
     pub(in super::super) guard: Option<PinGuard<'q, Backend>>,
     pub(in super::super) cx: &'q QueryCx,
     pub(in super::super) columns: Vec<String>,
@@ -618,6 +620,7 @@ impl<F, Backend> AuthorizedAggregateSpoolCursor<'_, F, Backend> {
                 guard.armed = terminal_spool(&error);
                 self.reader.take();
                 self.control.take();
+                self.graph_output.take();
                 self.guard.take();
                 Err(error)
             }
@@ -633,6 +636,7 @@ impl<F, Backend> AuthorizedAggregateSpoolCursor<'_, F, Backend> {
         }
         self.reader.take();
         self.control.take();
+        self.graph_output.take();
         self.guard.take();
     }
 }
@@ -683,7 +687,11 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend>
                 guard.armed = false;
                 if row.is_none() || reader.state() == ScanState::Exhausted {
                     self.state = ScanState::Exhausted;
-                    self.guard.take();
+                    if self.graph_output.is_some() {
+                        self.control = Some(control);
+                    } else {
+                        self.guard.take();
+                    }
                 } else {
                     self.state = ScanState::Open;
                     self.reader = Some(reader);
@@ -693,6 +701,7 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend>
             }
             Err(error) => {
                 guard.armed = terminal_spool(&error);
+                self.graph_output.take();
                 self.guard.take();
                 Err(error)
             }

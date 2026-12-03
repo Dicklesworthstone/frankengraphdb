@@ -9,11 +9,11 @@ mod stream;
 pub use stream::{
     AuthorizedAggregateCursor, AuthorizedAggregateOrderExecution, AuthorizedAggregateSpoolCursor,
     AuthorizedAsyncAggregateCursor, AuthorizedAsyncRowCursor, AuthorizedBufferedError,
-    AuthorizedBufferedOutputGuard, AuthorizedBufferedQueryRow, AuthorizedBufferedReadSource,
-    AuthorizedBufferedRowCursor, AuthorizedDifferenceCursor, AuthorizedDifferenceExecution,
-    AuthorizedOrderExecution, AuthorizedOrderedReadSession, AuthorizedRowCursor,
-    AuthorizedSendAggregateCursor, AuthorizedSendRowCursor, AuthorizedSortLimits,
-    AuthorizedSpoolCursor,
+    AuthorizedBufferedGraphOutput, AuthorizedBufferedOutputGuard, AuthorizedBufferedQueryRow,
+    AuthorizedBufferedReadSource, AuthorizedBufferedRowCursor, AuthorizedDifferenceCursor,
+    AuthorizedDifferenceExecution, AuthorizedOrderExecution, AuthorizedOrderedReadSession,
+    AuthorizedRowCursor, AuthorizedSendAggregateCursor, AuthorizedSendRowCursor,
+    AuthorizedSortLimits, AuthorizedSpoolCursor,
 };
 
 use super::*;
@@ -155,6 +155,9 @@ impl<R: GraphSymbolResolver> GraphSymbolResolver for BorrowedResolver<'_, R> {
     }
     fn reverse_catalog(&self) -> Option<ReverseSymbolCatalog> {
         self.0.reverse_catalog()
+    }
+    fn reverse_catalog_allocation_bytes(&self) -> Option<usize> {
+        self.0.reverse_catalog_allocation_bytes()
     }
     fn reverse_label(&self, id: fgdb_delta_types::LabelId) -> Option<String> {
         self.0.reverse_label(id)

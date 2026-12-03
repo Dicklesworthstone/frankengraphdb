@@ -1737,6 +1737,7 @@ where
             Ok(AuthorizedSpoolCursor {
                 reader: Some(reader),
                 control: Some(control),
+                graph_output: None,
                 guard: Some(guard),
                 cx,
                 columns,
@@ -1797,6 +1798,7 @@ impl<'q, F, Backend> Future for AuthorizedOrderExecution<'q, F, Backend> {
 pub struct AuthorizedSpoolCursor<'q, F, Backend = EmbeddedReadView> {
     pub(super) reader: Option<NativeSpoolCursor<'q, F>>,
     pub(super) control: Option<LiveControl<'q>>,
+    pub(super) graph_output: Option<super::buffered::OutputAccess<'q>>,
     pub(super) guard: Option<PinGuard<'q, Backend>>,
     pub(super) cx: &'q QueryCx,
     pub(super) columns: Vec<String>,
@@ -1869,6 +1871,7 @@ impl<F, Backend> AuthorizedSpoolCursor<'_, F, Backend> {
                 guard.armed = terminal_spool(&error);
                 self.reader.take();
                 self.control.take();
+                self.graph_output.take();
                 self.guard.take();
                 Err(error)
             }
@@ -1884,6 +1887,7 @@ impl<F, Backend> AuthorizedSpoolCursor<'_, F, Backend> {
         }
         self.reader.take();
         self.control.take();
+        self.graph_output.take();
         self.guard.take();
     }
 }
@@ -1932,7 +1936,11 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend> AuthorizedSpoolCurs
                 guard.armed = false;
                 if row.is_none() || reader.state() == ScanState::Exhausted {
                     self.state = ScanState::Exhausted;
-                    self.guard.take();
+                    if self.graph_output.is_some() {
+                        self.control = Some(control);
+                    } else {
+                        self.guard.take();
+                    }
                 } else {
                     self.state = ScanState::Open;
                     self.reader = Some(reader);
@@ -1942,6 +1950,7 @@ impl<F: AsyncRead + AsyncWrite + AsyncSeek + Unpin, Backend> AuthorizedSpoolCurs
             }
             Err(error) => {
                 guard.armed = terminal_spool(&error);
+                self.graph_output.take();
                 self.guard.take();
                 Err(error)
             }

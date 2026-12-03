@@ -12,13 +12,13 @@ use fgdb_strata::tiered::edge_scan::{
 
 // The lexical borrower drops before this owner parks the backend. No mutex
 // guard spans a source read, user callback or backend destructor.
-pub(super) struct Checkout<V: Vfs> {
+pub(in super::super) struct Checkout<V: Vfs> {
     backend: Option<AuthorizedBufferedReadSource<V>>,
     returned: Returned<V>,
 }
 
 impl<V: Vfs> Checkout<V> {
-    pub(super) fn new(returned: Returned<V>) -> Result<Self> {
+    pub(in super::super) fn new(returned: Returned<V>) -> Result<Self> {
         let backend = take_returned(&returned).ok_or(NativeSpoolError::IncompleteCursor)?;
         Ok(Self {
             backend: Some(backend),
@@ -26,7 +26,7 @@ impl<V: Vfs> Checkout<V> {
         })
     }
 
-    pub(super) fn view(&mut self) -> &mut BufferedReadView<V> {
+    pub(in super::super) fn view(&mut self) -> &mut BufferedReadView<V> {
         &mut self.backend.as_mut().expect("checkout owns backend").view
     }
 
@@ -70,7 +70,7 @@ impl std::borrow::Borrow<CanonicalPropertyValue> for Property {
     }
 }
 
-pub(super) struct Elements<'v, 'q, V: Vfs, C> {
+pub(in super::super) struct Elements<'v, 'q, V: Vfs, C> {
     scan: BufferedEdgeScan<'v, V>,
     cx: &'q QueryCx,
     execution: Shared<'q, C>,
@@ -121,7 +121,7 @@ fn admit_vertex<C: FnMut() -> u64>(
 }
 
 impl<'v, 'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Elements<'v, 'q, V, C> {
-    pub(super) fn new(
+    pub(in super::super) fn new(
         view: &'v mut BufferedReadView<V>,
         state: Option<BufferedEdgeScanState>,
         cx: &'q QueryCx,
@@ -153,7 +153,7 @@ impl<'v, 'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Elements<'v, 'q, V, C> {
         })
     }
 
-    pub(super) fn into_state(self) -> (BufferedEdgeScanState, u64) {
+    pub(in super::super) fn into_state(self) -> (BufferedEdgeScanState, u64) {
         (self.scan.into_state(), self.records)
     }
 
