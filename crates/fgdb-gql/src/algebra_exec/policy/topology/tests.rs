@@ -9,7 +9,7 @@ use core::convert::Infallible;
 use fgdb_delta_types::{LabelId, PropertyKeyId};
 use fgdb_types::EId;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn allow(_: GlaExecutionEvent) -> Result<(), Infallible> {
     Ok(())
@@ -991,6 +991,361 @@ fn count_core_preserves_admission_single_consumption_and_every_checkpoint() {
         GqlQueryPolicy::new(
             edges.len() as u64,
             1,
+            u64::MAX,
+            exact.evaluator.max_scratch_entries - 1,
+        ),
+    ] {
+        assert!(run_counts(&query, &edges, policy, || Ok(())).is_err());
+    }
+}
+
+type GroupedSummary = (Vec<VId>, [u64; 3], [Option<VId>; 2]);
+
+fn clique_group_summary(builder: &GraphPatternBuilder, keys: &[usize]) -> PreparedGraphAggregate {
+    let input = builder
+        .prepare_values(
+            &[
+                GraphColumn::vertex("a", "a"),
+                GraphColumn::vertex("b", "b"),
+                GraphColumn::vertex("c", "c"),
+                GraphColumn::vertex("d", "d"),
+            ],
+            0,
+            None,
+        )
+        .unwrap()
+        .with_duplicates();
+    PreparedGraphAggregate::prepare(
+        input,
+        keys,
+        &[
+            GraphAggregate::count_rows("n"),
+            GraphAggregate::count("nonnull", 3),
+            GraphAggregate::count_distinct("distinct_d", 3),
+            GraphAggregate::min("least", 3),
+            GraphAggregate::max("greatest", 3),
+        ],
+        0,
+        None,
+    )
+    .unwrap()
+}
+
+fn grouped_summaries(rows: &[GraphAggregateRow]) -> Vec<GroupedSummary> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.keys()
+                    .iter()
+                    .map(|key| key.as_vertex().unwrap())
+                    .collect(),
+                core::array::from_fn(|at| row.get(at).unwrap().as_count().unwrap()),
+                core::array::from_fn(|at| {
+                    row.get(at + 3)
+                        .unwrap()
+                        .as_value()
+                        .and_then(|value| value.as_vertex())
+                }),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn grouped_counts_and_extrema_match_independent_occurrence_groups() {
+    use GlaDirection::{Forward as F, Reverse as R, Undirected as U};
+    let mut seed = 37_u64;
+    for sample in 0..6 {
+        let mut edges = Vec::new();
+        for relation in 1..=6 {
+            for source in [VId(0), VId(7), VId(u128::MAX)] {
+                for target in [VId(0), VId(7), VId(u128::MAX)] {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let copies = if sample == 0 { 0 } else { (seed >> 32) % 3 };
+                    for _ in 0..copies {
+                        edges.push((source, RelationId(relation), target));
+                    }
+                }
+            }
+        }
+        for directions in [[F; 6], [U; 6], [R, F, U, F, R, U]] {
+            let builder = clique(directions);
+            // Root, non-root, reordered composite, and a wider tree-backed key.
+            for keys in [&[0][..], &[2][..], &[1, 0][..], &[3, 1, 0][..]] {
+                let query = clique_group_summary(&builder, keys);
+                let plan = query.input_pattern().plan();
+                assert!(
+                    compile_count(plan.operators(), &mut allow)
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(!query.uses_root_group_retirement());
+                let flat = plan
+                    .execute_with_properties_control(
+                        [],
+                        edges.iter().copied(),
+                        |_, _| Ok::<_, GqlQueryError<&str, ()>>(true),
+                        |_, _| Err(GqlQueryError::Source("unexpected property read")),
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                // The oracle groups actual ordinary-evaluator occurrences; it
+                // does not use FreeJoin multiplicities or aggregate state.
+                let mut groups = BTreeMap::<Vec<VId>, Vec<VId>>::new();
+                for row in &flat {
+                    let key = keys
+                        .iter()
+                        .map(|&at| row.get(at).unwrap().as_vertex().unwrap())
+                        .collect();
+                    groups
+                        .entry(key)
+                        .or_default()
+                        .push(row.get(3).unwrap().as_vertex().unwrap());
+                }
+                let expected: Vec<GroupedSummary> = groups
+                    .into_iter()
+                    .map(|(key, values)| {
+                        let support: BTreeSet<_> = values.iter().copied().collect();
+                        (
+                            key,
+                            [
+                                values.len() as u64,
+                                values.len() as u64,
+                                support.len() as u64,
+                            ],
+                            [support.first().copied(), support.last().copied()],
+                        )
+                    })
+                    .collect();
+                let result = run_counts(&query, &edges, wide(edges.len()), || Ok(())).unwrap();
+                assert_eq!(grouped_summaries(&result.value), expected);
+                if sample == 0 {
+                    assert!(
+                        result.value.is_empty(),
+                        "empty grouped input creates no group"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recurring_group_keys_keep_complete_groups_and_native_output_clauses() {
+    let mut edges = Vec::new();
+    for relation in 1..=6 {
+        for source in [VId(0), VId(u128::MAX)] {
+            for target in [VId(0), VId(u128::MAX)] {
+                edges.push((source, RelationId(relation), target));
+            }
+        }
+    }
+    // Every a,b prefix visits both c keys: no c group is complete at its
+    // first physical key change. Each c has eight assignments and both d IDs.
+    let query = clique_group_summary(&clique([GlaDirection::Forward; 6]), &[2]);
+    let result = run_counts(&query, &edges, wide(edges.len()), || Ok(())).unwrap();
+    let expected: Vec<_> = [VId(0), VId(u128::MAX)]
+        .into_iter()
+        .map(|key| (vec![key], [8, 8, 2], [Some(VId(0)), Some(VId(u128::MAX))]))
+        .collect();
+    assert_eq!(grouped_summaries(&result.value), expected);
+    edges.reverse();
+    assert_eq!(
+        run_counts(&query, &edges, wide(edges.len()), || Ok(()))
+            .unwrap()
+            .value,
+        result.value
+    );
+
+    let mut edges = clique_loops(2);
+    edges.extend(
+        clique_loops(3)
+            .into_iter()
+            .map(|(_, relation, _)| (VId(u128::MAX), relation, VId(u128::MAX))),
+    );
+    let projection = "RETURN c,COUNT(*) AS n,COUNT(a) AS nonnull,\
+        COUNT(DISTINCT a) AS distinct_d,MIN(a) AS least,MAX(a) AS greatest GROUP BY c";
+    for (tail, expected) in [
+        (
+            "HAVING n >= 64 ORDER BY n DESC,c SKIP 1 LIMIT 1",
+            vec![(vec![VId(0)], [64, 64, 1], [Some(VId(0)); 2])],
+        ),
+        (
+            "HAVING n > 64 ORDER BY c",
+            vec![(
+                vec![VId(u128::MAX)],
+                [729, 729, 1],
+                [Some(VId(u128::MAX)); 2],
+            )],
+        ),
+        ("ORDER BY n DESC LIMIT 0", vec![]),
+    ] {
+        let query = clique_text(&format!("{projection} {tail}"));
+        assert!(
+            compile_count(query.input_pattern().plan().operators(), &mut allow)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!query.uses_root_group_retirement());
+        let result = run_counts(&query, &edges, wide(edges.len()), || Ok(())).unwrap();
+        assert_eq!(grouped_summaries(&result.value), expected);
+    }
+    let query = clique_text("RETURN a,COUNT(*) AS n,MIN(d) AS lo,MAX(d) AS hi GROUP BY a LIMIT 1");
+    assert!(
+        !query.uses_root_group_retirement(),
+        "the FreeJoin profile claims no root retirement"
+    );
+    let result = run_counts(&query, &edges, wide(edges.len()), || Ok(())).unwrap();
+    assert_eq!(result.value.len(), 1);
+    assert_eq!(result.value[0].keys()[0].as_vertex(), Some(VId(0)));
+    assert_eq!(result.value[0].get(0).unwrap().as_count(), Some(64));
+}
+
+#[test]
+fn group_counts_and_vertex_extrema_keep_their_own_overflow_domains() {
+    let query = clique_group_summary(&clique([GlaDirection::Forward; 6]), &[2]);
+    let mut edges = clique_loops(1_500);
+    edges.extend(
+        clique_loops(1_500)
+            .into_iter()
+            .map(|(_, relation, _)| (VId(u128::MAX), relation, VId(u128::MAX))),
+    );
+    let count = 1_500_u64.pow(6);
+    assert!(count.checked_mul(2).is_none());
+    let result = run_counts(&query, &edges, wide(edges.len()), || Ok(())).unwrap();
+    let expected: Vec<_> = [VId(0), VId(u128::MAX)]
+        .into_iter()
+        .map(|key| (vec![key], [count, count, 1], [Some(key); 2]))
+        .collect();
+    assert_eq!(grouped_summaries(&result.value), expected);
+
+    let mut edges = clique_loops(2_000);
+    edges.extend(
+        clique_loops(2_000)
+            .into_iter()
+            .map(|(_, relation, _)| (VId(u128::MAX), relation, VId(u128::MAX))),
+    );
+    let support =
+        clique_text("RETURN c,COUNT(DISTINCT a) AS n,MIN(a) AS lo,MAX(a) AS hi GROUP BY c");
+    let result = run_counts(
+        &support,
+        &edges,
+        GqlQueryPolicy::new(edges.len() as u64, 2, 1_000_000, 1_000_000),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(result.value.len(), 2);
+    for row in result.value {
+        let key = row.keys()[0].as_vertex().unwrap();
+        assert_eq!(row.get(0).unwrap().as_count(), Some(1));
+        for at in 1..=2 {
+            assert_eq!(
+                row.get(at).unwrap().as_value().unwrap().as_vertex(),
+                Some(key)
+            );
+        }
+    }
+    // A finite or empty output page cannot conceal overflow in one input group.
+    for tail in [
+        "RETURN c,COUNT(*) AS n GROUP BY c LIMIT 0",
+        "RETURN c,COUNT(*) AS n GROUP BY c HAVING n = 0 LIMIT 1",
+    ] {
+        assert!(matches!(
+            run_counts(&clique_text(tail), &edges, wide(edges.len()), || Ok(())),
+            Err(GqlQueryError::Source(
+                GraphAggregateError::ArithmeticOverflow { aggregate: 0 }
+            ))
+        ));
+    }
+    let extrema = clique_text("RETURN MIN(a) AS lo,MAX(a) AS hi");
+    let result = run_counts(&extrema, &edges, wide(edges.len()), || Ok(())).unwrap();
+    assert_eq!(
+        result.value[0]
+            .get(0)
+            .unwrap()
+            .as_value()
+            .unwrap()
+            .as_vertex(),
+        Some(VId(0))
+    );
+    assert_eq!(
+        result.value[0]
+            .get(1)
+            .unwrap()
+            .as_value()
+            .unwrap()
+            .as_vertex(),
+        Some(VId(u128::MAX))
+    );
+
+    // Existing cheap paths and numeric type errors remain outside this profile.
+    for aggregate in [
+        GraphAggregate::sum_int("n", 0),
+        GraphAggregate::average_int("n", 0),
+    ] {
+        let input = clique([GlaDirection::Forward; 6])
+            .prepare_values(&[GraphColumn::vertex("a", "a")], 0, None)
+            .unwrap()
+            .with_duplicates();
+        let query = PreparedGraphAggregate::prepare(input, &[], &[aggregate], 0, None).unwrap();
+        assert!(matches!(
+            run_counts(&query, &clique_loops(1), wide(6), || Ok(())),
+            Err(GqlQueryError::Source(
+                GraphAggregateError::NonIntegerSum { aggregate: 0 }
+                    | GraphAggregateError::NonIntegerAverage { aggregate: 0 }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn grouped_summary_refusals_do_not_release_partial_groups() {
+    let query = clique_group_summary(&clique([GlaDirection::Forward; 6]), &[1, 2]);
+    let mut edges = clique_loops(2);
+    edges.extend(
+        clique_loops(3)
+            .into_iter()
+            .map(|(_, relation, _)| (VId(u128::MAX), relation, VId(u128::MAX))),
+    );
+    let mut checkpoints = 0;
+    let complete = run_counts(&query, &edges, wide(edges.len()), || {
+        checkpoints += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(complete.value.len(), 2);
+    for stop in 0..checkpoints {
+        let mut observed = 0;
+        let result = run_counts(&query, &edges, wide(edges.len()), || {
+            let at = observed;
+            observed += 1;
+            if at == stop { Err(at) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(GqlQueryError::Interrupted(at)) if at == stop));
+        assert_eq!(observed, stop + 1);
+    }
+    let exact = GqlQueryPolicy::new(
+        edges.len() as u64,
+        2,
+        complete.evaluator.work_units,
+        complete.evaluator.scratch_entries,
+    );
+    assert_eq!(
+        run_counts(&query, &edges, exact, || Ok(())).unwrap(),
+        complete
+    );
+    for policy in [
+        GqlQueryPolicy::new(edges.len() as u64 - 1, 2, u64::MAX, u64::MAX),
+        GqlQueryPolicy::new(edges.len() as u64, 1, u64::MAX, u64::MAX),
+        GqlQueryPolicy::new(
+            edges.len() as u64,
+            2,
+            exact.evaluator.max_work_units - 1,
+            u64::MAX,
+        ),
+        GqlQueryPolicy::new(
+            edges.len() as u64,
+            2,
             u64::MAX,
             exact.evaluator.max_scratch_entries - 1,
         ),

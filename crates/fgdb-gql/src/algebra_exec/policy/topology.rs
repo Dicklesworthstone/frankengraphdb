@@ -2,8 +2,9 @@
 //!
 //! The public governed/budgeted collectors enter here only after admission.
 //! A separate aggregate profile visits complete bindings without expanding
-//! edge occurrences; its caller owns the existing COUNT accumulators. Unknown
-//! operators, predicates, captured paths, correlated scopes and property-valued
+//! edge occurrences; its caller owns the existing grouped COUNT and extrema
+//! accumulators. Unknown operators, predicates, captured paths, correlated
+//! scopes and property-valued
 //! columns stay on their existing evaluator, with its original read/error
 //! precedence.
 
@@ -54,9 +55,10 @@ pub(super) fn compile<E>(
     compile_output(operators, false, control)
 }
 
-/// Only the unpaginated ALL child of a global COUNT-family aggregate enters
-/// this profile. Keep forests, chains and degree-two cyclic contractions on
-/// their existing weighted paths; this lane owns an irreducible cyclic core.
+/// Only the unpaginated ALL child of a COUNT/extrema aggregate enters this
+/// profile. Group keys and summaries stay with the shared aggregate callback.
+/// Keep forests, chains and degree-two cyclic contractions on their existing
+/// weighted paths; this lane owns an irreducible cyclic core.
 pub(crate) fn compile_count<E>(
     operators: &[GlaOperator],
     control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,

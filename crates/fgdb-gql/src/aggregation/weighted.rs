@@ -13,8 +13,9 @@
 //! contribute to ONE unordered pair. Mixed directed/undirected uses fall back.
 //! Sources are consumed once. Preprocessing, retained keys, multiplicity reads
 //! and downstream execution share the original control/error path. This is a
-//! bounded factorization law. Irreducible global topology counts reuse the
-//! governed FreeJoin binding visitor; neither lane claims COLT or spill storage.
+//! bounded factorization law. Irreducible topology counts and vertex extrema
+//! reuse the governed FreeJoin binding visitor, including grouped summaries;
+//! neither lane claims COLT or spill storage.
 
 mod chain;
 mod topology;
@@ -2099,8 +2100,7 @@ where
         return visit_single_scan(&scan, plan, edges, test_vertex, property, control, visit);
     }
 
-    if aggregate.keys.is_empty()
-        && aggregate.computed_input.is_none()
+    if aggregate.computed_input.is_none()
         && aggregate.relational_input.is_none()
         && aggregate.aggregates.iter().all(|aggregate| {
             matches!(
@@ -2108,6 +2108,8 @@ where
                 GraphAggregateFunction::CountRows
                     | GraphAggregateFunction::Count
                     | GraphAggregateFunction::CountDistinct
+                    | GraphAggregateFunction::Min
+                    | GraphAggregateFunction::Max
             )
         })
         && let Some(join) =
@@ -2118,8 +2120,10 @@ where
             // The tries read the original admitted occurrence stream, before
             // weighted normalization. Multiply each atom's factor exactly once
             // and only after the complete witness survives every constraint.
-            // Positive overflow remains support for COUNT DISTINCT; the shared
-            // COUNT accumulator alone decides whether an exact count overflows.
+            // Positive overflow remains support for DISTINCT and extrema; the
+            // shared accumulator checks exact COUNT within its own group. The
+            // callback owns every grouping key and finalizer, including keys
+            // that recur noncontiguously in this physical variable order.
             let mut multiplicity = Multiplicity::ONE;
             for &factor in binding.multiplicity_factors() {
                 control(GlaExecutionEvent::Work)?;
