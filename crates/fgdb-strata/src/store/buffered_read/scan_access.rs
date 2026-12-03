@@ -902,6 +902,7 @@ impl<V: Vfs> BufferedPartition<V> {
         drop(rows);
         drop(ranges);
         let property_bytes = bytes
+            .as_ref()
             .get(range)
             .ok_or(BufferedReadError::Buffer(BufferError::InvalidLoad))?;
         let count =

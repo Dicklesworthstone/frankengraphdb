@@ -477,7 +477,13 @@ fn decode_property_patch_projection(
             let encoded = &bytes[start..start + len];
             match &mut projection {
                 PropertyProjection::Selected(Some(keys)) if !keys.contains(key) => continue,
-                PropertyProjection::Filtered(visible) if !visible(key) => continue,
+                // Calling the `FnMut` needs a mutable borrow, which a match
+                // guard cannot take; test it in the arm instead.
+                PropertyProjection::Filtered(visible) => {
+                    if !visible(key) {
+                        continue;
+                    }
+                }
                 PropertyProjection::Keys { visible, keys } => {
                     if visible(key) && !crate::vertex::admitted_property_is_null(encoded) {
                         keys.push(key);
