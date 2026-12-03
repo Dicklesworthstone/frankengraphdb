@@ -1,7 +1,7 @@
 //! Composition of admission, output, evaluator limits and interruption.
 //! All sealed row shapes share admission, terminal collection and policy counters.
 
-mod topology;
+pub(crate) mod topology;
 
 use super::{GlaExecutionEvent, GlaExecutionLimits, GlaExecutionStats, GlaLimitExceeded};
 use crate::GovernedCheckpoint;

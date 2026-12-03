@@ -13,7 +13,8 @@
 //! contribute to ONE unordered pair. Mixed directed/undirected uses fall back.
 //! Sources are consumed once. Preprocessing, retained keys, multiplicity reads
 //! and downstream execution share the original control/error path. This is a
-//! bounded factorization law, not general FreeJoin, a COLT, or spill storage.
+//! bounded factorization law. Irreducible global topology counts reuse the
+//! governed FreeJoin binding visitor; neither lane claims COLT or spill storage.
 
 mod chain;
 mod topology;
@@ -2096,6 +2097,45 @@ where
             return visit_positioned_single_scan(&scan, plan, positioned, property, control, visit);
         }
         return visit_single_scan(&scan, plan, edges, test_vertex, property, control, visit);
+    }
+
+    if aggregate.keys.is_empty()
+        && aggregate.computed_input.is_none()
+        && aggregate.relational_input.is_none()
+        && aggregate.aggregates.iter().all(|aggregate| {
+            matches!(
+                aggregate.function,
+                GraphAggregateFunction::CountRows
+                    | GraphAggregateFunction::Count
+                    | GraphAggregateFunction::CountDistinct
+            )
+        })
+        && let Some(join) =
+            crate::algebra_exec::topology::compile_count(plan.operators(), &mut control)?
+    {
+        let mut property = property;
+        return join.visit_bindings(edges, &mut control, |bindings, binding, control| {
+            // The tries read the original admitted occurrence stream, before
+            // weighted normalization. Multiply each atom's factor exactly once
+            // and only after the complete witness survives every constraint.
+            // Positive overflow remains support for COUNT DISTINCT; the shared
+            // COUNT accumulator alone decides whether an exact count overflows.
+            let mut multiplicity = Multiplicity::ONE;
+            for &factor in binding.multiplicity_factors() {
+                control(GlaExecutionEvent::Work)?;
+                debug_assert!(factor > 0);
+                multiplicity = multiplicity.product(Multiplicity(
+                    u64::try_from(factor).ok().and_then(NonZeroU64::new),
+                ));
+            }
+            visit(
+                aggregate.input.value_columns(),
+                bindings,
+                &mut property,
+                control,
+                multiplicity,
+            )
+        });
     }
 
     let mut accesses = Vec::new();

@@ -1025,11 +1025,7 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
             let baseline = pool.used();
             let contexts = PurposeContexts::narrow_runtime_root(&root);
             let mut advance = fgdb::WriteBatch::new(RelationId(1));
-            advance.set_vertex_property(
-                VId(1),
-                PropertyKeyId(1),
-                Some(CanonicalScalar::Int(700)),
-            );
+            advance.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(700)));
             assert_eq!(
                 writer.databases["test"]
                     .db
@@ -1124,11 +1120,7 @@ fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
                 answer.unwrap();
                 assert_eq!(
                     client.pending.as_ref().unwrap().rows,
-                    VecDeque::from([vec![
-                        Value::Int(2),
-                        Value::Int(16),
-                        Value::Float(8.0),
-                    ]])
+                    VecDeque::from([vec![Value::Int(2), Value::Int(16), Value::Float(8.0),]])
                 );
                 finish_cold_read(&root, &mut client).await;
                 client
@@ -1270,13 +1262,10 @@ fn cold_bolt_result_retains_both_slots_until_final_physical_flush() {
         )
         .await
         .unwrap_or_else(|error| panic!("{}", error.message));
-        let bytes =
-            buffered_copy_bytes(&answer.columns, &answer.rows, "test", &mut |_| Ok(()))
-                .unwrap_or_else(|error| panic!("{}", error.message));
+        let bytes = buffered_copy_bytes(&answer.columns, &answer.rows, "test", &mut |_| Ok(()))
+            .unwrap_or_else(|error| panic!("{}", error.message));
         assert!(pool.available() >= bytes);
-        let pressure = pool
-            .reserve(&query, pool.available() - bytes + 1)
-            .unwrap();
+        let pressure = pool.reserve(&query, pool.available() - bytes + 1).unwrap();
         let before = pool.used();
         let error = answer
             .retained
@@ -1340,10 +1329,7 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
             denominator: 2,
         },
         WireValue::List(vec![WireValue::Int(7), WireValue::Null]),
-        WireValue::Map(vec![(
-            "date".into(),
-            WireValue::Date("1970-01-02".into()),
-        )]),
+        WireValue::Map(vec![("date".into(), WireValue::Date("1970-01-02".into()))]),
     ];
     let rows = vec![cells];
     let columns = ["count", "integer", "average", "items", "map"].map(str::to_owned);
@@ -1391,9 +1377,8 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
                 WireValue::List(vec![graph]),
             )])],
         ];
-        let refusal =
-            buffered_copy_bytes(&["value".into()], &rows, "test", &mut |_| Ok(()))
-                .expect_err("no scalar prefix can escape an unsupported later graph value");
+        let refusal = buffered_copy_bytes(&["value".into()], &rows, "test", &mut |_| Ok(()))
+            .expect_err("no scalar prefix can escape an unsupported later graph value");
         assert_eq!(refusal.code, ErrorCode::Statement);
         assert!(refusal.message.contains("graph-valued cells"));
     }
@@ -1401,13 +1386,8 @@ fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() 
     for _ in 0..fgdb_bolt::packstream::MAX_DEPTH {
         nested = WireValue::List(vec![nested]);
     }
-    let refusal = buffered_copy_bytes(
-        &["value".into()],
-        &[vec![nested]],
-        "test",
-        &mut |_| Ok(()),
-    )
-    .expect_err("the RECORD and field-list depths count towards the ceiling");
+    let refusal = buffered_copy_bytes(&["value".into()], &[vec![nested]], "test", &mut |_| Ok(()))
+        .expect_err("the RECORD and field-list depths count towards the ceiling");
     assert_eq!(refusal.code, ErrorCode::Budget);
     let refusal = buffered_copy_bytes(&[], &[], "test", &mut |_| {
         Err(Refusal::new(ErrorCode::Cancelled, "cancelled"))

@@ -1,16 +1,18 @@
 //! Closed, read-free GLA islands lowered to the real Generic Join family.
 //!
 //! The public governed/budgeted collectors enter here only after admission.
-//! Internal aggregate visitors do not: their callbacks can have effects that
-//! a terminal identity projection cannot have. Unknown operators, predicates,
-//! captured paths, correlated scopes and property-valued columns stay on their
-//! existing evaluator, with its original read/error precedence.
+//! A separate aggregate profile visits complete bindings without expanding
+//! edge occurrences; its caller owns the existing COUNT accumulators. Unknown
+//! operators, predicates, captured paths, correlated scopes and property-valued
+//! columns stay on their existing evaluator, with its original read/error
+//! precedence.
 
 use super::super::{GlaDirection, GlaOperator, ProjectedRows, build_index};
 use crate::GlaExecutionEvent;
 use crate::algebra::{GlaOutput, GlaPlan, ValueProjection};
 use crate::free_join::{
-    FreeJoin, FreeJoinPlan, GraphTrie, GraphTrieError, JoinVariable, MAX_JOIN_VARIABLES,
+    FreeJoin, FreeJoinPlan, GraphTrie, GraphTrieError, JoinBinding, JoinVariable,
+    MAX_JOIN_VARIABLES,
 };
 use fgdb_delta_types::RelationId;
 use fgdb_types::VId;
@@ -18,7 +20,7 @@ use fgdb_types::VId;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Topology {
+pub(crate) struct Topology {
     physical: FreeJoinPlan,
     accesses: Vec<GlaOperator>,
     slots: Vec<JoinVariable>,
@@ -49,6 +51,75 @@ pub(super) fn compile<E>(
     operators: &[GlaOperator],
     control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
 ) -> Result<Option<Topology>, E> {
+    compile_output(operators, false, control)
+}
+
+/// Only the unpaginated ALL child of a global COUNT-family aggregate enters
+/// this profile. Keep forests, chains and degree-two cyclic contractions on
+/// their existing weighted paths; this lane owns an irreducible cyclic core.
+pub(crate) fn compile_count<E>(
+    operators: &[GlaOperator],
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<Topology>, E> {
+    compile_output(operators, true, control)
+}
+
+/// Recognition remains allocation- and event-free on rejection. Equality
+/// merges count independent closures, not repeated spellings of one equality.
+/// Three distinct neighbors per class excludes every forest/degree-two
+/// contraction, including loops and parallel constraints on a simpler graph.
+fn irreducible_count_core(operators: &[GlaOperator], width: usize) -> bool {
+    let mut parents: [usize; MAX_JOIN_VARIABLES] = core::array::from_fn(|at| at);
+    let mut closures = 0;
+    for operator in operators {
+        if let GlaOperator::VertexIdentity {
+            left,
+            right,
+            equal: true,
+        } = operator
+        {
+            let a = root(&parents, left.ordinal() as usize);
+            let b = root(&parents, right.ordinal() as usize);
+            if a != b {
+                parents[a.max(b)] = a.min(b);
+                closures += 1;
+            }
+        }
+    }
+    if closures < 2 {
+        return false;
+    }
+    let mut neighbors = [[0; 3]; MAX_JOIN_VARIABLES];
+    let mut degree = [0; MAX_JOIN_VARIABLES];
+    let mut appended = 2;
+    for operator in operators {
+        let (a, b) = match operator {
+            GlaOperator::ScanEdges { .. } => (0, 1),
+            GlaOperator::Expand { source, .. } => {
+                let target = appended;
+                appended += 1;
+                (source.ordinal() as usize, target)
+            }
+            _ => continue,
+        };
+        let (a, b) = (root(&parents, a), root(&parents, b));
+        if a != b {
+            for (from, to) in [(a, b), (b, a)] {
+                if degree[from] < 3 && !neighbors[from][..degree[from]].contains(&to) {
+                    neighbors[from][degree[from]] = to;
+                    degree[from] += 1;
+                }
+            }
+        }
+    }
+    (0..width).all(|at| root(&parents, at) != at || degree[at] == 3)
+}
+
+fn compile_output<E>(
+    operators: &[GlaOperator],
+    count_input: bool,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<Topology>, E> {
     if !matches!(operators.first(), Some(GlaOperator::ScanEdges { .. })) {
         return Ok(None);
     }
@@ -63,19 +134,20 @@ pub(super) fn compile<E>(
             }
             GlaOperator::VertexIdentity { left, right, .. }
                 if (left.ordinal() as usize) < width && (right.ordinal() as usize) < width => {}
-            GlaOperator::Project { slot } if (slot.ordinal() as usize) < width => {
+            GlaOperator::Project { slot } if !count_input && (slot.ordinal() as usize) < width => {
                 projection = Some(at);
                 break;
             }
             GlaOperator::ProjectBindings { slots }
-                if !slots.is_empty()
+                if !count_input
+                    && !slots.is_empty()
                     && slots.iter().all(|slot| (slot.ordinal() as usize) < width) =>
             {
                 projection = Some(at);
                 break;
             }
             GlaOperator::ProjectValues { columns }
-                if !columns.is_empty()
+                if (count_input || !columns.is_empty())
                     && columns.iter().all(|column| {
                         matches!(column,
                     ValueProjection::Vertex { slot } if (slot.ordinal() as usize) < width)
@@ -117,6 +189,15 @@ pub(super) fn compile<E>(
     let Some(GlaOperator::Limit { offset, count }) = operators.last() else {
         return Ok(None);
     };
+    if count_input
+        && (distinct
+            || *offset != 0
+            || count.is_some()
+            || !matches!(operators.get(tail), Some(GlaOperator::OrderByValues))
+            || !irreducible_count_core(&operators[..projection], width))
+    {
+        return Ok(None);
+    }
     let page_capacity = if *count == Some(0) {
         Some(0)
     } else {
@@ -228,15 +309,17 @@ fn admitted<T, E>(result: Result<T, GraphTrieError<E>>) -> Result<T, E> {
 }
 
 impl Topology {
-    pub(super) fn execute<Row: GlaOutput, E, C>(
+    /// Yield each surviving vertex assignment once, retaining the original
+    /// positive occurrence factors. No product is evaluated for a failed join
+    /// or inequality, and no aggregate result or output row is owned here.
+    pub(crate) fn visit_bindings<E, C>(
         &self,
-        logical: &GlaPlan<Row>,
         edges: impl IntoIterator<Item = (VId, RelationId, VId)>,
         control: &mut C,
-    ) -> Result<Vec<Row>, E>
+        mut visit: impl FnMut(&[Option<VId>], JoinBinding<'_, VId>, &mut C) -> Result<(), E>,
+    ) -> Result<(), E>
     where
         C: FnMut(GlaExecutionEvent) -> Result<(), E>,
-        E: From<crate::GraphIntegerError>,
     {
         // Build only advertised physical orientations, once, from the same
         // admitted source. No second snapshot scan or flat tuple copy occurs.
@@ -274,8 +357,6 @@ impl Topology {
         }
         let join = FreeJoin::new(&self.physical, &tries)
             .expect("each graph access advertises its required order");
-        let operators = logical.operators();
-        let mut projected = ProjectedRows::<Row>::for_plan(self.distinct, operators);
         let mut slots = [None; MAX_JOIN_VARIABLES];
         join.for_each_binding(control, |binding, control| {
             for (at, variable) in self.slots.iter().enumerate() {
@@ -288,11 +369,28 @@ impl Topology {
                     return Ok(());
                 }
             }
+            visit(&slots[..self.slots.len()], binding, control)
+        })
+    }
+
+    pub(super) fn execute<Row: GlaOutput, E, C>(
+        &self,
+        logical: &GlaPlan<Row>,
+        edges: impl IntoIterator<Item = (VId, RelationId, VId)>,
+        control: &mut C,
+    ) -> Result<Vec<Row>, E>
+    where
+        C: FnMut(GlaExecutionEvent) -> Result<(), E>,
+        E: From<crate::GraphIntegerError>,
+    {
+        let operators = logical.operators();
+        let mut projected = ProjectedRows::<Row>::for_plan(self.distinct, operators);
+        self.visit_bindings(edges, control, |slots, binding, control| {
             let mut emit = |control: &mut C| {
                 control(GlaExecutionEvent::Work)?;
                 Row::collect_properties(
                     &operators[self.projection],
-                    &slots[..self.slots.len()],
+                    slots,
                     &mut projected,
                     &mut |_, _| -> Result<Option<&fgdb_types::CanonicalPropertyValue>, E> {
                         unreachable!("the selected projection contains only vertex identities")

@@ -12,7 +12,7 @@ pub(crate) use comparison::{
     charge_payload, charge_stored_payload, compare_element_properties, compare_properties,
     compare_stored,
 };
-pub(crate) use policy::Charges;
+pub(crate) use policy::{Charges, topology};
 pub use policy::{GqlQueryError, GqlQueryExecution, GqlQueryPolicy};
 pub use projection::{GovernedCheckpoint, ProjectedRows};
 

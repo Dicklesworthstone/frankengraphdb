@@ -1255,13 +1255,7 @@ impl<'s> Connection<'s> {
                     )
                     .await;
             }
-            return self.run_read_transaction_statement(
-                cx,
-                transaction,
-                query,
-                wire,
-                &arguments,
-            );
+            return self.run_read_transaction_statement(cx, transaction, query, wire, &arguments);
         }
         // Retain the legacy standalone schema response's lack of a bookmark.
         // Execution and authorization belong to the ordinary native CALL
@@ -1274,14 +1268,7 @@ impl<'s> Connection<'s> {
         // read containing e.g. a CREATE alias still reaches the compiler.
         if db.db.fixed_buffered().is_some() {
             return self
-                .run_buffered_read(
-                    cx,
-                    query,
-                    &arguments,
-                    extra,
-                    (&name, db),
-                    schema_metadata,
-                )
+                .run_buffered_read(cx, query, &arguments, extra, (&name, db), schema_metadata)
                 .await;
         }
         if let Some(metadata) = self
@@ -1564,9 +1551,12 @@ fn argument(value: &Value, zones: Option<&fgdb_gql::GqlTimeZones>) -> Result<Wir
         Value::Float(value) => WireValue::Float(*value),
         Value::String(text) => WireValue::Text(text.clone()),
         Value::Bytes(bytes) => WireValue::Bytes(bytes.clone()),
-        Value::List(items) => {
-            WireValue::List(items.iter().map(|item| argument(item, zones)).collect::<Result<_, _>>()?)
-        }
+        Value::List(items) => WireValue::List(
+            items
+                .iter()
+                .map(|item| argument(item, zones))
+                .collect::<Result<_, _>>()?,
+        ),
         Value::Map(entries) => {
             let mut entries = entries
                 .iter()
@@ -1588,14 +1578,21 @@ fn argument(value: &Value, zones: Option<&fgdb_gql::GqlTimeZones>) -> Result<Wir
             }
             _ => return Err(unsupported("malformed date-time")),
         },
-        Value::Struct { tag, fields } if *tag == structure::DATE_TIME_ZONE_ID => match fields.as_slice() {
-            [Value::Int(seconds), Value::Int(nanos), Value::String(identifier)]
-                if (0..1_000_000_000).contains(nanos) =>
-            {
-                let zones = zones.ok_or_else(|| unsupported("named-zone date-time without a configured tzdb"))?;
+        Value::Struct { tag, fields } if *tag == structure::DATE_TIME_ZONE_ID => match fields
+            .as_slice()
+        {
+            [
+                Value::Int(seconds),
+                Value::Int(nanos),
+                Value::String(identifier),
+            ] if (0..1_000_000_000).contains(nanos) => {
+                let zones = zones
+                    .ok_or_else(|| unsupported("named-zone date-time without a configured tzdb"))?;
                 let instant = i128::from(*seconds) * 1_000_000_000 + i128::from(*nanos);
                 let oid = zones.tzdb();
-                let offset = zones.resolver().canonical_utc_offset_seconds(&oid, identifier, instant)
+                let offset = zones
+                    .resolver()
+                    .canonical_utc_offset_seconds(&oid, identifier, instant)
                     .ok_or_else(|| unsupported("unknown time zone"))?;
                 WireValue::Timestamp(WireTimestamp {
                     instant_utc_nanos: instant,
@@ -2032,14 +2029,17 @@ mod tests {
 
     #[test]
     fn bolt_zone_ids_bind_the_exact_instant_through_nested_parameters() {
-        let artifact = std::sync::Arc::new(fgdb::PinnedTzdb::new(vec![fgdb::TzdbZone {
-            identifier: "Test/City".into(),
-            initial_offset_seconds: 0,
-            transitions: vec![fgdb::TzdbTransition {
-                instant_utc_seconds: 0,
-                offset_seconds: 3600,
-            }],
-        }]).unwrap());
+        let artifact = std::sync::Arc::new(
+            fgdb::PinnedTzdb::new(vec![fgdb::TzdbZone {
+                identifier: "Test/City".into(),
+                initial_offset_seconds: 0,
+                transitions: vec![fgdb::TzdbTransition {
+                    instant_utc_seconds: 0,
+                    offset_seconds: 3600,
+                }],
+            }])
+            .unwrap(),
+        );
         let oid = artifact.object_id();
         let zones = fgdb_gql::GqlTimeZones::new(artifact, oid).unwrap();
         for (seconds, nanos, offset) in [(-1, 999_999_999, 0), (0, 0, 3600)] {
@@ -2054,7 +2054,10 @@ mod tests {
                     tzdb_oid: oid.0,
                 }),
             });
-            assert_eq!(wire, WireValue::Map(vec![("when".into(), WireValue::List(vec![expected]))]));
+            assert_eq!(
+                wire,
+                WireValue::Map(vec![("when".into(), WireValue::List(vec![expected]))])
+            );
             assert_eq!(value(wire, &Entities::default()).unwrap(), nested);
             assert!(argument(&nested, None).is_err());
         }
