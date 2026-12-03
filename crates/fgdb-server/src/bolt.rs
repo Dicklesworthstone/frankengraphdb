@@ -43,6 +43,10 @@
 //!   issuer's expiry/retirement fence is rechecked before every socket write
 //!   and flush, including delayed PULLs and partial writes. This is the existing
 //!   cooperative Warden fence, not durable audit or revocation evidence.
+//! - Fixed cold mounts use their configured Source/Ordered read policy for
+//!   autocommit scalar, temporal, list and map results. Graph-valued cells
+//!   refuse explicitly until cold metadata hydration is available. Output
+//!   charges and admission slots survive through the final physical flush.
 
 mod autocommit;
 mod causal;
@@ -467,29 +471,27 @@ async fn run_inner(
         transaction: None,
         output_database: None,
         output_generation: None,
+        buffered_output: None,
         id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
     };
-    while let Ok(message) = io.next_message(cx, &waiter).await {
+    // Locals drop in reverse declaration order, including cancellation of
+    // this future. Retire the transport's allocation before Connection can
+    // refund its cold output reservation on any exit or failed flush.
+    let mut connection_io = io;
+    while let Ok(message) = connection_io.next_message(cx, &waiter).await {
         let request = match decode_request_for(version, &message) {
             Ok(request) => request,
             Err(error) => {
                 // An undecodable message leaves the stream state unknown.
-                io.respond(&failure(Failure::invalid(error.to_string())));
-                let _ = io.flush(cx, connection.output_authority(), None).await;
+                connection_io.respond(&failure(Failure::invalid(error.to_string())));
+                let _ = connection_io
+                    .flush(cx, connection.output_authority(), None)
+                    .await;
                 return;
             }
         };
-        let close = connection.handle(cx, &mut io, request).await;
-        if io
-            .flush(
-                cx,
-                connection.output_authority(),
-                connection.output_generation.as_ref(),
-            )
-            .await
-            .is_err()
-            || close
-        {
+        let close = connection.handle(cx, &mut connection_io, request).await;
+        if connection.flush(cx, &mut connection_io).await.is_err() || close {
             return;
         }
         if connection.authentication.token().is_some() {
@@ -532,6 +534,9 @@ struct Connection<'s> {
     /// retained through final metadata after PULL/COMMIT consumes its owner.
     output_database: Option<&'s Served>,
     output_generation: Option<Generation>,
+    /// One cold autocommit result, retained across partial PULLs and through
+    /// the final physical flush. Explicit transactions keep their own owners.
+    buffered_output: Option<crate::execute::buffered::BufferedOutput>,
     id: u64,
 }
 
@@ -542,6 +547,21 @@ impl<'s> Connection<'s> {
             .map(|(database, token)| (&database.authority, token))
     }
 
+    /// Final PULL may retire Pending while its last records remain in io.out.
+    /// Keep their cold reservation and execution slots until the transport
+    /// has completed the same authority- and generation-checked flush.
+    async fn flush(&mut self, cx: &Cx, io: &mut Io) -> Result<(), Closed> {
+        io.flush(cx, self.output_authority(), self.output_generation.as_ref())
+            .await?;
+        if self.pending.is_none() && self.buffered_output.is_some() {
+            // The transport normally clears, but retains, its allocation.
+            // Cold output must free that capacity before refunding its pool.
+            io.out = Vec::new();
+            self.buffered_output = None;
+        }
+        Ok(())
+    }
+
     /// Answer one request; true closes the connection.
     async fn handle(&mut self, cx: &Cx, io: &mut Io, request: Request) -> bool {
         self.output_database = None;
@@ -550,6 +570,10 @@ impl<'s> Connection<'s> {
             Request::Goodbye => {
                 self.pending = None;
                 self.transaction = None;
+                if self.buffered_output.is_some() {
+                    io.out = Vec::new();
+                }
+                self.buffered_output = None;
                 return true;
             }
             Request::Reset if self.authentication.token().is_none() => {
@@ -563,6 +587,10 @@ impl<'s> Connection<'s> {
                 self.failed = false;
                 self.pending = None;
                 self.transaction = None;
+                if self.buffered_output.is_some() {
+                    io.out = Vec::new();
+                }
+                self.buffered_output = None;
                 io.respond(&Response::Success(Vec::new()));
                 return false;
             }
@@ -1241,6 +1269,21 @@ impl<'s> Connection<'s> {
         let schema_metadata = schema_procedure(query).is_some();
         let (name, db) = self.database(extra)?;
         let (wire, arguments) = statement_parameters(db, parameters)?;
+        // A fixed cold publication has no resident graph to hydrate. Select
+        // its native read owner before the write-keyword hint, so a legal
+        // read containing e.g. a CREATE alias still reaches the compiler.
+        if db.db.fixed_buffered().is_some() {
+            return self
+                .run_buffered_read(
+                    cx,
+                    query,
+                    &arguments,
+                    extra,
+                    (&name, db),
+                    schema_metadata,
+                )
+                .await;
+        }
         if let Some(metadata) = self
             .queue_autocommit_write(cx, query, wire, &arguments, extra, (&name, db))
             .await?

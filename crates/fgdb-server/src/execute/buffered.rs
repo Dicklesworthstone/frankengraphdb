@@ -32,6 +32,15 @@ pub(crate) struct BufferedOutput {
     _ordered: Option<crate::ordered::OrderLease>,
 }
 
+impl BufferedOutput {
+    /// Admit another adapter-owned representation before allocating it. Its
+    /// reservation and both execution slots follow the result through the
+    /// final physical transport flush.
+    pub(crate) fn charge_copy(&mut self, query: &QueryCx, bytes: usize) -> Result<(), Refusal> {
+        self._memory.grow(query, bytes).map_err(|_| output_budget())
+    }
+}
+
 /// Additional adapter-owned representations, charged before copying. The
 /// same cold pool owns the native input, decoded workspace and retained wire
 /// result; ordered scratch retains its separate physical admission.

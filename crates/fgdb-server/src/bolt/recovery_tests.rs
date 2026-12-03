@@ -15,6 +15,7 @@ fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
         transaction: None,
         output_database: None,
         output_generation: None,
+        buffered_output: None,
         id: 1,
     }
 }

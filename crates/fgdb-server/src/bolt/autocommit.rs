@@ -237,6 +237,84 @@ pub(super) fn collect_read(
     )
 }
 
+fn cold_graph_output() -> Refusal {
+    Refusal::new(
+        ErrorCode::Statement,
+        "cold Bolt results require scalar projections; graph-valued cells are not supported",
+    )
+}
+
+/// Borrow the entire collected result before allocating the Bolt copy. A
+/// graph identity, including one nested in a collection, cannot be hydrated
+/// through a different resident snapshot or exposed as an incomplete value.
+fn admit_buffered_cell(
+    cell: &WireValue,
+    depth: usize,
+    bytes: &mut usize,
+    control: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    output_work(control, 1)?;
+    if depth > fgdb_bolt::packstream::MAX_DEPTH {
+        return Err(output_budget());
+    }
+    match cell {
+        WireValue::Vertex(_)
+        | WireValue::Edge(_)
+        | WireValue::Vertices(_)
+        | WireValue::Edges(_)
+        | WireValue::Path { .. } => Err(cold_graph_output()),
+        WireValue::List(items) => {
+            output_slots::<Value>(bytes, items.len())?;
+            for item in items {
+                admit_buffered_cell(item, depth + 1, bytes, control)?;
+            }
+            Ok(())
+        }
+        WireValue::Map(entries) => {
+            output_slots::<(String, Value)>(bytes, entries.len())?;
+            for (key, item) in entries {
+                output_work(control, key.len().div_ceil(64) as u64 + 1)?;
+                output_bytes(bytes, key.capacity())?;
+                admit_buffered_cell(item, depth + 1, bytes, control)?;
+            }
+            Ok(())
+        }
+        scalar => admit_scalar_value(scalar, depth, bytes, control),
+    }
+}
+
+fn buffered_copy_bytes(
+    columns: &[String],
+    rows: &[Vec<WireValue>],
+    database: &str,
+    control: &mut dyn FnMut(u64) -> Result<(), Refusal>,
+) -> Result<usize, Refusal> {
+    output_work(control, 1)?;
+    // Fixed response structures, column names, database/bookmark metadata,
+    // and the complete deque are included before any conversion allocation.
+    let mut bytes = 4096;
+    output_bytes(
+        &mut bytes,
+        database.len().checked_mul(4).ok_or_else(output_budget)?,
+    )?;
+    output_slots::<Value>(&mut bytes, columns.len())?;
+    for column in columns {
+        output_work(control, column.len().div_ceil(64) as u64 + 1)?;
+        output_bytes(&mut bytes, column.capacity())?;
+    }
+    output_slots::<Vec<Value>>(&mut bytes, rows.len())?;
+    for row in rows {
+        output_work(control, 1)?;
+        output_slots::<Value>(&mut bytes, row.len())?;
+        for cell in row {
+            admit_buffered_cell(cell, 2, &mut bytes, control)?;
+        }
+    }
+    // The owned values, temporary preflight encoding, and queued transport
+    // bytes may overlap. The original wire tree retains its separate charge.
+    bytes.checked_mul(3).ok_or_else(output_budget)
+}
+
 fn collect_graph_output(
     rows: Vec<Vec<WireValue>>,
     max_frame_len: usize,
@@ -406,6 +484,147 @@ fn is_native_write(
 }
 
 impl<'s> Connection<'s> {
+    /// Fixed cold mounts use the ordinary native collector and its host
+    /// Source/Ordered policy. Conversion checks live control without creating
+    /// a second execution permit or consulting another graph/catalog owner.
+    #[inline(never)]
+    pub(super) fn run_buffered_read<'open>(
+        &'open mut self,
+        cx: &'open Cx,
+        text: &'open str,
+        parameters: &'open GqlParameters,
+        extra: &'open Map,
+        selected: (&'open str, &'s Served),
+        schema_metadata: bool,
+    ) -> Pin<Box<dyn core::future::Future<Output = Result<Map, Failure>> + Send + 'open>>
+    where
+        's: 'open,
+    {
+        // Keep native source admission and external execution out of the
+        // connection dispatcher's poll frame, including on resident hosts.
+        Box::pin(self.run_buffered_read_inner(
+            cx,
+            text,
+            parameters,
+            extra,
+            selected,
+            schema_metadata,
+        ))
+    }
+
+    async fn run_buffered_read_inner(
+        &mut self,
+        cx: &Cx,
+        text: &str,
+        parameters: &GqlParameters,
+        extra: &Map,
+        selected: (&str, &'s Served),
+        schema_metadata: bool,
+    ) -> Result<Map, Failure> {
+        let (name, db) = selected;
+        self.output_database = Some(db);
+        let token = self.authentication.token().expect("authenticated");
+        let generation = crate::execute::ordered::ordered_generation(db, token)
+            .map_err(Failure::from_refusal)?;
+        self.output_generation = Some(generation.clone());
+        let minimum = causal::options(extra, name)?.minimum_seq;
+        let fixed = db
+            .db
+            .fixed_buffered()
+            .ok_or_else(|| Failure::invalid("cold Bolt reads require a fixed publication"))?;
+        // A bookmark constrains this immutable publication's admission.
+        // Explicit historical selectors may still choose an older cut;
+        // their result bookmark comes from the native Answer below.
+        causal::require_frontier(fixed.publication.frontier(), minimum)?;
+        generation
+            .check()
+            .map_err(|error| Failure::from_refusal(error.into()))?;
+        let mut answer = crate::execute::buffered::collect(cx, db, token, None, text, parameters)
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Statement && looks_like_write(text) {
+                    read_only()
+                } else {
+                    Failure::from_refusal(error)
+                }
+            })?;
+        let seq = match &answer.outcome {
+            Outcome::Rows { seq } => *seq,
+            _ => return Err(Failure::invalid("a cold read produced a non-row result")),
+        };
+        // Answer drops its payload fields before its retained charge. Keep
+        // that ordering intact on every borrowed-preflight/refusal path;
+        // converted values declared below also retire before this owner.
+        let generation = answer.generation.clone();
+        self.output_generation = Some(generation.clone());
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        let query = crate::query_cx(&contexts);
+        let verified = db
+            .authority
+            .verify_at(token, crate::TRUNK, crate::unix_millis())
+            .map_err(|error| {
+                Failure::from_refusal(query_refusal(QueryError::Authorization(error)))
+            })?;
+        let mut control = |_: u64| {
+            query
+                .checkpoint()
+                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
+            generation.check().map_err(Refusal::from)?;
+            db.authority
+                .recheck_at(&verified, crate::TRUNK, crate::unix_millis())
+                .map_err(|error| query_refusal(QueryError::Authorization(error)))
+        };
+        let bytes = buffered_copy_bytes(&answer.columns, &answer.rows, name, &mut control)
+            .map_err(Failure::from_refusal)?;
+        answer
+            .retained
+            .as_mut()
+            .ok_or_else(|| Failure::invalid("a cold read did not retain its output allowance"))?
+            .charge_copy(&query, bytes)
+            .map_err(Failure::from_refusal)?;
+        let max_frame_len = self.server.limits.max_frame_len as usize;
+        let (rows, _) = collect_graph_output(
+            std::mem::take(&mut answer.rows),
+            max_frame_len,
+            &mut control,
+            &mut |_, _, _| Err(cold_graph_output()),
+            &fgdb_gql::ReverseSymbolCatalog::default(),
+        )
+        .map_err(Failure::from_refusal)?;
+        let (metadata, _) = admit_metadata(
+            vec![
+                (
+                    "fields".to_owned(),
+                    Value::List(
+                        std::mem::take(&mut answer.columns)
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                ),
+                ("t_first".to_owned(), Value::Int(0)),
+            ],
+            max_frame_len,
+            &mut control,
+        )
+        .map_err(Failure::from_refusal)?;
+        control(0).map_err(Failure::from_refusal)?;
+        let qid = self.buffer_result(
+            cx,
+            Pending {
+                rows,
+                database: name.to_owned(),
+                db,
+                seq: (!schema_metadata).then_some(CommitSeq(seq)),
+                generation,
+                write: None,
+            },
+        )?;
+        debug_assert!(qid.is_none(), "cold autocommit has no transaction cursor");
+        self.buffered_output = answer.retained.take();
+        Ok(metadata)
+    }
+
     /// Catalog discovery pins only the published generation. No graph traversal,
     /// identity allocation or transaction opening occurs here.
     /// RETURN binds its immutable native definition to obtain the output schema;

@@ -380,6 +380,18 @@ Historical selection stays within that publication; an independent writer
 advancing the database does not advance the mount. Writable mounts with
 optional buffered reads retain their existing default resident-read behavior.
 
+Bolt autocommit `RUN`/`PULL`/`DISCARD` also selects this cold owner on a fixed
+mount. It supports the existing Bolt scalar and temporal mappings, including
+nested lists and maps. A graph-valued cell at any nesting depth refuses the
+complete result: cold node, relationship and path metadata hydration is not
+yet connected, and no resident snapshot is consulted as a fallback. Explicit
+Bolt transactions retain their existing resident-owner requirement.
+
+The local bookmark floor is checked against the fixed publication before
+execution. An explicit historical selector may still select an older cut;
+the result bookmark names that exact native result sequence. Standalone
+schema discovery keeps its existing response without a bookmark.
+
 `BufferedReadConfig.default_reads` selects the trusted execution policy.
 `BufferedDefaultRead::Source` is the default and preserves the existing
 authorized source-cursor profile and costs. Unsupported aggregates or ordering
@@ -416,6 +428,14 @@ slot. FGP flow-control waits retain these owners. A successful HTTP flush of
 the complete buffered response retires them; an idle keep-alive connection
 then consumes neither query slot. Large results may require a larger host pool
 or the explicit streaming interface.
+
+Bolt additionally reserves its converted values, response metadata and
+encoding workspace in the same cold pool before conversion. Partial `PULL`
+keeps the result reservation and both applicable query slots. Final `PULL`
+or `DISCARD` retains them until the authority- and generation-checked physical
+flush completes; `RESET`, disconnect and drop retire the abandoned result.
+Conversion or frame-limit refusal installs no pending result and emits no
+successful row prefix.
 
 Regression sources cover fixed and historical cuts, capability masking,
 exact aggregates, default prepared execution, quota refusals without a row

@@ -20,6 +20,7 @@ fn connection(server: &Server, token: CapabilityToken) -> Connection<'_> {
         transaction: None,
         output_database: None,
         output_generation: None,
+        buffered_output: None,
         id: 0xb017,
     }
 }
@@ -883,4 +884,534 @@ fn deferred_return_admits_original_argument_bytes_before_clock_or_pending_owner(
         server.join_database_workers(&root).await;
     });
     assert!(report.lab_test_passed(), "{report:?}");
+}
+
+async fn fixed_cold_database(
+    cx: &Cx,
+    name: &str,
+    policy: crate::BufferedDefaultRead,
+) -> (Server, Server, CapabilityToken) {
+    use asupersync::security::key::AuthKey;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
+    use fgdb_types::{CanonicalScalar, DatabaseSecurityNamespaceId};
+
+    let (writer, _, path) = served(cx, name).await;
+    let contexts = PurposeContexts::narrow_runtime_root(cx);
+    {
+        let mut database = writer.databases["test"].db.write(cx).await.unwrap();
+        let mut catalog = SymbolCatalog::default();
+        catalog
+            .bind_all([
+                ("Person", CatalogSymbol::Label(LabelId(1))),
+                ("Hidden", CatalogSymbol::Label(LabelId(2))),
+                ("R", CatalogSymbol::Relation(RelationId(1))),
+                ("score", CatalogSymbol::Property(PropertyKeyId(1))),
+                ("secret", CatalogSymbol::Property(PropertyKeyId(2))),
+            ])
+            .unwrap();
+        assert_eq!(
+            database
+                .register_symbols(&contexts.commit(), &catalog)
+                .await
+                .unwrap(),
+            CommitSeq(1),
+        );
+        let mut graph = fgdb::WriteBatch::new(RelationId(1));
+        for (id, label, score) in [(1, 1, 2), (2, 1, 7), (3, 2, 1000)] {
+            graph.create_vertex(
+                VId(id),
+                vec![LabelId(label)],
+                vec![
+                    (PropertyKeyId(1), CanonicalScalar::Int(score)),
+                    (PropertyKeyId(2), CanonicalScalar::Int(999)),
+                ],
+            );
+        }
+        assert_eq!(
+            database.write(&contexts.commit(), graph).await.unwrap(),
+            CommitSeq(2)
+        );
+        let mut update = fgdb::WriteBatch::new(RelationId(1));
+        update.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(9)));
+        assert_eq!(
+            database.write(&contexts.commit(), update).await.unwrap(),
+            CommitSeq(3)
+        );
+    }
+    let directory = path.join("cold-bolt-scratch");
+    asupersync::fs::create_dir(&directory).await.unwrap();
+    let mut order = crate::OrderedReadConfig::new(&directory);
+    order.max_concurrent = 1;
+    order.memory_bytes = 64 * 1024;
+    order.sort.run_rows = 2;
+    order.sort.group_capacity = 2;
+    order.sort.max_partitions = 32;
+    order.sort.page_bytes = 31;
+    order.sort.max_row_bytes = 4096;
+    order.sort.max_input_rows = 100;
+    order.sort.max_sort_work = 1_000_000;
+    let keys = fgdb::DatabaseKeys::new(
+        [0x91; 32],
+        DatabaseSecurityNamespaceId([0x92; 32]),
+        [0x93; 32],
+    );
+    let mut config = crate::DatabaseConfig::new("test", keys, AuthKey::from_seed(791));
+    let mut buffered = crate::BufferedReadConfig::new(64 * 1024 * 1024);
+    buffered.default_reads = policy;
+    buffered.max_concurrent = 1;
+    config.buffered_reads = Some(buffered);
+    config.buffered_read_only = true;
+    // Source policy must remain Source even with trusted scratch available.
+    config.ordered_reads = Some(order);
+    let mut server = Server::new(cx, crate::ServerLimits::default()).unwrap();
+    server.open_database(cx, &path, config).await.unwrap();
+    let mut grant = Grant::read_only(
+        crate::TRUNK,
+        u64::MAX / 2,
+        QueryLimits {
+            max_nodes: 1000,
+            max_rows: 100,
+            max_work: 20_000_000,
+        },
+    );
+    grant.labels = Scope::only([LabelId(1)]);
+    grant.relations = Scope::only([RelationId(1)]);
+    grant.properties = Scope::only([PropertyKeyId(1)]);
+    let token = server.databases["test"]
+        .authority
+        .issue_at(&grant, crate::unix_millis())
+        .unwrap();
+    (server, writer, token)
+}
+
+fn cold_options(minimum: u64) -> Map {
+    vec![
+        ("db".into(), Value::string("test")),
+        ("mode".into(), Value::string("r")),
+        (
+            "bookmarks".into(),
+            Value::List(vec![Value::string(format!("fgdb:test:{minimum}"))]),
+        ),
+    ]
+}
+
+async fn finish_cold_read(cx: &Cx, client: &mut Connection<'_>) -> Map {
+    let mut wire = io();
+    let metadata = client.pull(cx, &mut wire, -1, false).await.unwrap();
+    wire.respond(&Response::Success(metadata.clone()));
+    client.flush(cx, &mut wire).await.unwrap();
+    assert!(client.pending.is_none());
+    assert!(client.buffered_output.is_none());
+    assert_eq!(
+        wire.out.capacity(),
+        0,
+        "cold transport capacity retires before its charge"
+    );
+    metadata
+}
+
+#[test]
+fn fixed_cold_bolt_reads_keep_host_policy_masking_history_and_causal_floor() {
+    use crate::BufferedDefaultRead::{Ordered, Source};
+    use fgdb_delta_types::{PropertyKeyId, RelationId};
+    use fgdb_types::CanonicalScalar;
+
+    let ((), report) = run_async_under_lab(0xb017_c01d, |root| async move {
+        for (policy, name) in [(Source, "bolt-cold-source"), (Ordered, "bolt-cold-ordered")] {
+            let (server, writer, token) = fixed_cold_database(&root, name, policy).await;
+            let db = &server.databases["test"];
+            let pool = db.buffered_reads.as_ref().unwrap().pool();
+            let baseline = pool.used();
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let mut advance = fgdb::WriteBatch::new(RelationId(1));
+            advance.set_vertex_property(
+                VId(1),
+                PropertyKeyId(1),
+                Some(CanonicalScalar::Int(700)),
+            );
+            assert_eq!(
+                writer.databases["test"]
+                    .db
+                    .write(&root)
+                    .await
+                    .unwrap()
+                    .write(&contexts.commit(), advance)
+                    .await
+                    .unwrap(),
+                CommitSeq(4),
+            );
+            let mut client = connection(&server, token.clone());
+            let query = "MATCH (n:Person) RETURN n.score AS score,n.secret AS hidden";
+            let metadata = client
+                .run(&root, query, &vec![], &cold_options(3))
+                .await
+                .unwrap();
+            assert_eq!(
+                get(&metadata, "fields"),
+                Some(&Value::List(vec![
+                    Value::string("score"),
+                    Value::string("hidden"),
+                ])),
+            );
+            let pending = client.pending.as_ref().unwrap();
+            assert_eq!(pending.seq, Some(CommitSeq(3)));
+            let mut rows: Vec<_> = pending.rows.iter().cloned().collect();
+            rows.sort_by_key(|row| match row[0] {
+                Value::Int(value) => value,
+                _ => panic!("score"),
+            });
+            assert_eq!(
+                rows,
+                [
+                    vec![Value::Int(7), Value::Null],
+                    vec![Value::Int(9), Value::Null],
+                ]
+            );
+            let summary = finish_cold_read(&root, &mut client).await;
+            assert_eq!(
+                get(&summary, "bookmark").and_then(Value::as_str),
+                Some("fgdb:test:3")
+            );
+            assert_eq!(pool.used(), baseline);
+
+            let historical =
+                "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.score AS score";
+            client
+                .run(
+                    &root,
+                    historical,
+                    &vec![("cut".into(), Value::Int(2))],
+                    &cold_options(3),
+                )
+                .await
+                .unwrap();
+            let mut values: Vec<_> = client
+                .pending
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| match row[0] {
+                    Value::Int(value) => value,
+                    _ => panic!("score"),
+                })
+                .collect();
+            values.sort_unstable();
+            assert_eq!(values, [2, 7]);
+            let summary = finish_cold_read(&root, &mut client).await;
+            assert_eq!(
+                get(&summary, "bookmark").and_then(Value::as_str),
+                Some("fgdb:test:2")
+            );
+
+            // A newer live writer cannot satisfy the fixed publication's
+            // bookmark. This refusal precedes parsing or physical admission.
+            let error = client
+                .run(&root, "invalid syntax", &vec![], &cold_options(4))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "Neo.TransientError.General.DatabaseUnavailable");
+            assert!(client.output_generation.is_some());
+            assert!(client.pending.is_none());
+            assert_eq!(pool.used(), baseline);
+
+            let aggregate = "MATCH (n:Person) RETURN count(*) AS total,sum(n.score) AS sum,avg(n.score) AS average";
+            let answer = client
+                .run(&root, aggregate, &vec![], &cold_options(3))
+                .await;
+            if policy == Ordered {
+                answer.unwrap();
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([vec![
+                        Value::Int(2),
+                        Value::Int(16),
+                        Value::Float(8.0),
+                    ]])
+                );
+                finish_cold_read(&root, &mut client).await;
+                client
+                    .run(
+                        &root,
+                        "MATCH (n:Person) RETURN n.score AS score ORDER BY score DESC",
+                        &vec![],
+                        &cold_options(3),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    client.pending.as_ref().unwrap().rows,
+                    VecDeque::from([vec![Value::Int(9)], vec![Value::Int(7)]])
+                );
+                finish_cold_read(&root, &mut client).await;
+            } else {
+                assert_eq!(
+                    answer.unwrap_err().code,
+                    "Neo.ClientError.Statement.SyntaxError"
+                );
+                assert!(client.pending.is_none());
+            }
+            for statement in [
+                "MATCH (n:Person) RETURN n",
+                "MATCH (n:Person) RETURN [n] AS nodes",
+            ] {
+                let error = client
+                    .run(&root, statement, &vec![], &cold_options(3))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.message.contains("graph-valued cells"),
+                    "{}",
+                    error.message
+                );
+                assert!(client.pending.is_none());
+                assert!(client.buffered_output.is_none());
+                assert_eq!(pool.used(), baseline);
+            }
+            // The same scalar route remains usable after an output refusal.
+            client
+                .run(&root, query, &vec![], &cold_options(3))
+                .await
+                .unwrap();
+            finish_cold_read(&root, &mut client).await;
+            assert!(client.begin(&root, &cold_options(3)).await.is_err());
+            assert!(client.transaction.is_none());
+            assert_eq!(pool.used(), baseline);
+            server.finish_shutdown(&root).await;
+            writer.finish_shutdown(&root).await;
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_result_retains_both_slots_until_final_physical_flush() {
+    let ((), report) = run_async_under_lab(0xb017_c01e, |root| async move {
+        let (server, writer, token) = fixed_cold_database(
+            &root,
+            "bolt-cold-output-owner",
+            crate::BufferedDefaultRead::Ordered,
+        )
+        .await;
+        let db = &server.databases["test"];
+        let buffered = db.buffered_reads.as_ref().unwrap();
+        let ordered = db.ordered_reads.as_ref().unwrap();
+        let pool = buffered.pool();
+        let baseline = pool.used();
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let query = crate::query_cx(&contexts);
+        let statement = "MATCH (n:Person) RETURN n.score AS score ORDER BY score";
+        let mut client = connection(&server, token.clone());
+        client
+            .run(&root, statement, &vec![], &cold_options(3))
+            .await
+            .unwrap();
+        assert!(pool.used() > baseline);
+        assert!(buffered.admit().is_err());
+        assert!(ordered.files(&root, &query).await.is_err());
+        let mut first = io();
+        let metadata = client.pull(&root, &mut first, 1, false).await.unwrap();
+        assert_eq!(get(&metadata, "has_more"), Some(&Value::Bool(true)));
+        first.respond(&Response::Success(metadata));
+        client.flush(&root, &mut first).await.unwrap();
+        assert!(client.pending.is_some());
+        assert!(client.buffered_output.is_some());
+        assert!(buffered.admit().is_err());
+        assert!(ordered.files(&root, &query).await.is_err());
+
+        let (stream, state) = WireIo::new([], true);
+        // Keep the same transport buffer across partial/final PULL. Only
+        // the sink's next flush behavior changes for this lifecycle probe.
+        let mut last = first;
+        last.stream = Box::new(stream);
+        let metadata = client.pull(&root, &mut last, -1, false).await.unwrap();
+        last.respond(&Response::Success(metadata));
+        assert!(client.pending.is_none());
+        assert!(client.buffered_output.is_some());
+        let mut flush = Box::pin(client.flush(&root, &mut last));
+        assert!(
+            flush
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(
+            !state.bytes().is_empty(),
+            "all writes precede the pending flush"
+        );
+        assert!(buffered.admit().is_err());
+        assert!(ordered.files(&root, &query).await.is_err());
+        flush.await.unwrap();
+        assert!(client.buffered_output.is_none());
+        assert_eq!(last.out.capacity(), 0);
+        assert_eq!(pool.used(), baseline);
+        drop(
+            buffered
+                .admit()
+                .unwrap_or_else(|error| panic!("{}", error.message)),
+        );
+        drop(
+            ordered
+                .files(&root, &query)
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message)),
+        );
+
+        // The extra adapter copy uses this same pool, and a one-byte-short
+        // refusal preserves the original charge and both native slots.
+        let mut answer = crate::execute::buffered::collect(
+            &root,
+            db,
+            &token,
+            None,
+            statement,
+            &GqlParameters::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let bytes =
+            buffered_copy_bytes(&answer.columns, &answer.rows, "test", &mut |_| Ok(()))
+                .unwrap_or_else(|error| panic!("{}", error.message));
+        assert!(pool.available() >= bytes);
+        let pressure = pool
+            .reserve(&query, pool.available() - bytes + 1)
+            .unwrap();
+        let before = pool.used();
+        let error = answer
+            .retained
+            .as_mut()
+            .unwrap()
+            .charge_copy(&query, bytes)
+            .expect_err("one byte below the complete copy cannot allocate it");
+        assert_eq!(error.code, ErrorCode::Budget);
+        assert_eq!(pool.used(), before);
+        assert!(buffered.admit().is_err());
+        assert!(ordered.files(&root, &query).await.is_err());
+        drop(pressure);
+        answer
+            .retained
+            .as_mut()
+            .unwrap()
+            .charge_copy(&query, bytes)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        drop(answer);
+        assert_eq!(pool.used(), baseline);
+
+        // RESET and disconnect abandon a result without requiring PULL.
+        client
+            .run(&root, statement, &vec![], &cold_options(3))
+            .await
+            .unwrap();
+        client
+            .buffered_output
+            .as_mut()
+            .unwrap()
+            .charge_copy(&query, 8192)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        last.out.reserve(8192);
+        assert!(!client.handle(&root, &mut last, Request::Reset).await);
+        assert!(
+            last.out.capacity() < 8192,
+            "RESET cannot retain the old charged capacity"
+        );
+        assert!(client.pending.is_none());
+        assert!(client.buffered_output.is_none());
+        assert_eq!(pool.used(), baseline);
+        client
+            .run(&root, statement, &vec![], &cold_options(3))
+            .await
+            .unwrap();
+        drop(client);
+        assert_eq!(pool.used(), baseline);
+        server.finish_shutdown(&root).await;
+        writer.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_bolt_scalar_preflight_keeps_domains_nested_values_and_atomic_refusals() {
+    let cells = vec![
+        WireValue::Count(u64::MAX),
+        WireValue::WideInt(i128::MIN),
+        WireValue::Average {
+            numerator: 3,
+            denominator: 2,
+        },
+        WireValue::List(vec![WireValue::Int(7), WireValue::Null]),
+        WireValue::Map(vec![(
+            "date".into(),
+            WireValue::Date("1970-01-02".into()),
+        )]),
+    ];
+    let rows = vec![cells];
+    let columns = ["count", "integer", "average", "items", "map"].map(str::to_owned);
+    let bytes = buffered_copy_bytes(&columns, &rows, "test", &mut |_| Ok(()))
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let (actual, retained) = collect_graph_output(
+        rows,
+        4096,
+        &mut |_| Ok(()),
+        &mut |_, _, _| panic!("scalar output must not request graph metadata"),
+        &fgdb_gql::ReverseSymbolCatalog::default(),
+    )
+    .unwrap_or_else(|error| panic!("{}", error.message));
+    assert!(bytes > retained);
+    assert_eq!(
+        actual,
+        VecDeque::from([vec![
+            Value::string("18446744073709551615"),
+            Value::string("-170141183460469231731687303715884105728"),
+            Value::Float(1.5),
+            Value::List(vec![Value::Int(7), Value::Null]),
+            Value::Map(vec![(
+                "date".into(),
+                Value::Struct {
+                    tag: 0x44,
+                    fields: vec![Value::Int(1)],
+                },
+            )]),
+        ]])
+    );
+    for graph in [
+        WireValue::Vertex(1),
+        WireValue::Edge(2),
+        WireValue::Vertices(vec![]),
+        WireValue::Edges(vec![2]),
+        WireValue::Path {
+            start: 1,
+            steps: vec![(2, 3)],
+        },
+    ] {
+        let rows = vec![
+            vec![WireValue::Int(7)],
+            vec![WireValue::Map(vec![(
+                "nested".into(),
+                WireValue::List(vec![graph]),
+            )])],
+        ];
+        let refusal =
+            buffered_copy_bytes(&["value".into()], &rows, "test", &mut |_| Ok(()))
+                .expect_err("no scalar prefix can escape an unsupported later graph value");
+        assert_eq!(refusal.code, ErrorCode::Statement);
+        assert!(refusal.message.contains("graph-valued cells"));
+    }
+    let mut nested = WireValue::Int(1);
+    for _ in 0..fgdb_bolt::packstream::MAX_DEPTH {
+        nested = WireValue::List(vec![nested]);
+    }
+    let refusal = buffered_copy_bytes(
+        &["value".into()],
+        &[vec![nested]],
+        "test",
+        &mut |_| Ok(()),
+    )
+    .expect_err("the RECORD and field-list depths count towards the ceiling");
+    assert_eq!(refusal.code, ErrorCode::Budget);
+    let refusal = buffered_copy_bytes(&[], &[], "test", &mut |_| {
+        Err(Refusal::new(ErrorCode::Cancelled, "cancelled"))
+    })
+    .expect_err("control failure wins before result allocation");
+    assert_eq!(refusal.code, ErrorCode::Cancelled);
 }
