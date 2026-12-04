@@ -56,7 +56,7 @@ impl<V: Vfs> Drop for Checkout<V> {
 // Only one selected key enters either owner. The evaluator admits its copy
 // before Borrow is used, while these authenticated source reservations remain
 // live. No value is cloned into an uncharged intermediate allocation.
-pub(super) enum Property {
+pub(in super::super) enum Property {
     Vertex(BufferedVertexProperties),
     Edge(BufferedEdgeProperties),
 }
