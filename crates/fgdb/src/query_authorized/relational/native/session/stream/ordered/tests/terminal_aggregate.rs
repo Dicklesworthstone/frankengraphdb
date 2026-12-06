@@ -300,18 +300,23 @@ fn completed_group_reads_keep_cumulative_record_and_node_limits_and_lazy_effects
                 )
                 .await;
                 let prepared = ordered.prepare(&cx, text, &params).unwrap();
-                let result = ordered
-                    .execute_ordered_aggregate(&cx, &prepared, &params)
-                    .unwrap()
-                    .await;
-                if allowance == 9 {
-                    assert!(matches!(result, Err(NativeSpoolError::Authorized(error))
-                    if matches!(*error, QueryError::Set(GqlQueryError::Rows(error))
-                        if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
-                            && error.limit == 9 && error.observed == 10)));
-                } else {
-                    let mut cursor = result.unwrap();
-                    assert_eq!(aggregate_values(&mut cursor).await, expected, "{text}");
+                // Scope the execution result: it borrows `ordered` mutably, and
+                // a partly moved result would otherwise be dropped only at the
+                // end of the loop body, after the session checks below.
+                {
+                    let result = ordered
+                        .execute_ordered_aggregate(&cx, &prepared, &params)
+                        .unwrap()
+                        .await;
+                    if allowance == 9 {
+                        assert!(matches!(result, Err(NativeSpoolError::Authorized(error))
+                        if matches!(*error, QueryError::Set(GqlQueryError::Rows(error))
+                            if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords
+                                && error.limit == 9 && error.observed == 10)));
+                    } else {
+                        let mut cursor = result.unwrap();
+                        assert_eq!(aggregate_values(&mut cursor).await, expected, "{text}");
+                    }
                 }
                 assert!(!ordered.is_closed());
                 assert_eq!(pool.used(), 0);
