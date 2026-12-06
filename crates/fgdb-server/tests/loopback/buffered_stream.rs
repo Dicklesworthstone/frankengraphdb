@@ -44,13 +44,13 @@ async fn start_buffered_configured(
     start_buffered_at(cx, &path, ordered, buffered_config(), false, 2).await
 }
 
-fn buffered_config() -> fgdb_server::BufferedReadConfig {
+pub(super) fn buffered_config() -> fgdb_server::BufferedReadConfig {
     let mut config = fgdb_server::BufferedReadConfig::new(64 * 1024 * 1024);
     config.max_concurrent = 1;
     config
 }
 
-async fn create_buffered_database(cx: &Cx, name: &str) -> (PathBuf, Database) {
+pub(super) async fn create_buffered_database(cx: &Cx, name: &str) -> (PathBuf, Database) {
     let path = scratch(name);
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let mut database = Database::create(&contexts.commit(), &path, keys())
@@ -79,7 +79,7 @@ async fn create_buffered_database(cx: &Cx, name: &str) -> (PathBuf, Database) {
     (path, database)
 }
 
-async fn start_buffered_at(
+pub(super) async fn start_buffered_at(
     cx: &Cx,
     path: &std::path::Path,
     ordered: bool,
@@ -154,7 +154,7 @@ async fn seed_people(cx: &Cx, owner: &mut Client) {
     assert!(matches!(outcome, Outcome::WriteCommitted { seq: 2, .. }));
 }
 
-fn reader_grant() -> Grant {
+pub(super) fn reader_grant() -> Grant {
     let mut scope = grant(Rights::Read);
     scope.labels = Scope::only([LabelId(1)]);
     scope.relations = Scope::only([RelationId(1)]);

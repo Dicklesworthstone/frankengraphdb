@@ -33,11 +33,19 @@ pub(crate) struct BufferedSession<'a> {
 /// A collected result remains charged until its transport finishes delivery.
 pub(crate) struct BufferedOutput {
     _memory: MemoryCharge,
-    _lease: crate::buffered::BufferedLease,
+    _lease: Option<crate::buffered::BufferedLease>,
     _ordered: Option<crate::ordered::OrderLease>,
 }
 
 impl BufferedOutput {
+    /// Completed batch results retain their memory while the next statement
+    /// reuses the same cold execution slot. Ordered scratch has already been
+    /// retired by collection, so its slot can be returned at this boundary.
+    pub(crate) fn take_execution_lease(&mut self) -> Option<crate::buffered::BufferedLease> {
+        self._ordered.take();
+        self._lease.take()
+    }
+
     /// Admit another adapter-owned representation before allocating it. Its
     /// reservation and both execution slots follow the result through the
     /// final physical transport flush.
@@ -158,7 +166,7 @@ impl CopyAllowance {
     ) -> BufferedOutput {
         BufferedOutput {
             _memory: self.memory,
-            _lease: lease,
+            _lease: Some(lease),
             _ordered: ordered,
         }
     }

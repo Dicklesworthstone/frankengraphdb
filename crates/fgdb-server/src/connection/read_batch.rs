@@ -228,6 +228,9 @@ impl Lane {
                 .await;
         }
         self.send_generation = Some(answer.generation);
+        // Every completed cold result remains charged while later result
+        // fragments and the terminal frame wait for credit or physical I/O.
+        let _retained = answer.retained;
         let results = u32::try_from(answer.results.len()).map_err(|_| Stop::Transport)?;
         let mut delivered = 0_u64;
         for (index, result) in answer.results.into_iter().enumerate() {

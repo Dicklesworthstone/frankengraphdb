@@ -3,8 +3,11 @@
 //! argument adaptation nor response adaptation can expose a successful prefix.
 
 use super::*;
+use asupersync::fs::UnixVfs;
 use core::future::Future;
 use core::pin::Pin;
+use fgdb_gql::GqlParameters;
+use fgdb_types::{CommitSeq, QueryCx};
 
 pub(crate) struct ReadBatchResult {
     pub(crate) columns: Vec<String>,
@@ -15,6 +18,9 @@ pub(crate) struct ReadBatchResult {
 pub(crate) struct ReadBatchAnswer {
     pub(crate) results: Vec<ReadBatchResult>,
     pub(crate) generation: Generation,
+    // The complete result retires before its cold-memory reservations. The
+    // transport keeps these reservations through its final physical flush.
+    pub(crate) retained: Vec<buffered::BufferedOutput>,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +165,54 @@ async fn read_batch_inner(
                 .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?,
         ));
     }
+    if let Some(fixed) = db.db.fixed_buffered() {
+        // A cold transaction binds one catalog and one snapshot. Admit all
+        // selectors before opening it; a mixed-cut batch cannot emit a prefix
+        // or silently resolve names against a different historical catalog.
+        let mut selected = None;
+        for (text, parameters) in &parameters {
+            let text_bytes = match input {
+                ReadBatchInput::Prepared(_, _) => 0,
+                _ => text.len(),
+            };
+            let input_bytes = text_bytes
+                .checked_add(parameters.canonical_byte_len())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(batch_budget)?;
+            admission
+                .charge_work_at(unix_millis(), input_bytes)
+                .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
+            let cut = query.with_restriction(|| match input {
+                ReadBatchInput::Prepared(prepared, _) => prepared.catalog_cut(parameters),
+                _ => statement_catalog_cut(text, parameters),
+            });
+            admission
+                .checkpoint_at(unix_millis())
+                .map_err(|error| Refusal::new(warden_code(error), error.to_string()))?;
+            query
+                .checkpoint()
+                .map_err(|error| Refusal::new(ErrorCode::Cancelled, error.to_string()))?;
+            generation.check().map_err(Refusal::from)?;
+            let cut = cut?.unwrap_or(fixed.publication.frontier());
+            if selected.is_some_and(|selected| selected != cut) {
+                return Err(Refusal::new(
+                    ErrorCode::Statement,
+                    "a cold read batch requires one selected snapshot; query different cuts separately",
+                ));
+            }
+            selected = Some(cut);
+        }
+        return read_buffered_batch(
+            cx,
+            db,
+            token,
+            input,
+            &parameters,
+            generation,
+            selected.ok_or_else(batch_budget)?,
+        )
+        .await;
+    }
     let results = match input {
         ReadBatchInput::Prepared(prepared, _) => {
             let cuts = parameters
@@ -247,5 +301,118 @@ async fn read_batch_inner(
     Ok(ReadBatchAnswer {
         results: converted,
         generation,
+        retained: Vec::new(),
     })
+}
+
+struct BatchCollector;
+
+impl buffered::GraphCollector for BatchCollector {
+    type Output = (Vec<String>, Vec<Vec<WireValue>>);
+
+    fn collect<'out, 'native: 'out>(
+        self,
+        query: &'out QueryCx,
+        generation: &'out Generation,
+        columns: Vec<String>,
+        rows: Vec<Vec<WireValue>>,
+        copies: &'out mut buffered::CopyAllowance,
+        native: &'out mut fgdb::AuthorizedBufferedGraphOutput<'native, UnixVfs>,
+    ) -> Result<buffered::GraphCollection<'out, Self::Output>, Refusal>
+    where
+        Self: 'out,
+    {
+        let pool = copies.memory_pool();
+        buffered::GraphCollection::new(query, &pool, async move {
+            native
+                .reserve_output_work(1)
+                .map_err(ordered::spool_refusal)?;
+            // Row and column admission already covers wire ownership and
+            // encoding. Admit the batch's result/retention vector entries
+            // while the original statement permit is still live.
+            copies.reserve(query, 4096)?;
+            generation.check().map_err(Refusal::from)?;
+            Ok((columns, rows))
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_buffered_batch(
+    cx: &Cx,
+    db: &Served,
+    token: &CapabilityToken,
+    input: ReadBatchInput<'_>,
+    parameters: &[(&str, GqlParameters)],
+    generation: Generation,
+    selected: CommitSeq,
+) -> Result<ReadBatchAnswer, Refusal> {
+    let prepared = match input {
+        ReadBatchInput::Prepared(prepared, _) => Some(prepared),
+        _ => None,
+    };
+    let mut owner = buffered::BufferedReadTransaction::begin_at(
+        cx,
+        db,
+        token,
+        generation.clone(),
+        selected,
+        prepared,
+    )?
+    .await?;
+    let mut answer = ReadBatchAnswer {
+        results: Vec::new(),
+        generation,
+        retained: Vec::new(),
+    };
+    for (text, parameters) in parameters {
+        answer.generation.check().map_err(Refusal::from)?;
+        let lease = match answer.retained.last_mut() {
+            Some(previous) => Some(previous.take_execution_lease().ok_or_else(|| {
+                Refusal::new(
+                    ErrorCode::Execution,
+                    "the cold batch execution slot is missing",
+                )
+            })?),
+            None => None,
+        };
+        let result = match prepared {
+            Some(prepared) => {
+                prepared.generation.check().map_err(Refusal::from)?;
+                owner
+                    .collect_prepared_batch(cx, db, parameters, lease, BatchCollector)?
+                    .await?
+            }
+            None => {
+                owner
+                    .collect_batch(cx, db, text, parameters, lease, BatchCollector)?
+                    .await?
+            }
+        };
+        answer
+            .results
+            .try_reserve_exact(1)
+            .map_err(|_| batch_budget())?;
+        answer
+            .retained
+            .try_reserve_exact(1)
+            .map_err(|_| batch_budget())?;
+        let (columns, rows) = result.output;
+        answer.results.push(ReadBatchResult {
+            columns,
+            rows,
+            seq: result.seq,
+        });
+        answer.retained.push(result.retained);
+    }
+    owner.close(cx)?;
+    answer.generation.check().map_err(Refusal::from)?;
+    Ok(answer)
+}
+
+fn batch_budget() -> Refusal {
+    Refusal::new(
+        ErrorCode::Budget,
+        "the cold read batch exceeds its output budget",
+    )
 }

@@ -110,7 +110,7 @@ enum OutputDecision<'s> {
         // Boxed: the capability is most of the variant, and Public is empty.
         verified: Box<VerifiedCapability<'s>>,
         generation: Option<(Generation, CommitWatcher)>,
-        retained: Option<crate::execute::buffered::BufferedOutput>,
+        retained: Option<Vec<crate::execute::buffered::BufferedOutput>>,
     },
 }
 
@@ -204,6 +204,13 @@ impl<'s> OutputAuthority<'s> {
         let Some(retained) = retained else {
             return true;
         };
+        self.retain_batch(vec![retained])
+    }
+
+    fn retain_batch(&self, retained: Vec<crate::execute::buffered::BufferedOutput>) -> bool {
+        if retained.is_empty() {
+            return true;
+        }
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -810,30 +817,42 @@ fn answer_response(answer: &Answer) -> Response {
 }
 
 fn read_batch_response(answer: &ReadBatchAnswer) -> Response {
-    let results = answer
-        .results
-        .iter()
-        .map(|result| {
-            let columns = result
-                .columns
-                .iter()
-                .map(|column| quote(column))
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows = result
-                .rows
-                .iter()
-                .map(|row| format!("[{}]", row.iter().map(cell).collect::<Vec<_>>().join(",")))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                r#"{{"columns":[{columns}],"rows":[{rows}],"seq":{}}}"#,
-                result.seq,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    json_response(200, format!(r#"{{"v":1,"results":[{results}]}}"#))
+    use std::fmt::Write;
+
+    // Like an ordinary cold answer, retain only one encoded response and one
+    // temporary cell. Each result's cold reservation covers both wire rows
+    // and this representation through the final physical flush.
+    let mut body = String::from(r#"{"v":1,"results":["#);
+    for (at, result) in answer.results.iter().enumerate() {
+        if at != 0 {
+            body.push(',');
+        }
+        body.push_str(r#"{"columns":["#);
+        for (at, column) in result.columns.iter().enumerate() {
+            if at != 0 {
+                body.push(',');
+            }
+            body.push_str(&quote(column));
+        }
+        body.push_str(r#"],"rows":["#);
+        for (at, row) in result.rows.iter().enumerate() {
+            if at != 0 {
+                body.push(',');
+            }
+            body.push('[');
+            for (at, value) in row.iter().enumerate() {
+                if at != 0 {
+                    body.push(',');
+                }
+                body.push_str(&cell(value));
+            }
+            body.push(']');
+        }
+        write!(body, r#"],"seq":{}}}"#, result.seq)
+            .expect("writing JSON to a string cannot fail");
+    }
+    body.push_str("]}");
+    json_response(200, body)
 }
 
 fn difference_response(answer: &DifferenceAnswer) -> Response {
@@ -1331,11 +1350,14 @@ pub(crate) async fn respond<'s>(
             return refusal_response(error.code(), error.message());
         }
         return match answer {
-            Ok(answer) => {
+            Ok(mut answer) => {
                 if let Err(error) = answer.generation.check() {
                     return refusal_response(error.code(), error.message());
                 }
                 if !output.pin_generation(answer.generation.clone()) {
+                    return refusal_response(ErrorCode::Execution, "connection unavailable");
+                }
+                if !output.retain_batch(std::mem::take(&mut answer.retained)) {
                     return refusal_response(ErrorCode::Execution, "connection unavailable");
                 }
                 read_batch_response(&answer)

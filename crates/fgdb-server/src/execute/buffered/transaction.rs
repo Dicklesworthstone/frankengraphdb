@@ -28,7 +28,31 @@ impl<'s> BufferedReadTransaction<'s> {
         's: 'open,
     {
         authorize_read(db, token)?;
+        let fixed = db.db.fixed_buffered().ok_or_else(|| {
+            Refusal::new(
+                ErrorCode::Statement,
+                "cold transactions require a fixed publication",
+            )
+        })?;
+        Self::begin_at(cx, db, token, generation, fixed.publication.frontier(), None)
+    }
+
+    pub(crate) fn begin_at<'open>(
+        cx: &'open Cx,
+        db: &'s Served,
+        token: &'open CapabilityToken,
+        generation: Generation,
+        at: CommitSeq,
+        prepared: Option<&'open PreparedRead>,
+    ) -> Result<GraphCollection<'open, Self>, Refusal>
+    where
+        's: 'open,
+    {
+        authorize_read(db, token)?;
         generation.check().map_err(Refusal::from)?;
+        if let Some(prepared) = prepared {
+            prepared.generation.check().map_err(Refusal::from)?;
+        }
         let host = db
             .buffered_reads
             .as_ref()
@@ -58,22 +82,43 @@ impl<'s> BufferedReadTransaction<'s> {
                 Some(limits) => publication.with_sealed_analytics(limits),
                 None => publication,
             };
-            let basis = publication.frontier();
+            let basis = at;
             let owner = ordered::in_generation(&generation, async {
-                publication
-                    .into_authorized_read_transaction_with_resolver(
-                        &contexts.commit(),
-                        &query,
-                        &db.authority,
-                        token,
-                        TRUNK,
-                        basis,
-                        db.query_policy,
-                        unix_millis as fn() -> u64,
-                        |catalog| buffered_symbols(db, Ok(catalog)).map_err(|error| error.message),
-                    )
-                    .await
-                    .map_err(refusal)
+                match prepared {
+                    Some(prepared) => publication
+                        .into_authorized_prepared_read_transaction_with_resolver(
+                            &contexts.commit(),
+                            &query,
+                            &db.authority,
+                            token,
+                            TRUNK,
+                            basis,
+                            db.query_policy,
+                            unix_millis as fn() -> u64,
+                            Arc::clone(&prepared.selector),
+                            Arc::clone(&prepared.native),
+                            prepared.lowered.clone(),
+                            |catalog| resolve_publication_catalog(db, prepared, &catalog),
+                        )
+                        .await
+                        .map_err(refusal),
+                    None => publication
+                        .into_authorized_read_transaction_with_resolver(
+                            &contexts.commit(),
+                            &query,
+                            &db.authority,
+                            token,
+                            TRUNK,
+                            basis,
+                            db.query_policy,
+                            unix_millis as fn() -> u64,
+                            |catalog| {
+                                buffered_symbols(db, Ok(catalog)).map_err(|error| error.message)
+                            },
+                        )
+                        .await
+                        .map_err(refusal),
+                }
             })
             .await?;
             generation.check().map_err(Refusal::from)?;
@@ -117,13 +162,61 @@ impl<'s> BufferedReadTransaction<'s> {
     where
         's: 'run,
     {
+        self.collect_mode(cx, db, Some(text), parameters, None, collector)
+    }
+
+    /// Continue one batch while its earlier results retain their memory. Only
+    /// the execution slot transfers; the earlier output remains fully charged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_batch<'run, C: GraphCollector + 'run>(
+        &'run mut self,
+        cx: &'run Cx,
+        db: &'s Served,
+        text: &'run str,
+        parameters: &'run GqlParameters,
+        lease: Option<crate::buffered::BufferedLease>,
+        collector: C,
+    ) -> Result<GraphCollection<'run, GraphAnswer<C::Output>>, Refusal>
+    where
+        's: 'run,
+    {
+        self.collect_mode(cx, db, Some(text), parameters, lease, collector)
+    }
+
+    pub(crate) fn collect_prepared_batch<'run, C: GraphCollector + 'run>(
+        &'run mut self,
+        cx: &'run Cx,
+        db: &'s Served,
+        parameters: &'run GqlParameters,
+        lease: Option<crate::buffered::BufferedLease>,
+        collector: C,
+    ) -> Result<GraphCollection<'run, GraphAnswer<C::Output>>, Refusal>
+    where
+        's: 'run,
+    {
+        self.collect_mode(cx, db, None, parameters, lease, collector)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mode<'run, C: GraphCollector + 'run>(
+        &'run mut self,
+        cx: &'run Cx,
+        db: &'s Served,
+        text: Option<&'run str>,
+        parameters: &'run GqlParameters,
+        lease: Option<crate::buffered::BufferedLease>,
+        collector: C,
+    ) -> Result<GraphCollection<'run, GraphAnswer<C::Output>>, Refusal>
+    where
+        's: 'run,
+    {
         // Take before allocation, scratch admission or preparation. An error
         // or dropped future cannot restore a partially spent transaction.
         let owner = self.owner.take().ok_or_else(finished)?;
         let pool = self.pool.clone();
         let contexts = PurposeContexts::narrow_runtime_root(cx);
         let query = crate::query_cx(&contexts);
-        let future = self.collect_inner(owner, cx, db, text, parameters, collector);
+        let future = self.collect_inner(owner, cx, db, (text, parameters, lease), collector);
         GraphCollection::new(&query, &pool, future)
     }
 
@@ -132,8 +225,11 @@ impl<'s> BufferedReadTransaction<'s> {
         mut owner: Box<Native<'s>>,
         cx: &Cx,
         db: &'s Served,
-        text: &str,
-        parameters: &GqlParameters,
+        input: (
+            Option<&str>,
+            &GqlParameters,
+            Option<crate::buffered::BufferedLease>,
+        ),
         collector: C,
     ) -> Result<GraphAnswer<C::Output>, Refusal> {
         let contexts = PurposeContexts::narrow_runtime_root(cx);
@@ -142,12 +238,23 @@ impl<'s> BufferedReadTransaction<'s> {
         generation.check().map_err(Refusal::from)?;
         // Original authority and input admission precede physical slot
         // inspection. A full pool must not hide a retired transaction.
-        let mut statement = owner.statement(&query, text, parameters).map_err(refusal)?;
+        let (text, parameters, lease) = input;
+        let mut statement = match text {
+            Some(text) => owner.statement(&query, text, parameters),
+            None => owner.prepared_statement(&query, parameters),
+        }
+        .map_err(refusal)?;
         let host = db
             .buffered_reads
             .as_ref()
             .ok_or_else(|| Refusal::new(ErrorCode::Statement, "buffered reads are not enabled"))?;
-        let (pool, _, lease) = host.admit()?;
+        let (pool, lease) = match lease {
+            Some(lease) => (self.pool.clone(), lease),
+            None => {
+                let (pool, _, lease) = host.admit()?;
+                (pool, lease)
+            }
+        };
         let mut copies = CopyAllowance::new(&query, pool)?;
         let answer = if host.default_reads() == crate::BufferedDefaultRead::Ordered {
             let host = db.ordered_reads.as_ref().ok_or_else(|| {
