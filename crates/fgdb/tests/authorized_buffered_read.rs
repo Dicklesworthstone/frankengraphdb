@@ -49,6 +49,8 @@ mod computed_edge_projection;
 mod computed_join_projection;
 #[path = "authorized_buffered_read/computed_projection.rs"]
 mod computed_projection;
+#[path = "authorized_buffered_read/source_free.rs"]
+mod source_free;
 #[path = "authorized_buffered_read/vertex_probes.rs"]
 mod vertex_probes;
 
@@ -2965,7 +2967,9 @@ fn prepared_cold_transaction_attachment_and_late_control_fail_closed() {
                 vfs.reset();
                 assert!(matches!(
                     owner.prepared_statement(&cx, &args),
-                    Err(AuthorizedBufferedError::Query(QueryError::Authorization(Error::Expired)))
+                    Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                        Error::Expired
+                    )))
                 ));
                 assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
                 assert!(!owner.is_active());

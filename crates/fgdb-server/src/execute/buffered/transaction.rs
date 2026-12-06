@@ -34,7 +34,14 @@ impl<'s> BufferedReadTransaction<'s> {
                 "cold transactions require a fixed publication",
             )
         })?;
-        Self::begin_at(cx, db, token, generation, fixed.publication.frontier(), None)
+        Self::begin_at(
+            cx,
+            db,
+            token,
+            generation,
+            fixed.publication.frontier(),
+            None,
+        )
     }
 
     pub(crate) fn begin_at<'open>(

@@ -110,7 +110,9 @@ impl AuthorizedPreparedRead {
                 .as_ref()
                 .is_some_and(|lowered| lowered.text() != selector.source())
         {
-            return Err(QueryError::Authorization(AuthorizationError::WrongAuthority));
+            return Err(QueryError::Authorization(
+                AuthorizationError::WrongAuthority,
+            ));
         }
         refuse_element_identity(selector.statement())?;
         let parameter_schema = lowered.as_ref().map(|lowered| {

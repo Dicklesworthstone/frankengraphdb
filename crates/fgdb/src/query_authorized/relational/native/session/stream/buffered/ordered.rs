@@ -632,6 +632,12 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> SpoolInput for Input<'_, V, C> {
 
     fn spool_stats(&self) -> (CommitSeq, ScanKind, GqlExecutionStats, GlaExecutionStats) {
         match &self.native {
+            Native::Values(cursor) => (
+                cursor.snapshot_seq(),
+                ScanKind::Values,
+                cursor.row_stats(),
+                cursor.evaluator_stats(),
+            ),
             Native::Vertex(cursor) => (
                 cursor.snapshot_seq(),
                 ScanKind::Vertex,

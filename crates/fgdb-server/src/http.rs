@@ -848,8 +848,7 @@ fn read_batch_response(answer: &ReadBatchAnswer) -> Response {
             }
             body.push(']');
         }
-        write!(body, r#"],"seq":{}}}"#, result.seq)
-            .expect("writing JSON to a string cannot fail");
+        write!(body, r#"],"seq":{}}}"#, result.seq).expect("writing JSON to a string cannot fail");
     }
     body.push_str("]}");
     json_response(200, body)

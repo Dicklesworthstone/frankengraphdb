@@ -893,6 +893,22 @@ impl AsyncSpillSetPlan {
     pub fn stages(&self) -> &[SpillSetStage] {
         &self.stages
     }
+
+    /// A complete source-free program with at most one output occurrence.
+    /// The native Values leaf is followed only by non-expanding row stages;
+    /// their order and DISTINCT are therefore identities, while every stage's
+    /// expressions and page must still run in sequence. No graph/procedure,
+    /// imported argument, element read or UNWIND can enter this profile.
+    pub fn is_singleton_projection(&self) -> bool {
+        matches!(self.source, AsyncSpillSetSourcePlan::Values(_))
+            && self.stages.iter().all(|stage| {
+                matches!(
+                    stage.operation,
+                    Operation::Identity | Operation::Filter(_) | Operation::Project { .. }
+                ) && !stage.may_read_elements()
+            })
+    }
+
     /// Logical graph/procedure-source count, independent of runtime row cardinality.
     /// An Apply body keeps the same source-ordinal range on every invocation,
     /// including when the left child has no rows and the body never runs.

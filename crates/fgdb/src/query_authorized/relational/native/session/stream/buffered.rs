@@ -18,6 +18,7 @@ use fgdb_gql::edge_stream::{
     AsyncGraphWalkProjectionCursor, AsyncGraphWalkProjectionPlan, EdgeScanPropertySelection,
     EdgeScanState,
 };
+use fgdb_gql::spill_set::AsyncSpillSetPlan;
 use fgdb_gql::stream::{
     AsyncVertexProbeCursor, AsyncVertexProbePlan, AsyncVertexProjectionCursor,
     AsyncVertexProjectionPlan, AsyncVertexScanCursor, AsyncVertexScanPlan,
@@ -32,7 +33,7 @@ use fgdb_types::CommitCx;
 mod source;
 use fgdb_strata::tiered::edge_scan::{BufferedEdgeJoinScanState, BufferedEdgeScanState};
 pub use source::OutputGuard as AuthorizedBufferedOutputGuard;
-use source::{EdgePosition, Source, VertexPosition};
+use source::{EdgePosition, Source, ValuesCursor, VertexPosition};
 
 #[path = "buffered/ordered.rs"]
 mod ordered;
@@ -160,7 +161,8 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// consumed, so no second root selection or resident fallback can occur.
     ///
     /// Use the returned canonical session's prepare and stream methods. This
-    /// profile supports native ordered vertex-local, single-edge and fixed-hop
+    /// profile supports source-free singleton expressions and native ordered
+    /// vertex-local, single-edge and fixed-hop
     /// join patterns and proved path-ordered bounded variable-length projections,
     /// with one, any or finite relation selectors, selected edge
     /// and endpoint properties, local predicates, paths, SKIP and LIMIT.
@@ -384,8 +386,7 @@ type VertexCursor<'q, V, C> =
     AsyncVertexScanCursor<Source<'q, V, C, VertexPosition>, Checkpoint<'q>, GraphValueRow>;
 type ProjectedVertexCursor<'q, V, C> =
     AsyncVertexProjectionCursor<Source<'q, V, C, VertexPosition>, Checkpoint<'q>>;
-type EdgeCursor<'q, V, C> =
-    AsyncEdgeScanCursor<Source<'q, V, C, EdgePosition>, Checkpoint<'q>>;
+type EdgeCursor<'q, V, C> = AsyncEdgeScanCursor<Source<'q, V, C, EdgePosition>, Checkpoint<'q>>;
 type ProjectedEdgeCursor<'q, V, C> =
     AsyncEdgeProjectionCursor<Source<'q, V, C, EdgePosition>, Checkpoint<'q>>;
 type JoinCursor<'q, V, C> =
@@ -403,6 +404,7 @@ type ProjectedWalkCursor<'q, V, C> =
     AsyncGraphWalkProjectionCursor<Source<'q, V, C, BufferedEdgeJoinScanState>, Checkpoint<'q>>;
 
 enum Native<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
+    Values(Box<ValuesCursor<'q, V, C>>),
     Vertex(Box<VertexCursor<'q, V, C>>),
     ProjectedVertex(Box<ProjectedVertexCursor<'q, V, C>>),
     Edge(Box<EdgeCursor<'q, V, C>>),
@@ -419,6 +421,7 @@ enum Native<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
 impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
     fn statistics(&self) -> (GqlExecutionStats, GlaExecutionStats) {
         match self {
+            Self::Values(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
             Self::Vertex(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
             Self::ProjectedVertex(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
             Self::Edge(cursor) => (cursor.row_stats(), cursor.evaluator_stats()),
@@ -433,6 +436,7 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
 
     fn state(&self) -> VertexScanState {
         match self {
+            Self::Values(cursor) => cursor.state(),
             Self::Vertex(cursor) => cursor.state(),
             Self::ProjectedVertex(cursor) => cursor.state(),
             Self::VertexProbe(cursor) => cursor.state(),
@@ -479,6 +483,7 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
         &mut self,
     ) -> Option<Result<AuthorizedBufferedQueryRow, AuthorizedBufferedError>> {
         match self {
+            Self::Values(cursor) => cursor.next(),
             Self::Vertex(cursor) => cursor.next().await.map(|result| {
                 result
                     .map(|output| BufferedQueryRow::from_parts(output.into_parts()))
@@ -529,7 +534,7 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> Native<'_, V, C> {
 }
 
 /// A real asynchronous native cursor under one signed permit and fixed cut.
-/// Each pull drives buffered history until one accepted output; it never pages
+/// Each graph pull drives buffered history until one accepted output; it never pages
 /// an eager result. Output rows own host-pool reservations after cursor drop.
 ///
 /// Closing, exhausting, or an ordinary query/budget error permits another
@@ -658,6 +663,7 @@ impl<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> AuthorizedBufferedRowCursor<'
 }
 
 enum Scan {
+    Values(AsyncSpillSetPlan),
     Vertex(AsyncVertexScanPlan<GraphValueRow>),
     ProjectedVertex(AsyncVertexProjectionPlan),
     Edge(AsyncEdgeScanPlan),
@@ -676,6 +682,14 @@ struct Plan {
 }
 
 impl Plan {
+    fn values(plan: AsyncSpillSetPlan) -> Self {
+        Self {
+            scan: Scan::Values(plan),
+            keys: PropertySelection::EMPTY,
+            endpoint_keys: PropertySelection::EMPTY,
+        }
+    }
+
     fn vertex(plan: AsyncVertexScanPlan<GraphValueRow>, keys: PropertySelection) -> Self {
         Self {
             scan: Scan::Vertex(plan),
@@ -771,6 +785,7 @@ impl Plan {
     ) -> Result<(Native<'q, V, C>, MemoryCharge), BufferedReadError> {
         let backend = slot.as_mut().expect("opening owns its buffered backend");
         let cursor_bytes = match &self.scan {
+            Scan::Values(_) => size_of::<ValuesCursor<'q, V, C>>(),
             Scan::Vertex(_) => size_of::<VertexCursor<'q, V, C>>(),
             Scan::ProjectedVertex(_) => size_of::<ProjectedVertexCursor<'q, V, C>>(),
             Scan::Edge(_) => size_of::<EdgeCursor<'q, V, C>>(),
@@ -790,6 +805,20 @@ impl Plan {
         let control = execution.clone();
         let checkpoint: Checkpoint<'q> = Box::new(move || control.borrow_mut().checkpoint());
         let native = match self.scan {
+            Scan::Values(plan) => {
+                // A Values source retains the exact publication and affine
+                // return slot, but opens no graph cursor or scratch file.
+                let source = Source::new(
+                    slot.take().expect("admitted backend"),
+                    returned.clone(),
+                    None,
+                    self.keys,
+                    self.endpoint_keys,
+                    cx,
+                    execution.clone(),
+                );
+                Native::Values(Box::new(ValuesCursor::new(source, plan, policy)))
+            }
             Scan::Vertex(plan) => {
                 let state = if seeds.is_some() {
                     VertexPosition::Points(
@@ -1101,6 +1130,11 @@ fn compile_projection(
     scope: &PlannerPredicates,
     facade: crate::NativeReadClass,
 ) -> Result<(Plan, Vec<String>), AuthorizedBufferedError> {
+    if let Ok(plan) = AsyncSpillSetPlan::compile(query)
+        && plan.is_singleton_projection()
+    {
+        return Ok((Plan::values(plan), query.columns().to_vec()));
+    }
     // Complete compiler demand is bounded BEFORE authorization masks it.
     // Denied keys never reach cold decoding or the retained row reader.
     if let Ok(plan) = AsyncVertexProjectionPlan::compile(query) {

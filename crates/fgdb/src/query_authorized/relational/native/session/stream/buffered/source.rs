@@ -5,11 +5,13 @@
 use super::*;
 use crate::buffered_read::BufferedVertexSeeds;
 use fgdb_delta_types::LabelId;
+use fgdb_gql::GqlBudgetDimension;
 use fgdb_gql::algebra::{GRAPH_VALUE_PAYLOAD_UNIT_BYTES, GlaDirection, GraphValue};
 use fgdb_gql::edge_stream::{
     AsyncEdgeCandidate, AsyncEdgeJoinSource, AsyncEdgeScanEvent, AsyncEdgeScanRecord,
     AsyncEdgeScanSource, AsyncGraphWalkSource, EdgeExpansionSourceError, EdgeScanSourceError,
 };
+use fgdb_gql::spill_set::{AsyncSpillSetSourcePlan, SpillSetRowError, SpillSetRows};
 use fgdb_gql::stream::{
     AsyncVertexCandidate, AsyncVertexScanEvent, AsyncVertexScanRecord, AsyncVertexScanSource,
 };
@@ -106,6 +108,166 @@ impl<V: Vfs, C, P> Drop for Source<'_, V, C, P> {
             drop(previous);
         }
     }
+}
+
+/// One compiler-proved Values program over the same pinned source owner.
+/// Its native row kernels retain ordinary expression, filter and page errors;
+/// the source is held only for affine return, never queried or replaced.
+pub(super) struct ValuesCursor<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> {
+    plan: Option<AsyncSpillSetPlan>,
+    source: Source<'q, V, C, ()>,
+    policy: GqlQueryPolicy,
+    rows: GqlExecutionStats,
+    evaluator: GlaExecutionStats,
+    state: VertexScanState,
+}
+
+impl<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> ValuesCursor<'q, V, C> {
+    pub(super) fn new(
+        source: Source<'q, V, C, ()>,
+        plan: AsyncSpillSetPlan,
+        policy: GqlQueryPolicy,
+    ) -> Self {
+        debug_assert!(plan.is_singleton_projection());
+        Self {
+            plan: Some(plan),
+            source,
+            policy,
+            rows: GqlExecutionStats::default(),
+            evaluator: GlaExecutionStats::default(),
+            state: VertexScanState::Open,
+        }
+    }
+
+    pub(super) fn row_stats(&self) -> GqlExecutionStats {
+        self.rows
+    }
+
+    pub(super) fn snapshot_seq(&self) -> CommitSeq {
+        self.source
+            .backend
+            .as_ref()
+            .expect("source owns backend")
+            .at
+    }
+
+    pub(super) fn evaluator_stats(&self) -> GlaExecutionStats {
+        self.evaluator
+    }
+
+    pub(super) fn state(&self) -> VertexScanState {
+        self.state
+    }
+
+    pub(super) fn next(
+        &mut self,
+    ) -> Option<Result<AuthorizedBufferedQueryRow, AuthorizedBufferedError>> {
+        if self.state != VertexScanState::Open {
+            return None;
+        }
+        self.state = VertexScanState::Failed;
+        let result = self.advance();
+        if result.is_ok() {
+            self.state = VertexScanState::Exhausted;
+        }
+        result.transpose()
+    }
+
+    fn advance(&mut self) -> Result<Option<AuthorizedBufferedQueryRow>, AuthorizedBufferedError> {
+        let plan = self.plan.take().expect("open Values cursor owns its plan");
+        let AsyncSpillSetSourcePlan::Values(values) = plan.source() else {
+            return Err(QueryError::StreamingUnsupported {
+                facade: crate::NativeReadClass::Set,
+            }
+            .into());
+        };
+        // The grant covers native row allocations and its Arc/Mutex wrapper
+        // before either exists. Each canonical ScratchEntry grows it before
+        // the VM copies a container cell or a bounded payload unit.
+        let mut memory = self
+            .source
+            .pool
+            .reserve(self.source.cx, 1024)
+            .map_err(BufferedReadError::Memory)?;
+        let mut event = |event| -> Result<(), AuthorizedBufferedError> {
+            self.source.execution.borrow_mut().checkpoint()?;
+            self.evaluator
+                .charge_event(self.policy.evaluator, event)
+                .map_err(|error| QueryError::Set(GqlQueryError::Evaluator(error)))?;
+            if event == GlaExecutionEvent::ScratchEntry {
+                let bytes = 8 * size_of::<GraphValue>().max(GRAPH_VALUE_PAYLOAD_UNIT_BYTES);
+                memory
+                    .grow(self.source.cx, bytes)
+                    .map_err(BufferedReadError::Memory)?;
+            }
+            Ok(())
+        };
+        let mut row = single_value_row(
+            values.start(&mut event).map_err(value_row_error)?,
+            &mut event,
+        )?;
+        for stage in plan.stages() {
+            let Some(input) = row.take() else { break };
+            let output = stage.start(input, 0, &mut event).map_err(value_row_error)?;
+            row = single_value_row(output, &mut event)?;
+            // Sorting and DISTINCT cannot change at most one occurrence.
+            // Apply the original page only AFTER all reached expressions;
+            // LIMIT 0 and SKIP never suppress a native arithmetic error.
+            event(GlaExecutionEvent::Work)?;
+            if stage.offset() != 0 || stage.count() == Some(0) {
+                row = None;
+            }
+        }
+        let Some(row) = row else { return Ok(None) };
+        self.policy
+            .rows
+            .check(GqlBudgetDimension::ResultRows, 1)
+            .map_err(|error| QueryError::Set(GqlQueryError::Rows(error)))?;
+        event(GlaExecutionEvent::Work)?;
+        self.rows.result_rows = 1;
+        let copy = self
+            .source
+            .pool
+            .reserve(self.source.cx, 0)
+            .map_err(BufferedReadError::Memory)?;
+        Ok(Some(BufferedQueryRow::from_parts((
+            row,
+            OutputGuard {
+                _copy: copy,
+                _evaluation: Arc::new(Mutex::new(memory)),
+            },
+        ))))
+    }
+}
+
+fn value_row_error(error: SpillSetRowError<AuthorizedBufferedError>) -> AuthorizedBufferedError {
+    match error {
+        SpillSetRowError::Control(error) => error,
+        SpillSetRowError::Native(error) => QueryError::Set(GqlQueryError::Source(
+            error.map_source(|never| match never {}),
+        ))
+        .into(),
+    }
+}
+
+fn single_value_row(
+    rows: SpillSetRows,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), AuthorizedBufferedError>,
+) -> Result<Option<GraphValueRow>, AuthorizedBufferedError> {
+    let Some((row, remaining)) = rows.next_with_control(control).map_err(value_row_error)? else {
+        return Ok(None);
+    };
+    if remaining
+        .next_with_control(control)
+        .map_err(value_row_error)?
+        .is_some()
+    {
+        return Err(QueryError::StreamingUnsupported {
+            facade: crate::NativeReadClass::Set,
+        }
+        .into());
+    }
+    Ok(Some(row))
 }
 
 enum Control<C> {

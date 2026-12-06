@@ -9,24 +9,29 @@ async fn cold_batch_database(cx: &Cx, name: &str) -> (PathBuf, Database) {
     let (path, mut database) = buffered_stream::create_buffered_database(cx, name).await;
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let mut seed = fgdb::WriteBatch::new(RelationId(1));
-    for (id, label, name, age) in [
-        (1, 1, "Ann", 10),
-        (2, 1, "Bob", 20),
-        (3, 2, "Hidden", 999),
-    ] {
+    for (id, label, name, age) in [(1, 1, "Ann", 10), (2, 1, "Bob", 20), (3, 2, "Hidden", 999)] {
         seed.create_vertex(
             VId(id),
             vec![LabelId(label)],
             vec![
-                (PropertyKeyId(1), CanonicalScalar::ucs_basic_text(name).unwrap()),
+                (
+                    PropertyKeyId(1),
+                    CanonicalScalar::ucs_basic_text(name).unwrap(),
+                ),
                 (PropertyKeyId(2), CanonicalScalar::Int(age)),
             ],
         );
     }
-    assert_eq!(database.write(&contexts.commit(), seed).await.unwrap(), CommitSeq(2));
+    assert_eq!(
+        database.write(&contexts.commit(), seed).await.unwrap(),
+        CommitSeq(2)
+    );
     let mut advance = fgdb::WriteBatch::new(RelationId(1));
     advance.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(30)));
-    assert_eq!(database.write(&contexts.commit(), advance).await.unwrap(), CommitSeq(3));
+    assert_eq!(
+        database.write(&contexts.commit(), advance).await.unwrap(),
+        CommitSeq(3)
+    );
     (path, database)
 }
 
@@ -45,7 +50,10 @@ fn cold_read_batches_keep_one_snapshot_one_slot_and_all_prepared_arguments() {
             let contexts = PurposeContexts::narrow_runtime_root(cx);
             let mut advance = fgdb::WriteBatch::new(RelationId(1));
             advance.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(300)));
-            assert_eq!(writer.write(&contexts.commit(), advance).await.unwrap(), CommitSeq(4));
+            assert_eq!(
+                writer.write(&contexts.commit(), advance).await.unwrap(),
+                CommitSeq(4)
+            );
             let mut reader = Client::connect(cx, addr, token(&buffered_stream::reader_grant()))
                 .await
                 .unwrap();
@@ -55,17 +63,34 @@ fn cold_read_batches_keep_one_snapshot_one_slot_and_all_prepared_arguments() {
                 vec![WireValue::Int(30), WireValue::Null],
                 vec![WireValue::Int(20), WireValue::Null],
             ];
-            let answer = reader.execute_read_batch(cx, current, vec![vec![], vec![]]).await.unwrap();
+            let answer = reader
+                .execute_read_batch(cx, current, vec![vec![], vec![]])
+                .await
+                .unwrap();
             assert_eq!((answer.end.results, answer.end.rows), (2, 4));
             for result in &answer.results {
                 assert_eq!(result.seq, 3);
                 assert_eq!(result.columns, ["age", "hidden"]);
                 assert_eq!(result.rows, expected);
             }
-            let heterogeneous = reader.execute_read_statements(cx, vec![
-                Execute { mode: ExecuteMode::Read, statement: current.into(), parameters: vec![] },
-                Execute { mode: ExecuteMode::Read, statement: "RETURN $value AS value".into(), parameters: vec![("value".into(), WireValue::Int(7))] },
-            ]).await.unwrap();
+            let heterogeneous = reader
+                .execute_read_statements(
+                    cx,
+                    vec![
+                        Execute {
+                            mode: ExecuteMode::Read,
+                            statement: current.into(),
+                            parameters: vec![],
+                        },
+                        Execute {
+                            mode: ExecuteMode::Read,
+                            statement: "RETURN $value AS value".into(),
+                            parameters: vec![("value".into(), WireValue::Int(7))],
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
             assert_eq!(heterogeneous.results[0], answer.results[0]);
             assert_eq!(heterogeneous.results[1].columns, ["value"]);
             assert_eq!(heterogeneous.results[1].rows, vec![vec![WireValue::Int(7)]]);
@@ -73,32 +98,73 @@ fn cold_read_batches_keep_one_snapshot_one_slot_and_all_prepared_arguments() {
 
             let historical = "MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.age AS age,n.name AS hidden ORDER BY n";
             let arguments = |cut| vec![("cut".into(), WireValue::Count(cut))];
-            let prepared = reader.prepare_read(cx, historical, arguments(3)).await.unwrap();
+            let prepared = reader
+                .prepare_read(cx, historical, arguments(3))
+                .await
+                .unwrap();
             for (cut, age) in [(2, 10), (3, 30), (2, 10)] {
-                let ordinary = reader.execute_read_batch(cx, historical, vec![arguments(cut); 2]).await.unwrap();
-                let prepared = reader.execute_prepared_read_batch(cx, prepared, vec![arguments(cut); 2]).await.unwrap();
+                let ordinary = reader
+                    .execute_read_batch(cx, historical, vec![arguments(cut); 2])
+                    .await
+                    .unwrap();
+                let prepared = reader
+                    .execute_prepared_read_batch(cx, prepared, vec![arguments(cut); 2])
+                    .await
+                    .unwrap();
                 assert_eq!(ordinary, prepared);
                 for result in &ordinary.results {
                     assert_eq!(result.seq, cut);
-                    assert_eq!(result.rows, vec![
-                        vec![WireValue::Int(age), WireValue::Null],
-                        vec![WireValue::Int(20), WireValue::Null],
-                    ]);
+                    assert_eq!(
+                        result.rows,
+                        vec![
+                            vec![WireValue::Int(age), WireValue::Null],
+                            vec![WireValue::Int(20), WireValue::Null],
+                        ]
+                    );
                 }
             }
             let mixed = vec![arguments(2), arguments(3)];
-            assert_eq!(server_code(refuse_prepared_batch_without_prefix(cx, &mut reader, prepared, mixed.clone()).await), ErrorCode::Statement);
-            assert_eq!(server_code(reader.execute_read_batch(cx, historical, mixed).await.unwrap_err()), ErrorCode::Statement);
+            assert_eq!(
+                server_code(
+                    refuse_prepared_batch_without_prefix(cx, &mut reader, prepared, mixed.clone())
+                        .await
+                ),
+                ErrorCode::Statement
+            );
+            assert_eq!(
+                server_code(
+                    reader
+                        .execute_read_batch(cx, historical, mixed)
+                        .await
+                        .unwrap_err()
+                ),
+                ErrorCode::Statement
+            );
             reader.release_prepared(cx, prepared).await.unwrap();
 
             // The stored map-field recipe must bind each new value instead
             // of retaining the representative parameter from preparation.
-            let mapped = "MATCH (n:Person) WHERE n.age >= $filter.minimum RETURN n.age AS age ORDER BY n";
-            let minimum = |value| vec![("filter".into(), WireValue::Map(vec![("minimum".into(), WireValue::Int(value))]))];
-            let template = reader.prepare_read(cx, mapped, minimum(1000)).await.unwrap();
-            let rebound = reader.execute_prepared_read_batch(cx, template, vec![minimum(25), minimum(0)]).await.unwrap();
+            let mapped =
+                "MATCH (n:Person) WHERE n.age >= $filter.minimum RETURN n.age AS age ORDER BY n";
+            let minimum = |value| {
+                vec![(
+                    "filter".into(),
+                    WireValue::Map(vec![("minimum".into(), WireValue::Int(value))]),
+                )]
+            };
+            let template = reader
+                .prepare_read(cx, mapped, minimum(1000))
+                .await
+                .unwrap();
+            let rebound = reader
+                .execute_prepared_read_batch(cx, template, vec![minimum(25), minimum(0)])
+                .await
+                .unwrap();
             assert_eq!(rebound.results[0].rows, vec![vec![WireValue::Int(30)]]);
-            assert_eq!(rebound.results[1].rows, vec![vec![WireValue::Int(30)], vec![WireValue::Int(20)]]);
+            assert_eq!(
+                rebound.results[1].rows,
+                vec![vec![WireValue::Int(30)], vec![WireValue::Int(20)]]
+            );
             assert!(rebound.results.iter().all(|result| result.seq == 3));
             reader.release_prepared(cx, template).await.unwrap();
 
@@ -107,12 +173,22 @@ fn cold_read_batches_keep_one_snapshot_one_slot_and_all_prepared_arguments() {
             // template text again for every result.
             let mut limited_scope = buffered_stream::reader_grant();
             limited_scope.limits.max_work = 32_768;
-            let mut limited = Client::connect(cx, addr, token(&limited_scope)).await.unwrap();
+            let mut limited = Client::connect(cx, addr, token(&limited_scope))
+                .await
+                .unwrap();
             limited.select(cx, "social").await.unwrap();
             let long = format!("RETURN{}$value AS value", " ".repeat(1024));
-            let handle = limited.prepare_read(cx, &long, vec![("value".into(), WireValue::Int(0))]).await.unwrap();
-            let arguments = (0..32).map(|value| vec![("value".into(), WireValue::Int(value))]).collect();
-            let rebound = limited.execute_prepared_read_batch(cx, handle, arguments).await.unwrap();
+            let handle = limited
+                .prepare_read(cx, &long, vec![("value".into(), WireValue::Int(0))])
+                .await
+                .unwrap();
+            let arguments = (0..32)
+                .map(|value| vec![("value".into(), WireValue::Int(value))])
+                .collect();
+            let rebound = limited
+                .execute_prepared_read_batch(cx, handle, arguments)
+                .await
+                .unwrap();
             assert_eq!((rebound.end.results, rebound.end.rows), (32, 32));
             for (value, result) in rebound.results.iter().enumerate() {
                 assert_eq!(result.seq, 3);
@@ -123,10 +199,21 @@ fn cold_read_batches_keep_one_snapshot_one_slot_and_all_prepared_arguments() {
 
             // All 32 completed results retain memory, but successive
             // statements reuse the single configured execution slot.
-            let boundary = reader.execute_read_batch(cx, "RETURN 9 AS value", vec![vec![]; 32]).await.unwrap();
+            let boundary = reader
+                .execute_read_batch(cx, "RETURN 9 AS value", vec![vec![]; 32])
+                .await
+                .unwrap();
             assert_eq!((boundary.end.results, boundary.end.rows), (32, 32));
-            assert!(boundary.results.iter().all(|result| result.seq == 3 && result.rows == vec![vec![WireValue::Int(9)]]));
-            let next = reader.execute(cx, ExecuteMode::Read, current, vec![]).await.unwrap();
+            assert!(
+                boundary
+                    .results
+                    .iter()
+                    .all(|result| result.seq == 3 && result.rows == vec![vec![WireValue::Int(9)]])
+            );
+            let next = reader
+                .execute(cx, ExecuteMode::Read, current, vec![])
+                .await
+                .unwrap();
             assert_eq!(next.rows, expected);
             assert_eq!(next.outcome, Outcome::Rows { seq: 3 });
             reader.close(cx).await.unwrap();
@@ -144,8 +231,14 @@ fn cold_read_batch_refusals_and_cancellation_return_slots_without_a_prefix() {
     run(async |cx| {
         let (path, _writer) = cold_batch_database(cx, "cold-batch-refusals").await;
         let (addr, shutdown, mut task, _) = buffered_stream::start_buffered_at(
-            cx, &path, false, buffered_stream::buffered_config(), true, 1,
-        ).await;
+            cx,
+            &path,
+            false,
+            buffered_stream::buffered_config(),
+            true,
+            1,
+        )
+        .await;
         let statement = "MATCH (n:Person) RETURN n.age AS age ORDER BY n";
         for dimension in ["rows", "nodes"] {
             let mut permitted = buffered_stream::reader_grant();
@@ -157,35 +250,77 @@ fn cold_read_batch_refusals_and_cancellation_return_slots_without_a_prefix() {
             let mut reader = Client::connect(cx, addr, token(&permitted)).await.unwrap();
             reader.select(cx, "social").await.unwrap();
             let seen = std::sync::atomic::AtomicUsize::new(0);
-            let failure = reader.execute_read_batch_streaming(
-                cx, statement, vec![vec![], vec![]],
-                |_, _, _| { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) },
-                |_, _| { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) },
-                |_, _, _| { seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) },
-            ).await.unwrap_err();
+            let failure = reader
+                .execute_read_batch_streaming(
+                    cx,
+                    statement,
+                    vec![vec![], vec![]],
+                    |_, _, _| {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_, _| {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_, _, _| {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
             assert_eq!(server_code(failure), ErrorCode::Budget, "{dimension}");
             assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
-            let one = reader.execute_read_batch(cx, statement, vec![vec![]]).await.unwrap();
+            let one = reader
+                .execute_read_batch(cx, statement, vec![vec![]])
+                .await
+                .unwrap();
             assert_eq!(one.end.rows, 2);
             reader.close(cx).await.unwrap();
         }
-        let mut reader = Client::connect(cx, addr, token(&buffered_stream::reader_grant())).await.unwrap();
+        let mut reader = Client::connect(cx, addr, token(&buffered_stream::reader_grant()))
+            .await
+            .unwrap();
         reader.select(cx, "social").await.unwrap();
-        let prepared = reader.prepare_read(cx, "RETURN 12/$divisor AS value", vec![("divisor".into(), WireValue::Int(3))]).await.unwrap();
-        let failure = refuse_prepared_batch_without_prefix(cx, &mut reader, prepared, vec![
-            vec![("divisor".into(), WireValue::Int(3))],
-            vec![("divisor".into(), WireValue::Int(0))],
-        ]).await;
+        let prepared = reader
+            .prepare_read(
+                cx,
+                "RETURN 12/$divisor AS value",
+                vec![("divisor".into(), WireValue::Int(3))],
+            )
+            .await
+            .unwrap();
+        let failure = refuse_prepared_batch_without_prefix(
+            cx,
+            &mut reader,
+            prepared,
+            vec![
+                vec![("divisor".into(), WireValue::Int(3))],
+                vec![("divisor".into(), WireValue::Int(0))],
+            ],
+        )
+        .await;
         assert!(matches!(failure, ClientError::Server { .. }));
         reader.release_prepared(cx, prepared).await.unwrap();
-        let cancelled = reader.execute_read_batch_streaming(
-            cx, statement, vec![vec![], vec![]],
-            |_, _, _| Err(ClientError::Protocol("cold batch sink stopped")),
-            |_, _| Ok(()),
-            |_, _, _| Ok(()),
-        ).await;
-        assert!(matches!(cancelled, Err(ClientError::Protocol("cold batch sink stopped"))));
-        let next = reader.execute_read_batch(cx, statement, vec![vec![]]).await.unwrap();
+        let cancelled = reader
+            .execute_read_batch_streaming(
+                cx,
+                statement,
+                vec![vec![], vec![]],
+                |_, _, _| Err(ClientError::Protocol("cold batch sink stopped")),
+                |_, _| Ok(()),
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert!(matches!(
+            cancelled,
+            Err(ClientError::Protocol("cold batch sink stopped"))
+        ));
+        let next = reader
+            .execute_read_batch(cx, statement, vec![vec![]])
+            .await
+            .unwrap();
         assert_eq!(next.end.rows, 2);
         reader.close(cx).await.unwrap();
         shutdown.trigger();
@@ -206,9 +341,14 @@ fn cold_http_batches_keep_complete_output_and_release_the_slot_on_keepalive_flus
         let shutdown = server.shutdown();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut task = cx.spawn(move |child| async move {
-            server.serve_http(&child, listener, vec!["127.0.0.1".into()]).await.unwrap();
-        }).unwrap();
+        let mut task = cx
+            .spawn(move |child| async move {
+                server
+                    .serve_http(&child, listener, vec!["127.0.0.1".into()])
+                    .await
+                    .unwrap();
+            })
+            .unwrap();
         let bearer = token(&buffered_stream::reader_grant());
         let endpoint = "/v1/databases/social/query-batch";
         let body = r#"{"statements":[{"statement":"MATCH (n:Person) RETURN n.age AS age,n.name AS hidden ORDER BY n"},{"statement":"RETURN $value AS value","parameters":{"value":7}}]}"#;
@@ -220,7 +360,10 @@ fn cold_http_batches_keep_complete_output_and_release_the_slot_on_keepalive_flus
         // while its socket remains open and idle.
         let mut idle = asupersync::net::TcpStream::connect(addr).await.unwrap();
         let hex = fgdb_protocol::json::hex(&bearer);
-        let request = format!("POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {hex}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let request = format!(
+            "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {hex}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
         idle.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         let body_start = loop {
@@ -231,36 +374,60 @@ fn cold_http_batches_keep_complete_output_and_release_the_slot_on_keepalive_flus
             if let Some(at) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
                 let head = std::str::from_utf8(&response[..at]).unwrap();
                 assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-                let length = head.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                }).expect("buffered response has a content length");
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .expect("buffered response has a content length");
                 if response.len() >= at + 4 + length {
                     assert_eq!(response.len(), at + 4 + length);
                     break at + 4;
                 }
             }
         };
-        assert_eq!(std::str::from_utf8(&response[body_start..]).unwrap(), expected);
+        assert_eq!(
+            std::str::from_utf8(&response[body_start..]).unwrap(),
+            expected
+        );
         let (status, answer) = http(addr, "POST", endpoint, "127.0.0.1", Some(&bearer), body).await;
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer, expected);
 
         let historical = r#"{"statement":"MATCH (n:Person) FOR SYSTEM_TIME AS OF SEQ $cut RETURN n.age AS age ORDER BY n","argument_sets":[{"cut":{"$uint64":"2"}},{"cut":{"$uint64":"2"}}]}"#;
-        let (status, answer) = http(addr, "POST", endpoint, "127.0.0.1", Some(&bearer), historical).await;
+        let (status, answer) = http(
+            addr,
+            "POST",
+            endpoint,
+            "127.0.0.1",
+            Some(&bearer),
+            historical,
+        )
+        .await;
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer.matches(r#""seq":2"#).count(), 2);
         assert_eq!(answer.matches(r#""value":"10""#).count(), 2);
         let mut limited = buffered_stream::reader_grant();
         limited.limits.max_rows = 2;
-        let (status, answer) = http(addr, "POST", endpoint, "127.0.0.1", Some(&token(&limited)), body).await;
+        let (status, answer) = http(
+            addr,
+            "POST",
+            endpoint,
+            "127.0.0.1",
+            Some(&token(&limited)),
+            body,
+        )
+        .await;
         assert_eq!(status, 422, "{answer}");
         assert!(!answer.contains("\"results\""), "{answer}");
         for invalid in [
             r#"{"statements":[{"statement":"RETURN 1 AS ok"},{"statement":"RETURN $missing AS bad"}]}"#,
             r#"{"statements":[{"statement":"RETURN 1 AS ok"},{"statement":"CREATE (:Person)"}]}"#,
         ] {
-            let (status, answer) = http(addr, "POST", endpoint, "127.0.0.1", Some(&bearer), invalid).await;
+            let (status, answer) =
+                http(addr, "POST", endpoint, "127.0.0.1", Some(&bearer), invalid).await;
             assert_ne!(status, 200, "{answer}");
             assert!(!answer.contains("\"results\""), "{answer}");
         }

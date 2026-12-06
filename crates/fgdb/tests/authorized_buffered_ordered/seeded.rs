@@ -440,7 +440,10 @@ fn cold_seeded_pending_drop_releases_points_selected_edges_and_walk_roots() {
             let mut polls = 0;
             poll_fn(|task| {
                 polls += 1;
-                assert!(polls <= 1024, "selected roots must reach a cold source read");
+                assert!(
+                    polls <= 1024,
+                    "selected roots must reach a cold source read"
+                );
                 assert!(pending.as_mut().poll(task).is_pending());
                 if vfs.reads.load(Ordering::SeqCst) != 0 {
                     Poll::Ready(())
