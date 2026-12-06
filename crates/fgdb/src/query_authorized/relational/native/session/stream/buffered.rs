@@ -3,6 +3,7 @@
 //! owners. Only the physical source and its affine return slot differ.
 
 use super::*;
+use crate::buffered_read::BufferedVertexSeeds;
 use crate::{
     BufferedOpenError, BufferedQueryRow, BufferedReadError, BufferedReadPublication,
     BufferedReadView, MemoryPool, SymbolCatalogError,
@@ -29,10 +30,9 @@ use fgdb_types::CommitCx;
 
 #[path = "buffered/source.rs"]
 mod source;
-use fgdb_strata::store::BufferedVertexScanState;
 use fgdb_strata::tiered::edge_scan::{BufferedEdgeJoinScanState, BufferedEdgeScanState};
 pub use source::OutputGuard as AuthorizedBufferedOutputGuard;
-use source::Source;
+use source::{EdgePosition, Source, VertexPosition};
 
 #[path = "buffered/ordered.rs"]
 mod ordered;
@@ -381,13 +381,13 @@ impl<V: Vfs> Drop for PollFence<'_, '_, V> {
 }
 
 type VertexCursor<'q, V, C> =
-    AsyncVertexScanCursor<Source<'q, V, C, BufferedVertexScanState>, Checkpoint<'q>, GraphValueRow>;
+    AsyncVertexScanCursor<Source<'q, V, C, VertexPosition>, Checkpoint<'q>, GraphValueRow>;
 type ProjectedVertexCursor<'q, V, C> =
-    AsyncVertexProjectionCursor<Source<'q, V, C, BufferedVertexScanState>, Checkpoint<'q>>;
+    AsyncVertexProjectionCursor<Source<'q, V, C, VertexPosition>, Checkpoint<'q>>;
 type EdgeCursor<'q, V, C> =
-    AsyncEdgeScanCursor<Source<'q, V, C, BufferedEdgeScanState>, Checkpoint<'q>>;
+    AsyncEdgeScanCursor<Source<'q, V, C, EdgePosition>, Checkpoint<'q>>;
 type ProjectedEdgeCursor<'q, V, C> =
-    AsyncEdgeProjectionCursor<Source<'q, V, C, BufferedEdgeScanState>, Checkpoint<'q>>;
+    AsyncEdgeProjectionCursor<Source<'q, V, C, EdgePosition>, Checkpoint<'q>>;
 type JoinCursor<'q, V, C> =
     AsyncEdgeJoinCursor<Source<'q, V, C, BufferedEdgeJoinScanState>, Checkpoint<'q>>;
 type ProjectedJoinCursor<'q, V, C> =
@@ -767,6 +767,7 @@ impl Plan {
         cx: &'q QueryCx,
         execution: &Shared<'q, C>,
         policy: GqlQueryPolicy,
+        seeds: Option<BufferedVertexSeeds>,
     ) -> Result<(Native<'q, V, C>, MemoryCharge), BufferedReadError> {
         let backend = slot.as_mut().expect("opening owns its buffered backend");
         let cursor_bytes = match &self.scan {
@@ -790,11 +791,19 @@ impl Plan {
         let checkpoint: Checkpoint<'q> = Box::new(move || control.borrow_mut().checkpoint());
         let native = match self.scan {
             Scan::Vertex(plan) => {
-                let state = backend
-                    .view
-                    .partition_mut()
-                    .vertex_scan(cx, at)?
-                    .into_state();
+                let state = if seeds.is_some() {
+                    VertexPosition::Points(
+                        backend.view.partition_mut().edge_scan(cx, at)?.into_state(),
+                    )
+                } else {
+                    VertexPosition::Scan(
+                        backend
+                            .view
+                            .partition_mut()
+                            .vertex_scan(cx, at)?
+                            .into_state(),
+                    )
+                };
                 let source = Source::new(
                     slot.take().expect("admitted backend"),
                     returned.clone(),
@@ -803,7 +812,8 @@ impl Plan {
                     self.endpoint_keys,
                     cx,
                     execution.clone(),
-                );
+                )
+                .with_seeds(seeds, None);
                 Native::Vertex(Box::new(AsyncVertexScanCursor::new(
                     source, plan, policy, checkpoint,
                 )))
@@ -817,7 +827,7 @@ impl Plan {
                 let source = Source::new(
                     slot.take().expect("admitted backend"),
                     returned.clone(),
-                    Some(state),
+                    Some(VertexPosition::Scan(state)),
                     self.keys,
                     self.endpoint_keys,
                     cx,
@@ -829,6 +839,7 @@ impl Plan {
             }
             Scan::Edge(plan) => {
                 let relation = plan.root_relation();
+                let direction = plan.root_direction();
                 let position =
                     if excludes_all_relations(relation, execution.borrow().permit.predicates()) {
                         None
@@ -838,7 +849,11 @@ impl Plan {
                             Some(relation) => partition.edge_scan_relation(cx, at, relation),
                             None => partition.edge_scan(cx, at),
                         }?;
-                        Some(scan.into_state())
+                        Some(if seeds.is_some() {
+                            EdgePosition::Selected(scan.into_join_scan().into_state())
+                        } else {
+                            EdgePosition::Scan(scan.into_state())
+                        })
                     };
                 let source = Source::new(
                     slot.take().expect("admitted backend"),
@@ -848,7 +863,8 @@ impl Plan {
                     self.endpoint_keys,
                     cx,
                     execution.clone(),
-                );
+                )
+                .with_seeds(seeds, Some(direction));
                 Native::Edge(Box::new(AsyncEdgeScanCursor::new(
                     source, plan, policy, checkpoint,
                 )))
@@ -864,7 +880,7 @@ impl Plan {
                             Some(relation) => partition.edge_scan_relation(cx, at, relation),
                             None => partition.edge_scan(cx, at),
                         }?;
-                        Some(scan.into_state())
+                        Some(EdgePosition::Scan(scan.into_state()))
                     };
                 let source = Source::new(
                     slot.take().expect("admitted backend"),
@@ -881,6 +897,7 @@ impl Plan {
             }
             Scan::Join(plan) => {
                 let relation = plan.root_relation();
+                let direction = plan.root_direction();
                 let position =
                     if excludes_all_relations(relation, execution.borrow().permit.predicates()) {
                         None
@@ -900,7 +917,8 @@ impl Plan {
                     self.endpoint_keys,
                     cx,
                     execution.clone(),
-                );
+                )
+                .with_seeds(seeds, Some(direction));
                 Native::Join(Box::new(AsyncEdgeJoinCursor::new(
                     source, plan, policy, checkpoint,
                 )))
@@ -995,7 +1013,8 @@ impl Plan {
                     self.endpoint_keys,
                     cx,
                     execution.clone(),
-                );
+                )
+                .with_seeds(seeds, None);
                 Native::Walk(Box::new(AsyncGraphWalkCursor::new(
                     source, plan, policy, checkpoint,
                 )))
@@ -1321,7 +1340,7 @@ where
         } else {
             None
         };
-        let (inner, metadata) = plan.open(guard.pin, &returned, cx, &execution, policy)?;
+        let (inner, metadata) = plan.open(guard.pin, &returned, cx, &execution, policy, None)?;
         Ok((inner, execution, columns, at, metadata, output))
     })();
     match outcome {

@@ -63,6 +63,9 @@ mod vertex_probes;
 #[path = "authorized_buffered_ordered/metadata.rs"]
 mod metadata;
 
+#[path = "authorized_buffered_ordered/seeded.rs"]
+mod seeded;
+
 fn keys() -> DatabaseKeys {
     DatabaseKeys::new([0xa9; 32], NS, [0xaa; 32])
 }

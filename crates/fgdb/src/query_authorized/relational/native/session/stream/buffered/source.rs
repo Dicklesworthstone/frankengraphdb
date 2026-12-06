@@ -3,6 +3,7 @@
 //! native and signed visible budgets only after same-cut capability masking.
 
 use super::*;
+use crate::buffered_read::BufferedVertexSeeds;
 use fgdb_delta_types::LabelId;
 use fgdb_gql::algebra::{GRAPH_VALUE_PAYLOAD_UNIT_BYTES, GlaDirection, GraphValue};
 use fgdb_gql::edge_stream::{
@@ -20,9 +21,21 @@ use fgdb_strata::tiered::edge_scan::{
 use fgdb_strata::tiered::memory::MemoryError;
 use fgdb_types::EId;
 
+pub(super) enum VertexPosition {
+    Scan(BufferedVertexScanState),
+    Points(BufferedEdgeScanState),
+}
+
+pub(super) enum EdgePosition {
+    Scan(BufferedEdgeScanState),
+    Selected(BufferedEdgeJoinScanState),
+}
+
 pub(super) struct Source<'q, V: Vfs, C, P> {
     // Detached merge allocations drop before the backend returns to its owner.
     position: Option<P>,
+    seeds: Option<BufferedVertexSeeds>,
+    seed_direction: Option<BufferedEdgeDirection>,
     backend: Option<AuthorizedBufferedReadSource<V>>,
     returned: Returned<V>,
     cx: &'q QueryCx,
@@ -45,6 +58,8 @@ impl<'q, V: Vfs + Clone, C, P> Source<'q, V, C, P> {
         let pool = backend.view.memory_pool().clone();
         Self {
             position,
+            seeds: None,
+            seed_direction: None,
             backend: Some(backend),
             returned,
             cx,
@@ -54,11 +69,29 @@ impl<'q, V: Vfs + Clone, C, P> Source<'q, V, C, P> {
             endpoint_keys,
         }
     }
+
+    pub(super) fn with_seeds(
+        mut self,
+        seeds: Option<BufferedVertexSeeds>,
+        direction: Option<GlaDirection>,
+    ) -> Self {
+        self.seed_direction = seeds
+            .as_ref()
+            .and(direction)
+            .map(|direction| match direction {
+                GlaDirection::Forward => BufferedEdgeDirection::Outgoing,
+                GlaDirection::Reverse => BufferedEdgeDirection::Incoming,
+                GlaDirection::Undirected => BufferedEdgeDirection::Undirected,
+            });
+        self.seeds = seeds;
+        self
+    }
 }
 
 impl<V: Vfs, C, P> Drop for Source<'_, V, C, P> {
     fn drop(&mut self) {
         self.position.take();
+        self.seeds.take();
         if let Some(backend) = self.backend.take() {
             let previous = {
                 let mut returned = self
@@ -215,7 +248,7 @@ fn scratch(cx: &QueryCx, charge: &Arc<Mutex<MemoryCharge>>) -> Result<(), Author
 }
 
 impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncVertexScanSource
-    for Source<'_, V, Clock, BufferedVertexScanState>
+    for Source<'_, V, Clock, VertexPosition>
 {
     type Error = AuthorizedBufferedError;
     type Record = VertexRecord;
@@ -235,11 +268,6 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncVertexScanSource
                 return Ok(None);
             };
             let backend = self.backend.as_mut().expect("source owns backend");
-            let mut scan = backend
-                .view
-                .partition_mut()
-                .resume_vertex_scan(self.cx, state)
-                .map_err(|error| VertexScanSourceError::Source(error.into()))?;
             let execution = &self.execution;
             let mut admit = |vid, original: &[LabelId]| {
                 {
@@ -253,23 +281,60 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncVertexScanSource
                 control(AsyncVertexScanEvent::Candidate(vid)).map_err(Control::Native)?;
                 Ok(true)
             };
-            let mut observe = |_| {
-                execution
-                    .borrow_mut()
-                    .reserve_work(0)
-                    .map_err(Control::Query)
+            let result = match state {
+                VertexPosition::Scan(state) => {
+                    let mut scan = backend
+                        .view
+                        .partition_mut()
+                        .resume_vertex_scan(self.cx, state)
+                        .map_err(|error| VertexScanSourceError::Source(error.into()))?;
+                    let result = self
+                        .cx
+                        .with_restriction_async(scan.next_admitted_properties_candidate_with(
+                            self.cx,
+                            self.keys,
+                            &mut admit,
+                            &mut |_| {
+                                execution
+                                    .borrow_mut()
+                                    .reserve_work(0)
+                                    .map_err(Control::Query)
+                            },
+                        ))
+                        .erase_send()
+                        .await;
+                    self.position = Some(VertexPosition::Scan(scan.into_state()));
+                    result
+                }
+                VertexPosition::Points(state) => {
+                    let Some(vid) = self.seeds.as_mut().and_then(BufferedVertexSeeds::next) else {
+                        return Ok(None);
+                    };
+                    let mut scan = backend
+                        .view
+                        .partition_mut()
+                        .resume_edge_scan(self.cx, state)
+                        .map_err(|error| VertexScanSourceError::Source(error.into()))?;
+                    let result = self
+                        .cx
+                        .with_restriction_async(scan.vertex_admitted_properties_candidate_with(
+                            self.cx,
+                            vid,
+                            self.keys,
+                            &mut admit,
+                            &mut |_| {
+                                execution
+                                    .borrow_mut()
+                                    .reserve_work(0)
+                                    .map_err(Control::Query)
+                            },
+                        ))
+                        .erase_send()
+                        .await;
+                    self.position = Some(VertexPosition::Points(scan.into_state()));
+                    result
+                }
             };
-            let result = self
-                .cx
-                .with_restriction_async(scan.next_admitted_properties_candidate_with(
-                    self.cx,
-                    self.keys,
-                    &mut admit,
-                    &mut observe,
-                ))
-                .erase_send()
-                .await;
-            self.position = Some(scan.into_state());
             let Some(candidate) = result.map_err(vertex_control)? else {
                 return Ok(None);
             };
@@ -428,7 +493,7 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send, P> Source<'_, V, Clock, P> {
 }
 
 impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncEdgeScanSource
-    for Source<'_, V, Clock, BufferedEdgeScanState>
+    for Source<'_, V, Clock, EdgePosition>
 {
     type Error = AuthorizedBufferedError;
     type Record = EdgeRecord;
@@ -451,11 +516,6 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncEdgeScanSource
                 return Ok(None);
             };
             let backend = self.backend.as_mut().expect("source owns backend");
-            let mut scan = backend
-                .view
-                .partition_mut()
-                .resume_edge_scan(self.cx, state)
-                .map_err(|error| EdgeScanSourceError::Source(error.into()))?;
             let execution = &self.execution;
             let mut admit =
                 |row: &BufferedEdgeTopologyEndpoints| admit_edge(execution, relation, row, control);
@@ -465,19 +525,68 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncEdgeScanSource
                     .reserve_work(0)
                     .map_err(Control::Query)
             };
-            let result = self
-                .cx
-                .with_restriction_async(scan.next_admitted_properties_and_endpoint_properties(
-                    self.cx,
-                    relation.one(),
-                    self.keys,
-                    self.endpoint_keys,
-                    &mut admit,
-                    &mut observe,
-                ))
-                .erase_send()
-                .await;
-            self.position = Some(scan.into_state());
+            let result = match state {
+                EdgePosition::Scan(state) => {
+                    let mut scan = backend
+                        .view
+                        .partition_mut()
+                        .resume_edge_scan(self.cx, state)
+                        .map_err(|error| EdgeScanSourceError::Source(error.into()))?;
+                    let result = self
+                        .cx
+                        .with_restriction_async(
+                            scan.next_admitted_properties_and_endpoint_properties(
+                                self.cx,
+                                relation.one(),
+                                self.keys,
+                                self.endpoint_keys,
+                                &mut admit,
+                                &mut observe,
+                            ),
+                        )
+                        .erase_send()
+                        .await;
+                    self.position = Some(EdgePosition::Scan(scan.into_state()));
+                    result
+                }
+                EdgePosition::Selected(state) => {
+                    let mut scan = backend
+                        .view
+                        .partition_mut()
+                        .resume_edge_join_scan(self.cx, state)
+                        .map_err(|error| EdgeScanSourceError::Source(error.into()))?;
+                    if let Some(direction) = self.seed_direction.take() {
+                        let seeds = self.seeds.take().expect("selected roots own seeds");
+                        self.cx
+                            .with_restriction_async(scan.select_root_vertices_with(
+                                self.cx,
+                                seeds.as_slice(),
+                                direction,
+                                &mut observe,
+                            ))
+                            .erase_send()
+                            .await
+                            .map_err(edge_control)?;
+                        drop(seeds);
+                    }
+                    let result = self
+                        .cx
+                        .with_restriction_async(
+                            scan.next_admitted_properties_and_endpoint_properties(
+                                self.cx,
+                                relation.one(),
+                                self.keys,
+                                self.endpoint_keys,
+                                &mut admit,
+                                &mut observe,
+                            ),
+                        )
+                        .erase_send()
+                        .await;
+                    self.position = Some(EdgePosition::Selected(scan.into_state()));
+                    result
+                }
+            };
             let Some(candidate) = result.map_err(edge_control)? else {
                 return Ok(None);
             };
@@ -593,6 +702,20 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncEdgeScanSource
                     .reserve_work(0)
                     .map_err(Control::Query)
             };
+            if let Some(direction) = self.seed_direction.take() {
+                let seeds = self.seeds.take().expect("selected roots own seeds");
+                self.cx
+                    .with_restriction_async(scan.select_root_vertices_with(
+                        self.cx,
+                        seeds.as_slice(),
+                        direction,
+                        &mut observe,
+                    ))
+                    .erase_send()
+                    .await
+                    .map_err(edge_control)?;
+                drop(seeds);
+            }
             let result = self
                 .cx
                 .with_restriction_async(scan.next_admitted_properties_and_endpoint_properties(
@@ -869,16 +992,31 @@ impl<V: Vfs + Clone, Clock: FnMut() -> u64 + Send> AsyncGraphWalkSource
                     .reserve_work(0)
                     .map_err(Control::Query)
             };
-            let result = self
-                .cx
-                .with_restriction_async(scan.next_admitted_vertex_properties_candidate_with(
-                    self.cx,
-                    self.endpoint_keys,
-                    &mut admit,
-                    &mut observe,
-                ))
-                .erase_send()
-                .await;
+            let result = if let Some(seeds) = &mut self.seeds {
+                let Some(vid) = seeds.next() else {
+                    return Ok(None);
+                };
+                self.cx
+                    .with_restriction_async(scan.vertex_admitted_properties_candidate_with(
+                        self.cx,
+                        vid,
+                        self.endpoint_keys,
+                        &mut admit,
+                        &mut observe,
+                    ))
+                    .erase_send()
+                    .await
+            } else {
+                self.cx
+                    .with_restriction_async(scan.next_admitted_vertex_properties_candidate_with(
+                        self.cx,
+                        self.endpoint_keys,
+                        &mut admit,
+                        &mut observe,
+                    ))
+                    .erase_send()
+                    .await
+            };
             self.position = Some(scan.into_state());
             let Some(candidate) = result.map_err(edge_control)? else {
                 return Ok(None);

@@ -204,7 +204,7 @@ pub(crate) enum BufferedVertexSeeds {
 }
 
 impl BufferedVertexSeeds {
-    fn as_slice(&self) -> &[VId] {
+    pub(crate) fn as_slice(&self) -> &[VId] {
         match self {
             Self::Empty => &[],
             Self::One(vid) => std::slice::from_ref(vid),
@@ -212,7 +212,7 @@ impl BufferedVertexSeeds {
         }
     }
 
-    fn next(&mut self) -> Option<VId> {
+    pub(crate) fn next(&mut self) -> Option<VId> {
         match self {
             Self::Empty => None,
             Self::One(vid) => {

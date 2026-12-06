@@ -356,6 +356,40 @@ impl<V: Vfs> BufferedEdgeJoinScan<'_, V> {
         result.map(|row| Some(BufferedVertexCandidate { vid, row }))
     }
 
+    /// Resolve a selected vertex through topology-first admission before
+    /// decoding its requested fields. The root and incidence positions retain
+    /// the same cut and cumulative physical allowance. Hidden or absent roots
+    /// return no row; failure or a dropped polled read closes the whole driver.
+    pub async fn vertex_admitted_properties_candidate_with<C: Send>(
+        &mut self,
+        cx: &QueryCx,
+        vid: VId,
+        keys: PropertySelection,
+        admit: &mut (impl FnMut(VId, &[fgdb_delta_types::LabelId]) -> Result<bool, C> + Send),
+        observe: &mut (impl FnMut(BufferedScanEvent) -> Result<(), C> + Send),
+    ) -> Result<Option<BufferedVertexCandidate<BufferedVertexProperties>>, BufferedScanError<C>>
+    {
+        let Some(mut driver) = self.driver.take() else {
+            return Ok(None);
+        };
+        self.continuation = None;
+        let used = &mut self.work;
+        let result = driver
+            .root
+            .vertex_admitted_properties_candidate_with(cx, vid, keys, admit, &mut |event| {
+                debug_assert_eq!(event, BufferedEdgeScanEvent::Work);
+                observe(BufferedScanEvent::Work)?;
+                *used = used.saturating_add(1);
+                Ok(())
+            })
+            .await;
+        self.work = driver.root.work.used;
+        if result.is_ok() {
+            self.driver = Some(driver);
+        }
+        result
+    }
+
     /// The next canonical vertex identity at this source's exact cut, including
     /// isolates and invisible historical candidates. The ordinary vertex merge
     /// owns its strict successor position, independently of edge root and

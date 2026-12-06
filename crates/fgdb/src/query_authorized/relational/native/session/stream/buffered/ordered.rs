@@ -723,6 +723,26 @@ impl<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Host<'q, V, C> {
         plan: &AsyncSpillSetPlan,
         policy: GqlQueryPolicy,
     ) -> Result<Input<'q, V, C>> {
+        self.input_with_seeds(plan, policy, None)
+    }
+
+    fn input_with_seeds(
+        &mut self,
+        plan: &AsyncSpillSetPlan,
+        policy: GqlQueryPolicy,
+        seeds: Option<BufferedVertexSeeds>,
+    ) -> Result<Input<'q, V, C>> {
+        if seeds.is_some()
+            && !matches!(
+                plan.source(),
+                AsyncSpillSetSourcePlan::Vertex(_)
+                    | AsyncSpillSetSourcePlan::Edge(_)
+                    | AsyncSpillSetSourcePlan::Join(_)
+                    | AsyncSpillSetSourcePlan::Walk(_)
+            )
+        {
+            return Err(unsupported(crate::NativeReadClass::Set));
+        }
         let selected = {
             let live = self.execution.borrow();
             let scope = live.permit.predicates();
@@ -774,7 +794,14 @@ impl<'q, V: Vfs + Clone, C: FnMut() -> u64 + Send> Host<'q, V, C> {
         };
         let backend = take_returned(&self.returned).ok_or(NativeSpoolError::IncompleteCursor)?;
         let mut slot = Some(backend);
-        let opened = selected.open(&mut slot, &self.returned, self.cx, &self.execution, policy);
+        let opened = selected.open(
+            &mut slot,
+            &self.returned,
+            self.cx,
+            &self.execution,
+            policy,
+            seeds,
+        );
         if let Some(backend) = slot {
             *self
                 .returned
@@ -809,6 +836,47 @@ impl<V: Vfs + Clone, C: FnMut() -> u64 + Send> ExternalOrderHost for Host<'_, V,
 
     fn native_event(&mut self, _event: GlaExecutionEvent) -> Result<()> {
         self.execution.borrow_mut().checkpoint().map_err(authorized)
+    }
+
+    fn supports_vertex_seeds(&self) -> bool {
+        true
+    }
+
+    fn seeded_vertex_leaf<'q, A, B>(
+        &'q mut self,
+        plan: &'q AsyncSpillSetPlan,
+        seeds: BufferedVertexSeeds,
+        snapshot: CommitSeq,
+        cx: &'q QueryCx,
+        policy: GqlQueryPolicy,
+        scratch: &'q mut SpillFile<A>,
+        destination: &'q mut SpillFile<B>,
+        limits: ExternalOrderLimits,
+    ) -> crate::SendFuture<'q, Result<(NativeResultSpool, u64)>>
+    where
+        A: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+        B: AsyncRead + AsyncWrite + AsyncSeek + Unpin + Send + 'q,
+    {
+        Box::pin(async move {
+            self.checkpoint()?;
+            self.check_snapshot(snapshot)?;
+            let input = self.input_with_seeds(plan, policy, Some(seeds))?;
+            ordered_input(
+                cx,
+                plan.source_columns().to_vec(),
+                input,
+                plan.source_tail().ok_or(SpillError::InvalidRun)?.clone(),
+                policy,
+                scratch,
+                destination,
+                limits.run_rows,
+                limits.max_runs,
+                limits.page_bytes,
+                limits.max_row_bytes,
+                limits.max_sort_work,
+            )
+            .await
+        })
     }
 
     fn supports_async_aggregate_output_elements(
