@@ -2788,6 +2788,196 @@ async fn complete_cold_transaction_source<R: GraphSymbolResolver, C: FnMut() -> 
 }
 
 #[test]
+fn prepared_cold_transactions_rebind_maps_without_catalog_calls_and_spend_one_row_budget() {
+    let ((), report) = run_async_under_lab(0xa6_d010, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (_vfs, db, old, _) = fixture(&commit, true).await;
+        let authority = issuer();
+        let mut scope = grant(200);
+        scope.limits.max_rows = 2;
+        let token = authority.issue_at(&scope, 100).unwrap();
+        let pool = memory();
+        let catalog = db.symbol_catalog_at(old).unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let text = "AT BRANCH $route MATCH (n:L {score: $record.score}) \
+                    FOR SYSTEM_TIME AS OF SEQ $cut RETURN n,n.score,n.secret ORDER BY n";
+        let arguments = |score| {
+            GqlParameters::new()
+                .with_text("route", "main")
+                .unwrap()
+                .with_uint64("cut", old.0)
+                .unwrap()
+                .with_map(
+                    "record",
+                    vec![(
+                        "score".into(),
+                        GraphValue::Scalar(CanonicalScalar::Int(score)),
+                    )],
+                )
+                .unwrap()
+        };
+        let initial = arguments(1);
+        let (lowered, derived) = GqlMapArgumentText::lower_fields(text, &initial).unwrap();
+        let selector = Arc::new(PreparedGraphBranchText::prepare(lowered.text()).unwrap());
+        let native = {
+            let selected = selector.bind_parameters(&derived).unwrap();
+            Arc::new(
+                PreparedNativeRead::prepare(
+                    selected.statement(),
+                    selected.parameters(),
+                    HostCatalog {
+                        catalog: catalog.clone(),
+                        lookups: lookups.clone(),
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let prepared_lookups = lookups.load(Ordering::SeqCst);
+        assert!(prepared_lookups > 0);
+        let mut owner = db
+            .buffered_read_publication(&cx, pool.clone(), limits())
+            .unwrap()
+            .into_authorized_prepared_read_transaction_with_resolver(
+                &commit,
+                &cx,
+                &authority,
+                &token,
+                "main",
+                old,
+                GqlQueryPolicy::new(1_000, 10, 1_000_000, 1_000_000),
+                || 100,
+                selector,
+                native,
+                Some(Arc::new(lowered)),
+                |selected| {
+                    assert_eq!(selected, catalog);
+                    Ok(HostCatalog {
+                        catalog: selected,
+                        lookups: lookups.clone(),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        drop(db);
+        for score in [1, 2] {
+            let args = arguments(score);
+            let mut statement = owner.prepared_statement(&cx, &args).unwrap();
+            let mut cursor = statement.stream().unwrap();
+            assert_eq!(cursor.snapshot_seq(), old);
+            assert_eq!(
+                cursor.next().await.unwrap().unwrap().as_ref(),
+                &GraphValueRow::from_owned_values(vec![
+                    GraphValue::Vertex(VId(score as u128)),
+                    GraphValue::Scalar(CanonicalScalar::Int(score)),
+                    GraphValue::Scalar(CanonicalScalar::Null),
+                ])
+            );
+            assert!(cursor.next().await.is_none());
+            cursor.into_graph_output().unwrap().finish().unwrap();
+            statement.complete().unwrap();
+            assert_eq!(owner.completed_statements(), score as u64);
+            assert_eq!(lookups.load(Ordering::SeqCst), prepared_lookups);
+        }
+        let args = arguments(1);
+        let mut statement = owner.prepared_statement(&cx, &args).unwrap();
+        let mut cursor = statement.stream().unwrap();
+        assert!(matches!(
+            cursor.next().await.unwrap(),
+            Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                Error::LimitExceeded(LimitDimension::Rows)
+            )))
+        ));
+        drop(cursor);
+        drop(statement);
+        assert!(!owner.is_active());
+        assert_eq!(owner.completed_statements(), 2);
+        assert_eq!(lookups.load(Ordering::SeqCst), prepared_lookups);
+        drop(owner);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn prepared_cold_transaction_attachment_and_late_control_fail_closed() {
+    let ((), report) = run_async_under_lab(0xa6_d011, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, db, _, at) = fixture(&commit, false).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200), 100).unwrap();
+        let args = GqlParameters::new();
+        let text = "MATCH (n:L) RETURN n";
+        let catalog = db.symbol_catalog_at(at).unwrap();
+        let native = Arc::new(
+            PreparedNativeRead::prepare(text, &args, CatalogSymbolResolver::new(&catalog)).unwrap(),
+        );
+        for mismatched in [true, false] {
+            let pool = memory();
+            let now = Arc::new(AtomicUsize::new(100));
+            let clock = now.clone();
+            let selector = Arc::new(
+                PreparedGraphBranchText::prepare(if mismatched {
+                    "MATCH (n:L) RETURN n.score"
+                } else {
+                    text
+                })
+                .unwrap(),
+            );
+            let result = db
+                .buffered_read_publication(&cx, pool.clone(), limits())
+                .unwrap()
+                .into_authorized_prepared_read_transaction_with_resolver(
+                    &commit,
+                    &cx,
+                    &authority,
+                    &token,
+                    "main",
+                    at,
+                    policy(),
+                    move || clock.load(Ordering::SeqCst) as u64,
+                    selector,
+                    native.clone(),
+                    None,
+                    |catalog| {
+                        Ok(HostCatalog {
+                            catalog,
+                            lookups: Arc::default(),
+                        })
+                    },
+                )
+                .await;
+            if mismatched {
+                assert!(matches!(
+                    result,
+                    Err(AuthorizedBufferedError::Query(QueryError::Authorization(
+                        Error::WrongAuthority
+                    )))
+                ));
+            } else {
+                let mut owner = result.unwrap();
+                now.store(1001, Ordering::SeqCst);
+                vfs.reset();
+                assert!(matches!(
+                    owner.prepared_statement(&cx, &args),
+                    Err(AuthorizedBufferedError::Query(QueryError::Authorization(Error::Expired)))
+                ));
+                assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+                assert!(!owner.is_active());
+                drop(owner);
+            }
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn cold_transactions_keep_the_begin_cut_catalog_masks_and_owned_output_reservations() {
     use GraphElementMetadata::{EndNode, Labels, Properties, StartNode, Type};
 

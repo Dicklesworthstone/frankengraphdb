@@ -97,6 +97,36 @@ impl<R, C, B> core::fmt::Debug for AuthorizedReadSession<'_, R, C, B> {
     }
 }
 impl AuthorizedPreparedRead {
+    // Trusted publication constructors have already fixed the catalog and
+    // verified authority. Narrowed sessions cannot call this attachment seam.
+    fn attach(
+        owner: Arc<()>,
+        selector: Arc<PreparedGraphBranchText>,
+        native: Arc<PreparedNativeRead>,
+        lowered: Option<Arc<fgdb_gql::GqlMapArgumentText>>,
+    ) -> Result<Self, QueryError> {
+        if crate::query::explain::without_terminator(selector.statement()) != native.statement()
+            || lowered
+                .as_ref()
+                .is_some_and(|lowered| lowered.text() != selector.source())
+        {
+            return Err(QueryError::Authorization(AuthorizationError::WrongAuthority));
+        }
+        refuse_element_identity(selector.statement())?;
+        let parameter_schema = lowered.as_ref().map(|lowered| {
+            lowered
+                .field_parameter_schema(native.parameter_schema())
+                .into_boxed_slice()
+        });
+        Ok(Self {
+            owner,
+            selector,
+            native,
+            lowered,
+            parameter_schema,
+        })
+    }
+
     /// Native parameters only; an exclusively branch-routing argument remains
     /// in the retained selector and must still be supplied on every execution.
     pub fn parameter_schema(&self) -> &[fgdb_gql::GqlParameterSpec] {
@@ -404,32 +434,8 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64, B> AuthorizedReadSession<'_, R, 
             cx,
             None,
             |_, _, _, _, _, _| {
-                if crate::query::explain::without_terminator(selector.statement())
-                    != native.statement()
-                    || lowered
-                        .as_ref()
-                        .is_some_and(|lowered| lowered.text() != selector.source())
-                {
-                    return Err(QueryError::Authorization(
-                        AuthorizationError::WrongAuthority,
-                    ));
-                }
-                refuse_element_identity(selector.statement())?;
-                let parameter_schema = lowered.as_ref().map(|lowered| {
-                    lowered
-                        .field_parameter_schema(native.parameter_schema())
-                        .into_boxed_slice()
-                });
-                Ok((
-                    AuthorizedPreparedRead {
-                        owner,
-                        selector,
-                        native,
-                        lowered,
-                        parameter_schema,
-                    },
-                    0,
-                ))
+                AuthorizedPreparedRead::attach(owner, selector, native, lowered)
+                    .map(|prepared| (prepared, 0))
             },
             |error| error,
             terminal,

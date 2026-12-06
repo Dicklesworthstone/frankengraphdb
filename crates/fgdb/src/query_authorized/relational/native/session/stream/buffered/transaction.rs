@@ -14,6 +14,7 @@ struct TransactionState<'a, R, C, V: Vfs> {
     policy: GqlQueryPolicy,
     clock: C,
     last_now_ms: u64,
+    prepared: Option<Arc<AuthorizedPreparedRead>>,
     // The publication, catalog and branch retire before their reservation.
     _memory: MemoryCharge,
 }
@@ -39,7 +40,7 @@ pub struct AuthorizedBufferedReadTransaction<'a, R, C, V: Vfs> {
 /// output with `finish`, then consume this scope with `complete`. The borrowed
 /// QueryCx and parameters are never retained between statements.
 pub struct AuthorizedBufferedReadStatement<'q, 'a, R, C, V: Vfs> {
-    prepared: AuthorizedPreparedRead,
+    prepared: Arc<AuthorizedPreparedRead>,
     completion: output::OutputCompletion,
     parent: &'q mut AuthorizedBufferedReadTransaction<'a, R, C, V>,
     state: Option<TransactionState<'a, R, C, V>>,
@@ -148,6 +149,58 @@ impl<'a, R: GraphSymbolResolver, C: FnMut() -> u64, V: Vfs + Clone>
             (prepared?, memory)
         };
         Ok(AuthorizedBufferedReadStatement {
+            prepared: Arc::new(prepared),
+            completion: Arc::new(AtomicBool::new(false)),
+            parent: self,
+            state: Some(state),
+            cx,
+            params,
+            started: false,
+            failed: false,
+            _memory: memory,
+        })
+    }
+
+    /// Rebind the immutable template attached by the trusted publication host.
+    /// Original arguments spend this transaction's cumulative allowance before
+    /// map-field lowering or selector binding. No parser or catalog is called.
+    pub fn prepared_statement<'q>(
+        &'q mut self,
+        cx: &'q QueryCx,
+        params: &'q GqlParameters,
+    ) -> Result<AuthorizedBufferedReadStatement<'q, 'a, R, C, V>, AuthorizedBufferedError> {
+        let mut state = self.state.take().ok_or_else(stopped)?;
+        let (prepared, memory) = {
+            let TransactionState {
+                view,
+                permit,
+                clock,
+                last_now_ms,
+                prepared,
+                ..
+            } = &mut state;
+            let backend = view.as_ref().ok_or_else(stopped)?;
+            let mut execution = Execution::tracking_borrowed(cx, permit, clock, last_now_ms);
+            execution.poll_fresh()?;
+            let prepared = prepared.as_ref().ok_or_else(|| QueryError::Unsupported {
+                diagnostics: vec!["the cold transaction has no prepared template".to_owned()],
+            })?;
+            prepared.admit_input(&self.owner, params, &mut execution)?;
+            let bytes = allocation(
+                params
+                    .canonical_byte_len()
+                    .checked_mul(256)
+                    .and_then(|bytes| bytes.checked_add(4096)),
+            )?;
+            let memory = backend
+                .view
+                .memory_pool()
+                .reserve(cx, bytes)
+                .map_err(BufferedReadError::Memory)?;
+            execution.poll_fresh()?;
+            (Arc::clone(prepared), memory)
+        };
+        Ok(AuthorizedBufferedReadStatement {
             prepared,
             completion: Arc::new(AtomicBool::new(false)),
             parent: self,
@@ -158,6 +211,44 @@ impl<'a, R: GraphSymbolResolver, C: FnMut() -> u64, V: Vfs + Clone>
             failed: false,
             _memory: memory,
         })
+    }
+
+    fn attach_prepared(
+        &mut self,
+        cx: &QueryCx,
+        selector: Arc<PreparedGraphBranchText>,
+        native: Arc<PreparedNativeRead>,
+        lowered: Option<Arc<fgdb_gql::GqlMapArgumentText>>,
+    ) -> Result<(), AuthorizedBufferedError> {
+        let mut state = self.state.take().ok_or_else(stopped)?;
+        let prepared = {
+            let mut execution = Execution::tracking_borrowed(
+                cx,
+                &mut state.permit,
+                &mut state.clock,
+                &mut state.last_now_ms,
+            );
+            execution.poll_fresh()?;
+            let bytes = allocation(
+                selector
+                    .source()
+                    .len()
+                    .checked_mul(256)
+                    .and_then(|bytes| bytes.checked_add(4096)),
+            )?;
+            state
+                ._memory
+                .grow(cx, bytes)
+                .map_err(BufferedReadError::Memory)?;
+            let prepared = cx.with_restriction(|| {
+                AuthorizedPreparedRead::attach(self.owner.clone(), selector, native, lowered)
+            });
+            execution.poll_fresh()?;
+            prepared?
+        };
+        state.prepared = Some(Arc::new(prepared));
+        self.state = Some(state);
+        Ok(())
     }
 
     /// Finish a read transaction without creating a write or a new snapshot.
@@ -382,6 +473,47 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64 + Send, V: Vfs + Clone>
 }
 
 impl<V: Vfs + Clone> BufferedReadPublication<V> {
+    /// Attach a host-prepared immutable template to one authenticated cold cut.
+    /// The trusted catalog callback must validate the template's binding against
+    /// this exact publication. The narrowed owner may only rebind arguments; it
+    /// cannot replace the template, resolver, capability or selected graph.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn into_authorized_prepared_read_transaction_with_resolver<
+        'a,
+        R: GraphSymbolResolver,
+        C: FnMut() -> u64,
+    >(
+        self,
+        commit_cx: &CommitCx,
+        cx: &QueryCx,
+        authority: &'a Authority,
+        token: &CapabilityToken,
+        branch: &str,
+        at: CommitSeq,
+        policy: GqlQueryPolicy,
+        clock: C,
+        selector: Arc<PreparedGraphBranchText>,
+        native: Arc<PreparedNativeRead>,
+        lowered: Option<Arc<fgdb_gql::GqlMapArgumentText>>,
+        bind_catalog: impl FnOnce(SymbolCatalog) -> Result<R, String>,
+    ) -> Result<AuthorizedBufferedReadTransaction<'a, R, C, V>, AuthorizedBufferedError> {
+        let mut owner = self
+            .into_authorized_read_transaction_with_resolver(
+                commit_cx,
+                cx,
+                authority,
+                token,
+                branch,
+                at,
+                policy,
+                clock,
+                bind_catalog,
+            )
+            .await?;
+        owner.attach_prepared(cx, selector, native, lowered)?;
+        Ok(owner)
+    }
+
     /// Begin an explicit read transaction without parsing a dummy statement.
     /// The selected publication and exact-cut catalog remain fixed until close,
     /// rollback, failure or drop. No resident hydration fallback is available.
@@ -524,6 +656,7 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
                 policy,
                 clock,
                 last_now_ms,
+                prepared: None,
                 _memory: memory,
             }),
         })
