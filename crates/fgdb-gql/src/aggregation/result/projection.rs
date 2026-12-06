@@ -328,18 +328,14 @@ impl<R: crate::spill_set::AsyncSpillElementSource<Error = Erased> + ?Sized> Asyn
 {
 }
 
+type BoxedExpressionFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 // Charge each recursive future before boxing it. Tuple order retires the
 // suspended frame before releasing its independent physical reservation.
 fn reserve_expression_future<'a, F, M, G>(
     future: F,
     reserve: &M,
-) -> Result<
-    (
-        std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>,
-        G,
-    ),
-    Erased,
->
+) -> Result<(BoxedExpressionFuture<'a, F::Output>, G), Erased>
 where
     F: Future + Send + 'a,
     M: Fn(usize) -> Result<G, Erased>,

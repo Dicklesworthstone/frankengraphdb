@@ -267,16 +267,16 @@ impl<'a> Cursor<'a> {
             return Err(TriangleCheckpointError::Malformed("noncanonical weight"));
         }
         let mut weight = ZWeight::ZERO;
-        for encoded in bytes.chunks_exact(8).rev() {
+        // take() returned exactly count * 8 bytes, so there is no remainder.
+        let (words, _) = bytes.as_chunks::<8>();
+        for word in words.iter().rev() {
             event(control, ZSetEvent::Work)?;
             event(control, ZSetEvent::ScratchEntry)?;
-            let mut word = [0; 8];
-            word.copy_from_slice(encoded);
             weight = weight
                 .checked_mul_i128(1_i128 << 64, limbs)
                 .and_then(|value| {
                     value.checked_add(
-                        &ZWeight::from_i128(i128::from(u64::from_le_bytes(word))),
+                        &ZWeight::from_i128(i128::from(u64::from_le_bytes(*word))),
                         limbs,
                     )
                 })

@@ -307,7 +307,6 @@ struct ExtentGeometry {
     last_sym_bytes: usize,
     last_trailer_bytes: usize,
     frames_start_offset: usize,
-    frames_total_bytes: usize,
     mirror_header_offset: usize,
     total_encoded_bytes: usize,
 }
@@ -466,7 +465,6 @@ impl ExtentGeometry {
             last_sym_bytes,
             last_trailer_bytes,
             frames_start_offset,
-            frames_total_bytes,
             mirror_header_offset,
             total_encoded_bytes,
         })

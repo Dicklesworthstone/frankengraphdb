@@ -113,6 +113,9 @@ impl ReadPermitLedger for ExecutionPermit<'_, ReadAccess> {
     }
 }
 
+// One ReadPermit is held per executing statement; keeping the owned permit
+// inline avoids a heap allocation on every read for a few hundred stack bytes.
+#[allow(clippy::large_enum_variant)]
 enum ReadPermit<'a> {
     Owned(ExecutionPermit<'a, ReadAccess>),
     Borrowed(&'a mut dyn ReadPermitLedger),

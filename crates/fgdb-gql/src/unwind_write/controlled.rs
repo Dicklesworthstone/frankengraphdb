@@ -73,9 +73,7 @@ impl GraphUnwindInputAdmission {
         let limit = max_rows.min(PreparedGraphWriteScript::MAX_BATCH_STATEMENTS);
         for source in 0..next.sources {
             work(&mut control, 1)?;
-            let observed = combined.prefix_rows[source]
-                .checked_add(next.prefix_rows[source])
-                .unwrap_or(usize::MAX);
+            let observed = combined.prefix_rows[source].saturating_add(next.prefix_rows[source]);
             if observed > limit {
                 return Err(GraphUnwindWriteError::TooManyRows { limit, observed }.into());
             }
