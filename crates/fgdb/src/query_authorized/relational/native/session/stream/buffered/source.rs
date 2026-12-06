@@ -23,11 +23,15 @@ use fgdb_strata::tiered::edge_scan::{
 use fgdb_strata::tiered::memory::MemoryError;
 use fgdb_types::EId;
 
+// A source rebuilds its position after every pull. Keep the scan states
+// inline; boxing would add an unmetered allocation to each pull.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum VertexPosition {
     Scan(BufferedVertexScanState),
     Points(BufferedEdgeScanState),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum EdgePosition {
     Scan(BufferedEdgeScanState),
     Selected(BufferedEdgeJoinScanState),
