@@ -413,14 +413,20 @@ impl<V: Vfs + Clone> Database<V> {
             .ok_or(DatabaseBackupError::UnpublishedSource)?;
         let mut schema = SchemaState::empty();
         let mut predecessor = None;
+        let capsule_keys = keys.capsule_keys();
+        // The visitor owns everything it touches. With borrowed captures its
+        // call futures borrow for a higher-ranked lifetime, and rustc can then
+        // never prove this function's future Send. A CommitCx clone shares
+        // the caller's cancellation and budget state.
+        let visit_cx = cx.clone();
         CommitCoordinator::visit_verified_history_through(
             cx,
             &vfs,
             source,
-            &keys.capsule_keys(),
+            &capsule_keys,
             through,
             crate::template_digest,
-            async |marker, bytes| {
+            async move |marker, bytes| {
                 let template =
                     keys.decode_template(&bytes)
                         .map_err(|error| RebuildError::Decode {
@@ -428,7 +434,9 @@ impl<V: Vfs + Clone> Database<V> {
                             error,
                         })?;
                 for coordinate in template.coordinate_entries() {
-                    cx.checkpoint().map_err(DatabaseBackupError::Interrupted)?;
+                    visit_cx
+                        .checkpoint()
+                        .map_err(DatabaseBackupError::Interrupted)?;
                     if (coordinate.graph, coordinate.branch) != (crate::GRAPH, crate::BRANCH) {
                         return Err(DatabaseBackupError::UnsupportedCoordinate {
                             commit_seq: marker.commit_seq,
@@ -436,7 +444,12 @@ impl<V: Vfs + Clone> Database<V> {
                     }
                 }
                 schema
-                    .audit_entries(cx, &store, template.coordinate_entries(), predecessor)
+                    .audit_entries(
+                        &visit_cx,
+                        &store,
+                        template.coordinate_entries(),
+                        predecessor,
+                    )
                     .await?;
                 predecessor = Some(marker);
                 Ok(())
