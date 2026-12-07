@@ -183,6 +183,17 @@ impl<C: Clone + Eq> Replica<C> {
     pub fn committed_after(&self, applied: u64) -> Result<Vec<Committed<C>>, RaftError> {
         self.raft.committed_after(applied)
     }
+    /// Borrow one bounded page of the published committed suffix. Keep
+    /// `through` fixed across pages and advance `applied` after durable apply.
+    /// See [`Raft::committed_page`] for snapshot and publication fences.
+    pub fn committed_page(
+        &self,
+        applied: u64,
+        through: u64,
+        maximum: core::num::NonZeroUsize,
+    ) -> Result<impl ExactSizeIterator<Item = (u64, &fgdb_order::Entry<C>)>, RaftError> {
+        self.raft.committed_page(applied, through, maximum)
+    }
     pub fn pending_reads(&self) -> usize {
         self.reads.len()
     }

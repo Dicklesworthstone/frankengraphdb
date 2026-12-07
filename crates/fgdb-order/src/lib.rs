@@ -824,14 +824,38 @@ impl<C: Clone + Eq> Raft<C> {
     /// a durable applied cursor and applies entries idempotently. A cursor below
     /// the retained log requires installation of the published snapshot first.
     pub fn committed_after(&self, applied: u64) -> Result<Vec<Committed<C>>, Error> {
+        Ok(self
+            .committed_page(applied, self.state.commit_index, core::num::NonZeroUsize::MAX)?
+            .map(|(index, entry)| Committed {
+                index,
+                entry: entry.clone(),
+            })
+            .collect())
+    }
+
+    /// Borrow at most `maximum` committed entries after the durable applied
+    /// cursor, stopping at the caller's fixed inclusive `through` index.
+    /// Capture that index from published state when recovery begins. Later
+    /// commits do not extend the replay, and the page includes Raft no-ops.
+    ///
+    /// Each item carries its absolute log index. Advance the durable applied
+    /// cursor only after applying the entry, then request the next page. A
+    /// caller may stop mid-page and retry from its last durable cursor. If a
+    /// snapshot has since retired that cursor, install it before retrying.
+    pub fn committed_page(
+        &self,
+        applied: u64,
+        through: u64,
+        maximum: core::num::NonZeroUsize,
+    ) -> Result<impl ExactSizeIterator<Item = (u64, &Entry<C>)>, Error> {
         self.available()?;
-        if applied > self.state.commit_index {
+        if applied > through || through > self.state.commit_index {
             return Err(Error::InvalidRecoveryState);
         }
         if applied < self.state.base_index() {
             return Err(Error::SnapshotRequired);
         }
-        Ok(self.committed_range(applied))
+        Ok(self.committed_entries(applied, through).take(maximum.get()))
     }
 
     fn available(&self) -> Result<(), Error> {
@@ -926,7 +950,13 @@ impl<C: Clone + Eq> Raft<C> {
         {
             output.cancelled_snapshot_transfers.push(previous);
         }
-        output.committed = self.committed_range(before);
+        output.committed = self
+            .committed_entries(before.max(self.state.base_index()), self.state.commit_index)
+            .map(|(index, entry)| Committed {
+                index,
+                entry: entry.clone(),
+            })
+            .collect();
         output.role = self.role;
         output.leader = self.leader;
         let requires_write = !self.initialized
@@ -1233,17 +1263,16 @@ impl<C: Clone + Eq> Raft<C> {
             .map_or(self.state.base_term(), |entry| entry.term)
     }
 
-    fn committed_range(&self, after: u64) -> Vec<Committed<C>> {
+    fn committed_entries(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> impl ExactSizeIterator<Item = (u64, &Entry<C>)> {
         let base = self.state.base_index();
-        let after = after.max(base);
-        self.state.entries[(after - base) as usize..(self.state.commit_index - base) as usize]
+        self.state.entries[(after - base) as usize..(through - base) as usize]
             .iter()
             .enumerate()
-            .map(|(offset, entry)| Committed {
-                index: after + offset as u64 + 1,
-                entry: entry.clone(),
-            })
-            .collect()
+            .map(move |(offset, entry)| (after + offset as u64 + 1, entry))
     }
 
     fn emit(&self, to: MemberId, message: Message<C>, output: &mut Output<C>) {

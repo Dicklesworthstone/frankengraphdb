@@ -47,7 +47,11 @@ publication gates, but wiring those gates to the Raft runtime remains explicit.
 `Compact` requires the generated state-at-cut proof, locally applied/audit-visible
 position and complete retention floor. A committed index is not enough. Recovery
 uses the installed snapshot plus the retained suffix; replay below that cut
-returns `SnapshotRequired`, never incomplete history. Neither snapshots nor
+returns `SnapshotRequired`, never incomplete history. A recovering application
+can pin the published `commit_index()` and call `committed_page(applied, through,
+maximum)` on the Raft node or replica driver. Each page borrows the retained
+entries and carries their absolute indices, including no-ops. Advance the
+durable application cursor after applying each entry. Neither snapshots nor
 compaction grant membership, read access or permission to retire obligations.
 
 The deterministic tests exercise ordinary and joint groups, partitions, stale

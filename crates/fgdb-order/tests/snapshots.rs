@@ -903,3 +903,93 @@ fn growing_a_full_leader_during_handoff_keeps_the_frozen_log_endpoint() {
     let token = append.id();
     node.persisted(token).unwrap();
 }
+
+#[test]
+fn recovery_pages_borrow_the_retained_commands_without_cloning_the_suffix() {
+    use core::cell::Cell;
+    use core::num::NonZeroUsize;
+    use std::rc::Rc;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Tracked {
+        value: u64,
+        clones: Rc<Cell<usize>>,
+    }
+    impl Clone for Tracked {
+        fn clone(&self) -> Self {
+            self.clones.set(self.clones.get() + 1);
+            Self {
+                value: self.value,
+                clones: Rc::clone(&self.clones),
+            }
+        }
+    }
+
+    let clones = Rc::new(Cell::new(0));
+    let base = u64::MAX - 9000;
+    let entries = (1..=8193)
+        .map(|value| Entry {
+            term: 3,
+            command: (value != 2).then(|| Tracked {
+                value,
+                clones: Rc::clone(&clones),
+            }),
+        })
+        .collect();
+    // Last entry is retained but uncommitted.
+    let through = base + 8192;
+    let state = PersistentState::from_authenticated_snapshot(
+        config(), 3, None, through, cut(base, 3), entries,
+    );
+    let node = Raft::recover(MemberId(1), state, Limits::default()).unwrap();
+    let three = NonZeroUsize::new(3).unwrap();
+    let mut applied = base;
+    while applied < through {
+        let page = node.committed_page(applied, through, three).unwrap();
+        assert_eq!(page.len() as u64, (through - applied).min(3));
+        for (index, entry) in page {
+            assert_eq!(index, applied + 1);
+            let ordinal = index - base;
+            assert_eq!(entry.command.as_ref().map(|c| c.value), (ordinal != 2).then_some(ordinal));
+            applied = index;
+        }
+    }
+    assert_eq!(clones.get(), 0);
+    assert_eq!(node.committed_page(through, through, three).unwrap().len(), 0);
+    assert!(matches!(node.committed_page(base, through + 1, three), Err(Error::InvalidRecoveryState)));
+    assert!(matches!(node.committed_page(through, base, three), Err(Error::InvalidRecoveryState)));
+    assert!(matches!(node.committed_page(base - 1, through, three), Err(Error::SnapshotRequired)));
+    assert_eq!(node.committed_after(base).unwrap().len(), 8192);
+    assert_eq!(clones.get(), 8191);
+}
+
+#[test]
+fn replay_resumes_at_the_same_cut_across_new_commits_restart_and_compaction() {
+    use core::num::NonZeroUsize;
+
+    let config = Configuration::stable(Domain([1; 32]), [2; 32], [MemberId(1)], []).unwrap();
+    let mut node = Raft::new(MemberId(1), config.clone(), Limits::default()).unwrap();
+    publish(&mut node, Event::ElectionTimeout);
+    publish(&mut node, Event::ProposeBatch(vec![11, 22, 33]));
+    let through = node.durable_state().unwrap().commit_index();
+    let two = NonZeroUsize::new(2).unwrap();
+    // Only the no-op was durably applied before the interruption.
+    assert_eq!(node.committed_page(0, through, two).unwrap().next().unwrap().0, 1);
+    let pending = node.step(Event::Propose(44)).unwrap().id();
+    assert!(matches!(node.committed_page(1, through, two), Err(Error::AwaitingDurability)));
+    node.persisted(pending).unwrap();
+    assert!(node.durable_state().unwrap().commit_index() > through);
+    let saved = node.durable_state().unwrap().clone();
+    let mut recovered = Raft::recover(MemberId(1), saved, Limits::default()).unwrap();
+    let rows = |node: &Raft<u64>, after| {
+        node.committed_page(after, through, two).unwrap()
+            .map(|(index, entry)| (index, entry.command)).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&recovered, 1), [(2, Some(11)), (3, Some(22))]);
+    publish(&mut recovered, Event::Compact(cut_for(&config, 3, 1)));
+    assert!(matches!(recovered.committed_page(2, through, two), Err(Error::SnapshotRequired)));
+    assert_eq!(rows(&recovered, 3), [(4, Some(33))]);
+    assert!(rows(&recovered, through).is_empty());
+    recovered.publication_failed();
+    assert!(matches!(recovered.committed_page(3, through, two), Err(Error::RecoveryRequired)));
+}
