@@ -669,6 +669,37 @@ fn check_events(stdout: &str, code: i32) -> Vec<Json> {
                         exact_fields(event, &["v", "event", "kind", "seq"]);
                         assert_eq!(index, 1);
                     }
+                    "history_comparison" => {
+                        exact_fields(event, &[
+                            "v", "event", "kind", "outcome", "seq", "chain_hash",
+                            "before", "before_chain_hash", "after", "after_chain_hash",
+                        ]);
+                        assert_eq!(index, 1);
+                        let common = event.get("seq").unsigned();
+                        let before: u64 = event.get("before").string().parse().unwrap();
+                        let after: u64 = event.get("after").string().parse().unwrap();
+                        assert!(before > 0 && after > 0 && common <= before.min(after));
+                        for name in ["chain_hash", "before_chain_hash", "after_chain_hash"] {
+                            let hash = event.get(name).string();
+                            assert_eq!(hash.len(), 64);
+                            assert!(hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                        }
+                        let same_before = common == before;
+                        let same_after = common == after;
+                        if same_before {
+                            assert_eq!(event.get("chain_hash"), event.get("before_chain_hash"));
+                        }
+                        if same_after {
+                            assert_eq!(event.get("chain_hash"), event.get("after_chain_hash"));
+                        }
+                        let outcome = match (same_before, same_after) {
+                            (true, true) => "identical",
+                            (true, false) => "before_is_ancestor",
+                            (false, true) => "after_is_ancestor",
+                            (false, false) => "diverged",
+                        };
+                        assert_eq!(event.get("outcome").string(), outcome);
+                    }
                     "verified_history"
                     | "verified_catalog_history"
                     | "history_backup"
@@ -4373,6 +4404,32 @@ fn seal_publishes_for_cold_reads_without_advancing_or_rewriting_history() {
     for (path, bytes) in capsules {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn history_comparison_verifies_both_tips_before_emitting_the_common_marker() {
+    let db = TestDb::new("compare-history");
+    assert_eq!(db.create(), 0);
+    db.write(&["INSERT (:Person {name:'Ada'})"]);
+    let one = db.command("branch-head", &[]);
+    let a = format!("1@{}", one.terminal().get("chain_hash").string());
+    db.write(&["INSERT (:Person {name:'Lin'})"]);
+    let two = db.command("branch-head", &[]);
+    let b = format!("2@{}", two.terminal().get("chain_hash").string());
+    let compare = |left: &str, right: &str| robot(&[
+        "compare-history", "--db", &db.db, "--before-revision", left,
+        "--after-database", &db.db, "--after-revision", right,
+    ]);
+    for (left, right, common, outcome) in [
+        (&a, &b, 1, "before_is_ancestor"),
+        (&b, &a, 1, "after_is_ancestor"),
+        (&b, &b, 2, "identical"),
+    ] {
+        let compared = compare(left, right);
+        assert_eq!(compared.sequence("history_comparison"), common);
+        assert_eq!(compared.terminal().get("outcome").string(), outcome);
+    }
+    compare(&a, &format!("2@{}", "ff".repeat(32))).failure(5, "io");
 }
 
 #[test]

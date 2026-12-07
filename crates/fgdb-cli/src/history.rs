@@ -1,5 +1,6 @@
 //! Verify a Chronicle recovery cut without opening a writer or repairing storage.
 
+pub(super) mod compare;
 pub(super) mod head;
 
 use super::{Failure, emit, hex, read_keys};
