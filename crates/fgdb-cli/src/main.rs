@@ -347,7 +347,8 @@ diff and transaction require the same visible catalog at every selected cut;
 a request spanning different catalogs refuses before execution.
 A concurrent change between catalog binding and graph open returns conflict;
 retry the invocation. Direct sealed reads pin their selected catalog revision.
-query --certify-to <file> saves a portable result certificate after emitting rows.
+query --certify-to <file> flushes the rows, saves the portable result certificate,
+then emits the completion record. A certificate write failure leaves the rows incomplete.
 An existing <file> is refused (exit 2) before the query runs unless --overwrite is given.
 query and replay take the same four limits as diff; a refusal names the limit it hit.
 query --stream pulls and flushes one native row at a time. Use a single-vertex
@@ -2864,19 +2865,23 @@ fn dispatch(args: &[String], robot: bool, out: &mut impl Write) -> Result<(), Fa
                     return Err(exists());
                 }
                 let (result, certificate) = db.execute_certified(&contexts.query(), &options.text, &options.params, &options, options.budget.policy()).map_err(execution_failure)?;
-                render(result, certificate.plan.snapshot_seq.0, "rows", robot, out)?;
+                let seq = certificate.plan.snapshot_seq.0;
+                let count = render_query_body(result, robot, out)?;
                 out.flush().map_err(Failure::io)?;
                 contexts.query().checkpoint().map_err(Failure::io)?;
                 if options.overwrite {
-                    return asupersync::fs::write(path, certificate.canonical_bytes()).await.map_err(Failure::io);
+                    asupersync::fs::write(path, certificate.canonical_bytes()).await.map_err(Failure::io)?;
+                } else {
+                    let mut file = match asupersync::fs::File::create_new(path).await {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(exists()),
+                        Err(error) => return Err(Failure::io(error)),
+                    };
+                    asupersync::io::AsyncWriteExt::write_all(&mut file, &certificate.canonical_bytes()).await.map_err(Failure::io)?;
+                    asupersync::io::AsyncWriteExt::flush(&mut file).await.map_err(Failure::io)?;
                 }
-                let mut file = match asupersync::fs::File::create_new(path).await {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(exists()),
-                    Err(error) => return Err(Failure::io(error)),
-                };
-                asupersync::io::AsyncWriteExt::write_all(&mut file, &certificate.canonical_bytes()).await.map_err(Failure::io)?;
-                asupersync::io::AsyncWriteExt::flush(&mut file).await.map_err(Failure::io)
+                render_rows_terminal(seq, "rows", count, robot, out)?;
+                out.flush().map_err(Failure::io)
             });
             outcome.map_err(|failure| {
                 if tunable {
@@ -3157,6 +3162,15 @@ fn render(
     robot: bool,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
+    let count = render_query_body(result, robot, out)?;
+    render_rows_terminal(seq, kind, count, robot, out)
+}
+
+fn render_query_body(
+    result: QueryResult,
+    robot: bool,
+    out: &mut impl Write,
+) -> Result<usize, Failure> {
     let QueryResult::Rows { columns, rows } = result else {
         return Err(Failure::query("read returned a write receipt"));
     };
@@ -3180,8 +3194,10 @@ fn render(
                 .collect()
         })
         .collect::<Result<_, _>>()?;
-    render_rows(&columns, rendered, seq, kind, robot, out)
+    render_row_body(&columns, &rendered, robot, out)?;
+    Ok(rendered.len())
 }
+
 /// Emit one complete, already-rendered row set: robot columns, row and result
 /// records, or the human table. Shared by native reads and Prism calls.
 fn render_rows(
@@ -3207,6 +3223,16 @@ fn render_rows_iter<Row: AsRef<[String]>>(
 ) -> Result<(), Failure> {
     let count = rendered.len();
     render_row_body_iter(columns, rendered, robot, out)?;
+    render_rows_terminal(seq, kind, count, robot, out)
+}
+
+fn render_rows_terminal(
+    seq: u64,
+    kind: &str,
+    count: usize,
+    robot: bool,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
     if robot {
         emit(
             out,

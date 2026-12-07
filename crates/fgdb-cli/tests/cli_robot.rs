@@ -1423,6 +1423,34 @@ fn certify_to_never_silently_replaces_an_existing_certificate() {
 }
 
 #[test]
+fn a_failed_certificate_write_never_completes_the_delivered_rows() {
+    let db = TestDb::new("certificate-write-failure");
+    db.create();
+    db.write(&["INSERT (:Person {born:1815})"]);
+    let query = "MATCH (p:Person) RETURN p.born AS born";
+    let directory = PathBuf::from(&db.key).with_file_name("certificate-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let missing_parent = directory.join("missing").join("answer.cert");
+    for (path, overwrite) in [(&missing_parent, false), (&directory, true)] {
+        let mut args = vec!["--certify-to", path.to_str().unwrap(), query];
+        if overwrite {
+            args.push("--overwrite");
+        }
+        let outcome = db.command("query", &args);
+        assert_eq!(outcome.code, 5, "{}", outcome.stdout);
+        assert_eq!(outcome.terminal().get("class").string(), "io");
+        assert_eq!(
+            outcome
+                .events
+                .iter()
+                .map(|event| event.get("event").string())
+                .collect::<Vec<_>>(),
+            ["invocation", "columns", "row", "error"]
+        );
+    }
+}
+
+#[test]
 fn certified_query_replays_original_rows_after_later_write_across_processes() {
     let db = TestDb::new("portable-certificate");
     db.create();
