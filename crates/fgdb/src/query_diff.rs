@@ -1,15 +1,18 @@
-//! Native result differences over one already-authenticated embedded history.
+//! Native result differences over authenticated embedded histories.
 //!
-//! Bind once, evaluate the complete query at both exact cuts through existing
-//! engines, then consolidate signed native rows. No first-leaf substitution,
-//! repeated parsing, event-log replay, caller-supplied coverage assertion, or
-//! separately mutable graph image participates in this operation.
+//! Evaluate the complete query at both exact cuts and consolidate signed rows.
+//! A single-history diff binds once. Recorded branch revisions bind the same
+//! statement against their own pinned catalogs and share one execution budget.
 
 use super::{Cancel, PreparedNativeRead, QueryError};
-use crate::{Database, EmbeddedReadView};
+use crate::{BranchRevision, Database, EmbeddedReadView};
 use asupersync::fs::Vfs;
+use fgdb_gql::algebra::{GraphValueRow, PreparedGraphPattern};
 use fgdb_gql::result_diff::{DiffEndpoint, GraphDiffError, GraphDiffInput, GraphResultDiff};
-use fgdb_gql::{GqlParameters, GqlQueryError, GqlQueryPolicy, GraphSymbolResolver};
+use fgdb_gql::{
+    GqlParameters, GqlQueryError, GqlQueryPolicy, GraphAggregateTextSlot, GraphSymbolResolver,
+    PreparedGraphAggregate, PreparedGraphSet, PreparedGraphSetAggregate,
+};
 use fgdb_types::{CommitSeq, QueryCx};
 
 type Error = GqlQueryError<GraphDiffError<QueryError>, Cancel>;
@@ -117,6 +120,107 @@ impl EmbeddedReadView {
     }
 }
 
+impl BranchRevision {
+    /// Compare a native graph query on two separately pinned, recorded revisions.
+    /// Each endpoint resolves names and reverse lookups against its own catalog,
+    /// even when the same name has different ordinals on the two histories.
+    /// The endpoints must share a database security namespace for graph identities
+    /// to be comparable. No common ancestry or sequence ordering is required.
+    ///
+    /// One clock observation from the before revision and one cumulative query
+    /// policy cover both evaluations. The result retains both full markers.
+    pub fn query_diff(
+        &self,
+        after: &Self,
+        cx: &QueryCx,
+        text: &str,
+        params: &GqlParameters,
+        policy: GqlQueryPolicy,
+    ) -> Result<crate::BranchQueryDiff, Error> {
+        cx.with_restriction(|| {
+            cx.checkpoint().map_err(GqlQueryError::Interrupted)?;
+            if self.view.namespace != after.view.namespace {
+                return Err(definition(QueryError::Unsupported {
+                    diagnostics: vec![
+                        "branch result differences require one database namespace".into(),
+                    ],
+                }));
+            }
+            let lowered = fgdb_gql::GqlMapArgumentText::lower_fields(text, params);
+            let (text, params) = lowered
+                .as_ref()
+                .map_or((text, params), |(text, params)| (text.text(), params));
+            let prepare = |revision: &Self, endpoint| {
+                let resolver =
+                    fgdb_gql::symbol_bindings::CatalogSymbolResolver::new(&revision.catalog);
+                let admitted =
+                    PreparedNativeRead::prepare(text, params, resolver).and_then(|read| {
+                        read.check_branch_revision_read()?;
+                        Ok(read)
+                    });
+                admitted.map_err(|error| {
+                    GqlQueryError::Source(GraphDiffError::Endpoint {
+                        endpoint,
+                        source: error.original_text(0, lowered.as_ref().map(|(text, _)| text)),
+                    })
+                })
+            };
+            let before_read = prepare(self, DiffEndpoint::Before)?;
+            let after_read = prepare(after, DiffEndpoint::After)?;
+            let captured = self
+                .view
+                .capture_statement_parameters(cx, before_read.statement(), params)
+                .map_err(definition)?;
+            let bound_error = |endpoint, error: GraphDiffError<QueryError>| {
+                GqlQueryError::Source(match error {
+                    GraphDiffError::Definition(source) => GraphDiffError::Endpoint {
+                        endpoint,
+                        source: source.original_text(0, lowered.as_ref().map(|(text, _)| text)),
+                    },
+                    other => other,
+                })
+            };
+            let before_query = BoundDiff::bind(&before_read, &captured)
+                .map_err(|e| bound_error(DiffEndpoint::Before, e))?;
+            let after_query = BoundDiff::bind(&after_read, &captured)
+                .map_err(|e| bound_error(DiffEndpoint::After, e))?;
+            if before_query.columns != after_query.columns {
+                return Err(definition(QueryError::Unsupported {
+                    diagnostics: vec![
+                        "branch query result columns differ between revisions".into(),
+                    ],
+                }));
+            }
+            let result = GraphResultDiff::execute(
+                self.marker.commit_seq,
+                after.marker.commit_seq,
+                before_query.columns,
+                policy,
+                |endpoint, remaining| match endpoint {
+                    DiffEndpoint::Before => before_query.input.execute(
+                        &self.view,
+                        cx,
+                        self.marker.commit_seq,
+                        remaining,
+                    ),
+                    DiffEndpoint::After => after_query.input.execute(
+                        &after.view,
+                        cx,
+                        after.marker.commit_seq,
+                        remaining,
+                    ),
+                },
+                || cx.checkpoint(),
+            )?;
+            Ok(crate::BranchQueryDiff {
+                before: self.marker,
+                after: after.marker,
+                result,
+            })
+        })
+    }
+}
+
 impl PreparedNativeRead {
     /// Compare one frozen template at two committed revisions. Parameter
     /// binding happens once per operation, not once per endpoint. The entire
@@ -171,167 +275,138 @@ impl PreparedNativeRead {
             .capture_statement_parameters(cx, self.statement(), params)
             .map_err(definition)?;
         let params = captured.as_ref();
-        // Keep each native source class and bind error. A complete aggregate's
-        // private input is NOT replaced by its primary pattern; compound and
-        // computed stages are owned by the existing aggregate/set executor.
-        match self {
-            Self::Pattern(prepared) => {
+        let BoundDiff { columns, input } =
+            BoundDiff::bind(self, params).map_err(GqlQueryError::Source)?;
+        GraphResultDiff::execute(
+            before,
+            after,
+            columns,
+            policy,
+            |endpoint, remaining| {
+                input.execute(view, cx, endpoint.sequence(before, after), remaining)
+            },
+            || cx.checkpoint(),
+        )
+    }
+}
+
+// Bound once, before either endpoint. This is a source adapter, not a parser,
+// evaluator, fallback planner or authority carrier. Aggregate slots are borrowed
+// from the same immutable template; complete relational children stay intact.
+pub(super) struct BoundDiff<'a> {
+    pub(super) columns: Vec<String>,
+    pub(super) input: Input<'a>,
+}
+pub(super) enum Input<'a> {
+    Pattern(Box<PreparedGraphPattern<GraphValueRow>>),
+    Aggregate(Box<PreparedGraphAggregate>, &'a [GraphAggregateTextSlot]),
+    Relational(Box<PreparedGraphSetAggregate>, &'a [GraphAggregateTextSlot]),
+    Set(Box<PreparedGraphSet>),
+}
+impl<'a> BoundDiff<'a> {
+    pub(super) fn bind(
+        prepared: &'a PreparedNativeRead,
+        params: &GqlParameters,
+    ) -> Result<Self, GraphDiffError<QueryError>> {
+        Ok(match prepared {
+            PreparedNativeRead::Pattern(prepared) => {
                 let query = prepared
                     .bind_parameters(params)
-                    .map_err(|error| definition(QueryError::PatternText(error)))?;
-                GraphResultDiff::execute(
-                    before,
-                    after,
-                    query.columns().to_vec(),
-                    policy,
-                    |endpoint, remaining| {
-                        view.execute_graph_pattern_governed_at(
-                            cx,
-                            &query,
-                            endpoint.sequence(before, after),
-                            remaining,
-                        )
-                        .map(GraphDiffInput::values)
-                        .map_err(|error| {
-                            error.map_source(|source| {
-                                QueryError::Pattern(GqlQueryError::Source(source))
-                            })
-                        })
-                    },
-                    || cx.checkpoint(),
-                )
-            }
-            Self::Aggregate(prepared) => {
-                let query = prepared
-                    .bind_parameters(params)
-                    .map_err(|error| definition(QueryError::PatternText(error)))?;
-                GraphResultDiff::execute(
-                    before,
-                    after,
-                    prepared.columns().to_vec(),
-                    policy,
-                    |endpoint, remaining| {
-                        view.execute_graph_aggregate_governed_at(
-                            cx,
-                            &query,
-                            endpoint.sequence(before, after),
-                            remaining,
-                        )
-                        .map(|result| {
-                            GraphDiffInput::aggregates(
-                                result,
-                                prepared.output_slots(),
-                                query.key_columns().len(),
-                                query.aggregate_columns().len(),
-                            )
-                        })
-                        .map_err(|error| {
-                            error.map_source(|source| {
-                                QueryError::Aggregate(GqlQueryError::Source(source))
-                            })
-                        })
-                    },
-                    || cx.checkpoint(),
-                )
-            }
-            Self::PipelineAggregate(prepared) => {
-                // A WITH pipeline can have zero or several graph sources.
-                // Choose its source-aware owner from the frozen definition,
-                // just as ordinary reads do. Falling back to the first leaf
-                // would discard joins, null extension and input-local pages.
-                if prepared.requires_relational_input() {
-                    let query = prepared
-                        .bind_relation_parameters(params)
-                        .map_err(|error| definition(QueryError::PipelineText(error)))?;
-                    return GraphResultDiff::execute(
-                        before,
-                        after,
-                        prepared.columns().to_vec(),
-                        policy,
-                        |endpoint, remaining| {
-                            view.execute_graph_set_aggregate_governed_at(
-                                cx,
-                                &query,
-                                endpoint.sequence(before, after),
-                                remaining,
-                            )
-                            .map(|result| {
-                                GraphDiffInput::aggregates(
-                                    result,
-                                    prepared.output_slots(),
-                                    query.key_columns().len(),
-                                    query.aggregate_columns().len(),
-                                )
-                            })
-                            .map_err(|error| {
-                                error.map_source(|source| {
-                                    QueryError::Aggregate(GqlQueryError::Source(source))
-                                })
-                            })
-                        },
-                        || cx.checkpoint(),
-                    );
+                    .map_err(|error| GraphDiffError::Definition(QueryError::PatternText(error)))?;
+                Self {
+                    columns: query.columns().to_vec(),
+                    input: Input::Pattern(Box::new(query)),
                 }
-                let query = prepared
-                    .bind_parameters(params)
-                    .map_err(|error| definition(QueryError::PipelineText(error)))?;
-                GraphResultDiff::execute(
-                    before,
-                    after,
-                    prepared.columns().to_vec(),
-                    policy,
-                    |endpoint, remaining| {
-                        view.execute_graph_aggregate_governed_at(
-                            cx,
-                            &query,
-                            endpoint.sequence(before, after),
-                            remaining,
-                        )
-                        .map(|result| {
-                            GraphDiffInput::aggregates(
-                                result,
-                                prepared.output_slots(),
-                                query.key_columns().len(),
-                                query.aggregate_columns().len(),
-                            )
-                        })
-                        .map_err(|error| {
-                            error.map_source(|source| {
-                                QueryError::Aggregate(GqlQueryError::Source(source))
-                            })
-                        })
-                    },
-                    || cx.checkpoint(),
-                )
             }
-            Self::Set(prepared) => {
-                let query = prepared
-                    .bind_parameters(params)
-                    .map_err(|error| definition(QueryError::SetText(error)))?;
-                GraphResultDiff::execute(
-                    before,
-                    after,
-                    prepared.columns().to_vec(),
-                    policy,
-                    |endpoint, remaining| {
-                        view.execute_graph_set_governed_at(
-                            cx,
-                            &query,
-                            endpoint.sequence(before, after),
-                            remaining,
-                        )
-                        .map(GraphDiffInput::values)
-                        .map_err(|error| {
-                            error
-                                .map_source(|source| QueryError::Set(GqlQueryError::Source(source)))
-                        })
-                    },
-                    || cx.checkpoint(),
-                )
+            PreparedNativeRead::Aggregate(prepared) => Self {
+                columns: prepared.columns().to_vec(),
+                input: Input::Aggregate(
+                    Box::new(prepared.bind_parameters(params).map_err(|error| {
+                        GraphDiffError::Definition(QueryError::PatternText(error))
+                    })?),
+                    prepared.output_slots(),
+                ),
+            },
+            PreparedNativeRead::PipelineAggregate(prepared) => Self {
+                columns: prepared.columns().to_vec(),
+                input: if prepared.requires_relational_input() {
+                    Input::Relational(
+                        Box::new(prepared.bind_relation_parameters(params).map_err(|error| {
+                            GraphDiffError::Definition(QueryError::PipelineText(error))
+                        })?),
+                        prepared.output_slots(),
+                    )
+                } else {
+                    Input::Aggregate(
+                        Box::new(prepared.bind_parameters(params).map_err(|error| {
+                            GraphDiffError::Definition(QueryError::PipelineText(error))
+                        })?),
+                        prepared.output_slots(),
+                    )
+                },
+            },
+            PreparedNativeRead::Set(prepared) => Self {
+                columns: prepared.columns().to_vec(),
+                input: Input::Set(Box::new(prepared.bind_parameters(params).map_err(
+                    |error| GraphDiffError::Definition(QueryError::SetText(error)),
+                )?)),
+            },
+            PreparedNativeRead::TemporalPattern(_)
+            | PreparedNativeRead::TemporalAggregate(_)
+            | PreparedNativeRead::TemporalSet(_) => {
+                return Err(GraphDiffError::TemporalSelector);
             }
-            Self::TemporalPattern(_) | Self::TemporalAggregate(_) | Self::TemporalSet(_) => {
-                Err(GqlQueryError::Source(GraphDiffError::TemporalSelector))
-            }
+        })
+    }
+}
+
+impl<'a> Input<'a> {
+    fn execute(
+        &self,
+        view: &EmbeddedReadView,
+        cx: &QueryCx,
+        cut: CommitSeq,
+        budget: GqlQueryPolicy,
+    ) -> Result<GraphDiffInput<'a>, GqlQueryError<QueryError, Cancel>> {
+        match self {
+            Self::Pattern(query) => view
+                .execute_graph_pattern_governed_at(cx, query, cut, budget)
+                .map(GraphDiffInput::values)
+                .map_err(|error| {
+                    error.map_source(|source| QueryError::Pattern(GqlQueryError::Source(source)))
+                }),
+            Self::Set(query) => view
+                .execute_graph_set_governed_at(cx, query, cut, budget)
+                .map(GraphDiffInput::values)
+                .map_err(|error| {
+                    error.map_source(|source| QueryError::Set(GqlQueryError::Source(source)))
+                }),
+            Self::Aggregate(query, slots) => view
+                .execute_graph_aggregate_governed_at(cx, query, cut, budget)
+                .map(|result| {
+                    GraphDiffInput::aggregates(
+                        result,
+                        slots,
+                        query.key_columns().len(),
+                        query.aggregate_columns().len(),
+                    )
+                })
+                .map_err(|error| {
+                    error.map_source(|source| QueryError::Aggregate(GqlQueryError::Source(source)))
+                }),
+            Self::Relational(query, slots) => view
+                .execute_graph_set_aggregate_governed_at(cx, query, cut, budget)
+                .map(|result| {
+                    GraphDiffInput::aggregates(
+                        result,
+                        slots,
+                        query.key_columns().len(),
+                        query.aggregate_columns().len(),
+                    )
+                })
+                .map_err(|error| {
+                    error.map_source(|source| QueryError::Aggregate(GqlQueryError::Source(source)))
+                }),
         }
     }
 }
@@ -417,6 +492,119 @@ mod relational_input_tests {
         }
         result.retain(|_, weight| *weight != 0);
         result
+    }
+
+    #[test]
+    fn recorded_diff_uses_both_histories_and_their_local_symbol_ordinals() {
+        use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+
+        let ((), report) = run_async_under_lab(0xd1ff_2201, |root| async move {
+            let contexts = PurposeContexts::narrow_runtime_root(&root);
+            let cx = contexts.query();
+            let commit = contexts.commit();
+            let mut left = Database::open_memory(&commit, keys()).await.unwrap();
+            let mut right = Database::open_memory(&commit, keys()).await.unwrap();
+            for (db, key, values) in [
+                (&mut left, PropertyKeyId(3), vec![1, 1]),
+                (&mut right, PropertyKeyId(7), vec![1, 3, 3]),
+            ] {
+                let mut names = SymbolCatalog::default();
+                names.bind("p", CatalogSymbol::Property(key)).unwrap();
+                if key == PropertyKeyId(3) {
+                    names
+                        .bind("only_here", CatalogSymbol::Property(PropertyKeyId(8)))
+                        .unwrap();
+                }
+                db.register_symbols(&commit, &names).await.unwrap();
+                let mut batch = WriteBatch::new(R);
+                for (id, value) in (1..).zip(values) {
+                    batch.create_vertex(VId(id), vec![], vec![(key, CanonicalScalar::Int(value))]);
+                }
+                db.write(&commit, batch).await.unwrap();
+            }
+            let before = left.current_branch_revision().unwrap().unwrap();
+            let after = right.current_branch_revision().unwrap().unwrap();
+            assert_eq!(before.marker().commit_seq, after.marker().commit_seq);
+            assert_ne!(before.marker(), after.marker());
+            let mut extension = WriteBatch::new(R);
+            extension.create_vertex(VId(9), vec![], vec![]);
+            right.write(&commit, extension).await.unwrap();
+            drop(left);
+            drop(right);
+
+            let params = GqlParameters::new();
+            for text in [
+                "MATCH (n) RETURN n.p AS x",
+                "MATCH (n) RETURN SUM(n.p) AS total",
+                "MATCH (n) RETURN n.p AS x UNION ALL MATCH (m) RETURN m.p AS x",
+                JOINED,
+            ] {
+                let old = bag(before.query(&cx, text, &params, policy()).unwrap());
+                let new = bag(after.query(&cx, text, &params, policy()).unwrap());
+                let expected = subtract(&old, &new);
+                assert!(!expected.is_empty(), "{text}");
+                let diff = before
+                    .query_diff(&after, &cx, text, &params, policy())
+                    .unwrap();
+                assert_eq!((diff.before, diff.after), (before.marker(), after.marker()));
+                assert_eq!(observed(&diff.result), expected, "{text}");
+                let reverse = after
+                    .query_diff(&before, &cx, text, &params, policy())
+                    .unwrap();
+                assert_eq!(observed(&reverse.result), subtract(&new, &old), "{text}");
+            }
+            assert!(matches!(
+                before.query_diff(
+                    &after,
+                    &cx,
+                    "MATCH (n) RETURN n.only_here",
+                    &params,
+                    policy()
+                ),
+                Err(GqlQueryError::Source(GraphDiffError::Endpoint {
+                    endpoint: DiffEndpoint::After,
+                    ..
+                }))
+            ));
+            let text = "MATCH (n) RETURN n.p AS x";
+            let result = before
+                .query_diff(&after, &cx, text, &params, policy())
+                .unwrap();
+            let records = result.result.row_stats().snapshot_records;
+            assert!(records > 0);
+            let limited = GqlQueryPolicy::new(records - 1, 100, 100_000, 100_000);
+            assert!(
+                before
+                    .query_diff(&after, &cx, text, &params, limited)
+                    .is_err()
+            );
+            let foreign_keys = DatabaseKeys::new(
+                [0x58; 32],
+                DatabaseSecurityNamespaceId([0x60; 32]),
+                [0x5a; 32],
+            );
+            let mut foreign = Database::open_memory(&commit, foreign_keys).await.unwrap();
+            foreign.write(&commit, seed()).await.unwrap();
+            let foreign = foreign.current_branch_revision().unwrap().unwrap();
+            assert!(matches!(
+                before.query_diff(&foreign, &cx, "MATCH (v) RETURN v", &params, policy()),
+                Err(GqlQueryError::Source(GraphDiffError::Definition(
+                    QueryError::Unsupported { .. }
+                )))
+            ));
+            assert!(
+                before
+                    .query_diff(
+                        &after,
+                        &cx,
+                        "MATCH (v) FOR SYSTEM_TIME AS OF SEQ 1 RETURN v",
+                        &params,
+                        policy()
+                    )
+                    .is_err()
+            );
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
     }
 
     #[test]

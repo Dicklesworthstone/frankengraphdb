@@ -228,8 +228,9 @@ impl GraphResultDiff {
     }
 
     /// Execute each endpoint once under the REMAINING common allowance. The
-    /// host must retain one query definition, schema and admitted history for
-    /// both calls. Report actual source usage in GraphDiffInput; this seam is
+    /// host must retain one query definition and result schema, and pin the
+    /// admitted history and catalog for each endpoint. Report actual source
+    /// usage in GraphDiffInput; this seam is
     /// not an authentication or untrusted-plugin boundary.
     ///
     /// Source records, work and scratch accumulate across both evaluations,

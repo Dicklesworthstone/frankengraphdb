@@ -2446,6 +2446,15 @@ pub struct BranchRevision {
     catalog: fgdb_delta_types::catalog::SymbolCatalog,
 }
 
+/// The signed row changes between two recorded revisions, with their full
+/// identities preserved even when their sequence numbers are equal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BranchQueryDiff {
+    pub before: fgdb_types::MarkerRef,
+    pub after: fgdb_types::MarkerRef,
+    pub result: fgdb_gql::result_diff::GraphResultDiff,
+}
+
 /// Immutable data source for native row and aggregate pull cursors.
 #[derive(Clone, Copy)]
 pub enum NativePullSource<'a> {

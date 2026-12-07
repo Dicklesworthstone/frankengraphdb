@@ -4,12 +4,9 @@
 //! result-difference kernel. No privileged Database/query_diff path is reachable.
 
 use super::*;
-use fgdb_gql::algebra::{GraphValueRow, PreparedGraphPattern};
+use crate::query::diff::{BoundDiff, Input};
 use fgdb_gql::result_diff::{
     DiffEndpoint, GraphDiffError, GraphDiffInput, GraphResultChanges, GraphResultDiff,
-};
-use fgdb_gql::{
-    GraphAggregateTextSlot, PreparedGraphAggregate, PreparedGraphSet, PreparedGraphSetAggregate,
 };
 
 type Error = GqlQueryError<GraphDiffError<QueryError>, QueryError>;
@@ -110,7 +107,8 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64> AuthorizedReadSession<'_, R, C> 
                         selected.parameters(),
                     )
                     .map_err(control)?;
-                BoundDiff::bind(&prepared, &captured)?
+                BoundDiff::bind(&prepared, &captured)
+                    .map_err(GqlQueryError::Source)?
                     .execute(view, before, after, scope, policy, execution)
             },
             control,
@@ -155,7 +153,8 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64> AuthorizedReadSession<'_, R, C> 
                         &params,
                     )
                     .map_err(control)?;
-                BoundDiff::bind(&prepared.native, &captured)?
+                BoundDiff::bind(&prepared.native, &captured)
+                    .map_err(GqlQueryError::Source)?
                     .execute(view, before, after, scope, policy, execution)
             },
             control,
@@ -164,80 +163,7 @@ impl<R: GraphSymbolResolver, C: FnMut() -> u64> AuthorizedReadSession<'_, R, C> 
     }
 }
 
-// Bound once, before either endpoint. This is a source adapter, not a parser,
-// evaluator, fallback planner or authority carrier. Aggregate slots are borrowed
-// from the same immutable template; complete relational children stay intact.
-struct BoundDiff<'a> {
-    columns: Vec<String>,
-    input: Input<'a>,
-}
-enum Input<'a> {
-    Pattern(Box<PreparedGraphPattern<GraphValueRow>>),
-    Aggregate(Box<PreparedGraphAggregate>, &'a [GraphAggregateTextSlot]),
-    Relational(Box<PreparedGraphSetAggregate>, &'a [GraphAggregateTextSlot]),
-    Set(Box<PreparedGraphSet>),
-}
-impl<'a> BoundDiff<'a> {
-    fn bind(prepared: &'a PreparedNativeRead, params: &GqlParameters) -> Result<Self, Error> {
-        Ok(match prepared {
-            PreparedNativeRead::Pattern(prepared) => {
-                let query = prepared
-                    .bind_parameters(params)
-                    .map_err(|error| definition(QueryError::PatternText(error)))?;
-                Self {
-                    columns: query.columns().to_vec(),
-                    input: Input::Pattern(Box::new(query)),
-                }
-            }
-            PreparedNativeRead::Aggregate(prepared) => Self {
-                columns: prepared.columns().to_vec(),
-                input: Input::Aggregate(
-                    Box::new(
-                        prepared
-                            .bind_parameters(params)
-                            .map_err(|error| definition(QueryError::PatternText(error)))?,
-                    ),
-                    prepared.output_slots(),
-                ),
-            },
-            PreparedNativeRead::PipelineAggregate(prepared) => Self {
-                columns: prepared.columns().to_vec(),
-                input: if prepared.requires_relational_input() {
-                    Input::Relational(
-                        Box::new(
-                            prepared
-                                .bind_relation_parameters(params)
-                                .map_err(|error| definition(QueryError::PipelineText(error)))?,
-                        ),
-                        prepared.output_slots(),
-                    )
-                } else {
-                    Input::Aggregate(
-                        Box::new(
-                            prepared
-                                .bind_parameters(params)
-                                .map_err(|error| definition(QueryError::PipelineText(error)))?,
-                        ),
-                        prepared.output_slots(),
-                    )
-                },
-            },
-            PreparedNativeRead::Set(prepared) => Self {
-                columns: prepared.columns().to_vec(),
-                input: Input::Set(Box::new(
-                    prepared
-                        .bind_parameters(params)
-                        .map_err(|error| definition(QueryError::SetText(error)))?,
-                )),
-            },
-            PreparedNativeRead::TemporalPattern(_)
-            | PreparedNativeRead::TemporalAggregate(_)
-            | PreparedNativeRead::TemporalSet(_) => {
-                return Err(GqlQueryError::Source(GraphDiffError::TemporalSelector));
-            }
-        })
-    }
-
+impl BoundDiff<'_> {
     fn execute(
         self,
         view: &EmbeddedReadView,
