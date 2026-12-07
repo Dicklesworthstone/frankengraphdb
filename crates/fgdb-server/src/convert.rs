@@ -372,6 +372,59 @@ mod tests {
     }
 
     #[test]
+    fn json_timestamp_zones_bind_only_against_the_requested_artifact() {
+        use fgdb_protocol::json::{argument, parse_json};
+
+        const INSTANT: i128 = 9_007_199_254_740_993;
+        const TZDB: ObjectId = ObjectId([0x57; 32]);
+        struct ZoneFixture;
+        impl TzdbResolver for ZoneFixture {
+            fn contains_tzdb(&self, oid: &ObjectId) -> bool {
+                *oid == TZDB
+            }
+            fn canonical_utc_offset_seconds(
+                &self,
+                oid: &ObjectId,
+                name: &str,
+                instant: i128,
+            ) -> Option<i32> {
+                (*oid == TZDB && name == "Europe/Stockholm" && instant == INSTANT).then_some(3600)
+            }
+        }
+        let parse = |offset: i32, zone: &str| {
+            let raw = format!(
+                r#"{{"$timestamp":{{"instant_utc_nanos":"{INSTANT}","utc_offset_seconds":{offset},"zone":{zone}}}}}"#
+            );
+            argument(&parse_json(&raw, 16, 128).unwrap()).unwrap()
+        };
+        let zone = |hex: &str| {
+            format!(
+                r#"{{"identifier":"Europe/Stockholm","tzdb_oid":"{}"}}"#,
+                hex.repeat(32)
+            )
+        };
+        for (value, resolver) in [
+            (parse(-5400, "null"), None),
+            (
+                parse(3600, &zone("57")),
+                Some(&ZoneFixture as &(dyn TzdbResolver + Send + Sync)),
+            ),
+        ] {
+            let bound = parameters(&[("time".into(), value.clone())], resolver).unwrap();
+            let Some(GqlParameterValue::Scalar(scalar)) = bound.get("time") else {
+                panic!("expected timestamp scalar");
+            };
+            assert_eq!(scalar_value(scalar.value()), value);
+        }
+        let bind = |value| parameters(&[("time".into(), value)], Some(&ZoneFixture));
+        assert!(bind(parse(3600, &zone("58"))).is_err());
+        assert!(bind(parse(0, &zone("57"))).is_err());
+        assert!(bind(parse(64_801, "null")).is_err());
+        let named = parse(3600, &zone("57"));
+        assert!(parameters(&[("time".into(), named)], None).is_err());
+    }
+
+    #[test]
     fn arguments_without_a_parameter_type_are_refused_by_name() {
         let error = parameters(&[("who".into(), WireValue::Vertex(1))], None).unwrap_err();
         assert_eq!(error.parameter, "who");

@@ -124,6 +124,12 @@ Temporal parameters use a one-key object with canonical ISO text. For example,
 binds a time with an offset. The other text tags are `$localtime`,
 `$localdatetime`, and `$duration`. These tags also work inside lists and maps.
 
+For an instant, use the same value object a timestamp result cell returns.
+For example, `{"$timestamp":{"instant_utc_nanos":"9007199254740993","utc_offset_seconds":3600,"zone":null}}`
+retains the exact nanosecond. For a named zone, replace `null` with the
+returned `{"identifier":"...","tzdb_oid":"..."}` object. The server checks the
+identifier and offset against that exact 64-hex-digit timezone artifact ID.
+
 ## Privacy, safety and bounds
 
 Only the color-theme preference is stored in localStorage. Tokens, parameters,

@@ -10,7 +10,7 @@
 //! The cell encoding is the CLI robot contract's (`{"type":..., "value":...}`),
 //! so a client cannot tell a local `fgdb query` row from a remote one.
 
-use crate::body::{WireTimestamp, WireValue};
+use crate::body::{WireTimestamp, WireValue, WireZone};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -465,6 +465,8 @@ pub fn cell(value: &WireValue) -> String {
 /// the native parameter binder owns decimal scale, range and canonicality.
 /// The ISO temporal tags `$date`, `$localtime`, `$time`, `$localdatetime` and
 /// `$duration` likewise preserve canonical text under each type's wire bound.
+/// `$timestamp` takes the object emitted in a timestamp cell: decimal-string
+/// UTC nanoseconds, integer offset seconds and a null or artifact-pinned zone.
 /// Ordinary JSON numbers and strings keep their existing float/text meanings.
 pub fn argument(json: &Json) -> Result<WireValue, String> {
     // JSON has no byte strings. A one-key object whose key starts with `$`
@@ -497,6 +499,7 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 Ok(WireValue::Decimal(text.clone()))
             }
             ("$decimal", _) => Err("a $decimal holds canonical fixed-scale text".into()),
+            ("$timestamp", value) => timestamp_argument(value).map(WireValue::Timestamp),
             ("$date", value) => {
                 temporal_argument(key, value, crate::body::MAX_DATE_BYTES, WireValue::Date)
             }
@@ -537,7 +540,7 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 Ok(WireValue::Bytes(bytes))
             }
             _ => Err(format!(
-                "unknown typed argument {key:?}; expected $bytes, $vector, $decimal, $uint64, $date, $localtime, $time, $localdatetime or $duration"
+                "unknown typed argument {key:?}; expected $bytes, $vector, $decimal, $uint64, $date, $localtime, $time, $localdatetime, $duration or $timestamp"
             )),
         };
     }
@@ -565,6 +568,72 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 .map(|(key, value)| Ok((key.clone(), argument(value)?)))
                 .collect::<Result<_, String>>()?,
         ),
+    })
+}
+
+/// Reads the same representation emitted by `timestamp`. Instant and offset
+/// ranges and zone resolution belong to the native parameter binder. The
+/// adapter checks the exact field set, wire widths and bounded text first.
+fn timestamp_argument(value: &Json) -> Result<WireTimestamp, String> {
+    let shape = "$timestamp requires instant_utc_nanos, utc_offset_seconds and zone";
+    let Json::Object(fields) = value else {
+        return Err(shape.into());
+    };
+    let (Some(Json::String(instant)), Some(Json::Number(offset)), Some(zone)) = (
+        fields.get("instant_utc_nanos"),
+        fields.get("utc_offset_seconds"),
+        fields.get("zone"),
+    ) else {
+        return Err(shape.into());
+    };
+    if fields.len() != 3 {
+        return Err(shape.into());
+    }
+    // A signed i128 has at most 39 digits and one sign. Requiring its
+    // printed form also excludes leading zeroes and negative zero.
+    let invalid_instant = "$timestamp instant_utc_nanos requires signed i128 decimal text";
+    if instant.len() > 40 {
+        return Err(invalid_instant.into());
+    }
+    let instant_utc_nanos: i128 = instant.parse().map_err(|_| invalid_instant)?;
+    if instant_utc_nanos.to_string() != *instant {
+        return Err(invalid_instant.into());
+    }
+    let invalid_offset = "$timestamp utc_offset_seconds requires an i32 integer";
+    if offset.len() > 11 {
+        return Err(invalid_offset.into());
+    }
+    let utc_offset_seconds = offset.parse::<i32>().map_err(|_| invalid_offset)?;
+    let zone = match zone {
+        Json::Null => None,
+        Json::Object(fields) if fields.len() == 2 => {
+            let (Some(Json::String(identifier)), Some(Json::String(oid))) =
+                (fields.get("identifier"), fields.get("tzdb_oid"))
+            else {
+                return Err("$timestamp zone requires identifier and tzdb_oid strings".into());
+            };
+            if identifier.is_empty() || identifier.len() > crate::body::MAX_NAME_BYTES {
+                return Err("$timestamp zone identifier is empty or exceeds the wire limit".into());
+            }
+            let invalid_oid = "$timestamp tzdb_oid requires 64 hexadecimal digits";
+            if oid.len() != 64 {
+                return Err(invalid_oid.into());
+            }
+            let tzdb_oid = bytes_from_hex(oid)
+                .map_err(|_| invalid_oid)?
+                .try_into()
+                .map_err(|_| invalid_oid)?;
+            Some(WireZone {
+                identifier: identifier.clone(),
+                tzdb_oid,
+            })
+        }
+        _ => return Err("$timestamp zone requires null or an identifier and tzdb_oid".into()),
+    };
+    Ok(WireTimestamp {
+        instant_utc_nanos,
+        utc_offset_seconds,
+        zone,
     })
 }
 
@@ -687,6 +756,91 @@ mod tests {
             assert!(parse(text).is_err(), "{text}");
         }
         assert!(parse("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn timestamp_cells_rebind_exactly_through_json_and_native_request_bytes() {
+        use crate::body::{Body, Execute, ExecuteMode};
+
+        for timestamp in [
+            WireTimestamp {
+                instant_utc_nanos: -90_071_992_547_409_931_234,
+                utc_offset_seconds: -5_400,
+                zone: None,
+            },
+            WireTimestamp {
+                instant_utc_nanos: 12_345_678_901_234_567_890_123,
+                utc_offset_seconds: 3_600,
+                zone: Some(WireZone {
+                    identifier: "Europe/Stockholm".into(),
+                    tzdb_oid: std::array::from_fn(|i| i as u8),
+                }),
+            },
+        ] {
+            let expected = WireValue::Timestamp(timestamp);
+            let Json::Object(mut cell) = parse_json(&cell(&expected), 16, 128).unwrap() else {
+                panic!("expected a timestamp cell");
+            };
+            let tagged = Json::Object(BTreeMap::from([(
+                "$timestamp".into(),
+                cell.remove("value").unwrap(),
+            )]));
+            let nested = argument(&Json::Array(vec![tagged])).unwrap();
+            assert_eq!(nested, WireValue::List(vec![expected]));
+            let request = Execute {
+                mode: ExecuteMode::Read,
+                statement: "RETURN $times".into(),
+                parameters: vec![("times".into(), nested)],
+            };
+            assert_eq!(
+                Execute::decode(&request.encode().unwrap()).unwrap(),
+                request
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_inputs_refuse_ambiguous_precision_and_unpinned_zones() {
+        let make = |instant: Json, offset: Json, zone: Json| {
+            Json::Object(BTreeMap::from([
+                ("instant_utc_nanos".into(), instant),
+                ("utc_offset_seconds".into(), offset),
+                ("zone".into(), zone),
+            ]))
+        };
+        let zero = || Json::String("0".into());
+        let offset = || Json::Number("0".into());
+        let zone = |identifier: &str, oid: &str| {
+            Json::Object(BTreeMap::from([
+                ("identifier".into(), Json::String(identifier.into())),
+                ("tzdb_oid".into(), Json::String(oid.into())),
+            ]))
+        };
+        for malformed in [
+            Json::Null,
+            Json::Object(BTreeMap::new()),
+            make(Json::Number("9007199254740993".into()), offset(), Json::Null),
+            make(Json::String("+1".into()), offset(), Json::Null),
+            make(Json::String("01".into()), offset(), Json::Null),
+            make(Json::String("-0".into()), offset(), Json::Null),
+            make(Json::String("9".repeat(40)), offset(), Json::Null),
+            make(Json::String("9".repeat(41)), offset(), Json::Null),
+            make(zero(), Json::Number("1.0".into()), Json::Null),
+            make(zero(), Json::Number("2147483648".into()), Json::Null),
+            make(zero(), Json::String("3600".into()), Json::Null),
+            make(zero(), offset(), Json::String("Europe/Stockholm".into())),
+            make(zero(), offset(), zone("", &"ab".repeat(32))),
+            make(zero(), offset(), zone("Europe/Stockholm", &"ab".repeat(31))),
+            make(zero(), offset(), zone("Europe/Stockholm", &"zz".repeat(32))),
+            make(
+                zero(),
+                offset(),
+                zone(&"a".repeat(crate::body::MAX_NAME_BYTES + 1), &"ab".repeat(32)),
+            ),
+        ] {
+            let tagged = Json::Object(BTreeMap::from([("$timestamp".into(), malformed)]));
+            assert!(argument(&tagged).is_err());
+        }
     }
 
     #[test]
