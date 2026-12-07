@@ -2021,6 +2021,81 @@ mod tests {
     }
 
     #[test]
+    fn common_history_checks_both_pinned_tails_after_a_fork() {
+        use super::verify::{HistoryComparisonError, HistoryVerificationError};
+        use fgdb_types::MarkerRef;
+        use std::num::NonZeroU64;
+
+        let ((), report) = run_async_under_lab(0xc0a1_0001, |root| async move {
+            let cx = PurposeContexts::narrow_runtime_root(&root).commit();
+            let dir = std::env::temp_dir().join(format!("fgdb-history-base-{}", std::process::id()));
+            let left = dir.join("left");
+            let right = dir.join("right");
+            std::fs::create_dir_all(&left).unwrap();
+            std::fs::create_dir_all(&right).unwrap();
+            let frames = scan_fixture_frames();
+            let vfs = UnixVfs::new();
+            let write = |dir: &std::path::Path, fork_at: u64| {
+                let mut prior = CHAIN_ORIGIN;
+                let mut chain = MarkerChain::new();
+                let mut bytes = Vec::new();
+                let mut tips = Vec::new();
+                for frame in &frames {
+                    let (mut marker, original, _) =
+                        CommitCoordinator::<UnixVfs>::decode_entry(frame, prior).unwrap();
+                    prior = original;
+                    if marker.commit_seq == fork_at {
+                        marker.final_effect_digest = Digest([0xaa; 32]);
+                    }
+                    let entry = chain.append(marker).unwrap();
+                    bytes.extend(
+                        CommitCoordinator::<UnixVfs>::encode_entry(&entry.marker, entry.chain_hash)
+                            .unwrap(),
+                    );
+                    tips.push((NonZeroU64::new(entry.marker.commit_seq).unwrap(), entry.chain_hash));
+                }
+                std::fs::write(dir.join(COMMIT_LOG_NAME), bytes).unwrap();
+                tips
+            };
+            let base = write(&left, 0);
+            let fork = write(&right, 2);
+            let compare = |a, b| {
+                CommitCoordinator::common_history_through(&cx, &vfs, &left, a, &right, b)
+            };
+            for (a, b) in [(0, 0), (0, 2), (2, 0), (1, 1), (2, 2)] {
+                let common = compare(base[a], fork[b]).await.unwrap();
+                assert_eq!(common, Some(MarkerRef {
+                    commit_seq: CommitSeq::FIRST,
+                    marker_oid: ObjectId(base[0].1.0),
+                }));
+            }
+            // A known divergence never excuses an unverified terminal marker.
+            assert!(matches!(
+                compare(base[0], base[2]).await,
+                Err(HistoryComparisonError::Right(HistoryVerificationError::Marker(
+                    CommitError::ChainDiverged { commit_seq: 3 }
+                )))
+            ));
+            assert!(matches!(
+                compare(fork[2], fork[0]).await,
+                Err(HistoryComparisonError::Left(_))
+            ));
+            let other = write(&right, 1);
+            assert_eq!(compare(base[2], other[2]).await.unwrap(), None);
+            // Equal prefixes remain valid with a torn tail beyond either cut.
+            let journal = right.join(COMMIT_LOG_NAME);
+            let bytes = std::fs::read(&journal).unwrap();
+            std::fs::write(&journal, &bytes[..bytes.len() - 1]).unwrap();
+            assert_eq!(compare(base[1], other[1]).await.unwrap(), None);
+            assert!(matches!(
+                compare(base[1], other[2]).await,
+                Err(HistoryComparisonError::Right(HistoryVerificationError::Unreached { .. }))
+            ));
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
     fn every_honest_frame_prefix_remains_torn_even_with_an_embedded_fake_trailer() {
         use crate::marker::{HeadUpdate, IdentityCounters};
         use fgdb_types::{BranchId, GraphId, MarkerRef};

@@ -80,6 +80,30 @@ impl From<CommitError> for HistoryVerificationError {
     }
 }
 
+/// The journal whose supplied checkpoint could not be verified.
+#[derive(Debug)]
+pub enum HistoryComparisonError {
+    Left(HistoryVerificationError),
+    Right(HistoryVerificationError),
+}
+
+impl core::fmt::Display for HistoryComparisonError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Left(error) => write!(f, "left history: {error}"),
+            Self::Right(error) => write!(f, "right history: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for HistoryComparisonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Left(error) | Self::Right(error) => Some(error),
+        }
+    }
+}
+
 fn journal_file_state(
     metadata: Metadata,
 ) -> Result<(u64, Option<std::time::SystemTime>), CommitError> {
@@ -102,6 +126,51 @@ fn changed_journal() -> CommitError {
 }
 
 impl<V: Vfs> CommitCoordinator<V> {
+    /// Find the last common global marker through two independently pinned cuts.
+    /// Both complete prefixes must pass Chronicle's marker and branch-head laws
+    /// and end at their supplied chain commitments. Later appends are ignored.
+    /// `None` means that the two verified histories differ at their first marker.
+    ///
+    /// The scan retains a frame and branch-head state per journal and reads no
+    /// capsules, roots or graph rows. The returned marker identifies a common
+    /// journal prefix, including global-only commits. It grants no write authority.
+    pub async fn common_history_through(
+        cx: &CommitCx,
+        vfs: &V,
+        left_dir: &Path,
+        left_cut: (NonZeroU64, Digest),
+        right_dir: &Path,
+        right_cut: (NonZeroU64, Digest),
+    ) -> Result<Option<MarkerRef>, HistoryComparisonError> {
+        use HistoryComparisonError::{Left, Right};
+        cx.with_restriction_async(async {
+            let mut left = HistoryFrames::open(cx, vfs, left_dir, left_cut.0)
+                .await
+                .map_err(Left)?;
+            let mut right = HistoryFrames::open(cx, vfs, right_dir, right_cut.0)
+                .await
+                .map_err(Right)?;
+            let mut common = None;
+            let shared_len = left_cut.0.min(right_cut.0).get();
+            for _ in 0..shared_len {
+                let a = left.next_ref(cx, left_cut).await.map_err(Left)?;
+                let b = right.next_ref(cx, right_cut).await.map_err(Right)?;
+                // Marker identity commits to every preceding frame.
+                if a == b {
+                    common = Some(a);
+                }
+            }
+            for _ in shared_len..left_cut.0.get() {
+                left.next_ref(cx, left_cut).await.map_err(Left)?;
+            }
+            for _ in shared_len..right_cut.0.get() {
+                right.next_ref(cx, right_cut).await.map_err(Right)?;
+            }
+            Ok(common)
+        })
+        .await
+    }
+
     /// Re-read the live writer's complete journal before a maintenance sweep.
     /// Every physical frame must match the canonical bytes already admitted by
     /// this writer. Under its exclusive lease even a partial trailing frame is
@@ -382,6 +451,24 @@ impl<V: Vfs> HistoryFrames<V> {
             prefix: MarkerPrefix::default(),
             bytes: Vec::new(),
             requested,
+        })
+    }
+
+    async fn next_ref(
+        &mut self,
+        cx: &CommitCx,
+        cut: (NonZeroU64, Digest),
+    ) -> Result<MarkerRef, HistoryVerificationError> {
+        let frame = self.next(cx).await?;
+        if frame.seq.0 == cut.0.get() && frame.chain_hash != cut.1 {
+            return Err(CommitError::ChainDiverged {
+                commit_seq: frame.seq.0,
+            }
+            .into());
+        }
+        Ok(MarkerRef {
+            commit_seq: frame.seq,
+            marker_oid: ObjectId(frame.chain_hash.0),
         })
     }
 
