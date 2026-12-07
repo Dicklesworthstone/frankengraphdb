@@ -463,6 +463,8 @@ pub fn cell(value: &WireValue) -> String {
 /// including inside lists and maps. Its string is preserved exactly, not
 /// parsed as a JSON number. This framing layer checks the wire byte bound;
 /// the native parameter binder owns decimal scale, range and canonicality.
+/// The ISO temporal tags `$date`, `$localtime`, `$time`, `$localdatetime` and
+/// `$duration` likewise preserve canonical text under each type's wire bound.
 /// Ordinary JSON numbers and strings keep their existing float/text meanings.
 pub fn argument(json: &Json) -> Result<WireValue, String> {
     // JSON has no byte strings. A one-key object whose key starts with `$`
@@ -495,6 +497,30 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 Ok(WireValue::Decimal(text.clone()))
             }
             ("$decimal", _) => Err("a $decimal holds canonical fixed-scale text".into()),
+            ("$date", value) => {
+                temporal_argument(key, value, crate::body::MAX_DATE_BYTES, WireValue::Date)
+            }
+            ("$localtime", value) => temporal_argument(
+                key,
+                value,
+                crate::body::MAX_LOCAL_TIME_BYTES,
+                WireValue::LocalTime,
+            ),
+            ("$time", value) => {
+                temporal_argument(key, value, crate::body::MAX_TIME_BYTES, WireValue::Time)
+            }
+            ("$localdatetime", value) => temporal_argument(
+                key,
+                value,
+                crate::body::MAX_LOCAL_DATETIME_BYTES,
+                WireValue::LocalDateTime,
+            ),
+            ("$duration", value) => temporal_argument(
+                key,
+                value,
+                crate::body::MAX_DURATION_BYTES,
+                WireValue::Duration,
+            ),
             ("$vector", Json::Array(items)) => {
                 let mut bytes = Vec::with_capacity(items.len() * 4);
                 for item in items {
@@ -511,7 +537,7 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 Ok(WireValue::Bytes(bytes))
             }
             _ => Err(format!(
-                "unknown typed argument {key:?}; use $bytes, $vector, $decimal or $uint64"
+                "unknown typed argument {key:?}; expected $bytes, $vector, $decimal, $uint64, $date, $localtime, $time, $localdatetime or $duration"
             )),
         };
     }
@@ -540,6 +566,21 @@ pub fn argument(json: &Json) -> Result<WireValue, String> {
                 .collect::<Result<_, String>>()?,
         ),
     })
+}
+
+fn temporal_argument(
+    tag: &str,
+    value: &Json,
+    limit: usize,
+    wrap: fn(String) -> WireValue,
+) -> Result<WireValue, String> {
+    let Json::String(text) = value else {
+        return Err(format!("{tag} requires canonical ISO 8601 text"));
+    };
+    if text.len() > limit {
+        return Err(format!("{tag} exceeds the wire byte limit"));
+    }
+    Ok(wrap(text.clone()))
 }
 
 /// Bytes from even-length hexadecimal text.
@@ -646,6 +687,66 @@ mod tests {
             assert!(parse(text).is_err(), "{text}");
         }
         assert!(parse("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn iso_arguments_round_trip_as_their_temporal_wire_types() {
+        use crate::body::{Body, Execute, ExecuteMode};
+
+        let raw = r#"{"days":[{"$date":"2024-02-29"},{"$localtime":"21:40:32.123456789"},
+                       {"$time":"21:40-01:30"},{"$localdatetime":"2015-07-21T21:40"},
+                       {"$duration":"P1Y2M-3DT4.5S"}],"label":"2024-02-29"}"#;
+        let value = argument(&parse_json(raw, 32, 64).unwrap()).unwrap();
+        assert_eq!(
+            value,
+            WireValue::Map(vec![
+                (
+                    "days".into(),
+                    WireValue::List(vec![
+                        WireValue::Date("2024-02-29".into()),
+                        WireValue::LocalTime("21:40:32.123456789".into()),
+                        WireValue::Time("21:40-01:30".into()),
+                        WireValue::LocalDateTime("2015-07-21T21:40".into()),
+                        WireValue::Duration("P1Y2M-3DT4.5S".into()),
+                    ]),
+                ),
+                ("label".into(), WireValue::Text("2024-02-29".into())),
+            ])
+        );
+        let request = Execute {
+            mode: ExecuteMode::Read,
+            statement: "RETURN $values".into(),
+            parameters: vec![("values".into(), value)],
+        };
+        assert_eq!(
+            Execute::decode(&request.encode().unwrap()).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn iso_argument_tags_check_each_wire_bound_before_copying() {
+        use crate::body::{
+            MAX_DATE_BYTES, MAX_DURATION_BYTES, MAX_LOCAL_DATETIME_BYTES, MAX_LOCAL_TIME_BYTES,
+            MAX_TIME_BYTES,
+        };
+
+        for (key, bound) in [
+            ("$date", MAX_DATE_BYTES),
+            ("$duration", MAX_DURATION_BYTES),
+            ("$localdatetime", MAX_LOCAL_DATETIME_BYTES),
+            ("$localtime", MAX_LOCAL_TIME_BYTES),
+            ("$time", MAX_TIME_BYTES),
+        ] {
+            let tagged = |value| Json::Object(BTreeMap::from([(key.to_owned(), value)]));
+            // The native binder owns canonical spelling. The framing limit is in bytes.
+            assert!(argument(&tagged(Json::String("x".repeat(bound)))).is_ok());
+            assert!(argument(&tagged(Json::String("x".repeat(bound + 1)))).is_err());
+            assert!(argument(&tagged(Json::Number("1".into()))).is_err());
+            assert!(argument(&tagged(Json::Null)).is_err());
+        }
+        let ordinary = parse_json(r#"{"$date":"as a key","x":1}"#, 5, 10).unwrap();
+        assert!(matches!(argument(&ordinary), Ok(WireValue::Map(_))));
     }
 
     #[test]

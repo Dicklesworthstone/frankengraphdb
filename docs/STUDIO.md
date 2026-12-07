@@ -119,6 +119,10 @@ original spelling, avoiding rounding of large integer literals. Unsafe numeric
 response metadata uses the browser's JSON source-text reviver; a browser without
 that facility refuses unsafe numbers rather than silently changing them. Prefer
 explicit `{"$decimal":"..."}` parameters for exact fixed-scale decimal values.
+Temporal parameters use a one-key object with canonical ISO text. For example,
+`{"$date":"2024-02-29"}` binds a calendar date and `{"$time":"21:40-01:30"}`
+binds a time with an offset. The other text tags are `$localtime`,
+`$localdatetime`, and `$duration`. These tags also work inside lists and maps.
 
 ## Privacy, safety and bounds
 

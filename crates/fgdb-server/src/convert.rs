@@ -342,6 +342,36 @@ mod tests {
     }
 
     #[test]
+    fn json_temporal_arguments_share_native_canonical_admission() {
+        use fgdb_protocol::json::{argument, parse_json};
+
+        for (tag, canonical, invalid) in [
+            ("$date", "2024-02-29", "2024-02-30"),
+            ("$localtime", "21:40", "21:40:00"),
+            ("$time", "21:40-01:30", "21:40"),
+            ("$localdatetime", "2015-07-21T21:40", "20150721T21:40"),
+            ("$duration", "P1Y2M-3DT4.5S", "P14M"),
+        ] {
+            let wire = |value| {
+                let json = format!(r#"{{"{tag}":"{value}"}}"#);
+                argument(&parse_json(&json, 4, 64).unwrap()).unwrap()
+            };
+            let valid = wire(canonical);
+            let bound = parameters(&[("t".into(), valid.clone())], None).unwrap();
+            let Some(GqlParameterValue::Scalar(scalar)) = bound.get("t") else {
+                panic!("a tagged temporal must bind as a scalar");
+            };
+            assert_eq!(scalar_value(scalar.value()), valid);
+            let nested = WireValue::List(vec![WireValue::Map(vec![(
+                "when".into(),
+                wire(invalid),
+            )])]);
+            let rejected = parameters(&[("events".into(), nested)], None).unwrap_err();
+            assert_eq!(rejected.parameter, "events");
+        }
+    }
+
+    #[test]
     fn arguments_without_a_parameter_type_are_refused_by_name() {
         let error = parameters(&[("who".into(), WireValue::Vertex(1))], None).unwrap_err();
         assert_eq!(error.parameter, "who");
