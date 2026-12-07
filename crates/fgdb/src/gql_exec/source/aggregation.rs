@@ -152,35 +152,16 @@ fn scan_or_count_labels(
         })
     })?;
     let records = usage.snapshot_records();
-    let mut remaining = usage.remaining(policy);
+    let remaining = usage.remaining(policy);
     if let Some(count) = count {
         // The stream compiler already proved every output scan-local.
         let result =
             cx.with_restriction(|| count.execute_governed(records, remaining, || cx.checkpoint()));
         return usage.finish(policy, result);
     }
-    if let Some(limit) = policy.rows.max_snapshot_records() {
-        let left = limit - records;
-        remaining.rows = match policy.rows.max_result_rows() {
-            Some(rows) => fgdb_gql::GqlExecutionBudget::new(left, rows),
-            None => fgdb_gql::GqlExecutionBudget::snapshot_records(left),
-        };
-    }
-    let result = match execute_scan(view, cx, plan, as_of, remaining) {
-        Ok(mut execution) => {
-            execution.rows.snapshot_records += records;
-            Ok(execution)
-        }
-        Err(GqlQueryError::Rows(mut error))
-            if error.dimension == GqlBudgetDimension::SnapshotRecords =>
-        {
-            error.limit += records;
-            error.observed += records;
-            Err(GqlQueryError::Rows(error))
-        }
-        Err(error) => Err(error),
-    };
-    usage.finish(policy, result)
+    usage.run_after_probe(policy, |remaining| {
+        execute_scan(view, cx, plan, as_of, remaining)
+    })
 }
 
 // The ordinary read surface can consume a pull aggregate without materializing
@@ -293,7 +274,9 @@ fn execute_at<R: GqlSnapshotReader + ?Sized, C>(
             label_builder = snapshot.exact_counts.label_builder();
         }
         rebuild_edges = source == Some(GraphCountSource::Edges);
-        if (source.is_some() || aggregate.can_count_relation_alternation())
+        if (source.is_some()
+            || aggregate.can_count_relation_alternation()
+            || aggregate.counts_edge_identities_and_orientations())
             && matches!(
                 aggregate.input_pattern().plan().operators().first(),
                 Some(fgdb_gql::algebra::GlaOperator::ScanEdges {

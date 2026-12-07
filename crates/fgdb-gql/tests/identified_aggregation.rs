@@ -466,3 +466,118 @@ fn empty_identified_source_keeps_keyless_zero_and_keyed_absence() {
         }
     }
 }
+
+#[test]
+fn undirected_distinct_and_occurrence_counts_use_their_own_exact_populations() {
+    use fgdb_gql::{
+        GqlParameters, GraphCountSource, GraphSymbol, GraphSymbolKind, PreparedGraphAggregateText,
+    };
+    let s = RelationId(2);
+    let edges = [
+        (EId(0), VERTICES[0], R, VERTICES[1]),
+        (EId(u128::MAX), VERTICES[0], R, VERTICES[1]),
+        (EId(8), VERTICES[1], R, VERTICES[0]),
+        (EId(9), VERTICES[1], R, VERTICES[1]),
+        (EId(10), VERTICES[2], s, VERTICES[0]),
+    ];
+    for (selector, physical, oriented, types) in [
+        (":R", 4, 7, 1),
+        (":S|R|S", 5, 9, 2),
+        ("", 5, 9, 1),
+        (":T", 0, 0, 1),
+    ] {
+        for (projection, expected, populations) in [
+            ("COUNT(DISTINCT r) AS n", vec![physical], 1),
+            (
+                "COUNT(r) AS n, COUNT(DISTINCT r) AS unique_edges, COUNT(a) AS present",
+                vec![oriented, physical, oriented],
+                2,
+            ),
+            (
+                "COUNT(DISTINCT r) AS unique_edges, COUNT(*) AS n",
+                vec![physical, oriented],
+                2,
+            ),
+        ] {
+            let text = format!("MATCH (a)-[r{selector}]-(b) RETURN {projection}");
+            let q = PreparedGraphAggregateText::prepare(&text, |kind, name| {
+                (kind == GraphSymbolKind::Relation).then(|| {
+                    GraphSymbol::Relation(match name {
+                        "R" => R,
+                        "S" => s,
+                        _ => RelationId(3),
+                    })
+                })
+            })
+            .unwrap()
+            .bind_parameters(&GqlParameters::new())
+            .unwrap();
+            assert!(q.count_summary_source().is_none());
+            let mut lookups = 0;
+            let count = q
+                .prepare_count_metadata_with_universal_labels(|source| {
+                    lookups += 1;
+                    let n = edges
+                        .iter()
+                        .map(|&(_, from, rel, to)| match source {
+                            GraphCountSource::Edges => 1,
+                            GraphCountSource::Relation(wanted) => u64::from(rel == wanted),
+                            GraphCountSource::UndirectedEdges => 1 + u64::from(from != to),
+                            GraphCountSource::UndirectedRelation(wanted) if rel == wanted => {
+                                1 + u64::from(from != to)
+                            }
+                            GraphCountSource::UndirectedRelation(_) => 0,
+                            _ => panic!("unexpected vertex lookup {source:?}"),
+                        })
+                        .sum();
+                    Ok::<_, ()>(Some(n))
+                })
+                .unwrap()
+                .expect(&text);
+            assert_eq!(lookups, types * populations, "{text}");
+            let result = count
+                .execute_governed::<(), ()>(lookups, wide(), || Ok(()))
+                .unwrap();
+            let eager = q
+                .execute_governed_with_identified_properties(
+                    8,
+                    VERTICES,
+                    edges,
+                    matches,
+                    |_, _| Ok(None),
+                    wide(),
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap();
+            assert_eq!(result.value, eager.value, "{text}");
+            assert_eq!(
+                result.value[0]
+                    .values()
+                    .iter()
+                    .map(|v| v.as_count().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+            if populations == 2 {
+                assert!(q.count_metadata_source().is_none());
+                assert!(
+                    q.prepare_count_metadata(GraphCountSource::UndirectedEdges, oriented)
+                        .is_none()
+                );
+                for (rows, ids) in [(Some(2), None), (Some(1), Some(2)), (Some(5), Some(2))] {
+                    assert!(
+                        q.prepare_count_metadata_with_universal_labels(|source| {
+                            Ok::<_, ()>(match source {
+                                GraphCountSource::Relation(_) | GraphCountSource::Edges => ids,
+                                _ => rows,
+                            })
+                        })
+                        .unwrap()
+                        .is_none()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -690,6 +690,12 @@ fn identity_counts_use_exact_metadata_and_preserve_historical_multiplicity() {
                 3,
                 4,
             ),
+            ("MATCH (a)-[r]-(b) RETURN COUNT(DISTINCT r) AS total", 4, 4),
+            (
+                "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS total",
+                3,
+                4,
+            ),
             ("MATCH (a)-[r]->(b) RETURN COUNT(r) AS total", 4, 4),
             ("MATCH (a)-[r]->(b) RETURN COUNT(DISTINCT r) AS total", 4, 4),
             ("MATCH (a)-[:R]->(b) RETURN COUNT(b) AS total", 3, 4),

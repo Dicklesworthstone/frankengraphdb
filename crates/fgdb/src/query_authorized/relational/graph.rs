@@ -71,8 +71,9 @@ pub(super) fn graph_execution_at<Clock: FnMut() -> u64>(
         || (at == snapshot.frontier
             && scope.sees_all_incidence()
             && scope.sees_all_fields()
-            && snapshot.exact_counts.has_relation_counts()
-            && query.can_count_relation_alternation())
+            && (query.counts_edge_identities_and_orientations()
+                || (snapshot.exact_counts.has_relation_counts()
+                    && query.can_count_relation_alternation())))
     {
         visit_at(
             snapshot,
@@ -401,16 +402,17 @@ fn visit_at<Clock: FnMut() -> u64>(
             // scoped, historical or cold fallback still needs real EIds and
             // the original materialized source. Never feed its capture a
             // topology-only triple visitor or widen a scoped population.
-            let result = materialize_at(
-                snapshot,
-                at,
-                query,
-                scope,
-                execution,
-                element_failure,
-                usage.remaining(policy),
-            );
-            return usage.finish(policy, result);
+            return usage.run_after_probe(policy, |remaining| {
+                materialize_at(
+                    snapshot,
+                    at,
+                    query,
+                    scope,
+                    execution,
+                    element_failure,
+                    remaining,
+                )
+            });
         }
         // A graph aggregate reads its edges as triples alone.
         let mut tables = Tables::admit(

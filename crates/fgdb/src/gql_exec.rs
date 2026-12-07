@@ -1078,6 +1078,40 @@ impl AdmissionUsage {
         policy.evaluator.max_scratch_entries -= self.scratch_entries;
         policy
     }
+    /// Run a fresh source after an inconclusive metadata probe. Its record
+    /// budget and observed totals include every lookup already completed.
+    pub(crate) fn run_after_probe<E, C, Row>(
+        self,
+        policy: fgdb_gql::GqlQueryPolicy,
+        run: impl FnOnce(
+            fgdb_gql::GqlQueryPolicy,
+        ) -> Result<fgdb_gql::GqlQueryExecution<Row>, fgdb_gql::GqlQueryError<E, C>>,
+    ) -> Result<fgdb_gql::GqlQueryExecution<Row>, fgdb_gql::GqlQueryError<E, C>> {
+        let records = self.snapshot_records();
+        let mut remaining = self.remaining(policy);
+        if let Some(limit) = policy.rows.max_snapshot_records() {
+            let left = limit - records;
+            remaining.rows = match policy.rows.max_result_rows() {
+                Some(rows) => fgdb_gql::GqlExecutionBudget::new(left, rows),
+                None => fgdb_gql::GqlExecutionBudget::snapshot_records(left),
+            };
+        }
+        let result = match run(remaining) {
+            Ok(mut execution) => {
+                execution.rows.snapshot_records += records;
+                Ok(execution)
+            }
+            Err(fgdb_gql::GqlQueryError::Rows(mut error))
+                if error.dimension == fgdb_gql::GqlBudgetDimension::SnapshotRecords =>
+            {
+                error.limit += records;
+                error.observed += records;
+                Err(fgdb_gql::GqlQueryError::Rows(error))
+            }
+            Err(error) => Err(error),
+        };
+        self.finish(policy, result)
+    }
     pub(crate) fn finish<E, C, Row>(
         self,
         policy: fgdb_gql::GqlQueryPolicy,

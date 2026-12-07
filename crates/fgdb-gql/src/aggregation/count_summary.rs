@@ -4,7 +4,7 @@
 //! a cached result. Source admission stays the host's responsibility. Only
 //! filterless inputs or predicates with metadata-proven populations qualify.
 //! Exact metadata also admits COUNT of a proven nonnull vertex or edge identity,
-//! and DISTINCT when that identity occurs exactly once in the admitted source.
+//! and DISTINCT when its exact identity population is known.
 //! Property values, nullable bindings and repeated endpoints need real input.
 //! The scan-summary path preserves the original evaluator event order. An
 //! exact-metadata input spends only its own lookup and finalization work.
@@ -50,12 +50,57 @@ impl CountInput {
             Self::Alternatives(_, _) | Self::LabelIntersection => None,
         }
     }
+    /// Collapse the two orientations of each non-loop edge to its one EId.
+    fn edge_identities(self) -> Option<Self> {
+        match self {
+            Self::Single(GraphCountSource::UndirectedEdges) => {
+                Some(Self::Single(GraphCountSource::Edges))
+            }
+            Self::Single(GraphCountSource::UndirectedRelation(r)) => {
+                Some(Self::Single(GraphCountSource::Relation(r)))
+            }
+            Self::Alternatives(set, GlaDirection::Undirected) => {
+                Some(Self::Alternatives(set, GlaDirection::Forward))
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup<E>(
+        self,
+        lookup: &mut impl FnMut(GraphCountSource) -> Result<Option<u64>, E>,
+    ) -> Result<Option<u64>, E> {
+        match self {
+            Self::Single(source) => lookup(source),
+            Self::Alternatives(set, direction) => {
+                // Each identity belongs to one sorted, deduplicated type.
+                let mut total = 0_u64;
+                for &relation in set.relations() {
+                    let source = if direction == GlaDirection::Undirected {
+                        GraphCountSource::UndirectedRelation(relation)
+                    } else {
+                        GraphCountSource::Relation(relation)
+                    };
+                    let Some(count) = lookup(source)? else {
+                        return Ok(None);
+                    };
+                    let Some(next) = total.checked_add(count) else {
+                        return Ok(None);
+                    };
+                    total = next;
+                }
+                Ok(Some(total))
+            }
+            Self::LabelIntersection => unreachable!("label overlap needs its separate proof"),
+        }
+    }
 }
 
 struct Shape {
     source: CountInput,
     columns: usize,
     universal_endpoint_labels: bool,
+    distinct_edges: Option<CountInput>,
 }
 
 /// A source summary bound to one checked aggregate definition. It borrows
@@ -66,6 +111,7 @@ pub struct PreparedGraphCount<'query> {
     shape: Shape,
     examined: u64,
     matching: u64,
+    distinct_edges: Option<u64>,
     metadata: bool,
 }
 
@@ -125,7 +171,7 @@ impl PreparedGraphAggregate {
             _ => return None,
         };
         let mut columns = None;
-        let mut unique_columns = Vec::new();
+        let mut distinct_countable = Vec::new();
         let mut edge_captures = Vec::new();
         let mut universal_endpoint_labels = false;
         for operator in &operators[1..] {
@@ -199,7 +245,7 @@ impl PreparedGraphAggregate {
                         }) =>
                 {
                     columns = Some(output.len());
-                    unique_columns = output
+                    distinct_countable = output
                         .iter()
                         .map(|column| match column {
                             // A vertex scan visits each identity once, even
@@ -209,7 +255,7 @@ impl PreparedGraphAggregate {
                             ValueProjection::Vertex { .. } => slots == 1,
                             // Directed roots visit each EId once. Undirected
                             // roots repeat a non-loop EId in both orientations.
-                            ValueProjection::Path { .. } => !undirected,
+                            ValueProjection::Path { .. } => true,
                             _ => false,
                         })
                         .collect();
@@ -236,7 +282,7 @@ impl PreparedGraphAggregate {
             ) && aggregate.column.is_none_or(|column| {
                 column >= columns
                     || (aggregate.function == GraphAggregateFunction::CountDistinct
-                        && !unique_columns[column])
+                        && !distinct_countable[column])
             })
         }) {
             return None;
@@ -247,10 +293,32 @@ impl PreparedGraphAggregate {
         if universal_endpoint_labels && !edge_captures.is_empty() {
             return None;
         }
+        // On an undirected root, a distinct edge count uses the physical EId
+        // population. Its accompanying non-distinct counts use oriented rows.
+        // Distinct endpoints were excluded above: neither statistic counts them.
+        let mut distinct_edges = None;
+        if undirected
+            && self
+                .aggregates
+                .iter()
+                .any(|a| a.function == GraphAggregateFunction::CountDistinct)
+        {
+            let identities = source.edge_identities()?;
+            if self
+                .aggregates
+                .iter()
+                .all(|a| a.function == GraphAggregateFunction::CountDistinct)
+            {
+                source = identities;
+            } else {
+                distinct_edges = Some(identities);
+            }
+        }
         Some(Shape {
             source,
             columns,
             universal_endpoint_labels,
+            distinct_edges,
         })
     }
 
@@ -276,13 +344,14 @@ impl PreparedGraphAggregate {
     /// either edge endpoint, or the captured one-hop edge is equivalent to
     /// COUNT(*) because each admitted occurrence has that identity. DISTINCT
     /// also qualifies for the root vertex or a directed captured edge, whose
-    /// identities are unique per occurrence. Repeated endpoints and undirected
-    /// relationship captures require their ordinary DISTINCT evaluation.
+    /// identities are unique per occurrence. An undirected DISTINCT edge count uses the physical edge population.
+    /// Mixed distinct/non-distinct undirected counts require two lookups.
     /// Multiple labels, property predicates and label-filtered edge counts
     /// need additional proofs of their intersection's size.
     #[must_use]
     pub fn count_metadata_source(&self) -> Option<GraphCountSource> {
         self.count_shape(true)
+            .filter(|shape| shape.distinct_edges.is_none())
             .and_then(|shape| shape.source.single())
     }
 
@@ -307,6 +376,14 @@ impl PreparedGraphAggregate {
                 ..
             })
         ) && self.count_shape(true).is_some()
+    }
+
+    /// A mixed undirected count needs both the number of oriented bindings
+    /// and the number of physical relationships from the same snapshot.
+    #[must_use]
+    pub fn counts_edge_identities_and_orientations(&self) -> bool {
+        self.count_shape(true)
+            .is_some_and(|shape| shape.distinct_edges.is_some())
     }
 
     /// Whether exact per-label populations may prove a vertex conjunction.
@@ -354,6 +431,7 @@ impl PreparedGraphAggregate {
             shape,
             examined,
             matching,
+            distinct_edges: None,
             metadata: false,
         })
     }
@@ -371,13 +449,16 @@ impl PreparedGraphAggregate {
         matching: u64,
     ) -> Option<PreparedGraphCount<'_>> {
         let shape = self.count_shape(true)?;
-        (shape.source.single() == Some(source)).then_some(PreparedGraphCount {
-            query: self,
-            shape,
-            examined: 0,
-            matching,
-            metadata: true,
-        })
+        (shape.distinct_edges.is_none() && shape.source.single() == Some(source)).then_some(
+            PreparedGraphCount {
+                query: self,
+                shape,
+                examined: 0,
+                matching,
+                distinct_edges: None,
+                metadata: true,
+            },
+        )
     }
 
     /// Bind exact current-generation counts, summing disjoint relation
@@ -398,12 +479,6 @@ impl PreparedGraphAggregate {
             return Ok(None);
         };
         let matching = match shape.source {
-            CountInput::Single(source) => {
-                let Some(count) = lookup(source)? else {
-                    return Ok(None);
-                };
-                count
-            }
             CountInput::LabelIntersection => {
                 let Some(vertices) = lookup(GraphCountSource::Vertices)? else {
                     return Ok(None);
@@ -443,28 +518,25 @@ impl PreparedGraphAggregate {
                 }
                 size
             }
-            CountInput::Alternatives(set, direction) => {
-                // Every edge has exactly one relation. The selector has
-                // already sorted and deduplicated its members; charge and
-                // witness each required lookup, including zero populations.
-                let mut total = 0_u64;
-                for &relation in set.relations() {
-                    let source = if direction == GlaDirection::Undirected {
-                        GraphCountSource::UndirectedRelation(relation)
-                    } else {
-                        GraphCountSource::Relation(relation)
-                    };
-                    let Some(count) = lookup(source)? else {
-                        return Ok(None);
-                    };
-                    let Some(next) = total.checked_add(count) else {
-                        // Inconsistent metadata cannot prove a cardinality.
-                        return Ok(None);
-                    };
-                    total = next;
-                }
-                total
+            source => {
+                let Some(count) = source.lookup(&mut lookup)? else {
+                    return Ok(None);
+                };
+                count
             }
+        };
+        let distinct_edges = if let Some(source) = shape.distinct_edges {
+            let Some(identities) = source.lookup(&mut lookup)? else {
+                return Ok(None);
+            };
+            // Each EId contributes one or two bindings. Do not multiply at
+            // u64's upper bound, or accept inconsistent host populations.
+            if identities > matching || matching - identities > identities {
+                return Ok(None);
+            }
+            Some(identities)
+        } else {
+            None
         };
         if shape.universal_endpoint_labels {
             let Some(vertices) = lookup(GraphCountSource::Vertices)? else {
@@ -488,6 +560,7 @@ impl PreparedGraphAggregate {
             shape,
             examined: 0,
             matching,
+            distinct_edges,
             metadata: true,
         }))
     }
@@ -581,7 +654,7 @@ impl PreparedGraphCount<'_> {
             }
         };
         let visited = charges.work(work).map(|()| {
-            for cell in &mut state {
+            for (cell, aggregate) in state.iter_mut().zip(&self.query.aggregates) {
                 // A checked unique identity count needs no retained set.
                 // Count is also the ordinary finalized representation of a
                 // DISTINCT count; output expressions and HAVING still run
@@ -590,7 +663,12 @@ impl PreparedGraphCount<'_> {
                     cell,
                     Accumulator::Count(_) | Accumulator::Distinct(_)
                 ));
-                *cell = Accumulator::Count(self.matching);
+                let count = if aggregate.function == GraphAggregateFunction::CountDistinct {
+                    self.distinct_edges.unwrap_or(self.matching)
+                } else {
+                    self.matching
+                };
+                *cell = Accumulator::Count(count);
             }
         });
         let finished = visited.and_then(|()| {

@@ -703,7 +703,7 @@ fn wildcard_directed_counts_admit_only_exact_metadata() {
         }
     }
     for text in [
-        "MATCH (a)-[r]-(b) RETURN COUNT(DISTINCT r) AS n",
+        "MATCH (a)-[r]-(b) RETURN COUNT(DISTINCT a) AS n",
         "MATCH (a)-[:R|S]->(b) RETURN COUNT(*) AS n",
         "MATCH (a)-[r]->(b:L) RETURN COUNT(*) AS n",
         "MATCH (a)-[r]->(b) WHERE a.p IS NULL RETURN COUNT(*) AS n",
@@ -799,7 +799,7 @@ fn relation_alternations_sum_each_disjoint_population_once() {
         assert!(matches!(failure, Err("cancelled")));
     }
     for text in [
-        "MATCH (a)-[r:R|S]-(b) RETURN COUNT(DISTINCT r) AS n",
+        "MATCH (a)-[r:R|S]-(b) RETURN COUNT(DISTINCT b) AS n",
         "MATCH (a)-[:R|S]->(b) RETURN COUNT(DISTINCT a) AS n",
         "MATCH (a)-[e:R|S]->(b) RETURN COUNT(e.p) AS n",
         "MATCH (a)-[:R|S]->(a) RETURN COUNT(*) AS n",
@@ -820,6 +820,10 @@ fn relation_alternations_sum_each_disjoint_population_once() {
 #[test]
 fn identity_counts_require_a_proven_nonnull_occurrence() {
     for (text, source) in [
+        (
+            "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n",
+            GraphCountSource::Relation(RelationId(1)),
+        ),
         ("MATCH (n) RETURN COUNT(n) AS n", GraphCountSource::Vertices),
         (
             "MATCH (n) RETURN COUNT(DISTINCT n) AS n, COUNT(n) AS m, COUNT(*) AS k",
@@ -888,7 +892,6 @@ fn identity_counts_require_a_proven_nonnull_occurrence() {
         "MATCH (a)-[r:R]->(b) RETURN COUNT(DISTINCT b) AS n",
         "MATCH (a)-[r:R]->(b) RETURN COUNT(DISTINCT r) AS n, COUNT(DISTINCT b) AS m",
         "MATCH (a)-[r:R]->(a) RETURN COUNT(r) AS n",
-        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n",
         "MATCH (a:L)-[r:R]->(b) RETURN COUNT(r) AS n",
         "MATCH (a)-[r:R]->(b)-[:R]->(c) RETURN COUNT(r) AS n",
         "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) RETURN COUNT(r) AS n",
@@ -1021,8 +1024,7 @@ fn undirected_metadata_matches_independently_enumerated_orientations() {
         }
     }
     for text in [
-        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n",
-        "MATCH (a)-[r:R]-(b) RETURN COUNT(r) AS n, COUNT(DISTINCT r) AS m",
+        "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT r) AS n, COUNT(DISTINCT b) AS m",
         "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT a) AS n",
         "MATCH (a)-[r:R]-(b) RETURN COUNT(DISTINCT b) AS n",
         "MATCH (a)-[r:R]-(a) RETURN COUNT(*) AS n",
