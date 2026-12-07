@@ -305,6 +305,69 @@ fn origin_and_catalog_complete_cuts_reopen_without_source_or_writer_release() {
 }
 
 #[test]
+fn restore_assembles_a_pinned_cut_from_complementary_read_only_archives() {
+    let ((), report) = run_async_under_lab(0xbac0_0233, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let cx = contexts.commit();
+        let repl = contexts.repl();
+        for encoded in [false, true] {
+            let parent = scratch("complementary-restore");
+            let source = parent.join("source");
+            let first = parent.join("first");
+            let second = parent.join("second");
+            let keys = if encoded { keys().with_default_strata_ecs() } else { keys() };
+            let fixture = fixture(&cx, &source, keys.clone()).await;
+            for archive in [&first, &second] {
+                Database::backup_history_through(&cx, &source, archive, keys.clone(), fixture.early.cut)
+                    .await.unwrap();
+            }
+            let cut = (std::num::NonZeroU64::new(fixture.early.cut.0.0).unwrap(), fixture.early.cut.1);
+            let catalog_path = fixture.db.store.path(fixture.first_catalog);
+            let catalog = catalog_path.strip_prefix(&source).unwrap();
+            let transition_path = fixture.db.store.path(fixture.first_transition);
+            let transition = transition_path.strip_prefix(&source).unwrap();
+            drop(fixture.db);
+            // Neither archive covers the whole cut. Their journals have no authority.
+            std::fs::rename(first.join("commits.log"), first.join("unused-journal")).unwrap();
+            std::fs::write(second.join("commits.log"), b"unrelated journal").unwrap();
+            std::fs::rename(source.join("manifest.root"), parent.join("lost-root")).unwrap();
+            std::fs::rename(source.join("strata-blocks"), parent.join("lost-strata")).unwrap();
+            std::fs::write(first.join(transition), b"wrong transition").unwrap();
+            std::fs::write(second.join(catalog), b"wrong catalog").unwrap();
+            let objects: Vec<_> = std::fs::read_dir(first.join("capsules")).unwrap()
+                .map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(objects.len(), 2);
+            for (index, object) in objects.iter().enumerate() {
+                std::fs::write(source.join("capsules").join(object), b"damaged").unwrap();
+                let broken = if index == 0 { &first } else { &second };
+                std::fs::write(broken.join("capsules").join(object), b"wrong object").unwrap();
+            }
+            let images = [inventory(&source), inventory(&first), inventory(&second)];
+            let others = [second.clone()];
+            let donors = CapsuleDonors::with_fallbacks(&first, &others).unwrap();
+            for (name, expected, inputs) in [
+                ("insufficient", cut.1, CapsuleDonors::new(&first)),
+                ("wrong-tip", Digest([0; 32]), donors),
+            ] {
+                let destination = parent.join(name);
+                assert!(Database::restore_history_with_donors(
+                    &cx, &repl, &source, &destination, keys.clone(), (cut.0, expected), inputs,
+                ).await.is_err());
+                assert!(!destination.join("commits.log").exists());
+            }
+            let destination = parent.join("restored");
+            assert_eq!(Database::restore_history_with_donors(
+                &cx, &repl, &source, &destination, keys.clone(), cut, donors,
+            ).await.unwrap(), cut.1);
+            let restored = Database::open(&cx, &destination, keys).await.unwrap();
+            fixture.early.assert_database(&restored);
+            assert_eq!([inventory(&source), inventory(&first), inventory(&second)], images);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn archive_donors_restore_only_missing_committed_schema_objects() {
     let ((), report) = run_async_under_lab(0xbac0_0022, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

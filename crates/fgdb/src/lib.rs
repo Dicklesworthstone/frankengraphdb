@@ -6908,6 +6908,17 @@ async fn require_database_dir<V: Vfs>(
     vfs: &V,
     path: &Path,
 ) -> Result<(), OpenError> {
+    check_database_directory(cx, vfs, path, false).await
+}
+
+// Offline restoration can recover a missing capsule directory from donors.
+// Both profiles still refuse symlinked or non-directory inputs.
+async fn check_database_directory<V: Vfs>(
+    cx: &CommitCx,
+    vfs: &V,
+    path: &Path,
+    allow_missing_capsules: bool,
+) -> Result<(), OpenError> {
     match cx.with_restriction_async(vfs.symlink_metadata(path)).await {
         Ok(metadata) if !metadata.file_type().is_dir() => {
             return Err(OpenError::NotADirectory {
@@ -6932,6 +6943,9 @@ async fn require_database_dir<V: Vfs>(
             path: path.to_path_buf(),
             missing: CAPSULE_DIR,
         }),
+        Err(error) if allow_missing_capsules && error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(OpenError::NotADatabase {
                 path: path.to_path_buf(),

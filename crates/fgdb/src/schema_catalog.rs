@@ -16,7 +16,7 @@ use fgdb_strata::catalog::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-/// Available only within the full, lease-owning replay of a configured donor recovery.
+/// Mounted immutable sources for an explicitly configured recovery or fresh restore.
 #[derive(Clone, Copy)]
 pub(super) struct ArchiveDonors<'a> {
     pub(super) repl: &'a fgdb_types::ReplCx,
@@ -38,10 +38,20 @@ async fn recover_missing<'a, T, F: std::future::Future<Output = Result<T, StoreE
     if !matches!(&local_error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return Err(local_error);
     }
+    read_archive_fallback(local_error, archives, read)
+        .await
+        .map(|object| (object, true))
+}
+
+pub(super) async fn read_archive_fallback<'a, T, F: std::future::Future<Output = Result<T, StoreError>>>(
+    local_error: StoreError,
+    archives: ArchiveDonors<'a>,
+    read: impl Fn(&'a fgdb_types::ReplCx, &'a Path) -> F,
+) -> Result<T, StoreError> {
     let mut first = None;
     for &directory in archives.directories {
         match read(archives.repl, directory).await {
-            Ok(object) => return Ok((object, true)),
+            Ok(object) => return Ok(object),
             Err(error) if unavailable_archive_object(&error) => {
                 first.get_or_insert(error);
             }
@@ -51,7 +61,7 @@ async fn recover_missing<'a, T, F: std::future::Future<Output = Result<T, StoreE
     Err(first.unwrap_or(local_error))
 }
 
-fn unavailable_archive_object(error: &StoreError) -> bool {
+pub(super) fn unavailable_archive_object(error: &StoreError) -> bool {
     use fgdb_strata::store::ExtentError;
     match error {
         StoreError::Io(error) => fgdb_chronicle::commit::donor::retry_donor_read(error),

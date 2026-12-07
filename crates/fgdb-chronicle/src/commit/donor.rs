@@ -115,7 +115,7 @@ pub fn retry_donor_read(error: &std::io::Error) -> bool {
     )
 }
 
-fn source_failure(error: &CapsuleError) -> bool {
+pub(super) fn source_failure(error: &CapsuleError) -> bool {
     match error {
         CapsuleError::Io(error) => retry_donor_read(error),
         CapsuleError::AllocationFailed

@@ -1,5 +1,6 @@
 //! Standalone Chronicle history backups at an independently identified marker.
 
+use super::donor::{CapsuleDonors, retry_donor_read};
 use super::verify::{HistoryFrames, HistoryVerificationError};
 use super::{
     CAPSULE_DIR, COMMIT_LOG_NAME, CapsuleKeys, CommitCoordinator, CommitError, OpenOptions,
@@ -11,7 +12,7 @@ use crate::transfer::VerifiedObject;
 use asupersync::fs::{Vfs, VfsFile};
 use asupersync::io::AsyncWriteExt;
 use fgdb_crypto::Digest;
-use fgdb_types::{CommitCx, CommitSeq, MarkerRef, ObjectId};
+use fgdb_types::{CommitCx, CommitSeq, MarkerRef, ObjectId, ReplCx};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -133,6 +134,7 @@ pub struct PreparedHistoryBackup<'a, V: Vfs> {
     vfs: &'a V,
     keys: &'a CapsuleKeys,
     destination: PathBuf,
+    recovery_sources: Vec<PathBuf>,
     pending: PathBuf,
     through: CommitSeq,
     chain_hash: Digest,
@@ -149,6 +151,12 @@ impl<V: Vfs> PreparedHistoryBackup<'_, V> {
     /// the archive journal is made visible.
     pub fn destination(&self) -> &Path {
         &self.destination
+    }
+
+    /// Canonical mounted object sources in lookup order for this restore.
+    /// Empty for ordinary backups.
+    pub fn recovery_sources(&self) -> &[PathBuf] {
+        &self.recovery_sources
     }
 
     /// Read one independently authenticated copied capsule in commit order.
@@ -413,6 +421,25 @@ impl<V: Vfs> CommitCoordinator<V> {
         cut: (CommitSeq, Digest),
         template_digest: fn(&[u8]) -> Digest,
     ) -> Result<PreparedHistoryBackup<'a, V>, HistoryBackupFailure> {
+        Self::prepare_history_copy_from_sources(
+            cx, vfs, source, destination, keys, cut, template_digest, None,
+        )
+        .await
+    }
+
+    /// Stage an exact source journal prefix, optionally reading named capsule
+    /// objects from mounted archives under the replication context. The journal
+    /// becomes publishable only after the full source cut and copy verify.
+    pub async fn prepare_history_copy_from_sources<'a>(
+        cx: &CommitCx,
+        vfs: &'a V,
+        source: &Path,
+        destination: &Path,
+        keys: &'a CapsuleKeys,
+        cut: (CommitSeq, Digest),
+        template_digest: fn(&[u8]) -> Digest,
+        donors: Option<(&ReplCx, CapsuleDonors<'_>)>,
+    ) -> Result<PreparedHistoryBackup<'a, V>, HistoryBackupFailure> {
         cx.with_restriction_async(async {
             scan_checkpoint(cx).map_err(interrupted)?;
             if cut.0 == CommitSeq::ORIGIN && cut.1 != crate::marker::CHAIN_ORIGIN {
@@ -434,6 +461,23 @@ impl<V: Vfs> CommitCoordinator<V> {
                     io::ErrorKind::InvalidInput,
                     "backup destination must be outside the source database",
                 )));
+            }
+            let mut donor_directories = Vec::new();
+            if let Some((repl, donors)) = donors {
+                for directory in donors.directories() {
+                    let donor = match repl.with_restriction_async(vfs.canonicalize(directory)).await {
+                        Ok(path) => path,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(destination_io(error)),
+                    };
+                    if source == donor || parent.starts_with(&donor) || donor_directories.contains(&donor) {
+                        return Err(destination_io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "restore requires distinct sources and a destination outside every donor",
+                        )));
+                    }
+                    donor_directories.push(donor);
+                }
             }
             let leaf = destination.file_name().ok_or_else(|| {
                 destination_io(io::Error::new(
@@ -474,7 +518,10 @@ impl<V: Vfs> CommitCoordinator<V> {
                         .await
                         .map_err(HistoryBackupFailure::Source)?;
                     archive
-                        .copy(cx, frame.seq, frame.capsule, frame.template_digest)
+                        .copy(
+                            cx, frame.seq, frame.capsule, frame.template_digest,
+                            donors.map(|(repl, _)| repl), &donor_directories,
+                        )
                         .await?;
                     journal_len = journal_len
                         .checked_add(frame.bytes.len() as u64)
@@ -523,11 +570,15 @@ impl<V: Vfs> CommitCoordinator<V> {
             } else {
                 None
             };
+            if donors.is_some() {
+                donor_directories.insert(0, source);
+            }
             Ok(PreparedHistoryBackup {
                 vfs,
                 keys,
                 destination,
                 pending,
+                recovery_sources: donor_directories,
                 through: cut.0,
                 chain_hash: hash,
                 journal_len,
@@ -549,16 +600,28 @@ struct CapsuleArchive<'a, V> {
     template_digest: fn(&[u8]) -> Digest,
 }
 
+fn retry_capsule_read(error: &HistoryBackupFailure) -> bool {
+    match error {
+        HistoryBackupFailure::Source(HistoryVerificationError::Capsule { source, .. }) => match source {
+            CommitError::Io(error) => retry_donor_read(error),
+            CommitError::Capsule(error) => super::donor::source_failure(error),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 impl<V: Vfs> CapsuleArchive<'_, V> {
-    async fn copy(
+    async fn read(
         &self,
         cx: &CommitCx,
+        directory: &Path,
         commit_seq: CommitSeq,
         object_id: ObjectId,
         expected_digest: Digest,
-    ) -> Result<(), HistoryBackupFailure> {
+    ) -> Result<Vec<u8>, HistoryBackupFailure> {
         let vfs = self.vfs;
-        let path = CommitCoordinator::<V>::capsule_path(self.source, object_id);
+        let path = CommitCoordinator::<V>::capsule_path(directory, object_id);
         let failure = |source| {
             HistoryBackupFailure::Source(HistoryVerificationError::Capsule {
                 commit_seq,
@@ -572,6 +635,14 @@ impl<V: Vfs> CapsuleArchive<'_, V> {
                 "backup capsule is not a regular file",
             )))
         };
+        if directory != self.source
+            && !vfs.symlink_metadata(&directory.join(CAPSULE_DIR)).await
+                .map_err(|e| failure(e.into()))?.file_type().is_dir()
+        {
+            return Err(failure(CommitError::Io(io::Error::new(
+                io::ErrorKind::InvalidData, "archive capsule directory is not a directory",
+            ))));
+        }
         if !vfs
             .symlink_metadata(&path)
             .await
@@ -606,7 +677,44 @@ impl<V: Vfs> CapsuleArchive<'_, V> {
                 },
             ));
         }
-        drop(object);
+        Ok(bytes)
+    }
+
+    async fn copy(
+        &self,
+        cx: &CommitCx,
+        commit_seq: CommitSeq,
+        object_id: ObjectId,
+        expected_digest: Digest,
+        repl: Option<&ReplCx>,
+        donors: &[PathBuf],
+    ) -> Result<(), HistoryBackupFailure> {
+        let vfs = self.vfs;
+        let local = self.read(cx, self.source, commit_seq, object_id, expected_digest).await;
+        let bytes = match (local, repl) {
+            (Err(first), Some(repl)) if retry_capsule_read(&first) => {
+                let checkpoint = || repl.checkpoint().map_err(|e| {
+                    interrupted(io::Error::new(io::ErrorKind::Interrupted, e).into())
+                });
+                let mut selected = Err(first);
+                for donor in donors {
+                    scan_checkpoint(cx).map_err(interrupted)?;
+                    checkpoint()?;
+                    match repl.with_restriction_async(
+                        self.read(cx, donor, commit_seq, object_id, expected_digest)
+                    ).await {
+                        Err(error) if retry_capsule_read(&error) => continue,
+                        result => {
+                            selected = result;
+                            break;
+                        }
+                    }
+                }
+                checkpoint()?;
+                selected?
+            }
+            (result, _) => result?,
+        };
         scan_checkpoint(cx).map_err(interrupted)?;
         let target = CommitCoordinator::<V>::capsule_path(self.destination, object_id);
         match vfs

@@ -9,13 +9,14 @@ use asupersync::fs::{UnixVfs, Vfs};
 use fgdb_chronicle::commit::backup::{
     HistoryBackupFailure, source_commit_requires_recovery, source_requires_recovery,
 };
+use fgdb_chronicle::commit::donor::CapsuleDonors;
 use fgdb_chronicle::commit::verify::HistoryVerificationError;
 use fgdb_chronicle::{CommitCoordinator, RootStore};
 use fgdb_crypto::Digest;
 use fgdb_delta_types::DeltaRow;
 use fgdb_strata::catalog::SchemaTransitionVersion;
 use fgdb_strata::store::{BlockStore, StoreError};
-use fgdb_types::{CommitCx, CommitSeq, MarkerRef};
+use fgdb_types::{CommitCx, CommitSeq, MarkerRef, ReplCx};
 use std::path::{Path, PathBuf};
 
 /// A completed native history archive at the captured branch marker.
@@ -377,6 +378,12 @@ fn source_store_requires_recovery(error: &StoreError) -> bool {
     }
 }
 
+enum HistoryCopySource<'a, V: Vfs> {
+    Published(BlockStore<V>),
+    Journal,
+    Mounted(&'a ReplCx, CapsuleDonors<'a>),
+}
+
 impl Database<UnixVfs> {
     /// Create an independently reopenable database at the exact trusted
     /// (sequence, chain commitment) cut. See backup_history_through_with_vfs
@@ -391,6 +398,29 @@ impl Database<UnixVfs> {
         Self::backup_history_through_with_vfs(cx, UnixVfs::new(), source, destination, keys, cut)
             .await
     }
+
+    /// Restore from the primary journal into a fresh database. Mounted archive
+    /// directories can supply named native capsules and loose schema objects.
+    /// Neither a donor journal nor a donor graph root is read.
+    pub async fn restore_history_with_donors(
+        cx: &CommitCx,
+        repl: &ReplCx,
+        source: &Path,
+        destination: &Path,
+        keys: DatabaseKeys,
+        cut: (std::num::NonZeroU64, Digest),
+        donors: CapsuleDonors<'_>,
+    ) -> Result<Digest, DatabaseBackupError> {
+        let vfs = UnixVfs::new();
+        crate::check_database_directory(cx, &vfs, source, true).await?;
+        Self::copy_committed_history(
+            cx, vfs, source, destination, keys, (CommitSeq(cut.0.get()), cut.1),
+            HistoryCopySource::Mounted(repl, donors),
+        )
+        .await
+        .map_err(DatabaseBackupFailure::into_error)
+    }
+
 }
 
 impl<V: Vfs + Clone> Database<V> {
@@ -537,7 +567,7 @@ impl<V: Vfs + Clone> Database<V> {
             destination.as_ref(),
             keys,
             (CommitSeq(cut.0.get()), cut.1),
-            None,
+            HistoryCopySource::Journal,
         )
         .await
         .map_err(DatabaseBackupFailure::into_error)
@@ -589,7 +619,7 @@ impl<V: Vfs + Clone> Database<V> {
             ));
         }
         drop(resolved);
-        Self::copy_committed_history(cx, vfs, source, destination, keys, cut, Some(source_store))
+        Self::copy_committed_history(cx, vfs, source, destination, keys, cut, HistoryCopySource::Published(source_store))
             .await
     }
 
@@ -600,10 +630,15 @@ impl<V: Vfs + Clone> Database<V> {
         destination: &Path,
         keys: DatabaseKeys,
         cut: (CommitSeq, Digest),
-        mut source_store: Option<BlockStore<V>>,
+        inputs: HistoryCopySource<'_, V>,
     ) -> Result<Digest, DatabaseBackupFailure> {
         let capsule_keys = keys.capsule_keys();
-        let mut archive = CommitCoordinator::prepare_history_backup_through_classified(
+        let (mut source_store, donors) = match inputs {
+            HistoryCopySource::Published(store) => (Some(store), None),
+            HistoryCopySource::Journal => (None, None),
+            HistoryCopySource::Mounted(repl, donors) => (None, Some((repl, donors))),
+        };
+        let mut archive = CommitCoordinator::prepare_history_copy_from_sources(
             cx,
             &vfs,
             source,
@@ -611,12 +646,20 @@ impl<V: Vfs + Clone> Database<V> {
             &capsule_keys,
             cut,
             crate::template_digest,
+            donors,
         )
         .await?;
         let destination = archive.destination().to_path_buf();
         let destination_store = crate::open_block_store(cx, &vfs, &destination, &keys)
             .await
             .map_err(DatabaseBackupFailure::destination)?;
+        let sources = archive.recovery_sources().to_vec();
+        let directories: Vec<_> = sources.iter().map(PathBuf::as_path).collect();
+        let mounted = donors.map(|(repl, _)| crate::schema_catalog::ArchiveDonors {
+            repl,
+            directories: &directories,
+        });
+        let mut tried_source_store = source_store.is_some();
         let mut schema = SchemaState::empty();
         let mut source_schema = SchemaState::empty();
         let mut predecessor: Option<MarkerRef> = None;
@@ -647,22 +690,19 @@ impl<V: Vfs + Clone> Database<V> {
                     if let DeltaRow::Schema { transition_oid, .. } = row {
                         // A graph-only disaster restore needs no source Strata
                         // directory. Open its catalog store on the first schema effect.
-                        if source_store.is_none() {
-                            source_store =
-                                crate::open_block_store_for_read(cx, &vfs, source, &keys, None)
-                                    .await
-                                    .map_err(DatabaseBackupFailure::source)?;
+                        if !tried_source_store {
+                            tried_source_store = true;
+                            match crate::open_block_store_for_read(cx, &vfs, source, &keys, None).await {
+                                Ok(store) => source_store = store,
+                                Err(error) if mounted.is_some() && source_open_requires_recovery(&error) => {}
+                                Err(error) => return Err(DatabaseBackupFailure::source(error)),
+                            }
                         }
-                        let store = source_store.as_ref().ok_or_else(|| {
-                            DatabaseBackupFailure::source(StoreError::Io(std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                "committed schema transition requires the source Strata object store",
-                            )))
-                        })?;
                         copy_schema_closure(
                             cx,
-                            store,
+                            source_store.as_ref(),
                             &destination_store,
+                            mounted,
                             SchemaTransitionVersion(*transition_oid),
                         )
                         .await?;
@@ -673,7 +713,7 @@ impl<V: Vfs + Clone> Database<V> {
             // failures cannot be mistaken for a broken live catalog. Both
             // auditors reuse authoritative recovery and retain only their
             // current catalog, never a history-sized catalog collection.
-            if let Some(store) = &source_store {
+            if mounted.is_none() && let Some(store) = &source_store {
                 source_schema
                     .audit_entries(cx, store, template.coordinate_entries(), predecessor)
                     .await
@@ -720,23 +760,51 @@ impl<V: Vfs + Clone> Database<V> {
     }
 }
 
+/// Preserve ordinary primary reads, including packed schema objects. Only
+/// retryable source errors can select an explicitly mounted archive.
+async fn restore_schema_object<'a, T, F: std::future::Future<Output = Result<T, StoreError>>>(
+    local: Result<T, StoreError>,
+    mounted: Option<crate::schema_catalog::ArchiveDonors<'a>>,
+    read: impl Fn(&'a ReplCx, &'a Path) -> F,
+) -> Result<T, DatabaseBackupFailure> {
+    match (local, mounted) {
+        (Err(error), Some(mounted)) if crate::schema_catalog::unavailable_archive_object(&error) => {
+            crate::schema_catalog::read_archive_fallback(error, mounted, read)
+                .await
+                .map_err(DatabaseBackupFailure::source)
+        }
+        (result, _) => result.map_err(DatabaseBackupFailure::source),
+    }
+}
+
 async fn copy_schema_closure<V: Vfs>(
     cx: &CommitCx,
-    source: &BlockStore<V>,
+    source: Option<&BlockStore<V>>,
     destination: &BlockStore<V>,
+    mounted: Option<crate::schema_catalog::ArchiveDonors<'_>>,
     version: SchemaTransitionVersion,
 ) -> Result<(), DatabaseBackupFailure> {
-    let transition = source
-        .get_schema_transition(cx, version)
-        .await
-        .map_err(DatabaseBackupFailure::source)?;
+    let missing = || StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "committed schema transition requires a retained Strata object",
+    ));
+    let local = match source {
+        Some(store) => store.get_schema_transition(cx, version).await,
+        None => Err(missing()),
+    };
+    let transition = restore_schema_object(local, mounted, |repl, directory| {
+        destination.read_archive_transition(repl, directory, version)
+    }).await?;
     for reference in transition.before.into_iter().chain([transition.after]) {
         cx.checkpoint()
             .map_err(DatabaseBackupFailure::interrupted)?;
-        let catalog = source
-            .get_catalog(cx, reference.root)
-            .await
-            .map_err(DatabaseBackupFailure::source)?;
+        let local = match source {
+            Some(store) => store.get_catalog(cx, reference.root).await,
+            None => Err(missing()),
+        };
+        let catalog = restore_schema_object(local, mounted, |repl, directory| {
+            destination.read_archive_catalog(repl, directory, reference.root)
+        }).await?;
         if destination
             .put_catalog(cx, &catalog)
             .await
