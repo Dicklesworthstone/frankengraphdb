@@ -172,7 +172,7 @@ impl EliasFano {
             });
         }
 
-        let (len_u64, len_rank) = preflight_entry_count(values.len())?;
+        let (len_u64, _) = preflight_entry_count(values.len())?;
 
         for (offset, pair) in values.windows(2).enumerate() {
             if pair[0] > pair[1] {
@@ -254,8 +254,28 @@ impl EliasFano {
             high_words[high_position / 64] |= 1_u64 << (high_position % 64);
         }
 
+        Self::from_validated_words(
+            values.len(),
+            max_value,
+            low_bits,
+            high_bit_len,
+            low_words,
+            high_words,
+        )
+    }
+
+    /// Finish a canonical payload whose geometry, padding, cardinality,
+    /// monotonicity and terminal maximum the caller has already checked.
+    pub(crate) fn from_validated_words(
+        len: usize,
+        max_value: u64,
+        low_bits: u8,
+        high_bit_len: usize,
+        low_words: Vec<u64>,
+        high_words: Vec<u64>,
+    ) -> Result<Self, EliasFanoError> {
         let mut high_word_ranks =
-            allocate_zeroed_u32(high_word_count, AllocationTarget::HighWordRanks)?;
+            allocate_zeroed_u32(high_words.len(), AllocationTarget::HighWordRanks)?;
         let mut cumulative_rank = 0_u32;
         for (rank, &word) in high_word_ranks.iter_mut().zip(&high_words) {
             cumulative_rank = cumulative_rank.checked_add(word.count_ones()).ok_or(
@@ -265,10 +285,10 @@ impl EliasFano {
             )?;
             *rank = cumulative_rank;
         }
-        debug_assert_eq!(cumulative_rank, len_rank);
+        debug_assert_eq!(cumulative_rank as usize, len);
 
         Ok(Self {
-            len: values.len(),
+            len,
             max_value,
             low_bits,
             low_words,

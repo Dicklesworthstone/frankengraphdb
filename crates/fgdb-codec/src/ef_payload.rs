@@ -7,7 +7,7 @@
 //! No object kind, codec registry number, checksum or authorization is assigned
 //! here. This is the payload seam, not an alternative Elias-Fano query engine.
 
-use crate::elias_fano::{EliasFano, EliasFanoError, EntryLimit};
+use crate::elias_fano::{EliasFano, EliasFanoError};
 use core::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,9 +193,19 @@ fn validate_padding(
     Ok(())
 }
 
-/// Decode canonical bytes under explicit bounds and rebuild the scalar select
-/// directory. Count, exact length, and padding are checked before materializing
-/// values. Corrupt high bits cannot request allocation beyond the framed count.
+fn copy_words(bytes: &[u8]) -> Result<Vec<u64>, EfPayloadError> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    debug_assert!(tail.is_empty());
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(words.len())
+        .map_err(|_| EfPayloadError::AllocationFailed)?;
+    result.extend(words.iter().copied().map(u64::from_le_bytes));
+    Ok(result)
+}
+
+/// Validate the canonical packed sequence in place, then retain its words and
+/// rebuild the scalar select directory. Decoding needs no unpacked offset array.
 pub fn decode(
     bytes: &[u8],
     count: usize,
@@ -211,17 +221,15 @@ pub fn decode(
     }
     validate_padding(bytes, 0, plan.low_bits, plan.low_words)?;
     validate_padding(bytes, plan.low_words, plan.high_bits, plan.high_words)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(count)
-        .map_err(|_| EfPayloadError::AllocationFailed)?;
+    let mut index = 0;
+    let mut previous = 0;
+    let mut first_decrease = None;
     for high_word in 0..plan.high_words {
         let mut remaining = word(bytes, plan.low_words + high_word);
         while remaining != 0 {
-            if values.len() == count {
+            if index == count {
                 return Err(EfPayloadError::InvalidHighBits);
             }
-            let index = values.len();
             let position = high_word * 64 + remaining.trailing_zeros() as usize;
             remaining &= remaining - 1;
             let high = position
@@ -242,21 +250,43 @@ pub fn decode(
             if wide > u128::from(maximum) {
                 return Err(EfPayloadError::InvalidMaximum);
             }
-            values.push(wide as u64);
+            let current = wide as u64;
+            if current < previous && first_decrease.is_none() {
+                first_decrease = Some(EliasFanoError::NotMonotone {
+                    index,
+                    previous,
+                    current,
+                });
+            }
+            previous = current;
+            index += 1;
         }
     }
-    if values.len() != count {
+    if index != count {
         return Err(EfPayloadError::InvalidHighBits);
     }
-    if values.last().copied().unwrap_or(0) != maximum {
+    if previous != maximum {
         return Err(EfPayloadError::InvalidMaximum);
     }
-    EliasFano::try_new(&values, EntryLimit::new(count)).map_err(EfPayloadError::Scalar)
+    if let Some(error) = first_decrease {
+        return Err(EfPayloadError::Scalar(error));
+    }
+    let (low, high) = bytes.split_at(plan.low_words * 8);
+    EliasFano::from_validated_words(
+        count,
+        maximum,
+        plan.width as u8,
+        plan.high_bits,
+        copy_words(low)?,
+        copy_words(high)?,
+    )
+    .map_err(EfPayloadError::Scalar)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elias_fano::EntryLimit;
 
     fn limits() -> EfPayloadLimits {
         EfPayloadLimits {
@@ -311,6 +341,35 @@ mod tests {
         assert!(decode(&[0; 8], 1, 0, limits()).is_err());
         assert!(decode(&3u64.to_le_bytes(), 1, 1, limits()).is_err());
         assert!(decode(&1u64.to_le_bytes(), 1, 1, limits()).is_err());
+    }
+
+    #[test]
+    fn packed_low_values_must_be_monotone_within_each_high_bucket() {
+        // Three values with a framed maximum of 32 use three low bits each.
+        // Both first values have high zero, so 3 followed by 1 is a decrease.
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&11u64.to_le_bytes());
+        bytes[8..].copy_from_slice(&0x43u64.to_le_bytes());
+        assert_eq!(
+            decode(&bytes, 3, 32, limits()),
+            Err(EfPayloadError::Scalar(EliasFanoError::NotMonotone {
+                index: 1,
+                previous: 3,
+                current: 1,
+            }))
+        );
+        // The declared maximum and the unary count are framing errors and
+        // still take precedence over an earlier decrease.
+        bytes[8..].copy_from_slice(&0x23u64.to_le_bytes());
+        assert_eq!(
+            decode(&bytes, 3, 32, limits()),
+            Err(EfPayloadError::InvalidMaximum)
+        );
+        bytes[8..].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(
+            decode(&bytes, 3, 32, limits()),
+            Err(EfPayloadError::InvalidHighBits)
+        );
     }
 
     #[test]
