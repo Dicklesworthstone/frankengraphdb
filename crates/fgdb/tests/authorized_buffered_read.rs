@@ -2426,7 +2426,7 @@ fn completed_cold_graph_output_keeps_its_cut_masks_and_owned_metadata_charges() 
             .bind_all([("later", CatalogSymbol::Property(PropertyKeyId(3)))])
             .unwrap();
         db.register_symbols(&commit, &later).await.unwrap();
-        assert_ne!(db.symbol_catalog().unwrap(), current_catalog);
+        assert_ne!(db.symbol_catalog().unwrap(), &current_catalog);
         // Reopen the durable publication; graph hydration has no resident owner.
         drop(db);
         let authority = issuer();
