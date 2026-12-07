@@ -739,14 +739,17 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             [0, 0, 0, 5, 0],
             [0, 0, 1, 5, 0],
             [0, 0, 2, 5, 0],
+            [0, 0, 3, 5, 0],
+            [0, 0, 4, 5, 0],
+            [0, 0, 5, 5, 0],
             [0, 0, 0, 5, 1],
         ] {
             let mut stream = TcpStream::connect(address).await.unwrap();
             stream.write_all(&preamble).await.unwrap();
-            let mut offer = [0u8; 14];
+            let mut offer = [0u8; 26];
             stream.read_exact(&mut offer).await.unwrap();
-            assert_eq!(offer, [0, 0, 1, 0xff, 2, 0, 0, 1, 5, 0, 0, 0, 5, 0]);
-            if selected[2] > 1 || selected[4] != 0 {
+            assert_eq!(offer, [0, 0, 1, 0xff, 5, 0, 0, 4, 5, 0, 0, 3, 5, 0, 0, 2, 5, 0, 0, 1, 5, 0, 0, 0, 5, 0]);
+            if selected[2] > 4 || selected[4] != 0 {
                 stream.write_all(&selected).await.unwrap();
                 assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
                 continue;
@@ -774,10 +777,16 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
             if selected[2] == 0 {
                 append(0x01, credentials);
             } else {
-                append(
-                    0x01,
-                    Value::Map(vec![("user_agent".into(), Value::string("fgdb-test/1"))]),
-                );
+                let mut hello = vec![("user_agent".into(), Value::string("fgdb-test/1"))];
+                if selected[2] >= 2 {
+                    hello.push(("notifications_minimum_severity".into(), Value::string("WARNING")));
+                }
+                if selected[2] >= 3 {
+                    hello.push(("bolt_agent".into(), Value::Map(vec![
+                        ("product".into(), Value::string("fgdb-test-driver/1")),
+                    ])));
+                }
+                append(0x01, Value::Map(hello));
                 append(0x6A, credentials);
             }
             stream.write_all(&pipeline).await.unwrap();
@@ -794,16 +803,38 @@ fn manifest_only_client_can_pipeline_hello_after_selection() {
                 get(metadata, "protocol_version"),
                 Some(&Value::string(format!("5.{}", selected[2])))
             );
-            if selected[2] == 1 {
+            if selected[2] >= 1 {
                 assert_eq!(
                     client.receive().await.unwrap(),
                     (SUCCESS, vec![Value::Map(vec![])])
                 );
             }
+            if selected[2] == 4 {
+                assert_eq!(
+                    get(get(metadata, "hints").unwrap().as_map().unwrap(), "telemetry.enabled"),
+                    Some(&Value::Bool(false))
+                );
+                client.expect(0x54, vec![Value::Int(3)], SUCCESS).await;
+                client.expect(0x54, vec![Value::Int(4)], FAILURE).await;
+                client.expect(0x0F, vec![], SUCCESS).await;
+            }
+            let filter = if selected[2] >= 2 {
+                vec![("notifications_disabled_categories".into(), Value::List(vec![Value::string("HINT")]))]
+            } else { vec![] };
             client
-                .expect(0x10, request("RETURN 1 AS n", vec![], vec![]), SUCCESS)
+                .expect(0x10, request("RETURN 1 AS n", vec![], filter.clone()), SUCCESS)
                 .await;
             assert_eq!(client.pull_all().await.0, vec![vec![Value::Int(1)]]);
+            client.expect(0x11, vec![Value::Map(filter)], SUCCESS).await;
+            if selected[2] == 4 {
+                client.expect(0x54, vec![Value::Int(0)], FAILURE).await;
+                client.expect(0x0F, vec![], SUCCESS).await;
+            } else {
+                client.expect(0x13, vec![], SUCCESS).await;
+            }
+            if selected[2] >= 1 {
+                client.expect(0x6B, vec![], SUCCESS).await;
+            }
         }
         finish(cx, shutdown, serving).await;
     });

@@ -1816,16 +1816,21 @@ application output is admitted.
   `fgdb_protocol::json` holds the one strict JSON grammar and the cell
   encoding the CLI and the adapter share.
 - **The Bolt-compat subset** (`fgdbd serve --bolt-listen`, crate
-  `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 and 5.1 read sessions,
+  `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 through 5.4 read sessions,
   bounded autocommit writes, and native explicit read and write transactions.
   These implemented extensions do not qualify the complete planned
-  `BoltCompatProfileV2`. Bolt 5.0 authenticates in HELLO. Bolt 5.1 splits
-  HELLO from LOGON and permits LOGOFF followed by a new LOGON on an idle
-  connection. Both accept the hex capability token as a `bearer` credential
+  `BoltCompatProfileV2`. Bolt 5.0 authenticates in HELLO. Bolt 5.1 through 5.4 split
+  HELLO from LOGON and permit LOGOFF followed by a new LOGON on an idle
+  connection. All five versions accept the hex capability token as a `bearer` credential
   or a `basic` password. A token no served database
   accepts is refused (`Neo.ClientError.Security.Unauthorized`) and the
   connection closes. RUN/PULL/DISCARD, BEGIN/COMMIT/ROLLBACK, RESET, GOODBYE
   and ROUTE (a single-server table, so `neo4j://` works) are served.
+  In 5.2 and newer, HELLO, BEGIN and RUN accept notification filters. The
+  adapter currently emits no advisory notifications. In 5.3 and newer,
+  HELLO requires the driver’s `bolt_agent` dictionary with a product name.
+  Bolt 5.4 advertises `telemetry.enabled: false` and acknowledges valid
+  TELEMETRY requests on an authenticated idle connection without recording them.
 
   BEGIN with `mode: "r"`, or with a Read-only capability, retains one native
   `AuthorizedReadTransaction`: a pinned snapshot and the original owning

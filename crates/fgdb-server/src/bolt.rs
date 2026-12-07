@@ -5,9 +5,9 @@
 //! autocommit and explicit native write transactions. The
 //! profile is a negotiated downgrade, never a drop-in-Neo4j claim:
 //!
-//! - Authenticate a Warden capability in HELLO (Bolt 5.0) or LOGON (5.1).
+//! - Authenticate a Warden capability in HELLO (Bolt 5.0) or LOGON (5.1–5.4).
 //!   Supply the hex token as the bearer credential or the basic-auth password.
-//!   LOGOFF releases the token on an idle 5.1 connection before reauthentication.
+//!   LOGOFF releases the token on an idle 5.1–5.4 connection before reauthentication.
 //! - Reads use the same capability-authorized READ session as FGP and HTTP.
 //!   Outside BEGIN and without read mode, a write-capable token may queue a
 //!   native write. PULL or DISCARD consumes it as one atomic program
@@ -69,6 +69,7 @@ use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::Poll;
 use fgdb::{AuthorizedWriteTransaction, PreparedNativeRead, QueryError};
+use fgdb_bolt::metadata::{validate_hello, validate_notifications};
 use fgdb_bolt::message::{
     Dechunker, Handshake, MAGIC, ManifestSelection, Map, Request, Response, Version,
     decode_request_for, structure,
@@ -631,6 +632,10 @@ impl<'s> Connection<'s> {
             Request::Hello { extra }
                 if matches!(self.authentication, Authentication::AwaitingHello) =>
             {
+                if let Err(reason) = validate_hello(self.version, &extra) {
+                    io.respond(&failure(Failure::invalid(reason)));
+                    return true;
+                }
                 if self.version == Version::V5_0 {
                     match self.authenticate(&extra) {
                         Ok(token) => self.authentication = Authentication::Authorized(token),
@@ -668,7 +673,7 @@ impl<'s> Connection<'s> {
                 return false;
             }
             Request::Logoff
-                if self.version == Version::V5_1
+                if self.version >= Version::V5_1
                     && self.authentication.token().is_some()
                     && self.pending.is_none()
                     && self.transaction.is_none() =>
@@ -693,6 +698,15 @@ impl<'s> Connection<'s> {
             _ => {}
         }
         let outcome = match request {
+            Request::Telemetry { api } => {
+                if self.pending.is_some() || self.transaction.is_some() {
+                    Err(Failure::invalid("TELEMETRY requires an idle connection"))
+                } else if !(0..=3).contains(&api) {
+                    Err(Failure::invalid("unknown TELEMETRY API identifier"))
+                } else {
+                    Ok(Vec::new()) // Collection is disabled. Acknowledge the request.
+                }
+            }
             Request::Run {
                 query,
                 parameters,
@@ -779,6 +793,11 @@ impl<'s> Connection<'s> {
     }
 
     fn hello_metadata(&self) -> Map {
+        let hints = if self.version >= Version::V5_4 {
+            vec![("telemetry.enabled".to_owned(), Value::Bool(false))]
+        } else {
+            Vec::new()
+        };
         let mut metadata = vec![
             (
                 "server".to_owned(),
@@ -788,7 +807,7 @@ impl<'s> Connection<'s> {
                 "connection_id".to_owned(),
                 Value::string(format!("bolt-{}", self.id)),
             ),
-            ("hints".to_owned(), Value::Map(Vec::new())),
+            ("hints".to_owned(), Value::Map(hints)),
             ("fgdb_profile".to_owned(), Value::string(fgdb_bolt::PROFILE)),
             ("fgdb_autocommit_writes".to_owned(), Value::Bool(true)),
             (
@@ -848,6 +867,7 @@ impl<'s> Connection<'s> {
                 "BEGIN while a statement or transaction is open",
             ));
         }
+        validate_notifications(self.version, extra).map_err(Failure::invalid)?;
         let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
         let token = self.authentication.token().expect("authenticated");
@@ -1283,6 +1303,7 @@ impl<'s> Connection<'s> {
             generation
                 .check()
                 .map_err(|error| Failure::from_refusal(error.into()))?;
+            validate_notifications(self.version, extra).map_err(Failure::invalid)?;
             causal::in_transaction(extra, &transaction.name, transaction.seq)?;
             transaction.cursors.check_admission()?;
             let (wire, arguments) = statement_parameters(transaction.db, parameters)?;
@@ -1305,6 +1326,7 @@ impl<'s> Connection<'s> {
             }
             return self.run_read_transaction_statement(cx, transaction, query, wire, &arguments);
         }
+        validate_notifications(self.version, extra).map_err(Failure::invalid)?;
         // Retain the legacy standalone schema response's lack of a bookmark.
         // Execution and authorization belong to the ordinary native CALL
         // path; this hint grants no authority.
