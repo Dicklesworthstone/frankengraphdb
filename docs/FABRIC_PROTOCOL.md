@@ -1827,6 +1827,11 @@ application output is admitted.
   The native owner checks the condition at BEGIN and again under the writer
   lock before commit. A stale guard returns HTTP 409. A guarded preview
   checks the head at BEGIN and rolls back its pinned workspace.
+  `/write-batch` accepts the same `expected_head` alongside `statement` and
+  `argument_sets`. The server compares it before executing any record and holds
+  the writer through batch completion. Repeating a batch with a head that a
+  previous commit advanced returns HTTP 409. A no-effect batch reports its
+  ordinary `committed:false` receipt and preserves the head.
 - **The Bolt-compat subset** (`fgdbd serve --bolt-listen`, crate
   `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 through 5.4 read sessions,
   bounded autocommit writes, and native explicit read and write transactions.

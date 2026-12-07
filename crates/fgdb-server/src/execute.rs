@@ -43,7 +43,7 @@ use fgdb_gql::{
     PreparedGraphMutationQuery, PreparedGraphMutationQueryText, PreparedGraphVertexUpsertQuery,
     PreparedGraphVertexUpsertQueryText, PreparedGraphWriteChain, PreparedGraphWriteChainText,
 };
-use fgdb_protocol::body::{ErrorCode, Execute, ExecuteBatch, Outcome, WireValue};
+use fgdb_protocol::body::{BranchHead, ErrorCode, Execute, ExecuteBatch, Outcome, WireValue};
 use fgdb_types::{EmbeddedTxnCompletion, PurposeContexts};
 use fgdb_warden::CapabilityToken;
 
@@ -183,7 +183,7 @@ pub(crate) fn write_batch<'a>(
     token: &'a CapabilityToken,
     statement: &'a ExecuteBatch,
 ) -> Execution<'a> {
-    Box::pin(write_batch_inner(cx, db, token, statement))
+    write_batch_with_head(cx, db, token, statement, None)
 }
 
 /// A read-only authorized session over one served database: it cannot
@@ -917,11 +917,23 @@ async fn write_stats_in_guard(
     })
 }
 
+/// Optional exact-head admission and the complete ingestion share one writer guard.
+pub(crate) fn write_batch_with_head<'a>(
+    cx: &'a Cx,
+    db: &'a Served,
+    token: &'a CapabilityToken,
+    statement: &'a ExecuteBatch,
+    expected_head: Option<BranchHead>,
+) -> Execution<'a> {
+    Box::pin(write_batch_inner(cx, db, token, statement, expected_head))
+}
+
 async fn write_batch_inner(
     cx: &Cx,
     db: &Served,
     token: &CapabilityToken,
     statement: &ExecuteBatch,
+    expected_head: Option<BranchHead>,
 ) -> Result<Answer, Refusal> {
     authorize_write(db, token)?;
     let _operation = db.db.enter().map_err(Refusal::from)?;
@@ -932,6 +944,10 @@ async fn write_batch_inner(
         crate::query_cx(&contexts),
     );
     let mut guard = db.db.write(cx).await.map_err(Refusal::from)?;
+    if let Some(head) = expected_head {
+        authorize_write(db, token)?;
+        conditional::check_write_head(&guard, head)?;
+    }
     let generation = guard.generation();
     let symbols = write_symbols(db, token, &guard, None)?;
     let mut session = guard

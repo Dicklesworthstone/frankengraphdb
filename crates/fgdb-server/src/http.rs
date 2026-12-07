@@ -57,6 +57,8 @@
 //! acquiring a writer. Its cumulative allowance and complete response budget
 //! cover the whole script; successful close reports `committed:false` at the
 //! original basis. It creates no graph commit or resumable transaction handle.
+//! A write-batch also accepts an optional `expected_head`. The complete batch
+//! checks it once under the same exclusive writer that publishes its single commit.
 //! A write answers
 //! `{"v":1,"seq":N,"statements":M,"committed":true|false}`, with `columns`
 //! and `rows` first when it is a `CREATE/INSERT ... RETURN`. A refusal answers
@@ -84,7 +86,7 @@ use crate::Server;
 use crate::commits::CommitWatcher;
 use crate::execute::{
     Answer, DifferenceAnswer, ReadBatchAnswer, Refusal, authorize_write, current_write_head, read,
-    read_batch, read_difference, read_statement_batch, write, write_batch, write_if_current,
+    read_batch, read_difference, read_statement_batch, write, write_batch_with_head, write_if_current,
     write_if_head,
 };
 use crate::recovery::Generation;
@@ -674,8 +676,10 @@ fn difference_statement(request: &Request) -> Result<ExecuteDiff, Response> {
 
 /// The batch uses exactly the native FGP value/schema limits, plus HTTP's
 /// existing whole-body JSON limits. No field can select raw graph identities.
-fn batch_statement(request: &Request) -> Result<ExecuteBatch, Response> {
-    batch_fields(body_fields(request)?)
+fn write_batch_request(request: &Request) -> Result<(ExecuteBatch, Option<BranchHead>), Response> {
+    let mut fields = body_fields(request)?;
+    let expected = fields.remove("expected_head").map(|head| branch_head(Some(head))).transpose()?;
+    Ok((batch_fields(fields)?, expected))
 }
 
 fn batch_fields(
@@ -1447,11 +1451,14 @@ pub(crate) async fn respond<'s>(
             }
         }
     } else {
-        let statement = match batch_statement(&request) {
-            Ok(statement) => statement,
+        if let Err(Refusal { code, message }) = authorize_write(db, &token) {
+            return refusal_response(code, &message);
+        }
+        let (statement, expected_head) = match write_batch_request(&request) {
+            Ok(batch) => batch,
             Err(response) => return response,
         };
-        write_batch(cx, db, &token, &statement).await
+        write_batch_with_head(cx, db, &token, &statement, expected_head).await
     };
     match answer {
         Ok(mut answer) => {

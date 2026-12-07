@@ -820,6 +820,58 @@ fn http_scripts_preview_staged_reads_and_guard_the_complete_commit() {
 }
 
 #[test]
+fn http_bulk_writes_bind_all_records_to_one_exact_head() {
+    run(async |cx| {
+        let (address, shutdown, mut server) = start_http(cx, "http-batch-exact-head").await;
+        let owner = token(&grant(Rights::ReadWrite));
+        let reader = token(&grant(Rights::Read));
+        let path = "/v1/databases/social/write-batch";
+        let host = "127.0.0.1";
+        let import = r#"{"expected_head":null,"statement":"CREATE (:Person {age:$age})","argument_sets":[{"age":20},{"age":21}]}"#;
+        let (status, body) = http(address, "POST", path, host, Some(&owner), import).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"v":1,"seq":1,"statements":2,"committed":true}"#);
+        let (status, body) = http(address, "POST", path, host, Some(&owner), import).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains(r#""code":"conflict""#), "{body}");
+        let (status, body) = http(address, "GET", "/v1/databases/social/branch-head", host, Some(&owner), "").await;
+        assert_eq!(status, 200, "{body}");
+        let head = body.strip_prefix(r#"{"v":1,"head":"#).unwrap().strip_suffix('}').unwrap();
+        let batch = |marker: &str, text: &str, rows: &str| format!(
+            r#"{{"expected_head":{marker},"statement":{text},"argument_sets":{rows}}}"#,
+            text = fgdb_protocol::json::quote(text),
+        );
+        let statement = "CREATE (:Person {age:$age})";
+        let ages = r#"[{"age":22},{"age":23}]"#;
+
+        let wrong = format!(r#"{{"seq":1,"chain_hash":"{}"}}"#, "00".repeat(32));
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &batch(&wrong, "invalid query syntax", ages)).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(!body.contains("chain_hash"), "{body}");
+
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &batch(head, "MATCH (n:Person {age:$age}) SET n.age=100", ages)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"v":1,"seq":1,"statements":2,"committed":false}"#);
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &batch(head, statement, r#"[{"age":99},{}]"#)).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(http_ages(address).await, r#"{"v":1,"columns":["age"],"rows":[[{"type":"int","value":"20"}],[{"type":"int","value":"21"}]],"seq":1}"#);
+
+        let next = batch(head, statement, ages);
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &next).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"v":1,"seq":2,"statements":2,"committed":true}"#);
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &next).await;
+        assert_eq!(status, 409, "{body}");
+        let (status, body) = http(address, "POST", path, host, Some(&reader), "invalid json").await;
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = http(address, "POST", path, host, Some(&owner), &batch("null", statement, "[]")).await;
+        assert_eq!(status, 400, "{body}");
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+    });
+}
+
+#[test]
 fn http_transactions_abort_late_refusals_and_keep_cumulative_authority() {
     run(async |cx| {
         let (address, shutdown, mut server) = start_http(cx, "http-transaction-refusals").await;
