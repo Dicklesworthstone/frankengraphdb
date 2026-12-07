@@ -155,6 +155,50 @@ fn diff_flags_are_exact_required_unique_and_do_not_change_other_commands() {
 }
 
 #[test]
+fn revision_pair_options_require_two_exact_markers_and_durable_bindings() {
+    let marker = format!("9@{}", "ab".repeat(32));
+    let parse = |flags: &[&str]| {
+        let mut args: Vec<_> = ["--db", "before", "--key-file", "keys", "RETURN 1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        args.extend(flags.iter().map(|value| (*value).to_owned()));
+        crate::parse(&args, "diff")
+    };
+    let pair = [
+        "--before-revision",
+        marker.as_str(),
+        "--after-revision",
+        marker.as_str(),
+    ];
+    assert!(okay(parse(&pair)).diff.revisions().is_some());
+    for bad in [
+        &["--before", "9"][..],
+        &["--after", "9"],
+        &["--before-revision", &marker],
+        &["--after-database", "one", "--after-database", "two"],
+        &["--after-database", ""],
+        &["--label", "Person=1"],
+        &["--relation", "R=1"],
+        &["--property", "k=1"],
+        &["--bindings-file", "names"],
+        &["--tzdb-file", "zones"],
+    ] {
+        let mut args = pair.to_vec();
+        args.extend_from_slice(bad);
+        assert_eq!(parse(&args).err().unwrap().code, 2);
+    }
+    for bad in [
+        &["--before-revision", &marker][..],
+        &["--after-revision", &marker],
+        &["--before-revision", "9", "--after-revision", &marker],
+        &["--before", "1", "--after", "2", "--after-database", "other"],
+    ] {
+        assert_eq!(parse(bad).err().unwrap().code, 2);
+    }
+}
+
+#[test]
 fn robot_and_human_diffs_preserve_bag_multiplicities_and_distinct_zero_net_changes() {
     let ((), report) = run_async_under_lab(0xd1ff_0101, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);
@@ -236,6 +280,7 @@ fn unchanged_results_keep_schema_and_large_revision_metadata_is_decimal_text() {
     let mut bytes = Vec::new();
     okay(render(
         &diff,
+        None,
         true,
         DEFAULT_OUTPUT_BYTES,
         &mut bytes,
@@ -422,10 +467,17 @@ fn every_delivery_checkpoint_and_broken_output_is_terminal_with_an_honest_prefix
             .unwrap();
         let mut expected = Output::default();
         let mut calls = 0;
-        okay(render(&diff, true, u64::MAX, &mut expected, &mut || {
-            calls += 1;
-            Ok(())
-        }));
+        okay(render(
+            &diff,
+            None,
+            true,
+            u64::MAX,
+            &mut expected,
+            &mut || {
+                calls += 1;
+                Ok(())
+            },
+        ));
         assert_eq!(expected.flushes, 5); // Header, three changes, completion.
         let full = String::from_utf8(expected.bytes.clone()).unwrap();
         let wanted: Vec<_> = changes(&full).into_iter().map(str::to_owned).collect();
@@ -433,7 +485,7 @@ fn every_delivery_checkpoint_and_broken_output_is_terminal_with_an_honest_prefix
         for stop in 1..=calls {
             let mut visited = 0;
             let mut out = Output::default();
-            let error = render(&diff, true, u64::MAX, &mut out, &mut || {
+            let error = render(&diff, None, true, u64::MAX, &mut out, &mut || {
                 visited += 1;
                 if visited == stop {
                     Err(Failure::query("cancelled delivery"))
@@ -457,7 +509,9 @@ fn every_delivery_checkpoint_and_broken_output_is_terminal_with_an_honest_prefix
             );
             assert_eq!(format!("{diff:?}"), unchanged);
             let mut retry = Vec::new();
-            okay(render(&diff, true, u64::MAX, &mut retry, &mut || Ok(())));
+            okay(render(&diff, None, true, u64::MAX, &mut retry, &mut || {
+                Ok(())
+            }));
             assert_eq!(retry, expected.bytes);
         }
         let frames: Vec<_> = full.split_inclusive('\n').collect();
@@ -466,7 +520,7 @@ fn every_delivery_checkpoint_and_broken_output_is_terminal_with_an_honest_prefix
                 fail_flush: Some(fail),
                 ..Output::default()
             };
-            let error = render(&diff, true, u64::MAX, &mut out, &mut || Ok(()))
+            let error = render(&diff, None, true, u64::MAX, &mut out, &mut || Ok(()))
                 .err()
                 .unwrap();
             assert_eq!(error.code, 5);
@@ -491,7 +545,7 @@ fn every_delivery_checkpoint_and_broken_output_is_terminal_with_an_honest_prefix
                 fail_after_bytes: Some(stop),
                 ..Output::default()
             };
-            let error = render(&diff, true, u64::MAX, &mut out, &mut || Ok(()))
+            let error = render(&diff, None, true, u64::MAX, &mut out, &mut || Ok(()))
                 .err()
                 .unwrap();
             assert_eq!(error.code, 5);

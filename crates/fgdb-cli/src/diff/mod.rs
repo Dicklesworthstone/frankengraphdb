@@ -12,8 +12,9 @@ use fgdb::{EmbeddedReadView, QueryValue};
 use fgdb_delta_types::ZWeight;
 use fgdb_gql::GqlQueryPolicy;
 use fgdb_gql::result_diff::GraphResultDiff;
-use fgdb_types::{CommitSeq, QueryCx};
+use fgdb_types::{CommitSeq, MarkerRef, PurposeContexts, QueryCx};
 use std::io::Write;
+use std::path::PathBuf;
 
 const DEFAULT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -21,6 +22,9 @@ const DEFAULT_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) struct DiffOptions {
     before: Option<u64>,
     after: Option<u64>,
+    before_revision: Option<MarkerRef>,
+    after_revision: Option<MarkerRef>,
+    after_database: Option<PathBuf>,
     budget: QueryBudget,
     output_bytes: Option<u64>,
 }
@@ -29,6 +33,28 @@ impl DiffOptions {
         let target = match flag {
             "--before" => &mut self.before,
             "--after" => &mut self.after,
+            "--before-revision" | "--after-revision" => {
+                let slot = if flag == "--before-revision" {
+                    &mut self.before_revision
+                } else {
+                    &mut self.after_revision
+                };
+                if slot.is_some() {
+                    return Err(Failure::usage(format!("duplicate {flag}")));
+                }
+                *slot = Some(super::history::parse_marker(
+                    raw,
+                    "diff revisions require <positive seq>@<64 hexadecimal digits>",
+                )?);
+                return Ok(());
+            }
+            "--after-database" => {
+                if raw.is_empty() || self.after_database.is_some() {
+                    return Err(Failure::usage("--after-database requires one directory"));
+                }
+                self.after_database = Some(PathBuf::from(raw));
+                return Ok(());
+            }
             "--max-output-bytes" => &mut self.output_bytes,
             "--max-snapshot-records"
             | "--max-result-rows"
@@ -40,7 +66,24 @@ impl DiffOptions {
     }
 
     pub(super) fn validate(&self) -> Result<(), Failure> {
+        if self.before_revision.is_some() || self.after_revision.is_some() {
+            if self.revisions().is_none() || self.before.is_some() || self.after.is_some() {
+                return Err(Failure::usage(
+                    "supply both --before-revision and --after-revision without --before or --after",
+                ));
+            }
+            return Ok(());
+        }
+        if self.after_database.is_some() {
+            return Err(Failure::usage(
+                "--after-database requires two branch revisions",
+            ));
+        }
         self.endpoints().map(|_| ())
+    }
+
+    pub(super) fn revisions(&self) -> Option<(MarkerRef, MarkerRef)> {
+        self.before_revision.zip(self.after_revision)
     }
 
     fn endpoints(&self) -> Result<(CommitSeq, CommitSeq), Failure> {
@@ -90,6 +133,44 @@ pub(super) fn run(
         .map_err(execution_failure)?;
     render(
         &result,
+        None,
+        robot,
+        options.diff.output_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES),
+        out,
+        &mut || cx.checkpoint().map_err(Failure::query),
+    )
+}
+
+pub(super) async fn run_revisions(
+    contexts: &PurposeContexts,
+    options: &Options,
+    keys: fgdb::DatabaseKeys,
+    markers: (MarkerRef, MarkerRef),
+    robot: bool,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let commit = contexts.commit();
+    let cx = contexts.query();
+    let after_path = options
+        .diff
+        .after_database
+        .as_deref()
+        .unwrap_or(&options.db);
+    let before =
+        super::history::open_revision(&commit, &options.db, keys.clone(), markers.0).await?;
+    let after = super::history::open_revision(&commit, after_path, keys, markers.1).await?;
+    let diff = before
+        .query_diff(
+            &after,
+            &cx,
+            &options.text,
+            &options.params,
+            options.diff.policy(),
+        )
+        .map_err(execution_failure)?;
+    render(
+        &diff.result,
+        Some((diff.before, diff.after)),
         robot,
         options.diff.output_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES),
         out,
@@ -108,12 +189,25 @@ fn signed(weight: &ZWeight) -> Result<i128, Failure> {
 
 fn render(
     result: &GraphResultDiff,
+    markers: Option<(MarkerRef, MarkerRef)>,
     robot: bool,
     max_output_bytes: u64,
     out: &mut impl Write,
     checkpoint: &mut impl FnMut() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let (before, after) = (result.before().0, result.after().0);
+    let (marker_fields, before_label, after_label) = match markers {
+        Some((left, right)) => {
+            let left_hash = super::hex(&left.marker_oid.0);
+            let right_hash = super::hex(&right.marker_oid.0);
+            (
+                format!(r#","before_chain_hash":"{left_hash}","after_chain_hash":"{right_hash}""#),
+                format!("{before}@{left_hash}"),
+                format!("{after}@{right_hash}"),
+            )
+        }
+        None => (String::new(), before.to_string(), after.to_string()),
+    };
     let mut inserted = 0_u128;
     let mut retracted = 0_u128;
     // Validate all weight/width assumptions and totals before any diff header.
@@ -150,12 +244,12 @@ fn render(
         }
         let header = if robot {
             format!(
-                r#"{{"v":1,"event":"diff_columns","before":"{before}","after":"{after}","semantics":"after_minus_before_bag","columns":[{}]}}"#,
+                r#"{{"v":1,"event":"diff_columns","before":"{before}","after":"{after}"{marker_fields},"semantics":"after_minus_before_bag","columns":[{}]}}"#,
                 names.join(",")
             )
         } else {
             format!(
-                "diff {before} -> {after} (net occurrence changes)\nweight\t{}",
+                "diff {before_label} -> {after_label} (net occurrence changes)\nweight\t{}",
                 names.join("\t")
             )
         };
@@ -198,12 +292,12 @@ fn render(
         let stats = result.evaluator_stats();
         let summary = if robot {
             format!(
-                r#"{{"v":1,"event":"result","kind":"diff","before":"{before}","after":"{after}","changed_rows":"{sent}","inserted":"{inserted}","retracted":"{retracted}","snapshot_records":"{}","work_units":"{}","scratch_entries":"{}"}}"#,
+                r#"{{"v":1,"event":"result","kind":"diff","before":"{before}","after":"{after}"{marker_fields},"changed_rows":"{sent}","inserted":"{inserted}","retracted":"{retracted}","snapshot_records":"{}","work_units":"{}","scratch_entries":"{}"}}"#,
                 rows.snapshot_records, stats.work_units, stats.scratch_entries
             )
         } else {
             format!(
-                "{sent} changed tuple(s): +{inserted} / -{retracted} occurrence(s) (diff complete {before} -> {after})"
+                "{sent} changed tuple(s): +{inserted} / -{retracted} occurrence(s) (diff complete {before_label} -> {after_label})"
             )
         };
         frame(out, &summary, &mut bytes, max_output_bytes)

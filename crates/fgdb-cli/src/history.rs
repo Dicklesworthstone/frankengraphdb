@@ -91,6 +91,23 @@ fn parse_chain_hash(raw: &str) -> Option<fgdb_crypto::Digest> {
     Some(fgdb_crypto::Digest(bytes))
 }
 
+pub(super) async fn open_revision(
+    cx: &fgdb_types::CommitCx,
+    path: &Path,
+    keys: fgdb::DatabaseKeys,
+    marker: fgdb_types::MarkerRef,
+) -> Result<fgdb::BranchRevision, Failure> {
+    fgdb::Database::open_branch_revision(cx, path, keys, marker)
+        .await
+        .map_err(revision_open_failure)?
+        .ok_or_else(|| {
+            Failure::coded(
+                super::refusal::Code::NotFound,
+                "unknown recorded branch revision",
+            )
+        })
+}
+
 pub(super) async fn query_revision(
     contexts: &PurposeContexts,
     options: &mut super::Options,
@@ -99,16 +116,7 @@ pub(super) async fn query_revision(
     robot: bool,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let revision =
-        fgdb::Database::open_branch_revision(&contexts.commit(), &options.db, keys, marker)
-            .await
-            .map_err(revision_open_failure)?
-            .ok_or_else(|| {
-                Failure::coded(
-                    super::refusal::Code::NotFound,
-                    "unknown recorded branch revision",
-                )
-            })?;
+    let revision = open_revision(&contexts.commit(), &options.db, keys, marker).await?;
     super::symbols::merge(options, revision.symbol_catalog())?;
     if options.stream {
         return super::stream::run(

@@ -2376,6 +2376,97 @@ fn verified_head(fixture: &Fixture, seq: u64) -> String {
 }
 
 #[test]
+fn diff_compares_equal_sequence_branch_markers_using_their_own_catalogs() {
+    let left = Fixture::new("diff-before-revision");
+    let right = Fixture::new("diff-after-revision");
+    for (fixture, label, property, write) in [
+        (&left, "Person=1", "id=2", "CREATE (:Person {id:10})"),
+        (&right, "Person=9", "id=8", "CREATE (:Person {id:20})"),
+    ] {
+        let created = fixture.discovered(
+            "create",
+            &[
+                "--persist-bindings",
+                "--label",
+                label,
+                "--property",
+                property,
+            ],
+        );
+        assert_eq!(succeeded(&created, "created"), 1);
+        assert_eq!(
+            succeeded(&fixture.discovered("write", &[write]), "written"),
+            2
+        );
+    }
+    let before = verified_head(&left, 2);
+    let after = verified_head(&right, 2);
+    assert_ne!(before, after);
+    let query = "MATCH (n:Person) WHERE n.id >= $floor RETURN n.id AS id";
+    let args = [
+        "--before-revision",
+        &before,
+        "--after-revision",
+        &after,
+        "--param",
+        "floor=int:0",
+        query,
+    ];
+    let right_path = right.db();
+    let mut cross = args.to_vec();
+    cross.extend(["--after-database", right_path.to_str().unwrap()]);
+    let compared = left.discovered("diff", &cross);
+    assert!(compared.status.success(), "{compared:?}");
+    let stdout = String::from_utf8(compared.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "{stdout}");
+    for line in [lines[1], lines[4]] {
+        for (name, marker) in [("before", &before), ("after", &after)] {
+            let (_, hash) = marker.split_once('@').unwrap();
+            assert!(line.contains(&format!(r#""{name}":"2""#)));
+            assert!(line.contains(&format!(r#""{name}_chain_hash":"{hash}""#)));
+        }
+    }
+    assert!(lines[2].contains(r#""weight":"-1","cells":[{"type":"int","value":"10"}]"#));
+    assert!(lines[3].contains(r#""weight":"1","cells":[{"type":"int","value":"20"}]"#));
+    assert!(lines[4].contains(r#""changed_rows":"2""#));
+    let human = Command::new(env!("CARGO_BIN_EXE_fgdb"))
+        .current_dir(&left.dir)
+        .args(["diff", "--db", "db", "--key-file", "keys"])
+        .args(&cross)
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let table = String::from_utf8(human.stdout).unwrap();
+    assert!(table.contains(&format!("diff {before} -> {after}")));
+    assert!(table.contains(&format!("diff complete {before} -> {after}")));
+    // A sequence shared by both databases cannot substitute for a foreign marker.
+    let unknown = left.discovered("diff", &args);
+    refused(&unknown, 3, "query");
+    assert!(terminal(&unknown).contains(r#""code":"not_found""#));
+    assert!(
+        !String::from_utf8(unknown.stdout)
+            .unwrap()
+            .contains("diff_columns")
+    );
+    let earlier = verified_head(&left, 1);
+    let same_db = left.discovered(
+        "diff",
+        &[
+            "--before-revision",
+            &earlier,
+            "--after-revision",
+            &before,
+            query,
+            "--param",
+            "floor=int:0",
+        ],
+    );
+    assert!(same_db.status.success(), "{same_db:?}");
+    assert!(terminal(&same_db).contains(r#""inserted":"1""#));
+}
+
+#[test]
 fn revision_read_opens_beside_writer_and_reuses_the_historical_catalog() {
     let fixture = Fixture::new("branch-read");
     assert_eq!(
