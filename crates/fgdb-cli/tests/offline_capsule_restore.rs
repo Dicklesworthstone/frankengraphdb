@@ -403,6 +403,30 @@ fn restore_history_rebuilds_the_receipted_cut_without_a_source_graph_publication
     );
     assert!(!root.join("missing-schema/commits.log").exists());
     assert!(!root.join("graph/strata-blocks").exists());
+
+    // Only the primary journal survives. Its named objects can come from a
+    // previous restore even if that archive no longer has its own journal.
+    fs::rename(root.join("graph/capsules"), root.join("lost-capsules")).unwrap();
+    fs::rename(root.join("recovered/commits.log"), root.join("archive-journal")).unwrap();
+    let recovered = success(
+        &root,
+        "restore-history",
+        &[
+            "--through", "2", "--expect-chain", hash, "--output", "from-donor",
+            "--archive-donor", "unavailable", "--archive-donor", "recovered",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&recovered).contains(r#""kind":"history_restore""#));
+    let replay = Command::new(env!("CARGO_BIN_EXE_fgdb"))
+        .current_dir(&root)
+        .args(["--robot", "query", "--db", "from-donor", "--key-file", "keys", query[0]])
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(replay.stdout, expected);
+    assert_eq!(fs::read(root.join("graph/commits.log")).unwrap(), journal);
+    assert!(!root.join("graph/capsules").exists());
+    assert!(!root.join("recovered/commits.log").exists());
 }
 
 #[test]

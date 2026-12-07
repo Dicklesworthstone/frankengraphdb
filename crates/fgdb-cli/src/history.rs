@@ -7,10 +7,11 @@ use super::{Failure, emit, hex, read_keys};
 use asupersync::Budget;
 use asupersync::fs::UnixVfs;
 use fgdb_chronicle::commit::CommitCoordinator;
+use fgdb_chronicle::commit::donor::{CapsuleDonors, MAX_CAPSULE_DONORS};
 use fgdb_types::PurposeContexts;
 use std::io::Write;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A local write precondition checked under the database's exclusive writer lease.
 pub(super) enum BranchGuard {
@@ -175,6 +176,7 @@ struct Options<'a> {
     expected: Option<fgdb_crypto::Digest>,
     catalogs: bool,
     strata_ecs: bool,
+    donors: Vec<PathBuf>,
 }
 
 fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
@@ -184,6 +186,7 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
     let mut key = None;
     let mut passphrase = None;
     let mut output = None;
+    let mut donors = Vec::new();
     let mut through = None;
     let mut expected = None;
     let mut catalogs = false;
@@ -218,6 +221,15 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
             "--kek-passphrase-file" if command != Command::ListCapsules && passphrase.is_none() => {
                 passphrase = Some(Path::new(value))
             }
+            "--archive-donor" if command == Command::RestoreHistory => {
+                let path = PathBuf::from(value);
+                if donors.len() >= MAX_CAPSULE_DONORS || donors.contains(&path) {
+                    return Err(Failure::usage(
+                        "restore-history accepts up to eight distinct archive donor directories",
+                    ));
+                }
+                donors.push(path);
+            }
             "--output" if copies_history && output.is_none() => {
                 output = Some(Path::new(value));
             }
@@ -249,6 +261,7 @@ fn parse(command: Command, args: &[String]) -> Result<Options<'_>, Failure> {
         ));
     }
     Ok(Options {
+        donors,
         catalogs,
         strata_ecs,
         db: db.ok_or_else(|| Failure::usage(format!("{name} requires --db")))?,
@@ -303,6 +316,21 @@ pub(super) fn run(
                 let capsule_keys = keys.capsule_keys();
                 if let Some((destination, expected)) = backup {
                     if command == Command::RestoreHistory {
+                        if let Some((primary, fallbacks)) = options.donors.split_first() {
+                            let donors = CapsuleDonors::with_fallbacks(primary, fallbacks)
+                                .map_err(Failure::usage)?;
+                            return fgdb::Database::restore_history_with_donors(
+                                &cx,
+                                &contexts.repl(),
+                                options.db,
+                                destination,
+                                keys,
+                                (options.through, expected),
+                                donors,
+                            )
+                            .await
+                            .map_err(Failure::io);
+                        }
                         return fgdb::Database::restore_history_through_with_vfs(
                             &cx,
                             vfs,
@@ -425,6 +453,27 @@ mod tests {
         assert!(parse(Command::ListCapsules, &args).is_err());
         args.extend(["--output", "second"].map(str::to_owned));
         assert!(parse(Command::BackupHistory, &args).is_err());
+    }
+
+    #[test]
+    fn mounted_donors_are_bounded_and_apply_only_to_restore() {
+        let mut args = [
+            "--db", "db", "--key-file", "keys", "--through", "1", "--output", "new",
+            "--expect-chain",
+        ].map(str::to_owned).to_vec();
+        args.push("ab".repeat(32));
+        for index in 0..MAX_CAPSULE_DONORS {
+            args.extend(["--archive-donor".to_owned(), format!("archive-{index}")]);
+        }
+        let options = parse(Command::RestoreHistory, &args).unwrap();
+        assert_eq!(options.donors.len(), MAX_CAPSULE_DONORS);
+        assert!(parse(Command::BackupHistory, &args).is_err());
+        let last = args.last_mut().unwrap();
+        *last = "archive-0".to_owned();
+        assert!(parse(Command::RestoreHistory, &args).is_err());
+        *args.last_mut().unwrap() = "last".to_owned();
+        args.extend(["--archive-donor", "overflow"].map(str::to_owned));
+        assert!(parse(Command::RestoreHistory, &args).is_err());
     }
 
     #[test]
