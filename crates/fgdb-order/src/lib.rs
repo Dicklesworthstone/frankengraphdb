@@ -1658,16 +1658,23 @@ impl<C: Clone + Eq> Raft<C> {
                     return Ok(());
                 }
                 self.accept_leader(from, term, output);
-                if self.term_at(prev_index) != Some(prev_term) {
+                let local_term = self.term_at(prev_index);
+                if local_term != Some(prev_term) {
                     let base = self.state.base_index();
-                    let mut next = self.last_index().saturating_add(1).min(prev_index.max(1));
-                    if prev_index < base {
-                        next = base + 1;
-                    } else if let Some(conflict_term) = self.term_at(prev_index) {
-                        while next > base + 1 && self.term_at(next - 1) == Some(conflict_term) {
-                            next -= 1;
-                        }
-                    }
+                    let next = if prev_index < base {
+                        base + 1
+                    } else if prev_index == base {
+                        base.max(1)
+                    } else {
+                        // Terms never decrease. Earlier leader entries cannot exceed
+                        // prev_term, and a mismatched local term can be skipped as a run.
+                        let end = (prev_index.min(self.last_index()) - base) as usize;
+                        let keep_through = local_term
+                            .map_or(prev_term, |term| prev_term.min(term.saturating_sub(1)));
+                        let kept = self.state.entries[..end]
+                            .partition_point(|entry| entry.term <= keep_through);
+                        base + kept as u64 + 1
+                    };
                     self.emit(
                         from,
                         Message::Appended {

@@ -993,3 +993,126 @@ fn replay_resumes_at_the_same_cut_across_new_commits_restart_and_compaction() {
     recovered.publication_failed();
     assert!(matches!(recovered.committed_page(3, through, two), Err(Error::RecoveryRequired)));
 }
+
+#[test]
+fn divergent_newer_terms_are_skipped_in_one_rejected_append() {
+    let base = 1_u64 << 42;
+    let limits = Limits {
+        max_log_entries: 64,
+        max_append_entries: 8,
+    };
+    for follower_len in [32, 15] {
+        let recover = |member: u128, end: u64| {
+            let entries = (1..=end)
+                .map(|i| {
+                    let diverged = member == 2 && i > 2;
+                    Entry {
+                        term: if diverged { i - 1 } else { 1 },
+                        command: Some(if diverged { 1000 + i } else { i }),
+                    }
+                })
+                .collect();
+            let state = PersistentState::from_authenticated_snapshot(
+                config(),
+                80,
+                None,
+                base + 2,
+                cut(base, 1),
+                entries,
+            );
+            Raft::recover(MemberId(member), state, limits).unwrap()
+        };
+        let mut leader = recover(1, 32);
+        let mut follower = recover(2, follower_len);
+        publish(&mut leader, Event::ElectionTimeout);
+        let election = publish(
+            &mut leader,
+            message(
+                3,
+                1,
+                Message::Vote {
+                    term: 81,
+                    granted: true,
+                },
+            ),
+        );
+        assert_eq!(leader.role(), Ok(Role::Leader));
+        let mut queue: VecDeque<_> = election.messages.into();
+        let mut rejected = Vec::new();
+        let mut delivered = 0;
+        while let Some(envelope) = queue.pop_front() {
+            if envelope.to == MemberId(3) {
+                continue;
+            }
+            delivered += 1;
+            assert!(delivered < 200, "replication failed to converge");
+            if let Message::Appended {
+                success: false,
+                conflict_next,
+                ..
+            } = &envelope.message
+            {
+                rejected.push(*conflict_next);
+            }
+            let receiver = if envelope.to == MemberId(1) {
+                &mut leader
+            } else {
+                &mut follower
+            };
+            queue.extend(publish(receiver, Event::Receive(envelope)).messages);
+        }
+        let committed = leader.durable_state().unwrap();
+        let replicated = follower.durable_state().unwrap();
+        assert_eq!(committed.commit_index(), base + 33);
+        assert_eq!(replicated.commit_index(), committed.commit_index());
+        assert_eq!(replicated.snapshot(), Some(&cut(base, 1)));
+        assert_eq!(replicated.entries(), committed.entries());
+        assert_eq!(rejected, vec![base + 3]);
+    }
+}
+
+#[test]
+fn conflict_probes_preserve_older_term_runs_and_snapshot_boundaries() {
+    let base = 1_u64 << 42;
+    let entries = [1, 2, 2, 4, 4, 6].map(|term| Entry {
+        term,
+        command: None,
+    });
+    let saved = PersistentState::from_authenticated_snapshot(
+        config(),
+        8,
+        None,
+        base + 1,
+        cut(base, 1),
+        entries.to_vec(),
+    );
+    for (prev_index, prev_term, hint) in [
+        (base - 1, 1, base + 1),
+        (base, 2, base),
+        (base + 3, 3, base + 2),
+        (base + 5, 2, base + 4),
+        (base + 10, 2, base + 4),
+        (base + 10, 8, base + 7),
+    ] {
+        let mut follower = Raft::recover(MemberId(2), saved.clone(), Limits::default()).unwrap();
+        let output = publish(
+            &mut follower,
+            message(
+                1,
+                2,
+                Message::Append {
+                    term: 8,
+                    request: 17,
+                    prev_index,
+                    prev_term,
+                    entries: vec![],
+                    leader_commit: base + 1,
+                },
+            ),
+        );
+        assert!(matches!(output.messages.as_slice(), [Envelope {
+            message: Message::Appended { success: false, conflict_next, .. }, ..
+        }] if *conflict_next == hint));
+        assert_eq!(follower.durable_state().unwrap(), &saved);
+    }
+}
