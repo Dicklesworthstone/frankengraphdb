@@ -1401,9 +1401,17 @@ impl<C: Clone + Eq> Raft<C> {
         self.state.entries.drain(..count);
         self.state.snapshot = Some(snapshot);
         self.log_changed = true;
-        // A retransmission may name a now-retired predecessor or old snapshot.
-        // Invalidate request IDs without fabricating any new match evidence.
+        // A voter matched strictly beyond the cut can only have outstanding
+        // appends in the retained suffix. Their predecessors, terms, and bytes
+        // still exist. Keep their request IDs so compaction cannot discard a
+        // durable acknowledgement in transit and delay a quorum commit.
+        let cut = self.state.base_index();
         for progress in self.progress.values_mut() {
+            if progress.matched > cut {
+                continue;
+            }
+            // At or behind the snapshot boundary, retire the old append or
+            // snapshot lane and let the next probe use the new base.
             progress.in_flight.clear();
             // Optimistically sent entries are not match evidence. Re-probe the
             // proved frontier (or offer the new snapshot) after retiring them.

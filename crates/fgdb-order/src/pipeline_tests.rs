@@ -479,6 +479,54 @@ fn a_new_leader_does_not_speculate_before_its_first_matching_append_reply() {
 }
 
 #[test]
+fn compaction_behind_a_matching_voter_preserves_its_outstanding_append() {
+    let mut nodes = elected(4);
+    let leader = MemberId(1);
+    let voter = MemberId(2);
+    let data = burst(&mut nodes, 4);
+    pump(&mut nodes, data, &[1, 2]);
+    assert_eq!(nodes[&leader].durable_state().unwrap().commit_index(), 5);
+
+    let out = publish(nodes.get_mut(&leader).unwrap(), Event::Propose(99));
+    let append = to(&out.messages, voter.0).pop().unwrap();
+    let (term, request, prev, last) = coordinates(&append);
+    assert_eq!((prev, last), (5, 6));
+    let ack = reply(&mut nodes, append);
+
+    // This voter already matched index 5. Compact two older committed cuts
+    // while its durable acknowledgement is in transit. The third voter is
+    // offline, so this exact reply is required to commit without a retry.
+    for index in [2, 4] {
+        let cut = SnapshotCut::from_authenticated_parts(
+            &config(),
+            [21; 32],
+            [22; 32],
+            [23; 32],
+            index,
+            1,
+        )
+        .unwrap();
+        publish(nodes.get_mut(&leader).unwrap(), Event::Compact(cut));
+        assert!(
+            nodes[&leader]
+                .pending_append_reply(voter, term, request)
+                .unwrap()
+        );
+        assert_eq!(nodes[&leader].durable_state().unwrap().commit_index(), 5);
+    }
+    let out = publish(nodes.get_mut(&leader).unwrap(), Event::Receive(ack.clone()));
+    assert_eq!(out.committed.len(), 1);
+    assert_eq!(out.committed[0].index, 6);
+    assert_eq!(out.committed[0].entry.command, Some(99));
+    assert!(
+        publish(nodes.get_mut(&leader).unwrap(), Event::Receive(ack))
+            .committed
+            .is_empty()
+    );
+    common_prefixes(&nodes);
+}
+
+#[test]
 fn compaction_invalidates_windows_and_rewinds_optimism_to_the_proved_frontier() {
     let mut nodes = elected(4);
     let data = burst(&mut nodes, 2);
