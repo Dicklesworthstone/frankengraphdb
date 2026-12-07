@@ -3425,6 +3425,11 @@ fn opencypher_regex_match_is_a_bounded_whole_string_match() {
         ("A.*", "bob", 0),
         ("a", "Ada", 0),
         ("(?i)ada", "ADA", 1),
+        ("(?i)[S]", "ß", 0),
+        ("(?i)[F]", "ﬃ", 0),
+        ("(?i)[K]", "k", 1),
+        ("(?i)[^K]", "K", 0),
+        ("(?i)[℩-Å]", "å", 1),
         ("[a-z]+@[a-z]+\\.com", "ada@lab.com", 1),
         ("\\d{3}", "12", 0),
     ] {

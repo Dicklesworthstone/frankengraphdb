@@ -106,6 +106,46 @@ fn fold(ch: char) -> char {
     }
 }
 
+/// Most lowercase representatives have only themselves and their one-scalar
+/// uppercase as preimages. These additional preimages include compatibility
+/// letters, titlecase digraphs, and Greek letters whose uppercase expands.
+/// The exhaustive scalar test below checks this table against the toolchain.
+fn additional_fold_preimage(key: char) -> Option<char> {
+    match key {
+        'k' => Some('K'),
+        'å' => Some('Å'),
+        'ß' => Some('ẞ'),
+        'ǆ' => Some('ǅ'),
+        'ǉ' => Some('ǈ'),
+        'ǌ' => Some('ǋ'),
+        'ǳ' => Some('ǲ'),
+        'θ' => Some('ϴ'),
+        'ω' => Some('Ω'),
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            char::from_u32(u32::from(key) + 8)
+        }
+        'ᾳ' => Some('ᾼ'),
+        'ῃ' => Some('ῌ'),
+        'ῳ' => Some('ῼ'),
+        _ => None,
+    }
+}
+
+fn folded_class_contains(key: char, within: impl Fn(char) -> bool) -> bool {
+    if within(key) {
+        return true;
+    }
+    let mut upper = key.to_uppercase();
+    if let (Some(candidate), None) = (upper.next(), upper.next())
+        && candidate != key
+        && fold(candidate) == key
+        && within(candidate)
+    {
+        return true;
+    }
+    additional_fold_preimage(key).is_some_and(within)
+}
+
 struct Parser {
     chars: Vec<char>,
     at: usize,
@@ -526,8 +566,11 @@ impl CompiledRegex {
             Inst::Any => !is_line_terminator(ch),
             Inst::Class { ranges, negated } => {
                 let within = |c: char| ranges.iter().any(|&(low, high)| low <= c && c <= high);
-                let hit = within(ch)
-                    || self.insensitive && (within(fold(ch)) || ch.to_uppercase().any(within));
+                let hit = if self.insensitive {
+                    folded_class_contains(fold(ch), within)
+                } else {
+                    within(ch)
+                };
                 hit != *negated
             }
             Inst::Split(..) | Inst::Jump(_) | Inst::Match => false,
@@ -645,6 +688,45 @@ mod tests {
     }
 
     #[test]
+    fn insensitive_classes_have_exactly_the_same_equivalence_as_literals() {
+        // Every original scalar must be found via its representative. Also
+        // check that additional preimages never admit a different fold.
+        for source in char::MIN..=char::MAX {
+            let key = fold(source);
+            assert!(
+                folded_class_contains(key, |candidate| candidate == source),
+                "missing preimage {source:?} of {key:?}"
+            );
+            if let Some(extra) = additional_fold_preimage(source) {
+                assert_eq!(fold(extra), source);
+            }
+        }
+        for (pattern, yes, no) in [
+            ("(?i)[K]", &["K", "k", "K"][..], &["s", "ſ"][..]),
+            ("(?i)[S]", &["s", "S"], &["ß", "ẞ", "ſ"]),
+            ("(?i)[F]", &["f", "F"], &["ﬃ"]),
+            ("(?i)[İ]", &["İ"], &["i", "I"]),
+            ("(?i)[ẞ]", &["ß", "ẞ"], &["S", "s", "SS"]),
+            ("(?i)[^K]", &["ß"], &["k", "K", "K"]),
+            // Kelvin is in the interior of the original source range.
+            ("(?i)[℩-Å]", &["k", "å", "Å", "℩"], &["s"]),
+            ("(?i)[ǅᾈ]", &["Ǆ", "ǆ", "ᾀ"], &["d", "α"]),
+            ("[K]", &["K"], &["k", "K"]),
+        ] {
+            let compiled = CompiledRegex::compile(pattern).unwrap();
+            for text in yes {
+                assert!(compiled.is_match(text), "{pattern} should match {text:?}");
+            }
+            for text in no {
+                assert!(
+                    !compiled.is_match(text),
+                    "{pattern} should exclude {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_or_malformed_patterns_refuse_typed() {
         for (pattern, kind) in [
             ("(ab", RegexErrorKind::Syntax),
@@ -698,12 +780,10 @@ mod tests {
             }
             Node::Any => text.len() == 1 && !is_line_terminator(text[0]),
             Node::Class(ranges, negated) => {
-                let within = |c: char| ranges.iter().any(|&(l, h)| l <= c && c <= h);
                 text.len() == 1
-                    && (within(text[0])
-                        || insensitive
-                            && (within(fold(text[0])) || text[0].to_uppercase().any(within)))
-                        != *negated
+                    && ranges.iter().any(|&(lo, hi)| {
+                        (lo..=hi).any(|c| c == text[0] || insensitive && fold(c) == fold(text[0]))
+                    }) != *negated
             }
             Node::Concat(items) => match items.split_first() {
                 None => text.is_empty(),
@@ -743,6 +823,7 @@ mod tests {
             "a{0,2}b{1,}",
             "[^a]*a",
             "(?i)A(b|B)*",
+            "(?i)[A-C][^b]*",
             ".a.",
             "(a?){2}a{2}",
         ];
