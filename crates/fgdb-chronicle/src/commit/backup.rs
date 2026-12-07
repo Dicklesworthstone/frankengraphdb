@@ -230,8 +230,8 @@ impl<V: Vfs> PreparedHistoryBackup<'_, V> {
     /// Publish the complete, independently read-back journal after the host
     /// has made every required dependency durable. No replacing rename is
     /// used: a concurrently created committed journal makes this fail closed.
-    /// Cancellation after publication can leave a complete archive without a
-    /// successful receipt; ordinary verification/recovery decides its state.
+    /// An error after linking can leave the final journal name on disk. Verify
+    /// the archive independently before use if publication returned an error.
     pub async fn publish(self, cx: &CommitCx) -> Result<Digest, HistoryVerificationError> {
         cx.with_restriction_async(async {
             scan_checkpoint(cx)?;
@@ -244,33 +244,61 @@ impl<V: Vfs> PreparedHistoryBackup<'_, V> {
                 vfs,
                 destination,
                 pending,
+                through,
                 chain_hash,
                 journal_len,
                 frames,
                 ..
             } = self;
             drop(frames);
-            let metadata = vfs
-                .symlink_metadata(&pending)
-                .await
-                .map_err(CommitError::Io)?;
-            if !metadata.file_type().is_file() || metadata.len() != journal_len {
-                return Err(invalid("pending history changed after its admitted copy"));
-            }
+            let cut = (through, chain_hash);
+            verify_archive_journal(cx, vfs, &pending, cut, journal_len).await?;
             // A new public name, never a replacing rename. A crash from this
             // point on may leave a complete archive without its caller's receipt.
-            vfs.hard_link(&pending, &destination.join(COMMIT_LOG_NAME))
+            let published = destination.join(COMMIT_LOG_NAME);
+            vfs.hard_link(&pending, &published)
                 .await
                 .map_err(CommitError::Io)?;
             vfs.remove_file(&pending).await.map_err(CommitError::Io)?;
             sync_directory(cx, vfs, &destination)
                 .await
                 .map_err(CommitError::Io)?;
-            scan_checkpoint(cx)?;
+            verify_archive_journal(cx, vfs, &published, cut, journal_len).await?;
             Ok(chain_hash)
         })
         .await
     }
+}
+
+/// The capsule readback can precede a long dependency copy. Reopen the named
+/// journal and prove its exact extent and marker chain before trusting it.
+async fn verify_archive_journal<V: Vfs>(
+    cx: &CommitCx,
+    vfs: &V,
+    path: &Path,
+    (through, expected_chain): (CommitSeq, Digest),
+    journal_len: u64,
+) -> Result<(), HistoryVerificationError> {
+    let mut frames = HistoryFrames::open_path(cx, vfs, path, through).await?;
+    if frames.remaining_bytes() != journal_len {
+        return Err(invalid("archive journal has a different extent"));
+    }
+    if through != CommitSeq::ORIGIN {
+        loop {
+            let frame = frames.next(cx).await?;
+            if frame.seq == through {
+                if frame.chain_hash != expected_chain {
+                    return Err(invalid("archive journal has a different chain commitment"));
+                }
+                break;
+            }
+        }
+    }
+    if frames.remaining_bytes() != 0 {
+        return Err(invalid("archive journal has bytes after its selected cut"));
+    }
+    scan_checkpoint(cx)?;
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> HistoryVerificationError {
@@ -486,9 +514,9 @@ impl<V: Vfs> CommitCoordinator<V> {
                 .await
                 .map_err(destination_io)?;
             scan_checkpoint(cx).map_err(interrupted)?;
-            let frames = if let Some(through) = NonZeroU64::new(cut.0.0) {
+            let frames = if cut.0 != CommitSeq::ORIGIN {
                 Some(
-                    HistoryFrames::open_path(cx, vfs, &pending, through)
+                    HistoryFrames::open_path(cx, vfs, &pending, cut.0)
                         .await
                         .map_err(HistoryBackupFailure::Destination)?,
                 )

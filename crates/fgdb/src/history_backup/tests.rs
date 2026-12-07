@@ -637,6 +637,12 @@ impl Vfs for BackupVfs {
     }
 
     async fn open_read(&self, path: &Path) -> io::Result<Self::File> {
+        if path == self.destination.join("commits.log") && self.mode.load(Ordering::SeqCst) == 5 {
+            // Grow the journal between the name check and descriptor acquisition.
+            let mut journal = self.inner.read(path).await?;
+            journal.push(0);
+            self.inner.write(path, &journal).await?;
+        }
         if path.parent() == Some(self.destination.join("capsules").as_path())
             && self.mode.load(Ordering::SeqCst) == 1
         {
@@ -705,6 +711,14 @@ impl Vfs for BackupVfs {
                     self.inner.hard_link(original, link).await?;
                     return Err(io::Error::other("injected after journal publication"));
                 }
+                4 => {
+                    self.inner.hard_link(original, link).await?;
+                    // Model equal-length media damage after a successful link.
+                    let mut journal = self.inner.read(link).await?;
+                    journal[0] ^= 1;
+                    self.inner.write(link, &journal).await?;
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -743,9 +757,14 @@ fn readback_refusals_dropped_futures_and_publication_faults_never_report_success
         let before = inventory(&source);
         let capsule_keys = keys().capsule_keys();
 
-        // A token cannot publish unread entries or a changed journal extent.
-        for changed_extent in [false, true] {
-            let destination = parent.join(format!("premature-{changed_extent}"));
+        // Finishing readback does not authorize a different pending journal,
+        // including a same-length overwrite after the reader reached the cut.
+        for (name, append) in [
+            ("unread", None),
+            ("longer", Some(true)),
+            ("overwritten", Some(false)),
+        ] {
+            let destination = parent.join(format!("premature-{name}"));
             let vfs = BackupVfs::new(&destination);
             let mut staged = CommitCoordinator::prepare_history_backup_through(
                 &cx,
@@ -758,11 +777,12 @@ fn readback_refusals_dropped_futures_and_publication_faults_never_report_success
             )
             .await
             .unwrap();
-            if changed_extent {
+            if let Some(append) = append {
                 while staged.next_capsule(&cx).await.unwrap().is_some() {}
                 use std::io::Write;
                 std::fs::OpenOptions::new()
-                    .append(true)
+                    .write(true)
+                    .append(append)
                     .open(destination.join("commits.pending"))
                     .unwrap()
                     .write_all(b"changed")
@@ -854,6 +874,28 @@ fn readback_refusals_dropped_futures_and_publication_faults_never_report_success
         assert!(pending.await.is_err());
         root.set_cancel_requested(false);
         assert!(!destination.join("commits.log").exists());
+
+        // Chronicle itself must refuse a damaged final name, before the
+        // database-level owner could catch the same defect during reopen.
+        for mode in [4, 5] {
+            let destination = parent.join(format!("published-damage-{mode}"));
+            let vfs = BackupVfs::new(&destination);
+            vfs.mode.store(mode, Ordering::SeqCst);
+            let (through, hash) = fixture.latest.cut;
+            let result = CommitCoordinator::backup_history_through_classified(
+                &cx,
+                &vfs,
+                &source,
+                &destination,
+                &capsule_keys,
+                (std::num::NonZeroU64::new(through.0).unwrap(), hash),
+                crate::template_digest,
+            )
+            .await;
+            assert!(matches!(result, Err(HistoryBackupFailure::Destination(_))));
+            assert!(destination.join("commits.log").is_file());
+            assert_eq!(inventory(&source), before);
+        }
 
         for mode in [2, 3] {
             let destination = parent.join(format!("link-fault-{mode}"));

@@ -335,7 +335,7 @@ impl<V: Vfs> HistoryFrames<V> {
         dir: &Path,
         through: NonZeroU64,
     ) -> Result<Self, HistoryVerificationError> {
-        Self::open_path(cx, vfs, &dir.join(COMMIT_LOG_NAME), through).await
+        Self::open_path(cx, vfs, &dir.join(COMMIT_LOG_NAME), CommitSeq(through.get())).await
     }
 
     /// The archive owner uses the same finite frame reader before publishing
@@ -344,10 +344,9 @@ impl<V: Vfs> HistoryFrames<V> {
         cx: &CommitCx,
         vfs: &V,
         path: &Path,
-        through: NonZeroU64,
+        requested: CommitSeq,
     ) -> Result<Self, HistoryVerificationError> {
         scan_checkpoint(cx)?;
-        let requested = CommitSeq(through.get());
         let missing_or_io = |error: std::io::Error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 HistoryVerificationError::Unreached {
@@ -384,6 +383,11 @@ impl<V: Vfs> HistoryFrames<V> {
             bytes: Vec::new(),
             requested,
         })
+    }
+
+    /// Bytes left in the extent captured from this reader's open file.
+    pub(super) fn remaining_bytes(&self) -> u64 {
+        self.reader.limit()
     }
 
     pub(super) async fn next(
