@@ -1420,7 +1420,9 @@ impl<'a> Parser<'a> {
 
     /// Same public binding order as native RETURN *: named vertices, a
     /// captured path, then named edges. Anonymous compiler slots stay private.
-    fn visible_graph_bindings(&self) -> impl Iterator<Item = Name<'a>> + '_ {
+    pub(in crate::graph_text::scoped) fn visible_graph_bindings(
+        &self,
+    ) -> impl Iterator<Item = Name<'a>> + '_ {
         self.syntax
             .variables
             .iter()

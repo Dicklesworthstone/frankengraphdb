@@ -401,6 +401,61 @@ fn positive_pattern_probes_correlate_ordered_matches_without_exporting_witnesses
 }
 
 #[test]
+fn existence_projects_visible_bindings_without_changing_or_exporting_witnesses() {
+    let vertices = [VId(1), VId(2), VId(3)];
+    let edges = [(VId(1), R, VId(2)), (VId(1), R, VId(2))];
+    for (body, expected) in [
+        ("MATCH (a)-[r:R]->(b) RETURN a, r AS rel, b", vec![1]),
+        ("MATCH (a)-[r:R]->(b) RETURN DISTINCT r", vec![1]),
+        ("MATCH (a)-[:R]->() RETURN DISTINCT *", vec![1]),
+        ("MATCH (a)-[:R]->() RETURN *, 1 AS one", vec![1]),
+        // The NULL from OPTIONAL is still a witness.
+        (
+            "MATCH (a) OPTIONAL MATCH (a)-[r:R]->(b) RETURN DISTINCT b, r",
+            vec![1, 2, 3],
+        ),
+        // The outer binding may be returned even if the body never matches it.
+        ("MATCH (x)-[:R]->() RETURN a", vec![1, 2, 3]),
+        ("MATCH (x)-[:S]->() RETURN a", vec![]),
+        ("MATCH (a) MATCH p = (a)-[:R]->(b) RETURN p", vec![1]),
+    ] {
+        let text = format!("MATCH (a) WHERE EXISTS {{ {body} }} RETURN a ORDER BY a");
+        let actual: Vec<_> = evaluate(&text, &vertices, &edges)
+            .iter()
+            .map(|row| row.values()[0].as_vertex().unwrap().0)
+            .collect();
+        assert_eq!(actual, expected, "{text}");
+    }
+    for text in [
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN missing } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN *, missing } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN *, a } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(b) RETURN a AS x, b AS x } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN a AS alias, alias } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN a AS local } RETURN local",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN DISTINCT a SKIP 1 } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a) RETURN count(*) } RETURN a",
+    ] {
+        assert!(PreparedGraphText::prepare(text, symbols).is_err(), "{text}");
+    }
+    let dropped = "MATCH (x)-[secret:R]->(a) WITH a MATCH (a) \
+                   WHERE EXISTS { MATCH (a) RETURN secret } RETURN a";
+    assert!(PreparedGraphSetText::prepare(dropped, symbols).is_err());
+    // A wildcard contributes its visible columns to the same limit as
+    // explicit items, even though the probe never materializes the tuple.
+    let mut items = String::from("*");
+    for i in 1..fgdb_gql::algebra::MAX_PATTERN_VERTICES {
+        items.push_str(&format!(", 1 AS c{i}"));
+    }
+    let statement = |items: &str| {
+        format!("MATCH (a) WHERE EXISTS {{ MATCH (a) RETURN {items} }} RETURN a")
+    };
+    assert!(PreparedGraphText::prepare(&statement(&items), symbols).is_ok());
+    items.push_str(", 1 AS overflow");
+    assert!(PreparedGraphText::prepare(&statement(&items), symbols).is_err());
+}
+
+#[test]
 fn matched_write_keeps_the_complete_existence_probe_in_its_selection() {
     let script = PreparedGraphWriteScript::prepare(
         "MATCH (a) MATCH (a) WHERE EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) \

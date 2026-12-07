@@ -1808,6 +1808,79 @@ impl<'a> Parser<'a> {
         self.scope(kind, ScopeForm::Clause)
     }
 
+    /// A final projection of literals and bound identifiers preserves the
+    /// existence of a witness, even when an OPTIONAL binding is NULL. DISTINCT
+    /// also preserves existence. Resolve names and validate the projection
+    /// schema here, without exporting it or introducing a row-materializing op.
+    fn existence_return(&mut self, outer: &PatternSyntax<'a>) -> Result<(), GraphPatternTextError> {
+        self.take_word("DISTINCT")?;
+        // take_pattern temporarily moved the enclosing positive pattern's
+        // vertices and relationships out of syntax. Its exported paths and
+        // the preceding clauses are still in the ordinary binding table.
+        let visible: BTreeSet<_> = self
+            .visible_graph_bindings()
+            .chain(outer.variables.iter().copied())
+            .chain(outer.edges.iter().filter_map(|edge| edge.variable))
+            .filter(|name| !name.text.starts_with(Self::ANONYMOUS_PREFIX))
+            .map(|name| name.text)
+            .collect();
+        let duplicate = |at| {
+            error(
+                at,
+                GraphPatternTextErrorKind::Build(PatternBuildError::DuplicateProjection),
+            )
+        };
+        let mut columns = BTreeSet::new();
+        loop {
+            let at = self.current.at;
+            if self.take(b'*')? {
+                for &name in &visible {
+                    self.capacity(
+                        columns.len(),
+                        MAX_PATTERN_VERTICES,
+                        crate::algebra::PatternLimitDimension::Columns,
+                    )?;
+                    if !columns.insert(name) {
+                        return Err(duplicate(at));
+                    }
+                }
+            } else {
+                self.capacity(
+                    columns.len(),
+                    MAX_PATTERN_VERTICES,
+                    crate::algebra::PatternLimitDimension::Columns,
+                )?;
+                let literal = match self.current.kind {
+                    TokenKind::Word(word) => ["TRUE", "FALSE", "NULL"]
+                        .iter()
+                        .any(|value| word.eq_ignore_ascii_case(value)),
+                    TokenKind::Digits(_) | TokenKind::Quoted(_) => true,
+                    _ => false,
+                };
+                if literal {
+                    self.advance()?;
+                } else {
+                    let name = self.name()?;
+                    if !visible.contains(name.text) {
+                        return Err(error(name.at, GraphPatternTextErrorKind::UnknownVariable));
+                    }
+                }
+                let end = self.current.at;
+                let alias = if self.take_word("AS")? {
+                    self.name()?
+                } else {
+                    self.source_name(at, end)
+                };
+                if !columns.insert(alias.text) {
+                    return Err(duplicate(alias.at));
+                }
+            }
+            if !self.take(b',')? {
+                return Ok(());
+            }
+        }
+    }
+
     /// One scoped body: a `MATCH ... [WHERE ...]` clause (closed by `}` for an
     /// existential), or a bare pattern-predicate pattern, which has no MATCH,
     /// WHERE or braces and is otherwise the identical body.
@@ -1972,35 +2045,8 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                // openCypher `EXISTS { MATCH ... RETURN true }`: a RETURN of
-                // literals or `*` keeps every row, so the subquery still asks
-                // only whether a witness exists (ExistentialSubquery2 [1]).
                 if self.take_word("RETURN")? {
-                    loop {
-                        let literal = match self.current.kind {
-                            TokenKind::Word(word) => ["TRUE", "FALSE", "NULL"]
-                                .iter()
-                                .any(|value| word.eq_ignore_ascii_case(value)),
-                            TokenKind::Digits(_) | TokenKind::Quoted(_) => true,
-                            TokenKind::Punct(b'*') => true,
-                            _ => false,
-                        };
-                        if !literal {
-                            return Err(error(
-                                self.current.at,
-                                GraphPatternTextErrorKind::Expected(
-                                    "a literal or * in an EXISTS subquery's RETURN",
-                                ),
-                            ));
-                        }
-                        self.advance()?;
-                        if self.take_word("AS")? {
-                            self.name()?;
-                        }
-                        if !self.take(b',')? {
-                            break;
-                        }
-                    }
+                    self.existence_return(&outer)?;
                 }
                 self.punct(b'}', "}")?;
             }

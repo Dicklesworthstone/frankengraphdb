@@ -449,7 +449,7 @@ fn pattern_predicates_are_their_exists_spelling() {
     // An aggregate or a computed RETURN item could change the subquery's rows.
     for text in [
         "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->() RETURN count(*) } RETURN a",
-        "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(b) RETURN b } RETURN a",
+        "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(b) RETURN b.n } RETURN a",
     ] {
         assert!(PreparedGraphText::prepare(text, symbols).is_err(), "{text}");
     }
@@ -564,7 +564,7 @@ fn malformed_or_out_of_scope_definitions_refuse_before_catalog_access() {
         "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(local) } AND local.n > 0 RETURN a",
         "MATCH (a) OPTIONAL MATCH (b)-[:R]->(c) RETURN missing",
         "MATCH (a) WHERE EXISTS { MATCH (b)-[:R]->(c) } RETURN c",
-        "MATCH (a) WHERE NOT EXISTS { MATCH (a) RETURN a } RETURN a",
+        "MATCH (a) WHERE NOT EXISTS { MATCH (a) RETURN missing } RETURN a",
         "MATCH (a) WHERE EXISTS { MATCH (a) RETURN a",
         "MATCH (a) WHERE EXISTS { MATCH (a) WHERE EXISTS { MATCH (local) } AND local.n > 0 } RETURN a",
         "MATCH (a) WHERE EXISTS { MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) } RETURN b",
