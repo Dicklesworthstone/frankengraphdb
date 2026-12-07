@@ -16,11 +16,18 @@ enum Admission<'s> {
     Write(ExecutionPermit<'s, WriteAccess>),
 }
 
-fn statements(
+#[derive(Debug)]
+struct Script {
+    statements: Vec<Execute>,
+    expected_head: Option<BranchHead>,
+    rollback: bool,
+}
+
+fn parse_script(
     request: &Request,
     read_only: bool,
     mut checkpoint: impl FnMut() -> Result<(), Refusal>,
-) -> Result<Vec<Execute>, Response> {
+) -> Result<Script, Response> {
     let malformed = |detail: &str| refusal_response(ErrorCode::Protocol, detail);
     let refused = |Refusal { code, message }| refusal_response(code, &message);
     let text = core::str::from_utf8(&request.body).map_err(|_| malformed("body is not UTF-8"))?;
@@ -44,10 +51,22 @@ fn statements(
             "a transaction requires between 1 and 32 statements",
         ));
     }
+    let expected_head = match fields.remove("expected_head") {
+        None => None,
+        Some(_) if read_only => {
+            return Err(malformed("expected_head requires a write transaction"));
+        }
+        Some(value) => Some(branch_head(Some(value))?),
+    };
+    let rollback = match fields.remove("rollback") {
+        None => false,
+        Some(Json::Bool(value)) => value,
+        _ => return Err(malformed("rollback must be a boolean")),
+    };
     if let Some(unknown) = fields.keys().next() {
         return Err(malformed(&format!("unknown body field {unknown:?}")));
     }
-    statements
+    let statements = statements
         .into_iter()
         .map(|statement| {
             checkpoint().map_err(refused)?;
@@ -77,7 +96,12 @@ fn statements(
             checkpoint().map_err(refused)?;
             Ok(statement)
         })
-        .collect()
+        .collect::<Result<_, Response>>()?;
+    Ok(Script {
+        statements,
+        expected_head,
+        rollback,
+    })
 }
 
 fn checkpoint(
@@ -108,15 +132,22 @@ fn response_budget() -> Refusal {
 const COMPLETION_RESERVE: usize =
     r#"],"seq":18446744073709551615,"statements":18446744073709551615,"committed":false}"#.len();
 
+const ROLLBACK_RESERVE: usize =
+    r#"],"statements":18446744073709551615,"committed":false,"outcome":"rolled_back"}"#.len();
+
 struct RetainedResponse {
     body: String,
     maximum: usize,
 }
 
 impl RetainedResponse {
-    fn new(basis: u64, maximum: usize) -> Result<Self, Refusal> {
+    fn new(basis: u64, maximum: usize, rollback: bool) -> Result<Self, Refusal> {
         let maximum = maximum
-            .checked_sub(COMPLETION_RESERVE)
+            .checked_sub(if rollback {
+                ROLLBACK_RESERVE
+            } else {
+                COMPLETION_RESERVE
+            })
             .ok_or_else(response_budget)?;
         let mut response = Self {
             body: String::new(),
@@ -170,6 +201,14 @@ impl RetainedResponse {
         self.push("]}")
     }
 
+    fn rolled_back(mut self, statements: usize) -> Response {
+        let terminal =
+            format!(r#"],"statements":{statements},"committed":false,"outcome":"rolled_back"}}"#);
+        debug_assert!(terminal.len() <= ROLLBACK_RESERVE);
+        self.body.push_str(&terminal);
+        json_response(200, self.body)
+    }
+
     fn complete(mut self, seq: u64, statements: u64, committed: bool) -> Response {
         let terminal =
             format!(r#"],"seq":{seq},"statements":{statements},"committed":{committed}}}"#);
@@ -183,7 +222,7 @@ async fn execute(
     cx: &Cx,
     db: &Served,
     token: &CapabilityToken,
-    statements: &[Execute],
+    script: &Script,
     generation: &Generation,
     admission: &mut Admission<'_>,
     maximum: usize,
@@ -192,15 +231,15 @@ async fn execute(
         Admission::Read(_) => {
             NativeTransaction::Read(NativeReadTransaction::begin(cx, db, token).await?)
         }
-        Admission::Write(_) => {
-            NativeTransaction::Write(NativeWriteTransaction::begin(cx, db, token).await?)
-        }
+        Admission::Write(_) => NativeTransaction::Write(
+            NativeWriteTransaction::begin_with_head(cx, db, token, script.expected_head).await?,
+        ),
     };
     // A recovery during body adaptation or BEGIN cannot silently select a new
     // generation under the response's original authority binding.
     generation.check().map_err(Refusal::from)?;
-    let mut response = RetainedResponse::new(owner.basis().0, maximum)?;
-    for (index, statement) in statements.iter().enumerate() {
+    let mut response = RetainedResponse::new(owner.basis().0, maximum, script.rollback)?;
+    for (index, statement) in script.statements.iter().enumerate() {
         let answer = owner.execute_framed(cx, statement, maximum).await?;
         if index != 0 {
             response.push(",")?;
@@ -208,6 +247,11 @@ async fn execute(
         response.result(&answer, || checkpoint(cx, generation, admission))?;
         // Drop this statement's wire values after encoding. Retention is one
         // bounded JSON response, never 32 independent result bags.
+    }
+    if script.rollback {
+        checkpoint(cx, generation, admission)?;
+        owner.rollback();
+        return Ok(response.rolled_back(script.statements.len()));
     }
     // Every fallible input/result operation precedes this sole publication.
     // Dropping the owner on any earlier return abandons the entire workspace.
@@ -270,17 +314,17 @@ pub(super) async fn respond<'s>(
     if !output.pin_generation(generation.clone()) {
         return refusal_response(ErrorCode::Execution, "connection unavailable");
     }
-    let statements = match statements(request, read_only, || {
+    let script = match parse_script(request, read_only, || {
         checkpoint(cx, &generation, &mut admission)
     }) {
-        Ok(statements) => statements,
+        Ok(script) => script,
         Err(response) => return response,
     };
     match execute(
         cx,
         db,
         token,
-        &statements,
+        &script,
         &generation,
         &mut admission,
         server.limits.max_frame_len as usize,
@@ -307,7 +351,7 @@ mod tests {
         )
         .into_bytes();
         let mut checks = 0;
-        let response = statements(&request, false, || {
+        let response = parse_script(&request, false, || {
             checks += 1;
             if checks > 1 {
                 Err(Refusal::new(ErrorCode::Cancelled, "admission cancelled"))
@@ -325,16 +369,28 @@ mod tests {
     }
 
     #[test]
+    fn rollback_terminal_fits_its_preallocated_budget() {
+        let prefix = format!(r#"{{"v":1,"basis":{},"results":["#, u64::MAX);
+        let maximum = prefix.len() + ROLLBACK_RESERVE;
+        let response = RetainedResponse::new(u64::MAX, maximum, true)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let response = response.rolled_back(usize::MAX);
+        assert!(response.body.len() <= maximum);
+        assert!(parse_json(std::str::from_utf8(&response.body).unwrap(), 32, 64).is_ok());
+        assert!(RetainedResponse::new(u64::MAX, maximum - 1, true).is_err());
+    }
+
+    #[test]
     fn terminal_reservation_covers_maximum_counters_without_postcommit_admission() {
         for committed in [false, true] {
             let prefix = format!(r#"{{"v":1,"basis":{},"results":["#, u64::MAX);
             let maximum = prefix.len() + COMPLETION_RESERVE;
-            let response = RetainedResponse::new(u64::MAX, maximum)
+            let response = RetainedResponse::new(u64::MAX, maximum, false)
                 .unwrap_or_else(|error| panic!("{}", error.message));
             let response = response.complete(u64::MAX, u64::MAX, committed);
             assert!(response.body.len() <= maximum);
             assert!(parse_json(std::str::from_utf8(&response.body).unwrap(), 32, 64).is_ok());
-            assert!(RetainedResponse::new(u64::MAX, maximum - 1).is_err());
+            assert!(RetainedResponse::new(u64::MAX, maximum - 1, false).is_err());
         }
     }
 }

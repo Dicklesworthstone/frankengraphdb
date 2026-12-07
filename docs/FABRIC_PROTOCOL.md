@@ -1815,6 +1815,18 @@ application output is admitted.
   and closes at its original basis with `committed:false`.
   `fgdb_protocol::json` holds the one strict JSON grammar and the cell
   encoding the CLI and the adapter share.
+  Add `"rollback":true` to either route to preview the whole script. Later
+  reads see earlier staged writes. After the last result fits the response
+  budget, the server rolls back and returns `basis`, `results`, `statements`,
+  `committed:false` and `outcome:"rolled_back"`. The preview publishes no
+  commit and returns no completion sequence. Ordinary write authority is
+  required to preview writes, and failed scripts return a single refusal.
+  On `/transaction`, an optional `expected_head` accepts the `head` value
+  from `GET /v1/databases/<name>/branch-head`. JSON null requires an empty
+  history. A recorded head requires the exact sequence and chain hash.
+  The native owner checks the condition at BEGIN and again under the writer
+  lock before commit. A stale guard returns HTTP 409. A guarded preview
+  checks the head at BEGIN and rolls back its pinned workspace.
 - **The Bolt-compat subset** (`fgdbd serve --bolt-listen`, crate
   `fgdb-bolt` plus `fgdb-server/src/bolt.rs`): Bolt 5.0 through 5.4 read sessions,
   bounded autocommit writes, and native explicit read and write transactions.

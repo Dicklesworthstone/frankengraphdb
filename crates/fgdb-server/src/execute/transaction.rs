@@ -88,6 +88,7 @@ pub(crate) struct NativeWriteTransaction<'s> {
 }
 
 impl<'s> NativeWriteTransaction<'s> {
+    #[cfg(test)]
     pub(crate) async fn begin(
         cx: &Cx,
         db: &'s Served,

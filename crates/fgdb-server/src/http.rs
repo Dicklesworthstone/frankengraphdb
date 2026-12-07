@@ -47,6 +47,11 @@
 //! or `"mode":"write"` on every entry. It requires write authority, shares one
 //! native workspace and cumulative allowance, admits its complete JSON output
 //! before commit, and returns all results beside one terminal completion.
+//! An optional `expected_head` uses the same null or recorded marker as
+//! write-if-head and checks the whole script at BEGIN and final commit.
+//! The optional boolean `rollback` previews a script under ordinary authority.
+//! A successful preview returns the staged rows, `basis`, `statements`,
+//! `committed:false` and `outcome:"rolled_back"`.
 //! A read-transaction accepts the same envelope with only `"mode":"read"`
 //! entries, requires Read authority, and pins one native read snapshot without
 //! acquiring a writer. Its cumulative allowance and complete response budget

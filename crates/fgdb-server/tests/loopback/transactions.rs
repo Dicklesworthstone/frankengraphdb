@@ -732,6 +732,94 @@ fn http_transactions_share_staged_state_and_publish_one_native_completion() {
 }
 
 #[test]
+fn http_scripts_preview_staged_reads_and_guard_the_complete_commit() {
+    run(async |cx| {
+        let (address, shutdown, mut server) = start_http(cx, "http-script-preview").await;
+        let writer = grant(Rights::ReadWrite);
+        let statements = r#"[{"mode":"write","statement":"CREATE (:Person {age:22})"},
+                {"mode":"read","statement":"MATCH (n:Person) RETURN n.age AS age"}]"#;
+        let preview =
+            format!(r#"{{"expected_head":null,"rollback":true,"statements":{statements}}}"#);
+        let (status, body) = http_transaction(address, &writer, &preview).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            r#"{"v":1,"basis":0,"results":[{"columns":[],"rows":[]},{"columns":["age"],"rows":[[{"type":"int","value":"22"}]]}],"statements":2,"committed":false,"outcome":"rolled_back"}"#
+        );
+        assert_eq!(
+            http_ages(address).await,
+            r#"{"v":1,"columns":["age"],"rows":[],"seq":0}"#
+        );
+
+        let committed = format!(r#"{{"expected_head":null,"statements":{statements}}}"#);
+        let (status, body) = http_transaction(address, &writer, &committed).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.ends_with(r#""seq":1,"statements":2,"committed":true}"#),
+            "{body}"
+        );
+        for request in [&committed, &preview] {
+            let (status, body) = http_transaction(address, &writer, request).await;
+            assert_eq!(status, 409, "{body}");
+            assert!(body.contains(r#""code":"conflict""#), "{body}");
+            assert!(!body.contains("results"), "{body}");
+        }
+        assert_eq!(
+            http_ages(address).await,
+            r#"{"v":1,"columns":["age"],"rows":[[{"type":"int","value":"22"}]],"seq":1}"#
+        );
+        let (status, body) = http(
+            address,
+            "GET",
+            "/v1/databases/social/branch-head",
+            "127.0.0.1",
+            Some(&token(&writer)),
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let head = body
+            .strip_prefix(r#"{"v":1,"head":"#)
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap();
+        let request = format!(
+            r#"{{"expected_head":{head},"statements":[{{"mode":"write","statement":"MATCH (n:Person) SET n.age=23"}}]}}"#
+        );
+        let (status, body) = http_transaction(address, &writer, &request).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            http_ages(address).await,
+            r#"{"v":1,"columns":["age"],"rows":[[{"type":"int","value":"23"}]],"seq":2}"#
+        );
+        let (status, _) = http_transaction(address, &writer, &request).await;
+        assert_eq!(status, 409);
+
+        let reader = grant(Rights::Read);
+        let reads = r#"[{"mode":"read","statement":"RETURN 1 AS n"}]"#;
+        let (status, body) = http_read_transaction(
+            address,
+            &reader,
+            &format!(r#"{{"rollback":true,"statements":{reads}}}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""outcome":"rolled_back""#), "{body}");
+        let (status, _) = http_read_transaction(
+            address,
+            &reader,
+            &format!(r#"{{"expected_head":null,"statements":{reads}}}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = http_transaction(address, &reader, &preview).await;
+        assert_eq!(status, 403);
+        shutdown.trigger();
+        server.join(cx).await.unwrap();
+    });
+}
+
+#[test]
 fn http_transactions_abort_late_refusals_and_keep_cumulative_authority() {
     run(async |cx| {
         let (address, shutdown, mut server) = start_http(cx, "http-transaction-refusals").await;
