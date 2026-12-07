@@ -553,6 +553,86 @@ async fn assert_committed_vertices(cx: &Cx, db: &crate::Served, seq: u64, count:
 }
 
 #[test]
+fn route_requires_an_authenticated_idle_connection() {
+    let ((), report) = run_async_under_lab(0xb017_c019, |root| async move {
+        let (server, token) = explicit_fixture(&root, "bolt-route-state").await;
+        let db = &server.databases["test"];
+        let route = || Request::Route {
+            routing: vec![("address".into(), Value::string("localhost:7687"))],
+            bookmarks: vec![],
+            extra: extra(),
+        };
+        for authentication in [Authentication::AwaitingHello, Authentication::AwaitingLogon] {
+            let mut client = connection(&server, token.clone());
+            client.version = Version::V5_1;
+            client.authentication = authentication;
+            let mut wire = io();
+            assert!(client.handle(&root, &mut wire, route()).await);
+            let denied = replies(&mut wire);
+            assert_eq!(
+                get(summary(&denied, 0x7f), "code").and_then(Value::as_str),
+                Some("Neo.ClientError.Security.Unauthorized")
+            );
+        }
+        for version in [Version::V5_0, Version::V5_1] {
+            // Autocommit STREAMING, explicit TX_READY and TX_STREAMING.
+            for (explicit, outstanding) in [(false, true), (true, false), (true, true)] {
+                let mut client = connection(&server, token.clone());
+                client.version = version;
+                let mut wire = io();
+                if explicit {
+                    client.begin(&root, &extra()).await.unwrap();
+                    let qid = stage_explicit(
+                        &root,
+                        &mut client,
+                        &mut wire,
+                        "CREATE (n:Visible {p:1})",
+                        vec![],
+                    )
+                    .await;
+                    if !outstanding {
+                        let done = send(
+                            &root,
+                            &mut client,
+                            &mut wire,
+                            Request::Discard { n: -1, qid },
+                        )
+                        .await;
+                        summary(&done, 0x70);
+                    }
+                } else {
+                    client
+                        .run(&root, "CREATE (n)", &vec![], &extra())
+                        .await
+                        .unwrap();
+                }
+                let refused = send(&root, &mut client, &mut wire, route()).await;
+                assert_eq!(
+                    get(summary(&refused, 0x7f), "code").and_then(Value::as_str),
+                    Some("Neo.ClientError.Request.Invalid")
+                );
+                assert!(client.failed && client.transaction.is_none() && client.pending.is_none());
+                assert_committed_vertices(&root, db, 0, 0).await;
+                let ignored = send(&root, &mut client, &mut wire, route()).await;
+                assert!(matches!(
+                    ignored.as_slice(),
+                    [Value::Struct { tag: 0x7e, fields }] if fields.is_empty()
+                ));
+                let reset = send(&root, &mut client, &mut wire, Request::Reset).await;
+                summary(&reset, 0x70);
+                let ready = send(&root, &mut client, &mut wire, route()).await;
+                let table = get(summary(&ready, 0x70), "rt")
+                    .and_then(Value::as_map)
+                    .unwrap();
+                assert_eq!(get(table, "db").and_then(Value::as_str), Some("test"));
+            }
+        }
+        server.join_database_workers(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn explicit_read_host_limit_and_structured_selectors_abandon_all_result_owners() {
     let ((), report) = run_async_under_lab(0xb017_c008, |root| async move {
         for case in 0..3 {

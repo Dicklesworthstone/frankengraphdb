@@ -1488,6 +1488,11 @@ impl<'s> Connection<'s> {
     /// advertises READ and WRITE roles. Writes use autocommit or an admitted
     /// explicit write owner; routing cannot widen an existing read-only owner.
     fn route(&mut self, io: &Io, routing: &Map, extra: &Map) -> Result<Map, Failure> {
+        if self.transaction.is_some() || self.pending.is_some() {
+            return Err(Failure::invalid(
+                "ROUTE while a statement or transaction is open",
+            ));
+        }
         let (name, db) = self.database(extra)?;
         self.output_database = Some(db);
         self.output_generation = Some(
