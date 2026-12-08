@@ -3210,6 +3210,39 @@ fn verify_history_authenticates_capsules_through_the_exact_cut_beside_a_writer()
                 ..
             })
         ));
+        // An acknowledged capsule was lost and an unrelated later frame is torn.
+        // Resume using only the verified marker prefix and the selected payload.
+        let marker = |index: usize| {
+            let entry = &coordinator.chain().entries()[index];
+            MarkerRef {
+                commit_seq: CommitSeq(entry.marker.commit_seq),
+                marker_oid: entry.marker_oid,
+            }
+        };
+        let first = marker(0);
+        let second = marker(1);
+        let mut delivered = Vec::new();
+        let hash = CommitCoordinator::visit_verified_history_range(
+            cx, &vfs, &dir, &keys, (Some(first), second), template, |revision, bytes| {
+                delivered.push((revision, bytes));
+                Ok::<_, Failure>(())
+            },
+        ).await.unwrap();
+        assert_eq!(hash.0, second.marker_oid.0);
+        assert_eq!(delivered, [(second, capsule_bytes(2))]);
+        for (after, end, success) in [
+            (first, first, true),
+            (second, first, false),
+            (MarkerRef { marker_oid: ObjectId([0; 32]), ..first }, second, false),
+            (first, MarkerRef { marker_oid: ObjectId([0; 32]), ..second }, false),
+            (second, MarkerRef { marker_oid: ObjectId([0; 32]), ..second }, false),
+        ] {
+            let result = CommitCoordinator::visit_verified_history_range(
+                cx, &vfs, &dir, &keys, (Some(after), end), template,
+                |_, _| -> Result<(), Failure> { panic!("unexpected payload delivery") },
+            ).await;
+            assert_eq!(result.is_ok(), success);
+        }
         assert_eq!(std::fs::read(path).unwrap(), b"lost");
         assert_eq!(log_bytes(&dir), log);
     });

@@ -321,20 +321,8 @@ impl<V: Vfs> CommitCoordinator<V> {
             let mut frames = HistoryFrames::open(cx, vfs, dir, through).await?;
             loop {
                 let frame = frames.next(cx).await?;
-                let bytes = Self::read_capsule_from(vfs, dir, keys, frame.capsule, &mut Vec::new())
-                    .await
-                    .map_err(|source| HistoryVerificationError::Capsule {
-                        commit_seq: frame.seq,
-                        object_id: frame.capsule,
-                        source,
-                    })?;
-                if template_digest(&bytes) != frame.template_digest {
-                    return Err(HistoryVerificationError::TemplateDigestMismatch {
-                        commit_seq: frame.seq,
-                        object_id: frame.capsule,
-                    }
-                    .into());
-                }
+                let bytes = Self::verified_frame_payload(vfs, dir, keys, &frame, template_digest)
+                    .await?;
                 let marker = MarkerRef {
                     commit_seq: frame.seq,
                     marker_oid: ObjectId(frame.chain_hash.0),
@@ -348,6 +336,96 @@ impl<V: Vfs> CommitCoordinator<V> {
             }
         })
         .await
+    }
+
+    /// Stream the committed payloads in (after, through] beside a live writer.
+    /// Both revisions name the global marker by sequence and chain hash. None
+    /// starts at origin. Earlier frames are checked without opening their
+    /// capsules, so an acknowledged prefix need not retain its old payloads.
+    ///
+    /// Only a successful return verifies the complete interval. A wrong start
+    /// delivers nothing. A later failure can follow earlier visitor calls.
+    /// Consumers must stage effects until the terminal commitment is confirmed.
+    pub async fn visit_verified_history_range<E: From<HistoryVerificationError>>(
+        cx: &CommitCx,
+        vfs: &V,
+        directory: impl AsRef<Path>,
+        keys: &CapsuleKeys,
+        range: (Option<MarkerRef>, MarkerRef),
+        template_digest: fn(&[u8]) -> Digest,
+        mut visit: impl FnMut(MarkerRef, Vec<u8>) -> Result<(), E>,
+    ) -> Result<Digest, E> {
+        let (after, through) = range;
+        let invalid = || HistoryVerificationError::from(CommitError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "change history requires a positive end and an ordered interval",
+        )));
+        let end = NonZeroU64::new(through.commit_seq.0).ok_or_else(invalid)?;
+        let dir = directory.as_ref();
+        cx.with_restriction_async(async {
+            let start = after.map(|marker| {
+                let seq = NonZeroU64::new(marker.commit_seq.0).filter(|seq| *seq <= end)
+                    .ok_or_else(invalid)?;
+                Ok::<_, HistoryVerificationError>((seq, Digest(marker.marker_oid.0)))
+            }).transpose()?;
+            let mut frames = HistoryFrames::open(cx, vfs, dir, end).await?;
+            if let Some(cut) = start {
+                for _ in 0..cut.0.get() {
+                    frames.next_ref(cx, cut).await?;
+                }
+                if cut.0 == end {
+                    if cut.1.0 != through.marker_oid.0 {
+                        return Err(HistoryVerificationError::from(CommitError::ChainDiverged {
+                            commit_seq: end.get(),
+                        }).into());
+                    }
+                    return Ok(cut.1);
+                }
+            }
+            loop {
+                let frame = frames.next(cx).await?;
+                let last = frame.seq == through.commit_seq;
+                if last && frame.chain_hash.0 != through.marker_oid.0 {
+                    return Err(HistoryVerificationError::from(CommitError::ChainDiverged {
+                        commit_seq: end.get(),
+                    }).into());
+                }
+                let bytes = Self::verified_frame_payload(vfs, dir, keys, &frame, template_digest)
+                    .await?;
+                scan_checkpoint(cx).map_err(HistoryVerificationError::from)?;
+                visit(MarkerRef {
+                    commit_seq: frame.seq,
+                    marker_oid: ObjectId(frame.chain_hash.0),
+                }, bytes)?;
+                scan_checkpoint(cx).map_err(HistoryVerificationError::from)?;
+                if last {
+                    return Ok(frame.chain_hash);
+                }
+            }
+        }).await
+    }
+
+    async fn verified_frame_payload(
+        vfs: &V,
+        dir: &Path,
+        keys: &CapsuleKeys,
+        frame: &HistoryFrame<'_>,
+        template_digest: fn(&[u8]) -> Digest,
+    ) -> Result<Vec<u8>, HistoryVerificationError> {
+        let bytes = Self::read_capsule_from(vfs, dir, keys, frame.capsule, &mut Vec::new())
+            .await
+            .map_err(|source| HistoryVerificationError::Capsule {
+                commit_seq: frame.seq,
+                object_id: frame.capsule,
+                source,
+            })?;
+        if template_digest(&bytes) != frame.template_digest {
+            return Err(HistoryVerificationError::TemplateDigestMismatch {
+                commit_seq: frame.seq,
+                object_id: frame.capsule,
+            });
+        }
+        Ok(bytes)
     }
 
     /// Visit the capsule named by each structurally verified marker through an
