@@ -231,7 +231,10 @@ impl GraphMutationTextErrorKind {
         match self {
             Self::Query(kind) => kind.class(),
             Self::Relation(kind) => kind.class(),
-            Self::IntegerOperand => C::Syntax,
+            Self::IntegerOperand
+            | Self::IntegerExpression(crate::GraphIntegerBuildError::OperandType { .. }) => {
+                C::Syntax
+            }
             Self::Build(_)
             | Self::IntegerExpression(_)
             | Self::IntegerNesting { .. }

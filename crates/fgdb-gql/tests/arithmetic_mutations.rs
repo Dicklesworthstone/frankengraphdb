@@ -96,6 +96,8 @@ fn precedence_associativity_signs_and_nullable_functions_have_explicit_results()
         ("1--2", Some(3)),
         ("1+-2", Some(-1)),
         ("-9223372036854775808%(-1)", Some(0)),
+        ("COALESCE(7)", Some(7)),
+        ("COALESCE(NULL)", None),
         ("COALESCE(NULL,NULL,7,1/0)", Some(7)),
         ("COALESCE(NULLIF(5,5),ABS(-4))+1", Some(5)),
         ("8/NULLIF(0,0)", None),
@@ -392,7 +394,7 @@ fn malformed_and_excessive_expression_definitions_fail_before_catalog_access() {
         "ABS(1,2)",
         "NULLIF(1)",
         "NULLIF(1,2,3)",
-        "COALESCE(1)",
+        "COALESCE()",
         "COALESCE(1,)",
         "n.p+TRUE",
         "'7'+1",
@@ -434,6 +436,7 @@ fn malformed_and_excessive_expression_definitions_fail_before_catalog_access() {
         },
     )
     .unwrap_err();
+    assert_eq!(failed.class(), fgdb_gql::GqlRefusalClass::Statement);
     assert!(matches!(
         failed.kind,
         GraphMutationTextErrorKind::IntegerExpression(
@@ -449,12 +452,48 @@ fn malformed_and_excessive_expression_definitions_fail_before_catalog_access() {
         )
     };
     prepare(&nested(64));
+    let failed = PreparedGraphMutationText::prepare(&nested(65), R, symbols).unwrap_err();
+    assert_eq!(failed.class(), fgdb_gql::GqlRefusalClass::Statement);
     assert!(matches!(
-        PreparedGraphMutationText::prepare(&nested(65), R, symbols)
-            .unwrap_err()
-            .kind,
+        failed.kind,
         GraphMutationTextErrorKind::IntegerNesting { limit: 64 }
     ));
+}
+
+#[test]
+fn incompatible_scalar_domains_are_syntax_refusals_before_catalog_access() {
+    for expression in [
+        "atan2(toBoolean(1), 1)",
+        "atan2(1, toString(1))",
+        "2 ^ (1 = 1)",
+        "(1 = 1) ^ 2",
+    ] {
+        let calls = Cell::new(0);
+        let failed = PreparedGraphMutationText::prepare(
+            &format!("MATCH (n) SET n.q={expression}"),
+            R,
+            |kind, name: &str| {
+                calls.set(calls.get() + 1);
+                symbols(kind, name)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            failed.class(),
+            fgdb_gql::GqlRefusalClass::Syntax,
+            "{expression}"
+        );
+        assert!(
+            matches!(
+                failed.kind,
+                GraphMutationTextErrorKind::IntegerExpression(
+                    GraphIntegerBuildError::OperandType { .. }
+                )
+            ),
+            "{expression}: {failed:?}"
+        );
+        assert_eq!(calls.get(), 0, "{expression}");
+    }
 }
 
 #[test]

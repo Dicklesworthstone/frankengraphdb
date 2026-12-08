@@ -74,7 +74,11 @@ impl GraphSetTextErrorKind {
         use crate::GqlRefusalClass as C;
         match self {
             Self::CallBodyWrite => C::Unsupported,
-            Self::Expected(_) | Self::IntegerOperand => C::Syntax,
+            Self::Expected(_)
+            | Self::IntegerOperand
+            | Self::IntegerExpression(crate::GraphIntegerBuildError::OperandType { .. }) => {
+                C::Syntax
+            }
             Self::Pattern(kind) => kind.class(),
             Self::SetBuild(_)
             | Self::OrderBuild(_)

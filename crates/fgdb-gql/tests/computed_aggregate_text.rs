@@ -1378,6 +1378,32 @@ fn constant_and_nullable_arguments_preserve_walk_optional_and_empty_bags() {
 }
 
 #[test]
+fn singleton_coalesce_keeps_nullable_aggregate_inputs() {
+    let plan = prepare(
+        "MATCH (n) RETURN SUM(COALESCE(n.p)) AS total,\
+         COUNT(COALESCE(n.p)) AS present,COUNT(COALESCE(NULL)) AS absent",
+    );
+    let props = properties();
+    let rows = run(
+        &plan,
+        &[VId(1), VId(2), VId(3), VId(4), VId(5)],
+        &[],
+        &props,
+    )
+    .unwrap()
+    .value;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get(0).unwrap().as_integer(), Some(7));
+    assert_eq!(rows[0].get(1).unwrap().as_count(), Some(4));
+    assert_eq!(rows[0].get(2).unwrap().as_count(), Some(0));
+    let empty = run(&plan, &[], &[], &props).unwrap().value;
+    assert_eq!(empty.len(), 1);
+    assert!(empty[0].get(0).unwrap().is_null());
+    assert_eq!(empty[0].get(1).unwrap().as_count(), Some(0));
+    assert_eq!(empty[0].get(2).unwrap().as_count(), Some(0));
+}
+
+#[test]
 fn plain_column_aggregates_keep_the_original_streaming_definition() {
     let actual = prepare("MATCH (n) RETURN n.p AS p,SUM(n.q) AS total GROUP BY n.p");
     let child = PreparedGraphText::prepare("MATCH (n) RETURN n.p AS p,n.q AS total", symbols)
@@ -1474,7 +1500,7 @@ fn malformed_computation_and_grouping_refuse_before_catalog_resolution() {
         "MATCH (n) RETURN SUM(AVG(n.p)) AS x",
         "MATCH (n) RETURN SUM(n+1) AS x",
         "MATCH (n) RETURN SUM(TRUE+1) AS x",
-        "MATCH (n) RETURN SUM(COALESCE(n.p)) AS x",
+        "MATCH (n) RETURN SUM(COALESCE()) AS x",
         "MATCH (n) RETURN SUM(other.p*2) AS x",
         "MATCH (n) RETURN SUM(n.p+$x) AS x LIMIT $x",
         "MATCH (n) RETURN SUM(*) AS x",
