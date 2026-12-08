@@ -78,7 +78,7 @@ fn replicas_in_independent_domains_survive_each_declared_loss() {
         let input = fixture(3, f);
         assert_eq!(
             check(&input).unwrap().checked_failure_cases(),
-            cut_count(3, f) as u64
+            [1, 3, 3][f]
         );
     }
     let mut input = fixture(3, 1);
