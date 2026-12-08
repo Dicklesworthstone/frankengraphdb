@@ -236,6 +236,49 @@ impl core::error::Error for DeltaReplayError {
 }
 
 impl<V: Vfs + Clone> Database<V> {
+    /// Read canonical Local change templates in the interval (after, through].
+    ///
+    /// This privileged, read-only stream needs the keys and the journal, plus
+    /// the capsules in the requested interval. It can run beside the writer
+    /// and does not open a graph snapshot, catalogue or retained delta index.
+    /// The callback receives a decoded template and its original canonical
+    /// bytes, including empty logical ticks, in commit order. No capsule
+    /// preceding or at the acknowledged start is required.
+    ///
+    /// Treat delivery as provisional until the returned chain digest confirms
+    /// the supplied end marker. A consumer may retry from its last accepted
+    /// interval and see repeated records. The configured scalar resolver
+    /// applies to the decoded values just as it does during database recovery.
+    pub async fn visit_committed_changes<E>(
+        cx: &CommitCx,
+        vfs: &V,
+        directory: impl AsRef<std::path::Path>,
+        keys: &crate::DatabaseKeys,
+        range: (Option<MarkerRef>, MarkerRef),
+        mut visit: impl FnMut(MarkerRef, &fgdb_delta_types::LogicalDeltaTemplate, &[u8]) -> Result<(), E>,
+    ) -> Result<Digest, E>
+    where
+        E: From<fgdb_chronicle::commit::verify::HistoryVerificationError> + From<RebuildError>,
+    {
+        let capsule_keys = keys.capsule_keys();
+        fgdb_chronicle::CommitCoordinator::visit_verified_history_range(
+            cx,
+            vfs,
+            directory,
+            &capsule_keys,
+            range,
+            crate::template_digest,
+            |marker, bytes| {
+                let template = keys.decode_template(&bytes).map_err(|error| RebuildError::Decode {
+                    commit_seq: marker.commit_seq.0,
+                    error,
+                })?;
+                visit(marker, &template, &bytes)
+            },
+        )
+        .await
+    }
+
     /// Visit one complete validation interval without retaining omitted
     /// history. Already admitted batches stay borrowed and require no capsule
     /// I/O; only a checkpoint-omitted prefix uses the authoritative replay

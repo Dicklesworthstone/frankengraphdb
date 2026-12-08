@@ -1249,3 +1249,45 @@ fn replay_cut_admission_names_gaps_and_final_sequence_arithmetic_never_wraps() {
     assert!(!debug.contains("chain_hash"));
     assert!(!debug.contains("database_security_namespace_id"));
 }
+
+
+#[test]
+fn lease_free_changes_match_resident_deltas_and_read_only_the_selected_capsules() {
+    let ((), report) = run_async_under_lab(0xd31a_1015, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root).commit();
+        let vfs = ReplayVfs::new();
+        let mut db = database(&cx, &vfs, 0x72).await;
+        db.write(&cx, create(1)).await.unwrap();
+        let mut noop = WriteBatch::new(RelationId(1));
+        noop.ensure_vertex(VId(1), vec![], vec![]);
+        db.write(&cx, noop).await.unwrap();
+        db.write(&cx, create(2)).await.unwrap();
+        db.write(&cx, create(3)).await.unwrap();
+        let batches: Vec<_> = db.delta_since(CommitSeq::ORIGIN).unwrap().collect();
+        let start = batches[0].commit_marker_identity();
+        let end = batches[2].commit_marker_identity();
+        let mut seen = 0;
+        vfs.reset();
+        let hash = Database::visit_committed_changes::<Box<dyn std::error::Error>>(
+            &cx, &vfs, vfs.memory.database_dir(), &keys(0x72), (Some(start), end),
+            |marker, template, bytes| {
+                let expected = &batches[seen + 1];
+                assert_eq!(marker, expected.commit_marker_identity());
+                assert_eq!(template.coordinate_entries(), expected.coordinate_entries());
+                assert_eq!(crate::template_digest(bytes).0, *expected.source_template_digest());
+                seen += 1;
+                Ok(())
+            },
+        ).await.unwrap();
+        assert_eq!(hash.0, end.marker_oid.0);
+        assert_eq!((seen, vfs.count()), (2, 2));
+        vfs.reset();
+        let failed = Database::visit_committed_changes::<Box<dyn std::error::Error>>(
+            &cx, &vfs, vfs.memory.database_dir(), &keys(0x72), (None, end),
+            |_, _, _| Err(std::io::Error::other("consumer stopped").into()),
+        ).await;
+        assert!(failed.is_err());
+        assert_eq!(vfs.count(), 1);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
