@@ -468,3 +468,53 @@ fn restore_history_needs_only_markers_and_capsules_for_an_unnamed_graph() {
     assert_eq!(reopened.stdout, expected);
     assert!(!root.join("graph/strata-blocks").exists());
 }
+
+#[test]
+fn changes_resume_after_a_missing_capsule_and_confirm_the_exact_endpoint() {
+    let root = fixture("changes-export");
+    success(&root, "create", &[]);
+    let checkpoint = |seq: &str| {
+        let receipt = String::from_utf8(success(&root, "verify-history", &["--through", seq])).unwrap();
+        let hash = receipt.split(r#""chain_hash":""#).nth(1).unwrap().split('"').next().unwrap();
+        format!("{seq}@{hash}")
+    };
+    let write = || success(&root, "write", &["--label", "Node=1", "CREATE (:Node)"]);
+    write();
+    let one = checkpoint("1");
+    let old = fs::read_dir(root.join("graph/capsules")).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "capsule")).unwrap();
+    write();
+    let two = checkpoint("2");
+    write();
+    let three = checkpoint("3");
+    let export = |start: &str, end: &str| invoke(&root, "export-changes", &[
+        "--after-revision", start, "--through-revision", end,
+    ]);
+    let full = export("origin", &three);
+    assert!(full.status.success(), "{full:?}");
+    let full = String::from_utf8(full.stdout).unwrap();
+    let batches: Vec<_> = full.lines().filter(|line| line.contains(r#""event":"change_batch""#)).collect();
+    assert_eq!(batches.len(), 3);
+    for (line, (start, end)) in batches.iter().zip([("origin", &one), (&one, &two), (&two, &three)]) {
+        assert!(line.contains(&format!(r#""previous":"{start}","revision":"{end}""#)));
+        let payload = line.split(r#""template_hex":""#).nth(1).unwrap().strip_suffix(r#""}"#).unwrap();
+        assert!(!payload.is_empty() && payload.len() % 2 == 0);
+        assert!(payload.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+    fs::rename(old, root.join("missing.capsule")).unwrap();
+    fs::rename(root.join("graph/manifest.root"), root.join("missing.root")).unwrap();
+    let resumed = export(&one, &two);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let resumed = String::from_utf8(resumed.stdout).unwrap();
+    assert_eq!(resumed.lines().filter(|line| line.contains(r#""event":"change_batch""#)).collect::<Vec<_>>(), [batches[1]]);
+    assert!(resumed.contains(&format!(r#""kind":"changes_exported","seq":2,"chain_hash":"{}","count":1"#, &two[2..])));
+    let empty = export(&two, &two);
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(String::from_utf8_lossy(&empty.stdout).contains(r#""count":0"#));
+    let stale = format!("2@{}", "00".repeat(32));
+    for refused in [export("origin", &two), export(&one, &stale), export(&stale, &three), export(&three, &two)] {
+        assert!(!refused.status.success());
+        assert!(!String::from_utf8_lossy(&refused.stdout).contains(r#""kind":"changes_exported""#));
+    }
+}
