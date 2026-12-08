@@ -35,6 +35,9 @@ mod conditional_write;
 #[path = "client/diff.rs"]
 mod diff;
 pub use diff::DiffAnswer;
+#[path = "client/export.rs"]
+mod export;
+pub use export::{ExportError, ExportedRows};
 #[path = "client/read_batch.rs"]
 mod read_batch;
 pub use read_batch::{ReadBatchAnswer, ReadBatchResult};
@@ -2669,6 +2672,33 @@ mod tests {
             }
             assert_eq!(written.lock().unwrap().len(), before);
             assert_eq!(client.next_request, u64::MAX);
+        });
+        assert!(report.lab_test_passed(), "{report:?}");
+    }
+
+    #[test]
+    fn typed_export_checks_the_terminal_and_never_sends_a_write() {
+        let ((), report) = run_async_under_lab(0x79a0_0482, |root| async move {
+            for rows in [2, 3] {
+                let io = script(vec![result_chunk(4, &[7, -2]), result_end(4, rows)]);
+                let written = std::sync::Arc::clone(&io.written);
+                let mut client = Client::connect_stream(&root, io, vec![1]).await.unwrap();
+                client.select(&root, "test").await.unwrap();
+                let mut sink = Vec::new();
+                assert!(matches!(client.export_jsonl(&root, ExecuteMode::Write, "CREATE (n)", vec![], &mut sink).await,
+                    Err(ExportError::Parameter(_))));
+                let result = client.export_jsonl(&root, ExecuteMode::Read, "RETURN 7", vec![], &mut sink).await;
+                if rows == 2 {
+                    assert_eq!(result.unwrap(), ExportedRows { seq: 3, count: 2 });
+                } else {
+                    assert!(matches!(result, Err(ExportError::Client(ClientError::Protocol(_)))));
+                }
+                assert_eq!(sink, b"{\"value\":\"int:7\"}\n{\"value\":\"int:-2\"}\n");
+                let frames = sent_frames(&written.lock().unwrap());
+                let executes = frames.iter().filter(|f| f.header().kind() == FrameKind::Execute)
+                    .map(|f| Execute::decode(f.payload()).unwrap().mode).collect::<Vec<_>>();
+                assert_eq!(executes, [ExecuteMode::Read]);
+            }
         });
         assert!(report.lab_test_passed(), "{report:?}");
     }

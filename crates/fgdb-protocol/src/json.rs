@@ -14,6 +14,9 @@ use crate::body::{WireTimestamp, WireValue, WireZone};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+mod parameter_export;
+pub use parameter_export::{ARGUMENT_JSON_TOKEN_BYTES, ARGUMENT_JSON_VALUES, ParameterColumns};
+
 /// One parsed JSON value. Object fields are ordered by UTF-8 bytes, which is
 /// exactly the canonical order of a wire map.
 #[derive(Clone, Debug, PartialEq, Eq)]
