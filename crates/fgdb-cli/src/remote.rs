@@ -11,7 +11,7 @@
 
 mod batch;
 mod diff;
-mod export;
+use crate::export_file as export;
 mod prepared_writes;
 mod transaction;
 

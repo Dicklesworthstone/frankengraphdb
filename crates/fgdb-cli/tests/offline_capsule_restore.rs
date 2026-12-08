@@ -502,6 +502,22 @@ fn changes_resume_after_a_missing_capsule_and_confirm_the_exact_endpoint() {
         assert!(!payload.is_empty() && payload.len() % 2 == 0);
         assert!(payload.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
+    let to_file = |start: &str, end: &str, path: &str| invoke(&root, "export-changes", &[
+        "--after-revision", start, "--through-revision", end, "--output", path,
+    ]);
+    let output = to_file("origin", &three, "feed.jsonl");
+    assert!(output.status.success(), "{output:?}");
+    let receipt = full.lines().last().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).lines().any(|line| line == receipt));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(r#""event":"change_batch""#));
+    let exported = fs::read_to_string(root.join("feed.jsonl")).unwrap();
+    let expected: Vec<_> = batches.iter().copied().chain(std::iter::once(receipt)).collect();
+    assert_eq!(exported.lines().collect::<Vec<_>>(), expected);
+    assert!(!to_file(&one, &two, "feed.jsonl").status.success());
+    assert_eq!(fs::read_to_string(root.join("feed.jsonl")).unwrap(), exported);
+    let stale_end = format!("3@{}", "00".repeat(32));
+    assert!(!to_file("origin", &stale_end, "incomplete.jsonl").status.success());
+    assert!(!root.join("incomplete.jsonl").exists());
     fs::rename(old, root.join("missing.capsule")).unwrap();
     fs::rename(root.join("graph/manifest.root"), root.join("missing.root")).unwrap();
     let resumed = export(&one, &two);
