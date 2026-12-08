@@ -2743,7 +2743,7 @@ fn aggregate_output_rechecks_authority_and_cancellation_before_returning_rows() 
 }
 
 #[test]
-fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_staged_values() {
+fn direct_graph_collections_preserve_plan_order_parallel_paths_and_masked_staged_values() {
     run(async |commit, query, txn| {
         let mut db = Database::open_memory(commit, keys()).await.unwrap();
         let before = db.write(commit, graph_collection_seed(true)).await.unwrap();
@@ -2755,11 +2755,42 @@ fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_stag
             .begin_authorized_write(txn, commit, &issuer, &token, "main", policy(), 20, || NOW)
             .unwrap();
         let collection = graph_collection(GRAPH_COLLECTION);
+        assert!(
+            collection
+                .input_pattern()
+                .plan()
+                .requires_identified_edges()
+        );
+        assert!(!collection.answers_identified_edges_from_topology());
         let selected = owner
             .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
             .unwrap();
-        // Native occurrence order follows the graph traversal. Sorting the
-        // projected property rows would incorrectly put 10 before both 30s.
+        // Default DIFFERENT EDGES materializes complete canonical rows before
+        // COLLECT visits them, preserving both parallel-edge occurrences.
+        check_graph_collection(&selected.value, &[10, 30, 30], &[10, 30]);
+        assert_eq!(
+            collected(&selected.value[0], 2),
+            [
+                GraphValue::Vertex(VId(4)),
+                GraphValue::Vertex(VId(3)),
+                GraphValue::Vertex(VId(3)),
+            ],
+        );
+        let repeatable = graph_collection(
+            "MATCH REPEATABLE ELEMENTS (a:Visible {p:0})-[:R]->(b)-[:R]->(c) \
+             RETURN collect(c.p) AS values,collect(DISTINCT c.p) AS unique,collect(c) AS nodes",
+        );
+        assert!(
+            !repeatable
+                .input_pattern()
+                .plan()
+                .requires_identified_edges()
+        );
+        let selected = owner
+            .read_graph_aggregate(&mut db, query, &repeatable, |_, _, _| Ok(()))
+            .unwrap();
+        // Without edge identity constraints the binding visitor keeps native
+        // traversal order, which differs from sorting projected properties.
         check_graph_collection(&selected.value, &[30, 30, 10], &[30, 10]);
         assert_eq!(
             collected(&selected.value[0], 2),
@@ -2772,6 +2803,7 @@ fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_stag
         let paths = graph_collection(
             "MATCH route=(a:Visible {p:0})-[:R]->(b)-[:R]->(c) RETURN collect(route) AS routes",
         );
+        assert!(paths.input_pattern().plan().requires_identified_edges());
         let path = |last, target| {
             GraphValue::Path(fgdb_gql::algebra::GraphPath::new(
                 VId(1),
@@ -2802,8 +2834,8 @@ fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_stag
         complete_names.insert_property(SECRET, "secret");
         owner
             .read_graph_aggregate(&mut db, query, &collection, |rows, _, output| {
-                check_graph_collection(rows, &[30, 30, 20], &[30, 20]);
-                for (node, value) in collected(&rows[0], 2).iter().zip([30, 30, 20]) {
+                check_graph_collection(rows, &[20, 30, 30], &[20, 30]);
+                for (node, value) in collected(&rows[0], 2).iter().zip([20, 30, 30]) {
                     let GraphValue::Vertex(vertex) = node else {
                         panic!("a collected endpoint")
                     };
@@ -2843,7 +2875,11 @@ fn direct_graph_collections_preserve_native_order_parallel_paths_and_masked_stag
         let selected = owner
             .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
             .unwrap();
-        check_graph_collection(&selected.value, &[30, 20], &[30, 20]);
+        check_graph_collection(&selected.value, &[20, 30], &[20, 30]);
+        assert_eq!(
+            collected(&selected.value[0], 2),
+            [GraphValue::Vertex(VId(4)), GraphValue::Vertex(VId(3))],
+        );
         let selected = owner
             .read_graph_aggregate(&mut db, query, &paths, |_, _, _| Ok(()))
             .unwrap();
@@ -2960,7 +2996,7 @@ fn direct_graph_aggregates_keep_the_original_basis_after_a_conflicting_advance()
         let result = owner
             .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
             .unwrap();
-        check_graph_collection(&result.value, &[30, 30, 10], &[30, 10]);
+        check_graph_collection(&result.value, &[10, 30, 30], &[10, 30]);
         owner
             .stage_chain(
                 &mut db,
@@ -2972,7 +3008,7 @@ fn direct_graph_aggregates_keep_the_original_basis_after_a_conflicting_advance()
         let result = owner
             .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
             .unwrap();
-        check_graph_collection(&result.value, &[30, 30, 20], &[30, 20]);
+        check_graph_collection(&result.value, &[20, 30, 30], &[20, 30]);
         assert_eq!(owner.basis(), basis);
         assert_eq!(db.vertices().unwrap(), published);
         assert!(matches!(
@@ -3055,7 +3091,7 @@ fn direct_graph_aggregate_source_work_scratch_and_rows_share_the_transaction_all
                 let accepted = owner
                     .read_graph_aggregate(&mut db, query, &collection, |_, _, _| Ok(()))
                     .unwrap();
-                check_graph_collection(&accepted.value, &[30, 30, 20], &[30, 20]);
+                check_graph_collection(&accepted.value, &[20, 30, 30], &[20, 30]);
                 let mut output_reached = false;
                 let result = owner.read_graph_aggregate(&mut db, query, &collection, |_, _, _| {
                     output_reached = true;
@@ -3063,7 +3099,7 @@ fn direct_graph_aggregate_source_work_scratch_and_rows_share_the_transaction_all
                 });
                 if full {
                     let result = result.unwrap();
-                    check_graph_collection(&result.value, &[30, 30, 20], &[30, 20]);
+                    check_graph_collection(&result.value, &[20, 30, 30], &[20, 30]);
                     assert!(output_reached);
                     assert_eq!(owner.statistics().unwrap().selection.result_rows, 2);
                     owner.rollback();
@@ -3156,7 +3192,7 @@ fn direct_graph_aggregate_live_and_output_failures_abort_the_complete_staged_pre
                 &governed,
                 &graph_collection(GRAPH_COLLECTION),
                 |rows, work, _| {
-                    check_graph_collection(rows, &[30, 30, 20], &[30, 20]);
+                    check_graph_collection(rows, &[20, 30, 30], &[20, 30]);
                     observed = Some(probe.calls());
                     match fault {
                         1 => return Err(WriteTxnError::AuthorizedMutationRefused),
