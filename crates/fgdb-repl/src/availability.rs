@@ -21,7 +21,7 @@
 //! by intervals, never a bitmap proportional to a claimed source-symbol count.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use fgdb_order::{Domain, MemberId};
 use fgdb_types::ObjectId;
@@ -236,50 +236,32 @@ fn storage_groups(sets: &StorageSets) -> Vec<(StorageSide, &[MemberId])> {
     }
 }
 
-/// Number of maximal cuts. n <= 64, so u128 also bounds intermediates.
-fn cut_count(n: usize, k: usize) -> u128 {
+/// Refuse an exponential search before enumerating any cuts. Intermediate
+/// products stay bounded by the admitted case limit times the policy size.
+fn cut_count(n: usize, k: usize, limit: u64) -> Option<u64> {
     let k = k.min(n - k);
     let mut count = 1_u128;
     for i in 0..k {
         count = count * (n - i) as u128 / (i + 1) as u128;
-    }
-    count
-}
-
-/// Increasing fixed-cardinality masks, including the unique empty cut.
-struct Cuts {
-    n: usize,
-    indices: Vec<usize>,
-    done: bool,
-}
-impl Cuts {
-    fn new(n: usize, k: usize) -> Self {
-        Self {
-            n,
-            indices: (0..k).collect(),
-            done: false,
-        }
-    }
-}
-impl Iterator for Cuts {
-    type Item = u64;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
+        if count > u128::from(limit) {
             return None;
         }
-        let mask = self.indices.iter().fold(0, |mask, i| mask | (1_u64 << *i));
-        let k = self.indices.len();
-        match (0..k).rev().find(|i| self.indices[*i] < self.n - k + *i) {
-            None => self.done = true,
-            Some(i) => {
-                self.indices[i] += 1;
-                for j in i + 1..k {
-                    self.indices[j] = self.indices[j - 1] + 1;
-                }
-            }
-        }
-        Some(mask)
     }
+    (count <= u128::from(limit)).then_some(count as u64)
+}
+
+/// Advance a sorted combination in place. The initial combination 0..k
+/// includes the unique empty cut when k = 0.
+fn next_cut(cut: &mut [usize], domains: usize) -> bool {
+    let k = cut.len();
+    let Some(i) = (0..k).rev().find(|&i| cut[i] < domains - k + i) else {
+        return false;
+    };
+    cut[i] += 1;
+    for j in i + 1..k {
+        cut[j] = cut[j - 1] + 1;
+    }
+    true
 }
 
 struct Block {
@@ -372,9 +354,9 @@ pub fn assess_systematic<'a, E, F: FnMut() -> Result<(), E>>(
             return Err(AvailabilityError::InvalidPolicy);
         }
     }
-    let mut domains = BTreeSet::new();
+    let mut locations_by_domain = BTreeMap::<FailureDomain, Vec<usize>>::new();
     let mut prior_placement = None;
-    for location in &policy.locations {
+    for (index, location) in policy.locations.iter().enumerate() {
         work.step()?;
         if prior_placement.is_some_and(|prior| prior >= location.placement_id)
             || !groups
@@ -388,34 +370,19 @@ pub fn assess_systematic<'a, E, F: FnMut() -> Result<(), E>>(
         prior_placement = Some(location.placement_id);
         for domain in &location.failure_domains {
             work.step()?;
-            domains.insert(*domain);
-            if domains.len() > 64 {
-                return Err(AvailabilityError::InvalidPolicy);
-            }
+            let owners = locations_by_domain.entry(*domain).or_default();
+            owners.try_reserve(1).map_err(|_| AvailabilityError::AllocationFailed)?;
+            owners.push(index);
         }
     }
-    let domains: Vec<_> = domains.into_iter().collect();
+    let domains: Vec<_> = locations_by_domain.into_iter().collect();
     let f = policy.tolerated_domain_failures;
     if f >= domains.len() {
         return Err(AvailabilityError::InvalidPolicy);
     }
-    let cases = cut_count(domains.len(), f) * groups.len() as u128;
-    if cases > u128::from(limits.max_failure_cases) {
-        return Err(AvailabilityError::FailureCaseBudget);
-    }
-    let mut location_masks = Vec::new();
-    reserve(&mut location_masks, policy.locations.len())?;
-    for location in &policy.locations {
-        let mut mask = 0_u64;
-        for domain in &location.failure_domains {
-            work.step()?;
-            let bit = domains
-                .binary_search(domain)
-                .map_err(|_| AvailabilityError::InvalidPolicy)?;
-            mask |= 1_u64 << bit;
-        }
-        location_masks.push(mask);
-    }
+    let sides = groups.len() as u64;
+    let cases = cut_count(domains.len(), f, limits.max_failure_cases / sides)
+        .ok_or(AvailabilityError::FailureCaseBudget)? * sides;
     let mut blocks = Vec::new();
     let mut starts = Vec::new();
     reserve(&mut blocks, block_count)?;
@@ -516,20 +483,33 @@ pub fn assess_systematic<'a, E, F: FnMut() -> Result<(), E>>(
         }
         ranges.push(start..end);
     }
+    // Mark exactly the locations affected by this cut. Tags avoid clearing a
+    // location-by-domain bitmap or scanning unaffected placements for each cut.
+    let mut lost_at = vec![0_u64; policy.locations.len()];
+    let mut cut_id = 0_u64;
     for (side, members) in groups {
         let eligible: Vec<_> = policy
             .locations
             .iter()
             .map(|location| members.binary_search(&location.member).is_ok())
             .collect();
-        for failed in Cuts::new(domains.len(), f) {
+        let mut failed: Vec<_> = (0..f).collect();
+        loop {
             work.step()?;
+            cut_id += 1;
+            for &index in &failed {
+                work.step()?;
+                for &location in &domains[index].1 {
+                    work.step()?;
+                    lost_at[location] = cut_id;
+                }
+            }
             for (block, range) in blocks.iter().zip(&ranges) {
                 work.step()?;
                 let mut covered = 0;
                 for &(_, first, last, location) in &spans[range.clone()] {
                     work.step()?;
-                    if !eligible[location] || location_masks[location] & failed != 0 {
+                    if !eligible[location] || lost_at[location] == cut_id {
                         continue;
                     }
                     if first > covered {
@@ -544,13 +524,7 @@ pub fn assess_systematic<'a, E, F: FnMut() -> Result<(), E>>(
                     let requirement = &input.requirements[block.requirement];
                     return Err(AvailabilityError::Unrecoverable(CoverageGap {
                         side,
-                        failed_domains: domains
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(bit, domain)| {
-                                (failed & (1_u64 << bit) != 0).then_some(*domain)
-                            })
-                            .collect(),
+                        failed_domains: failed.iter().map(|&index| domains[index].0).collect(),
                         object_id: requirement.object_id,
                         encoding_id: requirement.encoding_id,
                         source_block: block.ordinal,
@@ -558,12 +532,15 @@ pub fn assess_systematic<'a, E, F: FnMut() -> Result<(), E>>(
                     }));
                 }
             }
+            if !next_cut(&mut failed, domains.len()) {
+                break;
+            }
         }
     }
     (work.checkpoint)().map_err(AvailabilityError::Interrupted)?;
     Ok(SystematicAssessment {
         input,
-        checked_failure_cases: cases as u64,
+        checked_failure_cases: cases,
         work: work.used,
     })
 }

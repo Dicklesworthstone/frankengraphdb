@@ -346,15 +346,22 @@ fn input_work_and_cancellation_budgets_do_not_emit_partial_proofs() {
 fn cut_enumeration_matches_an_independent_bitmask_oracle() {
     for n in 0..=12 {
         for k in 0..=n {
-            let actual: BTreeSet<_> = Cuts::new(n, k).collect();
+            let mut cut: Vec<_> = (0..k).collect();
+            let mut actual = BTreeSet::new();
+            loop {
+                let mask = cut.iter().fold(0_u64, |mask, i| mask | (1_u64 << i));
+                assert!(actual.insert(mask));
+                if !next_cut(&mut cut, n) {
+                    break;
+                }
+            }
             let expected: BTreeSet<_> = (0..(1_u64 << n))
                 .filter(|mask| mask.count_ones() as usize == k)
                 .collect();
             assert_eq!(actual, expected);
-            assert_eq!(actual.len() as u128, cut_count(n, k));
+            assert_eq!(Some(actual.len() as u64), cut_count(n, k, u64::MAX));
         }
     }
-    assert_eq!(Cuts::new(64, 1).last(), Some(1_u64 << 63));
 }
 
 #[test]
@@ -400,4 +407,60 @@ fn exhaustive_small_placements_match_per_symbol_failure_recomputation() {
             }
         }
     }
+}
+
+#[test]
+fn wide_failure_domain_maps_prove_coverage_and_identify_the_exact_lost_symbol() {
+    let mut input = fixture(70, 2);
+    assert_eq!(check(&input).unwrap().checked_failure_cases(), 2415);
+    // Only placements 68 and 70 hold the final symbol. Its unique maximal
+    // losing cut is known independently of the production enumeration.
+    for receipt in &mut input.receipts {
+        let coverage = &mut receipt.coverage[0];
+        if ![68, 70].contains(&coverage.placement_id[0]) {
+            coverage.end_esi = 2;
+        }
+    }
+    let failure = gap(&input);
+    assert_eq!(failure.side, StorageSide::Stable);
+    assert_eq!(failure.failed_domains, [FailureDomain(68), FailureDomain(70)]);
+    assert_eq!(failure.first_missing_esi, 2);
+}
+
+#[test]
+fn overlapping_rack_domain_fails_only_the_new_joint_storage_side() {
+    let mut input = fixture(66, 1);
+    input.policy.storage_sets = StorageSets::Joint {
+        old: (1..=65).map(member).collect(),
+        new: vec![member(65), member(66)],
+    };
+    assert_eq!(check(&input).unwrap().checked_failure_cases(), 132);
+    for location in &mut input.policy.locations[64..] {
+        location.failure_domains.push(FailureDomain(1000));
+    }
+    let failure = gap(&input);
+    assert_eq!(failure.side, StorageSide::New);
+    assert_eq!(failure.failed_domains, [FailureDomain(1000)]);
+    assert_eq!(failure.first_missing_esi, 0);
+}
+
+#[test]
+fn wide_failure_domain_search_obeys_case_work_and_interruption_limits() {
+    let mut input = fixture(200, 100);
+    assert_eq!(check(&input).unwrap_err(), AvailabilityError::FailureCaseBudget);
+    input.policy.tolerated_domain_failures = 199;
+    let result = check(&input).unwrap();
+    assert_eq!(result.checked_failure_cases(), 200);
+    let mut limits = AvailabilityLimits { max_failure_cases: 199, ..AvailabilityLimits::default() };
+    assert_eq!(assess_systematic(&input, limits, &mut || Ok::<(), ()>(())).unwrap_err(),
+        AvailabilityError::FailureCaseBudget);
+    limits.max_failure_cases = 200;
+    limits.max_work = result.work() - 1;
+    assert_eq!(assess_systematic(&input, limits, &mut || Ok::<(), ()>(())).unwrap_err(),
+        AvailabilityError::WorkBudget);
+    let mut checkpoints = 0;
+    assert_eq!(assess_systematic(&input, AvailabilityLimits::default(), &mut || {
+        checkpoints += 1;
+        if checkpoints == 100 { Err(()) } else { Ok(()) }
+    }).unwrap_err(), AvailabilityError::Interrupted(()));
 }
