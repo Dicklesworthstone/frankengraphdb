@@ -11,6 +11,7 @@
 
 mod batch;
 mod diff;
+mod export;
 mod prepared_writes;
 mod transaction;
 
@@ -36,8 +37,9 @@ use std::path::PathBuf;
 
 const MAX_TOKEN_FILE_BYTES: u64 = 65_536;
 const MAX_TLS_CA_BYTES: usize = 1 << 20;
-const MAX_JSON_VALUES: usize = 65_536;
-const MAX_JSON_TOKEN_BYTES: usize = 65_536;
+use fgdb_protocol::json::{
+    ARGUMENT_JSON_TOKEN_BYTES as MAX_JSON_TOKEN_BYTES, ARGUMENT_JSON_VALUES as MAX_JSON_VALUES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteCondition {
@@ -88,6 +90,7 @@ struct RemoteOptions {
     /// A single text write may require the selected database's current cut.
     condition: Option<WriteCondition>,
     branch_head: bool,
+    export_path: Option<PathBuf>,
 }
 
 struct RemoteTls {
@@ -104,6 +107,7 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
     let mut param_files = Vec::new();
     let mut max_batches = None;
     let mut read_mode = None;
+    let mut export_path = None;
     let mut tls_server_name = None;
     let mut tls_ca_file = None;
     let mut websocket = false;
@@ -141,6 +145,7 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
                 );
             }
             "--token-file" if token_file.is_none() => token_file = Some(PathBuf::from(value()?)),
+            "--output" if export_path.is_none() => export_path = Some(PathBuf::from(value()?)),
             "--database" if database.is_none() => database = Some(value()?),
             "--websocket" if !websocket => websocket = true,
             "--websocket-host" if websocket_host.is_none() => websocket_host = Some(value()?),
@@ -248,19 +253,19 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
         }
         _ => {
             return Err(Failure::usage(
-                "remote needs query|write|subscribe|diff and one statement, query-batch|transaction --statements-file, or branch-head",
+                "remote needs query|export|write|subscribe|diff and one statement, query-batch|transaction --statements-file, or branch-head",
             ));
         }
     };
     let mode = match verb {
-        "query" => read_mode.unwrap_or(ExecuteMode::Read),
+        "query" | "export" => read_mode.unwrap_or(ExecuteMode::Read),
         "query-batch" | "branch-head" => ExecuteMode::Read,
         "write" | "transaction" => ExecuteMode::Write,
         "subscribe" => ExecuteMode::Subscribe,
         "diff" => ExecuteMode::Read,
         _ => {
             return Err(Failure::usage(
-                "remote needs query, query-batch, transaction, write, subscribe, diff or branch-head",
+                "remote needs query, export, query-batch, transaction, write, subscribe, diff or branch-head",
             ));
         }
     };
@@ -282,8 +287,11 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
         }
         None
     };
-    if read_mode.is_some() && verb != "query" {
-        return Err(Failure::usage("--read-mode applies only to query"));
+    if (verb == "export") != export_path.is_some() {
+        return Err(Failure::usage("--output is required by and applies only to remote export"));
+    }
+    if read_mode.is_some() && !matches!(verb, "query" | "export") {
+        return Err(Failure::usage("--read-mode applies only to query or export"));
     }
     if rollback_transaction && verb != "transaction" {
         return Err(Failure::usage(
@@ -457,6 +465,7 @@ fn parse(args: &[String]) -> Result<RemoteOptions, Failure> {
         difference,
         condition,
         branch_head: verb == "branch-head",
+        export_path,
     })
 }
 
@@ -785,6 +794,33 @@ pub(crate) fn run(args: &[String], robot: bool, out: &mut impl Write) -> Result<
             .map(|(name, raw)| Ok((name, parameter(&raw)?)))
             .collect::<Result<Vec<_>, Failure>>()?;
         options.parameters.extend(decoded);
+    }
+    if let Some(path) = options.export_path.take() {
+        let mut destination = export::Destination::new(&path).map_err(Failure::io)?;
+        let receipt = runtime.block_on(async {
+            let mut client = connect(&cx, &options).await?;
+            client.select(&cx, &options.database).await.map_err(failure)?;
+            let receipt = client.export_jsonl(
+                &cx, options.mode, &options.statement, options.parameters,
+                destination.writer(),
+            ).await.map_err(|error| match error {
+                fgdb_protocol::client::ExportError::Client(error) => failure(error),
+                fgdb_protocol::client::ExportError::Parameter(message) => Failure::query(message),
+                fgdb_protocol::client::ExportError::Output(error) => Failure::io(error),
+            })?;
+            let _ = client.close(&cx).await;
+            Ok::<_, Failure>(receipt)
+        })?;
+        cx.checkpoint().map_err(Failure::query)?;
+        destination.publish(&path).map_err(Failure::io)?;
+        let fgdb_protocol::client::ExportedRows { seq, count } = receipt;
+        let summary = if robot {
+            format!(r#"{{"v":1,"event":"result","kind":"exported","seq":{seq},"count":{count}}}"#)
+        } else {
+            format!("exported {count} row(s) at seq {seq}")
+        };
+        emit(out, &summary)?;
+        return out.flush().map_err(Failure::io);
     }
     if options.branch_head {
         let head = runtime.block_on(async {
@@ -1188,6 +1224,42 @@ impl super::stream::DeliveryRow for WireRow<'_> {
             .get(column)
             .ok_or_else(|| Failure::io("remote row column is absent"))?;
         Ok(if robot { cell(value) } else { human(value) })
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_is_a_read_and_round_trips_the_bulk_writer_parameter_decoder() {
+        let args = ["--addr", "127.0.0.1:1", "--token-file", "token", "--database", "source",
+            "export", "--output", "data.jsonl", "--read-mode", "source", "RETURN 1 AS x"];
+        let strings = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let options = parse(&strings(&args)).unwrap();
+        assert_eq!(options.mode, ExecuteMode::ReadStream);
+        assert_eq!(options.export_path, Some(PathBuf::from("data.jsonl")));
+        let mut invalid = args;
+        invalid[6] = "write";
+        assert!(parse(&strings(&invalid)).is_err());
+        let mut missing = args.to_vec();
+        missing.drain(7..9);
+        assert!(parse(&strings(&missing)).is_err());
+
+        let names = ["text", "list", "int", "count", "bool", "bytes", "null", "float"];
+        let values = vec![
+            WireValue::Text("a\nb".into()),
+            WireValue::List(vec![WireValue::Date("2024-02-29".into()), WireValue::Float(3.0)]),
+            WireValue::Int(-1), WireValue::Count(u64::MAX), WireValue::Bool(true),
+            WireValue::Bytes(vec![0, 255]), WireValue::Null, WireValue::Float(-0.0),
+        ];
+        let encoded = fgdb_protocol::json::ParameterColumns::new(&strings(&names)).unwrap()
+            .record(values.clone(), 1 << 20).unwrap();
+        let document = parse_json(&encoded, MAX_JSON_VALUES, MAX_JSON_TOKEN_BYTES).unwrap();
+        let imported = batch::parameters(document, 1, &mut || Ok(())).unwrap();
+        let mut expected = strings(&names).into_iter().zip(values).collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(imported, expected);
     }
 }
 
