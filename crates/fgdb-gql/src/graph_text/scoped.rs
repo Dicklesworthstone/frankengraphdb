@@ -673,6 +673,7 @@ fn predicate_captures<'a>(
                             boolean::SyntaxItem::Truth(_)
                             | boolean::SyntaxItem::And
                             | boolean::SyntaxItem::Or
+                            | boolean::SyntaxItem::Xor
                             | boolean::SyntaxItem::Not => {}
                         }
                     }

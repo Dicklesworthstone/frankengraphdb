@@ -62,6 +62,7 @@ pub enum GraphBooleanOp<'a> {
     },
     And,
     Or,
+    Xor,
     Not,
 }
 
@@ -167,6 +168,7 @@ enum Instruction<S> {
     },
     And,
     Or,
+    Xor,
     Not,
 }
 
@@ -226,6 +228,7 @@ impl<S> Instruction<S> {
             Self::Truth(value) => Instruction::Truth(*value),
             Self::And => Instruction::And,
             Self::Or => Instruction::Or,
+            Self::Xor => Instruction::Xor,
             Self::Not => Instruction::Not,
         })
     }
@@ -340,7 +343,7 @@ impl GraphBooleanExpression {
         // Validate the complete stack and limits before owning any operand.
         for (at, instruction) in instructions.iter().enumerate() {
             match instruction {
-                GraphBooleanOp::And | GraphBooleanOp::Or if depth >= 2 => {
+                GraphBooleanOp::And | GraphBooleanOp::Or | GraphBooleanOp::Xor if depth >= 2 => {
                     depth -= 1;
                 }
                 GraphBooleanOp::Not if depth >= 1 => {}
@@ -421,6 +424,7 @@ impl GraphBooleanExpression {
                 GraphBooleanOp::Truth(value) => Instruction::Truth(value),
                 GraphBooleanOp::And => Instruction::And,
                 GraphBooleanOp::Or => Instruction::Or,
+                GraphBooleanOp::Xor => Instruction::Xor,
                 GraphBooleanOp::Not => Instruction::Not,
             });
         }
@@ -469,7 +473,11 @@ impl GraphBooleanExpression {
                 operand: checked, ..
             } => operand(checked),
             Instruction::Expression { columns, .. } => columns.iter().any(operand),
-            Instruction::Truth(_) | Instruction::And | Instruction::Or | Instruction::Not => false,
+            Instruction::Truth(_)
+            | Instruction::And
+            | Instruction::Or
+            | Instruction::Xor
+            | Instruction::Not => false,
         })
     }
 }
@@ -688,7 +696,11 @@ impl BoundBooleanExpression {
                 operand: checked, ..
             } => operand(checked),
             Instruction::Expression { columns, .. } => columns.iter().any(operand),
-            Instruction::Truth(_) | Instruction::And | Instruction::Or | Instruction::Not => false,
+            Instruction::Truth(_)
+            | Instruction::And
+            | Instruction::Or
+            | Instruction::Xor
+            | Instruction::Not => false,
         })
     }
 }
@@ -720,6 +732,13 @@ impl Truth {
             Self::Unknown
         } else {
             Self::True
+        }
+    }
+    fn xor(self, other: Self) -> Self {
+        match self {
+            Self::False => other,
+            Self::True => other.not(),
+            Self::Unknown => Self::Unknown,
         }
     }
     fn or(self, other: Self) -> Self {
@@ -1092,13 +1111,14 @@ impl BoundBooleanExpression {
                     stack[depth - 1] = stack[depth - 1].not();
                     continue;
                 }
-                Instruction::And | Instruction::Or => {
+                Instruction::And | Instruction::Or | Instruction::Xor => {
                     let right = stack[depth - 1];
                     depth -= 1;
-                    stack[depth - 1] = if matches!(instruction, Instruction::And) {
-                        stack[depth - 1].and(right)
-                    } else {
-                        stack[depth - 1].or(right)
+                    let left = stack[depth - 1];
+                    stack[depth - 1] = match instruction {
+                        Instruction::And => left.and(right),
+                        Instruction::Or => left.or(right),
+                        _ => left.xor(right),
                     };
                     continue;
                 }
@@ -1140,6 +1160,7 @@ impl BoundBooleanExpression {
                 Instruction::And => bytes.push(3),
                 Instruction::Or => bytes.push(4),
                 Instruction::Not => bytes.push(5),
+                Instruction::Xor => bytes.push(7),
                 Instruction::Expression {
                     expression,
                     columns,
@@ -1204,6 +1225,7 @@ impl BoundBooleanExpression {
                     Instruction::Truth(_)
                     | Instruction::And
                     | Instruction::Or
+                    | Instruction::Xor
                     | Instruction::Not => ([None, None], &[]),
                 };
             pair.into_iter().flatten().chain(columns)
@@ -1677,6 +1699,7 @@ mod tests {
         let values = [Truth::False, Truth::Unknown, Truth::True];
         let and = [[0, 0, 0], [0, 1, 1], [0, 1, 2]];
         let or = [[0, 1, 2], [1, 1, 2], [2, 2, 2]];
+        let xor = [[0, 1, 2], [1, 1, 1], [2, 1, 0]];
         for (i, left) in values.into_iter().enumerate() {
             assert_eq!(left.not().not(), left);
             for (j, right) in values.into_iter().enumerate() {
@@ -1684,7 +1707,11 @@ mod tests {
                 assert_eq!(left.or(right), values[or[i][j]]);
                 assert_eq!(left.and(right).not(), left.not().or(right.not()));
                 assert_eq!(left.or(right).not(), left.not().and(right.not()));
-                for (op, expected) in [(Op::And, values[and[i][j]]), (Op::Or, values[or[i][j]])] {
+                for (op, expected) in [
+                    (Op::And, values[and[i][j]]),
+                    (Op::Or, values[or[i][j]]),
+                    (Op::Xor, values[xor[i][j]]),
+                ] {
                     let literal = |value| match value {
                         Truth::False => Some(false),
                         Truth::Unknown => None,

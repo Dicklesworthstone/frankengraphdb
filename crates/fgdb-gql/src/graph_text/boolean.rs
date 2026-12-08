@@ -152,6 +152,7 @@ pub(super) enum SyntaxItem<'a> {
     Truth(Option<bool>),
     And,
     Or,
+    Xor,
     Not,
 }
 
@@ -529,13 +530,29 @@ impl<'a> Parser<'a> {
         depth: usize,
         parsed: &mut Parsed<'a>,
     ) -> Result<(), GraphPatternTextError> {
-        self.boolean_and(depth, parsed)?;
+        self.boolean_xor(depth, parsed)?;
         while self.is_word("OR") {
             let at = self.current.at;
             self.advance()?;
             parsed.extended = true;
-            self.boolean_and(depth, parsed)?;
+            self.boolean_xor(depth, parsed)?;
             parsed.push(SyntaxItem::Or, at)?;
+        }
+        Ok(())
+    }
+
+    fn boolean_xor(
+        &mut self,
+        depth: usize,
+        parsed: &mut Parsed<'a>,
+    ) -> Result<(), GraphPatternTextError> {
+        self.boolean_and(depth, parsed)?;
+        while self.is_word("XOR") {
+            let at = self.current.at;
+            self.advance()?;
+            parsed.extended = true;
+            self.boolean_and(depth, parsed)?;
+            parsed.push(SyntaxItem::Xor, at)?;
         }
         Ok(())
     }
@@ -795,7 +812,7 @@ impl<'a> Parser<'a> {
             let Some(variable) = self.type_call()? else {
                 return Ok(None);
             };
-            return Ok(self.type_test_ends()?.then(|| (variable, vec![literal])));
+            return Ok(Self::ends_boolean_atom(self.current.kind).then(|| (variable, vec![literal])));
         }
         let Some(variable) = self.type_call()? else {
             return Ok(None);
@@ -831,7 +848,7 @@ impl<'a> Parser<'a> {
         } else {
             return Ok(None);
         };
-        Ok(self.type_test_ends()?.then_some((variable, types)))
+        Ok(Self::ends_boolean_atom(self.current.kind).then_some((variable, types)))
     }
 
     /// `type(r)` over a fixed-length edge of this clause.
@@ -875,10 +892,10 @@ impl<'a> Parser<'a> {
         Ok(Some(name))
     }
 
-    /// Whether the type test ends here: at a Boolean connective, a closing
+    /// A type test or a bare property ends at a Boolean connective, a closing
     /// bracket, a comprehension's `|`, a clause keyword or the end.
-    fn type_test_ends(&self) -> Result<bool, GraphPatternTextError> {
-        Ok(match self.current.kind {
+    fn ends_boolean_atom(kind: TokenKind<'a>) -> bool {
+        match kind {
             TokenKind::End | TokenKind::Punct(b')' | b'}' | b']' | b'|') => true,
             TokenKind::Word(word) => {
                 ["AND", "OR", "XOR"]
@@ -887,7 +904,7 @@ impl<'a> Parser<'a> {
                     || Self::ends_where(word, None)
             }
             _ => false,
-        })
+        }
     }
 
     /// `q.v = m` or `m = q.v`, where `m` is a bare imported row column after
@@ -1328,6 +1345,13 @@ impl<'a> Parser<'a> {
         let mut operand_end = false;
         let mut after_dot = false;
         let mut previous = None;
+        // A bare property is a Boolean input. The scalar VM preserves NULL
+        // for a missing value and treats a non-Boolean scalar as UNKNOWN.
+        if let Some(mut suffix) = self.after_property()?
+            && Self::ends_boolean_atom(suffix.next()?.kind)
+        {
+            return Ok(true);
+        }
         let property_compound = self.starts_compound_property_predicate()?;
         // A comparison chain (`a.p < b.q = c.r`) needs the scalar compiler;
         // `<=`, `<>`, `>=` and `!=` each count once.
@@ -1408,12 +1432,13 @@ impl<'a> Parser<'a> {
                     {
                         return Ok(true);
                     }
-                    // The atom ends at AND/OR or at any clause keyword: a
+                    // The atom ends at a Boolean connector or a clause keyword: a
                     // following `CREATE (a)-[:R]->(b)` is not arithmetic.
                     if depth == 0
                         && !after_dot
                         && (word.eq_ignore_ascii_case("AND")
                             || word.eq_ignore_ascii_case("OR")
+                            || word.eq_ignore_ascii_case("XOR")
                             || Self::ends_where(word, previous))
                     {
                         break;
@@ -1441,7 +1466,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Punct(b')' | b']') => true,
                 TokenKind::Word(word) => {
                     after_dot
-                        || !["NOT", "IN", "BETWEEN", "IS", "AND", "OR"]
+                        || !["NOT", "IN", "BETWEEN", "IS", "AND", "OR", "XOR"]
                             .iter()
                             .any(|keyword| word.eq_ignore_ascii_case(keyword))
                 }
@@ -1455,22 +1480,28 @@ impl<'a> Parser<'a> {
         Ok(arithmetic)
     }
 
+    /// Recognize a graph property without consuming its source tokens.
+    fn after_property(&self) -> Result<Option<Lexer<'a>>, GraphPatternTextError> {
+        if !matches!(self.current.kind, TokenKind::Word(_)) {
+            return Ok(None);
+        }
+        let mut lexer = self.lexer.clone();
+        if matches!(lexer.next()?.kind, TokenKind::Punct(b'.'))
+            && matches!(lexer.next()?.kind, TokenKind::Word(_) | TokenKind::DelimitedKeyword(_))
+        {
+            Ok(Some(lexer))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Look ahead with the existing bounded lexer. Never consume a partial
     /// ordinary comparison, and do not mistake keyword-looking names for
     /// operators. Syntax errors still precede every catalog callback.
     fn starts_compound_property_predicate(&self) -> Result<bool, GraphPatternTextError> {
-        if !matches!(self.current.kind, TokenKind::Word(_)) {
+        let Some(mut lexer) = self.after_property()? else {
             return Ok(false);
-        }
-        let mut lexer = self.lexer.clone();
-        if !matches!(lexer.next()?.kind, TokenKind::Punct(b'.'))
-            || !matches!(
-                lexer.next()?.kind,
-                TokenKind::Word(_) | TokenKind::DelimitedKeyword(_)
-            )
-        {
-            return Ok(false);
-        }
+        };
         let mut token = lexer.next()?;
         if matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("NOT")) {
             token = lexer.next()?;
@@ -1629,6 +1660,7 @@ enum Item {
     Truth(Option<bool>),
     And,
     Or,
+    Xor,
     Not,
 }
 
@@ -1677,7 +1709,7 @@ impl BoundBooleanTemplate {
             Item::Expression { columns, .. } => columns
                 .iter()
                 .any(|(variable, key)| key.is_some_and(|key| reads(variable, key))),
-            Item::Truth(_) | Item::And | Item::Or | Item::Not => false,
+            Item::Truth(_) | Item::And | Item::Or | Item::Xor | Item::Not => false,
         })
     }
 
@@ -1804,6 +1836,7 @@ impl BoundBooleanTemplate {
                 Item::And => bytes.push(3),
                 Item::Or => bytes.push(4),
                 Item::Not => bytes.push(5),
+                Item::Xor => bytes.push(9),
             }
         }
         bytes.extend_from_slice(&(self.program.len() as u64).to_be_bytes());
@@ -1908,6 +1941,7 @@ impl BoundBooleanTemplate {
                 SyntaxItem::Truth(value) => Item::Truth(value),
                 SyntaxItem::And => Item::And,
                 SyntaxItem::Or => Item::Or,
+                SyntaxItem::Xor => Item::Xor,
                 SyntaxItem::Not => Item::Not,
                 SyntaxItem::Atom(filter) => Item::Atom(match filter {
                     Filter::Property {
@@ -2124,6 +2158,7 @@ impl BoundBooleanTemplate {
                 Item::Truth(value) => Op::Truth(*value),
                 Item::And => Op::And,
                 Item::Or => Op::Or,
+                Item::Xor => Op::Xor,
                 Item::Not => Op::Not,
                 Item::Atom(atom) => match atom {
                     Atom::Property {
@@ -2353,6 +2388,89 @@ mod compound_tests {
             .iter()
             .map(|row| row.values()[0].as_vertex().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn graph_xor_preserves_precedence_unknown_and_source_occurrences() {
+        let values = [
+            Some(CanonicalScalar::Int(1)),
+            Some(CanonicalScalar::Int(2)),
+            Some(CanonicalScalar::Int(3)),
+            None,
+        ];
+        assert_eq!(
+            rows("n.p IN [1, 2] XOR n.p IN [2, 3]", &values),
+            vec![VId(1), VId(3)]
+        );
+        assert_eq!(
+            rows("NOT (n.p = 1 XOR n.p = 2)", &values),
+            vec![VId(3)]
+        );
+        assert!(rows("n.p = 1 XOR NULL", &values).is_empty());
+        let flags = [
+            Some(CanonicalScalar::Bool(true)),
+            Some(CanonicalScalar::Bool(false)),
+            Some(CanonicalScalar::Null),
+            Some(CanonicalScalar::Int(1)),
+            None,
+        ];
+        assert_eq!(rows("n.p", &flags), vec![VId(1)]);
+        assert_eq!(rows("NOT n.p", &flags), vec![VId(2)]);
+        assert_eq!(rows("n.p XOR TRUE", &flags), vec![VId(2)]);
+        assert_eq!(
+            prepare("TRUE OR FALSE XOR TRUE AND FALSE").canonical_bytes(),
+            prepare("TRUE OR (FALSE XOR (TRUE AND FALSE))").canonical_bytes()
+        );
+        assert_ne!(
+            prepare("n.p = 1 OR n.p = 2").canonical_bytes(),
+            prepare("n.p = 1 XOR n.p = 2").canonical_bytes()
+        );
+    }
+
+    #[test]
+    fn xor_predicates_stay_inside_optional_and_existence_scopes() {
+        let properties = [1, 1, 2].map(|n| CanonicalPropertyValue::from(CanonicalScalar::Int(n)));
+        let edges = [
+            (VId(1), RelationId(1), VId(2)),
+            (VId(1), RelationId(1), VId(3)),
+            (VId(2), RelationId(1), VId(2)),
+        ];
+        let execute = |text: &str| {
+            let prepared = PreparedGraphText::prepare(text, symbols)
+                .unwrap()
+                .bind_parameters(&GqlParameters::new())
+                .unwrap();
+            prepared
+                .plan()
+                .execute_governed_with_properties(
+                    6,
+                    [VId(1), VId(2), VId(3)],
+                    edges,
+                    |_, _| Ok::<_, ()>(true),
+                    |v, _| Ok(Some(&properties[v.0 as usize - 1])),
+                    GqlQueryPolicy::new(100, 100, 100_000, 100_000),
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap()
+                .value
+        };
+        let exists = execute(
+            "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.p = 1 XOR a.p = 1 } RETURN a",
+        );
+        let ids: Vec<_> = exists.iter().map(|row| row.values()[0].as_vertex()).collect();
+        assert_eq!(ids, vec![Some(VId(1))]);
+        let optional = execute(
+            "MATCH (a) OPTIONAL MATCH (a)-[:R]->(b) WHERE b.p = 1 XOR a.p = 1 RETURN a,b",
+        );
+        let mut pairs: Vec<_> = optional.iter().map(|row| {
+            (row.values()[0].as_vertex(), row.values()[1].as_vertex())
+        }).collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![
+            (Some(VId(1)), Some(VId(3))),
+            (Some(VId(2)), None),
+            (Some(VId(3)), None),
+        ]);
     }
 
     #[test]
