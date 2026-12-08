@@ -73,6 +73,7 @@ fn policy() -> GraphWriteProgramPolicy {
 fn symbols(kind: GraphSymbolKind, name: &str) -> Option<GraphSymbol> {
     match (kind, name) {
         (GraphSymbolKind::Label, "Visible") => Some(GraphSymbol::Label(L)),
+        (GraphSymbolKind::Label, "Hidden") => Some(GraphSymbol::Label(HIDDEN)),
         (GraphSymbolKind::Relation, "R") => Some(GraphSymbol::Relation(R)),
         (GraphSymbolKind::Property, "p") => Some(GraphSymbol::Property(P)),
         (GraphSymbolKind::Property, "q") => Some(GraphSymbol::Property(Q)),
@@ -293,6 +294,130 @@ fn empty_unwind_writes_keep_authority_definitions_and_nonempty_row_caps() {
         );
         assert_eq!(db.frontier().unwrap().0, before.0 + 1);
         assert_eq!(txn.outstanding_obligations(), 0);
+    });
+}
+
+#[test]
+fn empty_merge_inputs_admit_trailing_targets_without_evaluating_action_values() {
+    lab(0xa611_0010, |contexts| async move {
+        let (commit, query, txn) = (contexts.commit(), contexts.query(), contexts.txn());
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(), NOW).unwrap();
+        let empty = arguments(&[]);
+        let null = GqlParameters::new()
+            .with_scalar("rows", CanonicalScalar::Null)
+            .unwrap();
+        let before = db.frontier().unwrap();
+        let mut allowance = policy();
+        allowance.mutations.max_effects = 0;
+        allowance.max_created_vertices = 0;
+        allowance.max_created_edges = 0;
+        for (text, denied) in [
+            (
+                "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) SET n.secret=1",
+                true,
+            ),
+            (
+                "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) SET n.secret=1/0",
+                true,
+            ),
+            (
+                "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) SET n:Hidden",
+                true,
+            ),
+            (
+                "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) SET n.q=1/0",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MERGE (n:Visible {p:row.p}) \
+                 ON CREATE SET n.secret=1/0 ON MATCH SET n.secret=1/0 SET n.q=1/0",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:Visible {p:row.p}),(b:Visible {p:row.q}) \
+                 MERGE (a)-[r:R]->(b) SET r.secret=1/0",
+                true,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:Visible {p:row.p}),(b:Visible {p:row.q}) \
+                 MERGE (a)-[r:R]->(b) SET r.q=1/0",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:Visible {p:row.p}),(b:Visible {p:row.q}) \
+                 MERGE (a)-[r:R]->(b) ON CREATE SET r.secret=1/0 \
+                 ON MATCH SET r.secret=1/0 SET r.q=1/0",
+                false,
+            ),
+        ] {
+            for params in [&empty, &null] {
+                for prepared in [false, true] {
+                    let result = if prepared {
+                        let mut session = db
+                            .authorized_write_session(
+                                &txn,
+                                &commit,
+                                &issuer,
+                                &token,
+                                "main",
+                                symbols,
+                                R,
+                                allowance,
+                                1,
+                                || NOW,
+                            )
+                            .unwrap();
+                        match session.prepare(&query, text, params) {
+                            Ok(template) => {
+                                assert!(!denied, "preparation admitted {text}");
+                                session.execute(&query, &template, params).await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        db.query_write_authorized(
+                            &txn,
+                            &query,
+                            &commit,
+                            &issuer,
+                            &token,
+                            "main",
+                            text,
+                            params,
+                            symbols,
+                            R,
+                            allowance,
+                            || NOW,
+                        )
+                        .await
+                        .map(receipt)
+                    };
+                    if denied {
+                        let error = result.unwrap_err();
+                        assert_eq!(
+                            authorization(&error),
+                            Some(Error::ScopeDenied),
+                            "{text}, prepared={prepared}: {error:?}"
+                        );
+                    } else {
+                        let (receipt, completion) = result.unwrap_or_else(|error| {
+                            panic!("{text}, prepared={prepared}: {error:?}")
+                        });
+                        assert_eq!(receipt.stats().proposed_effects(), 0);
+                        assert!(matches!(
+                            completion,
+                            EmbeddedTxnCompletion::ReadClosed { .. }
+                        ));
+                    }
+                    assert_eq!(db.frontier().unwrap(), before, "{text}");
+                    assert!(db.vertices().unwrap().is_empty(), "{text}");
+                    assert!(db.edges().unwrap().is_empty(), "{text}");
+                    assert_eq!(txn.outstanding_obligations(), 0);
+                }
+            }
+        }
     });
 }
 

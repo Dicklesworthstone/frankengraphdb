@@ -2347,6 +2347,71 @@ fn relationship_actions_visit_each_parallel_match_per_occurrence_before_final_re
 }
 
 #[test]
+fn empty_relationship_merges_admit_trailing_targets_in_every_chain_position() {
+    lab(0xc4a1_3120, |contexts| async move {
+        let (commit, txn, query) = (contexts.commit(), contexts.txn(), contexts.query());
+        let issuer = authority();
+        let token = issuer.issue_at(&grant(Rights::ReadWrite, 0), NOW).unwrap();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let before = db.frontier().unwrap();
+        let allowance = GraphInsertPolicy::new(policy(0).query, 0, 0).with_mutation_limit(0);
+        for input in ["[]", "NULL"] {
+            // The final, projecting and continuing owners all use the same
+            // declaration admission, including writes to a carried endpoint.
+            for suffix in ["", " RETURN r.p", " MERGE (c:Visible {p:3})"] {
+                for (actions, denied) in [
+                    ("SET r.secret=1/0", true),
+                    ("SET a.secret=1/0", true),
+                    (
+                        "ON CREATE SET r.secret=1/0 ON MATCH SET r.secret=1/0 SET r.q=1/0",
+                        false,
+                    ),
+                ] {
+                    let text = format!(
+                        "UNWIND {input} AS ignored MERGE (a:Visible {{p:1}}) \
+                         MERGE (b:Visible {{p:2}}) MERGE (a)-[r:R]->(b) {actions}{suffix}"
+                    );
+                    let result = db
+                        .execute_graph_write_chain_authorized(
+                            &txn,
+                            &query,
+                            &commit,
+                            &issuer,
+                            &token,
+                            "main",
+                            &chain(&text),
+                            allowance,
+                            || NOW,
+                        )
+                        .await;
+                    if denied {
+                        let error = result.unwrap_err();
+                        assert_eq!(
+                            authorization(&error),
+                            Some(Error::ScopeDenied),
+                            "{text}: {error:?}"
+                        );
+                    } else {
+                        let (stats, rows, completion) =
+                            result.unwrap_or_else(|error| panic!("{text}: {error:?}"));
+                        assert_eq!((stats.created_vertices, stats.created_edges), (0, 0));
+                        assert!(rows.value.is_empty(), "{text}");
+                        assert!(matches!(
+                            completion,
+                            EmbeddedTxnCompletion::ReadClosed { .. }
+                        ));
+                    }
+                    assert_eq!(db.frontier().unwrap(), before, "{text}");
+                    assert!(db.vertices().unwrap().is_empty(), "{text}");
+                    assert!(db.edges().unwrap().is_empty(), "{text}");
+                    assert_eq!(txn.outstanding_obligations(), 0);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn relationship_actions_mask_hidden_rhs_and_admit_only_selected_branch_writes() {
     lab(0xc4a1_3116, |contexts| async move {
         let (commit, txn, query) = (contexts.commit(), contexts.txn(), contexts.query());

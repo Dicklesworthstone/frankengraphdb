@@ -84,6 +84,13 @@ pub(super) fn preflight(
             return Err(denied());
         }
     }
+    // Trailing SET is an unconditional declaration, like a standalone
+    // mutation, even when the input has no occurrences. Its target fields
+    // need admission here; its values still wait for a reached row. ON
+    // clauses retain their selected-branch admission during execution.
+    if let Some(actions) = merge.actions() {
+        admit_actions(&actions.after, scope).map_err(chained)?;
+    }
     if let GraphWriteChainStep::VertexMergeQuery(query) = step {
         for binding in query.bindings() {
             if let GraphVertexMergeRowsBinding::Property(key)
@@ -97,9 +104,10 @@ pub(super) fn preflight(
     Ok(true)
 }
 
-// Only the selected ON branch attempts effects. Admit every original target
-// field before evaluating that branch, even when a later assignment would
-// overwrite it or the stored value is equal.
+// Admit every original target field in one clause before evaluating it,
+// even when a later assignment overwrites it or the stored value is equal.
+// Preflight also visits unconditional trailing SET declarations; ON clauses
+// are admitted only for the branch selected by an actual input occurrence.
 fn admit_actions(
     actions: &[GraphVertexMergeRowAction],
     scope: &PlannerPredicates,

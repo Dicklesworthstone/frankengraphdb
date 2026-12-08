@@ -65,8 +65,9 @@ fn admit_actions(
     clauses: [&[GraphEdgeMergeRowAction]; 2],
     scope: &PlannerPredicates,
 ) -> Result<(), ActionFault> {
-    // Only the selected branch is authority-relevant. Check every target key
-    // before evaluating any RHS, including clauses whose value is unchanged.
+    // Check every target key before evaluating any RHS, including clauses
+    // whose value is unchanged. Preflight supplies only unconditional SET;
+    // execution also supplies the selected ON branch, never the other one.
     for action in clauses.into_iter().flatten() {
         if action.key().is_some_and(|key| !scope.allows_property(key)) {
             return Err(action_source(WriteTxnError::Authorization(
@@ -124,6 +125,15 @@ pub(super) fn preflight(
     }
     if let Some(pattern) = merge.selection() {
         admit_pattern(pattern, scope).map_err(source)?;
+    }
+    if let GraphWriteChainStep::EdgeUpsert(upsert)
+    | GraphWriteChainStep::EdgeUpsertRows { upsert, .. }
+    | GraphWriteChainStep::EdgeUpsertQuery { upsert, .. } = step
+    {
+        // An empty input cannot hide a forbidden trailing SET declaration.
+        // ON branches and dynamic map entries remain row-dependent, and no
+        // action value is evaluated by this shared declaration check.
+        admit_actions([&[], &upsert.actions().after], scope).map_err(action_error)?;
     }
     if let GraphWriteChainStep::EdgeMergeQuery(query)
     | GraphWriteChainStep::EdgeUpsertQuery { query, .. } = step
