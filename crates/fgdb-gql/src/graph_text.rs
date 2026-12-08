@@ -1130,6 +1130,10 @@ struct Parser<'a> {
     /// routed by its type as in a row scope. `None` keeps resolved columns
     /// untyped.
     resolved_row: Option<Vec<(Name<'a>, crate::GraphSetColumnType)>>,
+    /// A resolver may allocate private expression leaves in a different
+    /// order from its named input row. Postfix reads use these leaf types,
+    /// while routing and name admission continue to use `resolved_row`.
+    resolved_leaf_types: Option<Vec<crate::GraphSetColumnType>>,
     /// A multipart projection resolver also reads this part's visible MATCH
     /// elements. Only that owner enables graph-name routing; an ordinary row
     /// resolver must not consult an earlier part's ambient graph names.
@@ -1406,6 +1410,7 @@ impl<'a> Parser<'a> {
             read_row_fields: Vec::new(),
             read_comparisons: None,
             resolved_row: None,
+            resolved_leaf_types: None,
             resolved_graph: false,
             write_paths: Vec::new(),
             write_leaves: false,

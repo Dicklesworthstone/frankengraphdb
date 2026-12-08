@@ -56,6 +56,28 @@ fn collected_aggregate_at(
         && matches!(lexer.clone().next()?.kind, TokenKind::Punct(b'(')))
 }
 
+/// A resolved aggregate followed by an index or slice is one value operand.
+/// Its resolver owns the call; the value reader owns the complete postfix.
+/// Lookahead must not register an aggregate or evaluate its argument.
+fn aggregate_postfix_at(
+    token: Token<'_>,
+    lexer: &Lexer<'_>,
+) -> Result<bool, GraphPatternTextError> {
+    if !matches!(token.kind, TokenKind::Word(word)
+        if ["COUNT", "SUM", "SUM_INT", "AVG", "AVG_INT", "MIN", "MAX", "COLLECT"]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name)))
+    {
+        return Ok(false);
+    }
+    let mut lexer = lexer.clone();
+    if !matches!(lexer.next()?.kind, TokenKind::Punct(b'(')) {
+        return Ok(false);
+    }
+    skip_group(&mut lexer)?;
+    Ok(matches!(lexer.next()?.kind, TokenKind::Punct(b'[')))
+}
+
 impl<'a> ValueResolver<'_, 'a> {
     fn leaf(&mut self, parser: &mut Parser<'a>) -> Result<Option<usize>, GraphPatternTextError> {
         match self {
@@ -2209,6 +2231,50 @@ impl<'a> Parser<'a> {
         value
     }
 
+    /// A private leaf registry supplies types by its own slot indices. Named
+    /// input columns remain a separate lexical scope, so COLLECT(item)'s first
+    /// private leaf cannot inherit the vertex type of input column zero.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn read_typed_resolved_value(
+        &mut self,
+        resolve: &mut dyn FnMut(
+            &mut Parser<'a>,
+        ) -> Result<
+            Option<(usize, GraphSetColumnType)>,
+            GraphPatternTextError,
+        >,
+        depth: usize,
+        whole: bool,
+    ) -> Result<ReadValueTemplate, GraphSetTextError> {
+        let previous = self.resolved_leaf_types.replace(Vec::new());
+        let mut leaf = |parser: &mut Parser<'a>| {
+            let Some((column, kind)) = resolve(parser)? else {
+                return Ok(None);
+            };
+            parser.capacity(
+                column,
+                crate::MAX_GRAPH_INTEGER_INSTRUCTIONS,
+                crate::algebra::PatternLimitDimension::Columns,
+            )?;
+            let types = parser
+                .resolved_leaf_types
+                .as_mut()
+                .expect("private resolver owns its leaf type scope");
+            if types.len() <= column {
+                types.resize(column + 1, GraphSetColumnType::Any);
+            }
+            types[column] = kind;
+            Ok(Some(column))
+        };
+        let value = if whole {
+            self.read_resolved_item(&mut leaf, depth)
+        } else {
+            self.read_resolved_value(&mut leaf, depth)
+        };
+        self.resolved_leaf_types = previous;
+        value
+    }
+
     /// A continuation's WITH/RETURN reads the typed incoming prefix and this
     /// MATCH part's elements through one resolver (fgdb-hj2nw). Give expression
     /// routing those same domains, while the resolver remains the sole owner
@@ -2565,7 +2631,7 @@ impl<'a> Parser<'a> {
         }
         // Coalesce can produce a composite operand from a literal, a bound
         // element, or a typed row value, even inside scalar arithmetic.
-        if self.composite_coalesce(route.row.unwrap_or_default(), route.graph.is_some())? {
+        if self.composite_coalesce(route)? {
             return Ok(true);
         }
         let call = matches!(lexer.next()?.kind, TokenKind::Punct(b'('));
@@ -2594,6 +2660,10 @@ impl<'a> Parser<'a> {
     /// slot; the graph/row scalar grammar does not acquire aggregate calls.
     pub(super) fn collected_aggregate_call(&self) -> Result<bool, GraphPatternTextError> {
         collected_aggregate_at(self.current, &self.lexer)
+    }
+
+    pub(super) fn aggregate_postfix_operand(&self) -> Result<bool, GraphPatternTextError> {
+        aggregate_postfix_at(self.current, &self.lexer)
     }
 
     /// Whether the value here is a let operand, or size(), followed by a
@@ -2636,6 +2706,7 @@ impl<'a> Parser<'a> {
             && !coalesce
             && !self.starts_let_operand()?
             && !self.collected_aggregate_call()?
+            && !self.aggregate_postfix_operand()?
         {
             return Ok(false);
         }
@@ -3420,7 +3491,7 @@ impl<'a> Parser<'a> {
                 // The collection is an aggregate input, but applying its
                 // numeric function belongs to the reached WHEN or selected
                 // result. An outer scalar let would evaluate untaken arms.
-                if collected_aggregate_at(token, &lexer)? {
+                if collected_aggregate_at(token, &lexer)? || aggregate_postfix_at(token, &lexer)? {
                     return Ok(true);
                 }
                 if simple && cases == 1 && groups == 0 && word.eq_ignore_ascii_case("WHEN") {
@@ -3570,7 +3641,8 @@ impl<'a> Parser<'a> {
         // back to a scalar expression here would request the same let slot
         // again instead of producing NULL or a typed name refusal.
         let subscript_base = !operators
-            && self.named_subscript_follows()?
+            && (self.named_subscript_follows()?
+                || (resolved && self.aggregate_postfix_operand()?))
             && (!graph_inputs
                 || !matches!(self.current.kind, TokenKind::Word(word)
                     if !self.elements.contains(&word)
@@ -3840,7 +3912,19 @@ impl<'a> Parser<'a> {
             self.advance()?;
             self.punct(b'(', "(")?;
             self.value_function_call(function, inputs.as_deref_mut(), schema, resolve, depth)?
-        } else if self.composite_coalesce(schema, inputs.is_some())? {
+        } else if self.composite_coalesce(Route {
+            // A resolved operand must use the same named domains as the
+            // scalar compiler's routing lookahead. Losing its row here would
+            // send a COALESCE over a stored property back to that compiler
+            // without consuming the call, recursively requesting the same
+            // composite let slot.
+            row: if resolve.is_some() {
+                self.resolved_row.as_deref().or(Some(schema))
+            } else {
+                Some(schema)
+            },
+            graph: (inputs.is_some() || (resolve.is_some() && self.resolved_graph)).then_some(self),
+        })? {
             // coalesce over a list, map or element: a value function.
             self.advance()?;
             self.punct(b'(', "(")?;
@@ -4046,6 +4130,8 @@ impl<'a> Parser<'a> {
                     // lazily, in expression order. Their types
                     // belong to those slots, never incoming indices.
                     leaves.types().get(at).copied()
+                } else if let Some(types) = &self.resolved_leaf_types {
+                    types.get(at).copied()
                 } else {
                     // A resolver over a known row (a write's
                     // WITH row) states its column types.
@@ -4767,11 +4853,7 @@ impl<'a> Parser<'a> {
     /// over an OPTIONAL MATCH).
     /// That call is the value function; the scalar COALESCE keeps every
     /// all-scalar call. Only lexical lookahead: nothing is read or registered.
-    fn composite_coalesce(
-        &self,
-        schema: &[(Name<'a>, GraphSetColumnType)],
-        graph: bool,
-    ) -> Result<bool, GraphPatternTextError> {
+    fn composite_coalesce(&self, route: Route<'_, 'a>) -> Result<bool, GraphPatternTextError> {
         if !self.is_word("COALESCE") {
             return Ok(false);
         }
@@ -4779,6 +4861,7 @@ impl<'a> Parser<'a> {
         if !matches!(lexer.next()?.kind, TokenKind::Punct(b'(')) {
             return Ok(false);
         }
+        let schema = route.row.unwrap_or_default();
         let mut depth = 1_usize;
         let mut first = true;
         let mut property = false;
@@ -4787,7 +4870,9 @@ impl<'a> Parser<'a> {
             // COALESCE evaluates its arguments left to right. In particular,
             // a failing percentile/deviation in a later argument must not be
             // evaluated after an earlier non-NULL value already won.
-            if !property && collected_aggregate_at(token, &lexer)? {
+            if !property
+                && (collected_aggregate_at(token, &lexer)? || aggregate_postfix_at(token, &lexer)?)
+            {
                 return Ok(true);
             }
             // As for CASE, a local may be an element or collection. Its
@@ -4836,7 +4921,7 @@ impl<'a> Parser<'a> {
                         if bare
                             && (schema.iter().any(|(name, kind)| {
                                 name.text == word && *kind != GraphSetColumnType::Scalar
-                            }) || (graph && self.graph_element(word)))
+                            }) || route.graph.is_some_and(|parser| parser.graph_element(word)))
                         {
                             return Ok(true);
                         }

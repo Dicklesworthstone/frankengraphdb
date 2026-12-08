@@ -2485,8 +2485,8 @@ impl<'a> Parser<'a> {
         depth: usize,
     ) -> Result<bool, GraphPatternTextError> {
         let row = self.routing_row(columns);
-        let collected =
-            matches!(columns, ExpressionColumns::Resolved(_)) && self.collected_aggregate_call()?;
+        let collected = matches!(columns, ExpressionColumns::Resolved(_))
+            && (self.collected_aggregate_call()? || self.aggregate_postfix_operand()?);
         let metadata = self
             .value_metadata_call(
                 matches!(columns, ExpressionColumns::Graph(_)),

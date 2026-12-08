@@ -122,9 +122,18 @@ fn expression<'a>(
         } else {
             return Ok(None);
         };
+        let kind = match column {
+            Column::Evaluation(GraphAggregateColumn::GroupKey(index)) => {
+                inputs.kind(keys[index], schema)
+            }
+            Column::Evaluation(GraphAggregateColumn::Aggregate(index)) => {
+                summary_type(&summaries[index], inputs, schema)
+            }
+            Column::Projected(index) => output[index].1,
+        };
         let index = columns.len();
         columns.push(column);
-        Ok(Some(index))
+        Ok(Some((index, kind)))
     };
     // The HAVING owner reads comparisons and Boolean precedence itself.
     // ORDER BY instead owns a complete value, which may itself be Boolean.
@@ -138,11 +147,7 @@ fn expression<'a>(
         }
     }
     let row = parser.resolved_row.replace(scope);
-    let expression = if whole {
-        parser.read_resolved_item(&mut resolve, 0)
-    } else {
-        parser.read_resolved_value(&mut resolve, 0)
-    };
+    let expression = parser.read_typed_resolved_value(&mut resolve, 0, whole);
     parser.resolved_row = row;
     if let Some(failure) = failure {
         return Err(failure);

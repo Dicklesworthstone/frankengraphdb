@@ -1218,6 +1218,30 @@ fn alias_arithmetic_case_and_coalesce_reuse_checked_lazy_execution() {
 }
 
 #[test]
+fn coalesce_element_receivers_keep_their_fields_inside_scalar_expressions() {
+    let values = [
+        CanonicalScalar::Int(0),
+        CanonicalScalar::Int(2),
+        CanonicalScalar::Null,
+    ];
+    for statement in [
+        "MATCH (n) RETURN n,coalesce(NULL,n).p+1 AS value ORDER BY n",
+        "MATCH (n) RETURN n,1+coalesce(n,1/0).p AS value ORDER BY n",
+        "MATCH (n) WITH n AS kept RETURN kept,coalesce(NULL,kept).p+1 AS value ORDER BY kept",
+        "MATCH (n) WITH n AS kept RETURN kept,1+coalesce(kept,1/0).p AS value ORDER BY kept",
+    ] {
+        let query = prepare(statement);
+        let result = run_reading(&query, &values, wide(), &mut || Ok(()), true)
+            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(
+            ints(&result.value, 1),
+            vec![Some(1), Some(3), None],
+            "{statement}"
+        );
+    }
+}
+
+#[test]
 fn nullable_aliases_and_boolean_filters_do_not_turn_unknown_into_true() {
     let values = [
         CanonicalScalar::Null,

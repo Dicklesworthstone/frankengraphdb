@@ -736,3 +736,169 @@ fn native_output_element_reads_preserve_the_raw_collectors_input_order_and_empty
         );
     }
 }
+
+fn prepare_indexed_output(text: &str, pipeline: bool) -> fgdb_gql::PreparedGraphAggregate {
+    let symbols = |kind, name: &str| match (kind, name) {
+        (GraphSymbolKind::Property, "value") => Some(GraphSymbol::Property(VALUE)),
+        _ => None,
+    };
+    if pipeline {
+        PreparedGraphPipelineAggregateText::prepare(text, symbols)
+            .unwrap_or_else(|error| panic!("{text}: {error:?}"))
+            .bind_parameters(&GqlParameters::new())
+            .unwrap()
+    } else {
+        PreparedGraphAggregateText::prepare(text, symbols)
+            .unwrap_or_else(|error| panic!("{text}: {error:?}"))
+            .bind_parameters(&GqlParameters::new())
+            .unwrap()
+    }
+}
+
+#[test]
+fn indexed_aggregate_values_compose_inside_parentheses_arithmetic_and_case() {
+    for pipeline in [false, true] {
+        let prefix = if pipeline {
+            "MATCH (node) WITH node AS item RETURN"
+        } else {
+            "MATCH (item) RETURN"
+        };
+        for expression in [
+            "COLLECT(item)[0].value = 7",
+            "(COLLECT(item)[0].value) = 7",
+            "1 + (COLLECT(item)[0].value * 3) = 22",
+            "(CASE WHEN COUNT(*)=1 THEN COLLECT(item)[0].value ELSE 99 END) = 7",
+            "(CASE COUNT(*) WHEN 1 THEN COLLECT(item)[0].value ELSE 99 END) = 7",
+            "COALESCE(NULL,COLLECT(item)[0].value) = 7",
+            "COLLECT(item)[..1][0].value = 7",
+            "MIN([7])[0] = 7",
+        ] {
+            let text = format!("{prefix} {expression} AS value");
+            let query = prepare_indexed_output(&text, pipeline);
+            let actual = query
+                .execute_governed_with_element_reads(
+                    1,
+                    [HIGH],
+                    [],
+                    |_, _| Ok(true),
+                    |_, _| Ok(None),
+                    property,
+                    policy(),
+                    || Ok::<_, usize>(()),
+                )
+                .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+            assert_eq!(actual.value.len(), 1, "{text}");
+            assert_eq!(
+                actual.value[0].values(),
+                &[GraphAggregateValue::Value(GraphValue::Scalar(
+                    CanonicalScalar::Bool(true)
+                ))],
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_aggregate_branches_keep_element_reads_and_errors_lazy() {
+    for pipeline in [false, true] {
+        let prefix = if pipeline {
+            "MATCH (node) WITH node AS item RETURN"
+        } else {
+            "MATCH (item) RETURN"
+        };
+        for (expression, selected) in [
+            (
+                "CASE WHEN COUNT(*)=1 THEN 7 ELSE 1/(COLLECT(item)[0].value-7) END",
+                false,
+            ),
+            ("COALESCE(7,1/(COLLECT(item)[0].value-7))", false),
+            (
+                "CASE WHEN COUNT(*)=0 THEN 7 ELSE 1/(COLLECT(item)[0].value-7) END",
+                true,
+            ),
+            ("COALESCE(NULL,1/(COLLECT(item)[0].value-7))", true),
+        ] {
+            for suffix in ["", " LIMIT 0"] {
+                let text = format!("{prefix} ({expression})=7 AS value{suffix}");
+                let query = prepare_indexed_output(&text, pipeline);
+                let reads = Cell::new(0_usize);
+                let actual = query.execute_governed_with_element_reads(
+                    1,
+                    [HIGH],
+                    [],
+                    |_, _| Ok(true),
+                    |_, _| Ok(None),
+                    |element, key| {
+                        reads.set(reads.get() + 1);
+                        property(element, key)
+                    },
+                    policy(),
+                    || Ok::<_, usize>(()),
+                );
+                assert_eq!(reads.get(), usize::from(selected), "{text}");
+                if selected {
+                    assert!(
+                        matches!(actual,
+                            Err(GqlQueryError::Source(GraphAggregateError::OutputExpression { error, .. }))
+                                if error.kind == GraphIntegerErrorKind::DivisionByZero),
+                        "{text}"
+                    );
+                } else {
+                    let actual = actual.unwrap_or_else(|error| panic!("{text}: {error:?}"));
+                    if suffix.is_empty() {
+                        assert_eq!(actual.value.len(), 1, "{text}");
+                        assert_eq!(
+                            actual.value[0].values(),
+                            &[GraphAggregateValue::Value(GraphValue::Scalar(
+                                CanonicalScalar::Bool(true)
+                            ))],
+                            "{text}"
+                        );
+                    } else {
+                        assert!(actual.value.is_empty(), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aggregate_result_leaf_types_do_not_inherit_input_or_alias_positions() {
+    for suffix in [
+        "ORDER BY COLLECT(item)[0].value",
+        "HAVING COLLECT(1)[0]=1 ORDER BY COLLECT(item)[0].value",
+    ] {
+        // Input slot zero and public alias zero are vertices; private leaf
+        // zero is the collected list in both result clauses.
+        let text = format!(
+            "MATCH (node) WITH node AS item RETURN item AS owner,COUNT(*) AS copies GROUP BY item {suffix}"
+        );
+        let query = prepare_indexed_output(&text, true);
+        let actual = query
+            .execute_governed_with_element_reads(
+                2,
+                [HIGH, VId(1)],
+                [],
+                |_, _| Ok(true),
+                |_, _| Ok(None),
+                property,
+                GqlQueryPolicy::new(3, 2, 1_000_000, 100_000),
+                || Ok::<_, usize>(()),
+            )
+            .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        assert_eq!(actual.value.len(), 2, "{text}");
+        for (row, expected) in actual.value.iter().zip([VId(1), HIGH]) {
+            assert!(row.keys().is_empty(), "{text}");
+            assert_eq!(
+                row.values(),
+                &[
+                    GraphAggregateValue::Value(GraphValue::Vertex(expected)),
+                    GraphAggregateValue::Count(1),
+                ],
+                "{text}"
+            );
+        }
+    }
+}

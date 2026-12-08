@@ -335,20 +335,35 @@ fn computed_write_with_ordering_rebinds_parameters_and_reaches_each_write_front_
 
 #[test]
 fn computed_write_ordering_ranks_completed_groups_and_keeps_private_cells_private() {
-    let query = prepare(
-        "UNWIND [1,1,2,3,3,3,NULL] AS x CREATE (n:Item {p:x}) \
-         RETURN n.p AS key,count(*) AS copies \
-         ORDER BY coalesce(key,0)+copies DESC,-key ASC NULLS FIRST SKIP 1 LIMIT 2",
-    );
-    assert_eq!(query.columns(), &["key", "copies"]);
-    let batch = create(&query, policy(2), || Ok(())).unwrap();
-    assert_eq!(
-        rows(batch.returning()),
-        vec![vec![int(2), int(1)], vec![int(1), int(2)]]
-    );
-    assert_eq!(batch.insertion().stats().created_vertices, 7);
-    assert_eq!(batch.returning().rows.result_rows, 2);
-    assert_eq!(batch.returning().rows.snapshot_records, 0);
+    // A property alias keeps its stored-value domain in the resolved ORDER
+    // scope. COALESCE must consume that operand once, including when nested
+    // in arithmetic or a lazy CASE arm, and leave the surrounding operators
+    // to their ordinary precedence rules.
+    for rank in [
+        "coalesce(key,0)+copies",
+        "(coalesce(key,0))+copies",
+        "coalesce(NULL,coalesce(key,0))+copies",
+        "coalesce(key,0)*2+copies-coalesce(key,0)",
+        "CASE WHEN copies>0 THEN coalesce(key,0) ELSE 1/0 END+copies",
+        "coalesce(CASE WHEN key IS NULL THEN 0 ELSE key END,1/0)+copies",
+    ] {
+        let statement = format!(
+            "UNWIND [1,1,2,3,3,3,NULL] AS x CREATE (n:Item {{p:x}}) \
+             RETURN n.p AS key,count(*) AS copies \
+             ORDER BY {rank} DESC,-key ASC NULLS FIRST SKIP 1 LIMIT 2"
+        );
+        let query = prepare(&statement);
+        assert_eq!(query.columns(), &["key", "copies"]);
+        let batch = create(&query, policy(2), || Ok(())).expect(&statement);
+        assert_eq!(
+            rows(batch.returning()),
+            vec![vec![int(2), int(1)], vec![int(1), int(2)]],
+            "{statement}"
+        );
+        assert_eq!(batch.insertion().stats().created_vertices, 7);
+        assert_eq!(batch.returning().rows.result_rows, 2);
+        assert_eq!(batch.returning().rows.snapshot_records, 0);
+    }
 
     // DISTINCT acts on visible values, never on appended rank cells.
     let distinct = prepare(

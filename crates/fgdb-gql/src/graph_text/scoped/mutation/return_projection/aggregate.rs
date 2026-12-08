@@ -75,6 +75,22 @@ fn declaration(summary: &PipelineSummary) -> GraphAggregate<'_> {
     }
 }
 
+fn summary_type(
+    summary: &PipelineSummary,
+    inputs: &inputs::Inputs,
+    schema: &[(Name<'_>, GraphSetColumnType)],
+) -> GraphSetColumnType {
+    match summary.function {
+        GraphAggregateFunction::Min | GraphAggregateFunction::Max => {
+            inputs.kind(summary.column.expect("extrema have one argument"), schema)
+        }
+        GraphAggregateFunction::Collect | GraphAggregateFunction::CollectDistinct => {
+            GraphSetColumnType::List
+        }
+        _ => GraphSetColumnType::Scalar,
+    }
+}
+
 fn bind_having(
     code: &[ReadFilterOp],
     columns: &[GraphAggregateColumn],
@@ -429,7 +445,7 @@ impl PreparedGraphPipelineAggregateText {
                         let mut failure = None;
                         let scope = schema[..parser.visible_width(&schema)].to_vec();
                         let row = parser.resolved_row.replace(scope);
-                        let template = parser.read_resolved_item(
+                        let template = parser.read_typed_resolved_value(
                             &mut |parser| {
                                 if failure.is_some() {
                                     return Ok(None);
@@ -461,7 +477,7 @@ impl PreparedGraphPipelineAggregateText {
                                         column: Some(column),
                                     });
                                     leaves.push(Leaf::Summary(summaries.len() - 1));
-                                    return Ok(Some(leaves.len() - 1));
+                                    return Ok(Some((leaves.len() - 1, GraphSetColumnType::List)));
                                 }
                                 let leaf = match parser.starts_pipeline_summary() {
                                     Ok(true) => match parser.pipeline_summary(&schema, &mut inputs)
@@ -516,10 +532,17 @@ impl PreparedGraphPipelineAggregateText {
                                         ));
                                     }
                                 };
+                                let kind = match leaf {
+                                    Leaf::Key(column) => inputs.kind(column, &schema),
+                                    Leaf::Summary(index) => {
+                                        summary_type(&summaries[index], &inputs, &schema)
+                                    }
+                                };
                                 leaves.push(leaf);
-                                Ok(Some(leaves.len() - 1))
+                                Ok(Some((leaves.len() - 1, kind)))
                             },
                             0,
+                            true,
                         );
                         parser.resolved_row = row;
                         if let Some(error) = failure {
@@ -744,23 +767,7 @@ impl PreparedGraphPipelineAggregateText {
                         }
                         ReturnedValue::Summary(at) => {
                             let summary = &summaries[at];
-                            let kind = if matches!(
-                                summary.function,
-                                GraphAggregateFunction::Min | GraphAggregateFunction::Max
-                            ) {
-                                inputs.kind(
-                                    summary.column.expect("extrema have one argument"),
-                                    &schema,
-                                )
-                            } else if matches!(
-                                summary.function,
-                                GraphAggregateFunction::Collect
-                                    | GraphAggregateFunction::CollectDistinct
-                            ) {
-                                GraphSetColumnType::List
-                            } else {
-                                GraphSetColumnType::Scalar
-                            };
+                            let kind = summary_type(summary, &inputs, &schema);
                             (
                                 GraphAggregateTextSlot::Aggregate(at),
                                 GraphAggregateColumn::Aggregate(at),
