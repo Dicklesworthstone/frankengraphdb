@@ -1,7 +1,7 @@
 //! Compound HAVING compares complete aggregate cells before ranking/pages.
 //! Expected groups come from owned occurrence enumeration, not another plan.
 use fgdb_delta_types::{PropertyKeyId, RelationId};
-use fgdb_gql::algebra::{IntegerComparison, ScalarPredicate};
+use fgdb_gql::algebra::{GraphValue, IntegerComparison, ScalarPredicate};
 use fgdb_gql::{
     GqlParameterType, GqlParameters, GqlQueryError, GqlQueryPolicy, GraphAggregateColumn,
     GraphAggregateError, GraphAggregateFilter, GraphAggregateOrder, GraphAggregateTest,
@@ -391,6 +391,11 @@ fn computed_having_retains_wide_sums_and_exact_fractional_averages() {
         "MATCH (a) RETURN SUM(a.p) + 1 AS total,COALESCE(AVG(a.p), 0) AS mean HAVING \
          total - 1 = SUM(a.p) AND COALESCE(mean, 0) > 9223372036854775807 - 1 \
          AND COALESCE(mean, 0) < 9223372036854775807",
+        "MATCH (a) RETURN CASE WHEN TRUE THEN SUM(a.p) ELSE [] END AS total, \
+         CASE WHEN TRUE THEN AVG(a.p) ELSE [] END AS mean HAVING \
+         CASE WHEN TRUE THEN total ELSE [] END = SUM(a.p) \
+         AND COALESCE(mean, 0) > 9223372036854775807 - 1 \
+         AND COALESCE(mean, 0) < 9223372036854775807",
     ] {
         let rows = prepare(text)
             .execute_governed(
@@ -490,24 +495,245 @@ fn scalar_aliases_in_lazy_having_branches_do_not_evaluate_unselected_errors() {
 }
 
 #[test]
-fn deferred_composite_aliases_refuse_instead_of_eagerly_running_their_branches() {
+fn deferred_composite_aliases_evaluate_only_at_reached_having_use_sites() {
+    let value = CanonicalPropertyValue::from(CanonicalScalar::Int(1));
     for condition in [
         "CASE WHEN TRUE THEN 0 ELSE bad END = 1",
         "COALESCE(0, bad) = 1",
+        // Reject the group, so the visible bad output is never requested.
+        "size([x IN [] | bad]) = 1",
+    ] {
+        let text = format!("MATCH (a) RETURN [SUM(a.p) / 0][0] AS bad HAVING {condition}");
+        let rows = prepare(&text)
+            .execute_governed(
+                1,
+                [VId(1)],
+                [],
+                |_, _| Ok::<_, ()>(true),
+                |_, _| Ok(Some(&value)),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        assert!(rows.is_empty(), "{condition}");
+    }
+    for condition in [
+        "CASE WHEN FALSE THEN 0 ELSE bad END = 1",
+        "COALESCE(NULL, bad) = 1",
+        "size([x IN [1] | bad]) = 1",
+        // The empty comprehension itself is lazy, but selecting the group
+        // still evaluates its visible output before the final page.
         "size([x IN [] | bad]) = 0",
     ] {
-        let mut calls = 0;
-        let text = format!("MATCH (a) RETURN [SUM(a.p) / 0][0] AS bad HAVING {condition}");
+        let text = format!("MATCH (a) RETURN [SUM(a.p) / 0][0] AS bad HAVING {condition} LIMIT 0");
         assert!(
-            PreparedGraphAggregateText::prepare(&text, |kind, name| {
+            matches!(
+                prepare(&text).execute_governed(
+                    1,
+                    [VId(1)],
+                    [],
+                    |_, _| Ok::<_, ()>(true),
+                    |_, _| Ok(Some(&value)),
+                    wide(),
+                    || Ok::<_, ()>(()),
+                ),
+                Err(GqlQueryError::Source(
+                    GraphAggregateError::OutputExpression {
+                        error: fgdb_gql::GraphIntegerError {
+                            kind: fgdb_gql::GraphIntegerErrorKind::DivisionByZero,
+                            ..
+                        },
+                        ..
+                    }
+                ))
+            ),
+            "{condition}"
+        );
+    }
+    let query = prepare(
+        "MATCH (a) RETURN [SUM(a.p) / 0][0] AS bad \
+         HAVING CASE WHEN TRUE THEN 0 ELSE bad END = 1 LIMIT 0",
+    );
+    assert!(matches!(
+        query.execute_governed(
+            1,
+            [VId(1)],
+            [],
+            |_, _| Ok::<_, &str>(true),
+            |_, _| Err::<Option<&CanonicalPropertyValue>, _>("unreadable input"),
+            wide(),
+            || Ok::<_, ()>(()),
+        ),
+        Err(GqlQueryError::Source(GraphAggregateError::Source(
+            "unreadable input"
+        )))
+    ));
+}
+
+#[test]
+fn deferred_composite_aliases_keep_closed_locals_and_parameter_identity() {
+    let template = PreparedGraphAggregateText::prepare(
+        "MATCH (a) RETURN [x IN [COUNT(*)] | $delta + [x][0]][0] AS kept \
+         HAVING head([x IN [9] | kept]) = $expected",
+        symbols,
+    )
+    .unwrap();
+    assert!(
+        template
+            .parameter_schema()
+            .iter()
+            .all(|p| p.occurrences == 1)
+    );
+    let identity = template.canonical_template_bytes();
+    for (delta, expected, accepted) in [(1, 3, true), (4, 6, true), (1, 9, false)] {
+        let query = template
+            .bind_parameters(
+                &GqlParameters::new()
+                    .with_int64("delta", delta)
+                    .unwrap()
+                    .with_int64("expected", expected)
+                    .unwrap(),
+            )
+            .unwrap();
+        let rows = query
+            .execute_governed(
+                2,
+                [VId(1), VId(2)],
+                [],
+                |_, _| Ok::<_, ()>(true),
+                |_, _| Ok(None),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(rows.len(), usize::from(accepted));
+        if let Some(row) = rows.first() {
+            assert_eq!(
+                row.values()[0].as_value(),
+                Some(&GraphValue::Scalar(CanonicalScalar::Int(expected)))
+            );
+        }
+    }
+    assert_eq!(template.canonical_template_bytes(), identity);
+}
+
+#[test]
+fn pipeline_having_uses_the_same_lazy_composite_aliases() {
+    use fgdb_gql::algebra::{GraphValueRow, PreparedGraphPattern};
+    use fgdb_gql::{GqlQueryExecution, PreparedGraphPipelineAggregateText};
+
+    fn no_source(
+        _: &PreparedGraphPattern<GraphValueRow>,
+        _: GqlQueryPolicy,
+    ) -> Result<GqlQueryExecution<GraphValueRow>, GqlQueryError<(), usize>> {
+        panic!("source-free HAVING must not invoke a graph adapter")
+    }
+
+    for (condition, skipped) in [
+        ("CASE WHEN TRUE THEN 0 ELSE bad END = 1", true),
+        ("COALESCE(0, bad) = 1", true),
+        ("size([x IN [] | bad]) = 1", true),
+        ("CASE WHEN FALSE THEN 0 ELSE bad END = 1", false),
+        ("COALESCE(NULL, bad) = 1", false),
+        ("size([x IN [1] | bad]) = 1", false),
+    ] {
+        let text = format!(
+            "UNWIND [] AS x WITH x RETURN [COUNT(*) / 0][0] AS bad \
+             HAVING {condition} LIMIT 0"
+        );
+        let query = PreparedGraphPipelineAggregateText::prepare(&text, |_, _| {
+            panic!("source-free HAVING must not resolve graph symbols")
+        })
+        .unwrap()
+        .bind_relation_parameters(&GqlParameters::new())
+        .unwrap();
+        let result = query.execute_governed(wide(), no_source, || Ok(()));
+        if skipped {
+            assert!(result.unwrap().value.is_empty(), "{condition}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::DivisionByZero,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{condition}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deferred_alias_expansion_refuses_excess_depth_and_nodes_before_catalog_access() {
+    let nested =
+        |value: &str, depth| format!("{}{}{}", "[".repeat(depth), value, "]".repeat(depth));
+    let deep_alias = nested("COUNT(*)", 33);
+    let deep_use = nested("items", 33);
+    let wide_alias = format!("[COUNT(*),{}]", vec!["0"; 255].join(","));
+    let wide_use = format!("[{}]", vec!["items"; 256].join(","));
+    for (alias, use_site) in [(deep_alias, deep_use), (wide_alias, wide_use)] {
+        // Each parsed side is independently admitted; only substitution
+        // exceeds the shared bound, even inside the skipped CASE branch.
+        prepare(&format!("MATCH (a)-[:R]->(b) RETURN {alias} AS items"));
+        prepare(&format!(
+            "MATCH (a)-[:R]->(b) RETURN COUNT(*) AS items \
+             HAVING CASE WHEN TRUE THEN NULL ELSE {use_site} END IS NULL"
+        ));
+        let mut calls = 0;
+        let text = format!(
+            "MATCH (a)-[:R]->(b) RETURN {alias} AS items \
+             HAVING CASE WHEN TRUE THEN NULL ELSE {use_site} END IS NULL"
+        );
+        let failure = PreparedGraphAggregateText::prepare(&text, |kind, name| {
+            calls += 1;
+            symbols(kind, name)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            failure.kind,
+            GraphPatternTextErrorKind::Expected("bounded computed HAVING operand")
+        ));
+        assert_eq!(calls, 0);
+    }
+}
+
+#[test]
+fn unsupported_deferred_alias_shapes_keep_their_admission_boundaries() {
+    for text in [
+        "MATCH (a)-[:R]->(b) RETURN [COUNT(*) / 0][0] AS bad \
+         HAVING CASE WHEN TRUE THEN 0 ELSE abs(bad) END = 1",
+        "MATCH (a)-[:R]->(b) RETURN [COUNT(*),rand()][1] AS draw \
+         HAVING size([x IN [] | draw]) = 1",
+    ] {
+        let mut calls = 0;
+        assert!(
+            PreparedGraphAggregateText::prepare(text, |kind, name| {
                 calls += 1;
                 symbols(kind, name)
             })
             .is_err(),
-            "{condition}"
+            "{text}"
         );
-        assert_eq!(calls, 0, "{condition}");
+        assert_eq!(calls, 0, "{text}");
     }
+    let head = "MATCH (a) RETURN collect(a)[0].p AS hidden";
+    prepare(head);
+    let definition = PreparedGraphAggregateText::prepare(
+        &format!("{head} HAVING CASE WHEN TRUE THEN 0 ELSE hidden END = 1"),
+        symbols,
+    )
+    .unwrap();
+    // A skipped alias still cannot grant HAVING a property reader.
+    assert!(definition.bind_parameters(&GqlParameters::new()).is_err());
 }
 
 #[test]
@@ -516,6 +742,9 @@ fn computed_alias_operands_preserve_element_identity_and_collection_values() {
         "MATCH (a) RETURN collect(a)[0] AS first HAVING id(first) + 1 = 8",
         "MATCH (a) RETURN collect(a)[0] AS first HAVING elementId(first) = '7'",
         "MATCH (a) RETURN tail(collect(a)) AS rest HAVING size(rest) + 1 = 2",
+        "MATCH (a) RETURN collect(a)[0] AS first \
+         HAVING CASE WHEN TRUE THEN first ELSE NULL END = first",
+        "MATCH (a) RETURN tail(collect(a)) AS rest HAVING size(COALESCE(rest, [])) = 1",
     ] {
         let rows = prepare(text)
             .execute_governed(

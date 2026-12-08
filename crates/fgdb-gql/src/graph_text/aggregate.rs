@@ -1305,95 +1305,120 @@ fn visit_output_leaves<E>(
     value: &mut ReadValueTemplate,
     visit: &mut impl FnMut(&mut ReadValueTemplate) -> Result<(), E>,
 ) -> Result<(), E> {
+    visit_output_values(value, 0, &mut |value, _| {
+        if matches!(
+            value,
+            ReadValueTemplate::Column(_) | ReadValueTemplate::Integer { .. }
+        ) {
+            visit(value)?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    })
+}
+
+/// Visit the original value tree with its structural depth. Returning false
+/// leaves a replacement opaque, so its already-resolved columns are neither
+/// substituted a second time nor mistaken for the consumer's private slots.
+fn visit_output_values<E>(
+    value: &mut ReadValueTemplate,
+    depth: usize,
+    visit: &mut impl FnMut(&mut ReadValueTemplate, usize) -> Result<bool, E>,
+) -> Result<(), E> {
+    if !visit(value, depth)? {
+        return Ok(());
+    }
     match value {
-        ReadValueTemplate::Column(_) | ReadValueTemplate::Integer { .. } => visit(value)?,
         ReadValueTemplate::List(items) => {
             for item in items {
-                visit_output_leaves(item, visit)?;
+                visit_output_values(item, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::Index { list, index } => {
-            visit_output_leaves(list, visit)?;
-            visit_output_leaves(index, visit)?;
+            visit_output_values(list, depth + 1, visit)?;
+            visit_output_values(index, depth + 1, visit)?;
         }
-        ReadValueTemplate::Size(inner) => visit_output_leaves(inner, visit)?,
+        ReadValueTemplate::Size(inner) => visit_output_values(inner, depth + 1, visit)?,
         ReadValueTemplate::In { value, list } => {
-            visit_output_leaves(value, visit)?;
-            visit_output_leaves(list, visit)?;
+            visit_output_values(value, depth + 1, visit)?;
+            visit_output_values(list, depth + 1, visit)?;
         }
         ReadValueTemplate::Equal { left, right }
         | ReadValueTemplate::Ordered { left, right, .. } => {
-            visit_output_leaves(left, visit)?;
-            visit_output_leaves(right, visit)?;
+            visit_output_values(left, depth + 1, visit)?;
+            visit_output_values(right, depth + 1, visit)?;
         }
         ReadValueTemplate::Temporal { argument, .. }
         | ReadValueTemplate::Function { argument, .. }
         | ReadValueTemplate::ElementMetadata {
             value: argument, ..
-        } => visit_output_leaves(argument, visit)?,
+        } => visit_output_values(argument, depth + 1, visit)?,
         ReadValueTemplate::Comprehension { list, filter, map } => {
-            visit_output_leaves(list, visit)?;
+            visit_output_values(list, depth + 1, visit)?;
             for part in [filter, map].into_iter().flatten() {
-                visit_output_leaves(part, visit)?;
+                visit_output_values(part, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::Quantifier {
             list, predicate, ..
         } => {
-            visit_output_leaves(list, visit)?;
-            visit_output_leaves(predicate, visit)?;
+            visit_output_values(list, depth + 1, visit)?;
+            visit_output_values(predicate, depth + 1, visit)?;
         }
         ReadValueTemplate::Slice { list, from, to } => {
-            visit_output_leaves(list, visit)?;
+            visit_output_values(list, depth + 1, visit)?;
             for bound in [from, to].into_iter().flatten() {
-                visit_output_leaves(bound, visit)?;
+                visit_output_values(bound, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::Range { start, end, step } => {
-            visit_output_leaves(start, visit)?;
-            visit_output_leaves(end, visit)?;
+            visit_output_values(start, depth + 1, visit)?;
+            visit_output_values(end, depth + 1, visit)?;
             if let Some(step) = step {
-                visit_output_leaves(step, visit)?;
+                visit_output_values(step, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::Reduce { init, list, expr } => {
             for part in [init, list, expr] {
-                visit_output_leaves(part, visit)?;
+                visit_output_values(part, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::MapLiteral { values, guard, .. } => {
             for value in values {
-                visit_output_leaves(value, visit)?;
+                visit_output_values(value, depth + 1, visit)?;
             }
             if let Some(guard) = guard {
-                visit_output_leaves(guard, visit)?;
+                visit_output_values(guard, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::MapGet { map, .. } | ReadValueTemplate::Keys(map) => {
-            visit_output_leaves(map, visit)?;
+            visit_output_values(map, depth + 1, visit)?;
         }
         ReadValueTemplate::MapOverlay { base, values, .. } => {
-            visit_output_leaves(base, visit)?;
+            visit_output_values(base, depth + 1, visit)?;
             for value in values {
-                visit_output_leaves(value, visit)?;
+                visit_output_values(value, depth + 1, visit)?;
             }
         }
         ReadValueTemplate::Let { values, body } => {
             for value in values {
-                visit_output_leaves(value, visit)?;
+                visit_output_values(value, depth + 1, visit)?;
             }
-            visit_output_leaves(body, visit)?;
+            visit_output_values(body, depth + 1, visit)?;
         }
         ReadValueTemplate::Case { arms, otherwise } => {
             for (condition, value) in arms {
-                visit_output_leaves(condition, visit)?;
-                visit_output_leaves(value, visit)?;
+                visit_output_values(condition, depth + 1, visit)?;
+                visit_output_values(value, depth + 1, visit)?;
             }
             if let Some(otherwise) = otherwise {
-                visit_output_leaves(otherwise, visit)?;
+                visit_output_values(otherwise, depth + 1, visit)?;
             }
         }
-        ReadValueTemplate::Literal(_)
+        ReadValueTemplate::Column(_)
+        | ReadValueTemplate::Integer { .. }
+        | ReadValueTemplate::Literal(_)
         | ReadValueTemplate::Parameter { .. }
         | ReadValueTemplate::Local(_)
         | ReadValueTemplate::Random { .. } => {}

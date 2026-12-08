@@ -8,7 +8,7 @@
 //! composed by the ordinary typed scalar and value expression compiler.
 use super::super::boolean::comparison_tag;
 use super::*;
-use crate::algebra::ScalarPredicate;
+use crate::algebra::{GraphValue, ScalarPredicate};
 use crate::{
     GqlScalarParameter, GraphHavingExpression, GraphHavingOp, GraphHavingOperand,
     MAX_HAVING_INSTRUCTIONS,
@@ -713,9 +713,10 @@ pub(in crate::graph_text) fn resolve_operand(
         if inline_scalar_aliases(&mut value, &columns, key_width, &alias)? {
             return Ok(Operand::Expression { value, column });
         }
-        // A value CASE or COALESCE can carry exact summary cells as well as
-        // scalar VM programs. Substitute scalar aliases at their use site so
-        // only the branch selected by the value evaluator can run them.
+        // Closed value aliases retain their own local bindings when inserted
+        // at a use site. The existing CASE/COALESCE/comprehension evaluator
+        // then decides whether to evaluate them, over the same exact summary
+        // cells. Never hoist these aliases into an eager private input row.
         if has_deferred_values(&value) {
             let unsupported = || {
                 error(
@@ -725,34 +726,59 @@ pub(in crate::graph_text) fn resolve_operand(
                     ),
                 )
             };
-            super::visit_output_leaves(&mut value, &mut |leaf| {
+            let mut nodes = value_bounds(&mut value, parser.current.at)?.nodes;
+            let mut aliases = Vec::<(usize, ReadValueTemplate, ValueBounds)>::new();
+            super::visit_output_values(&mut value, 0, &mut |leaf, depth| {
                 if let ReadValueTemplate::Column(index) = leaf {
                     *leaf = match columns[*index] {
                         ResultOrderColumn::Evaluation(column) => {
                             ReadValueTemplate::Column(evaluation_column(column))
                         }
-                        ResultOrderColumn::Projected(index) => match alias(index) {
-                            value @ (ReadValueTemplate::Column(_)
-                            | ReadValueTemplate::Integer { .. }
-                            | ReadValueTemplate::Literal(_)) => value,
-                            value @ ReadValueTemplate::Parameter { index, .. }
-                                if !matches!(
-                                    parser.syntax.parameters[index].parameter_type,
-                                    GqlParameterType::List | GqlParameterType::Map
-                                ) =>
+                        ResultOrderColumn::Projected(index) => {
+                            let cached = match aliases.iter().position(|item| item.0 == index) {
+                                Some(cached) => cached,
+                                None => {
+                                    let mut value = alias(index);
+                                    let bounds = value_bounds(&mut value, parser.current.at)?;
+                                    // Random draws capture the complete lexical frame;
+                                    // inserting them under a consumer's locals would
+                                    // change that frame and the deterministic draw.
+                                    if bounds.random {
+                                        return Err(unsupported());
+                                    }
+                                    aliases.push((index, value, bounds));
+                                    aliases.len() - 1
+                                }
+                            };
+                            let (_, value, bounds) = &aliases[cached];
+                            // Count the original Column once, then charge its
+                            // replacement before allocating another alias copy.
+                            let expanded_nodes = nodes + bounds.nodes - 1;
+                            if depth + bounds.depth > GraphValue::MAX_LIST_DEPTH
+                                || expanded_nodes > GraphValue::MAX_LIST_NODES
                             {
-                                value
+                                return Err(value_bounds_error(parser.current.at));
                             }
-                            _ => return Err(unsupported()),
-                        },
+                            nodes = expanded_nodes;
+                            value.clone()
+                        }
                         ResultOrderColumn::Computed(_) => {
                             unreachable!("resolved leaves are not order ranks")
                         }
                     };
-                } else if !inline_scalar_aliases(leaf, &columns, key_width, &alias)? {
-                    return Err(unsupported());
+                } else if matches!(leaf, ReadValueTemplate::Integer { .. }) {
+                    // A composite load inside scalar postfix CASE/COALESCE
+                    // needs a branch-local value boundary. An outer LET would
+                    // evaluate it eagerly, so retain the bounded refusal.
+                    if !inline_scalar_aliases(leaf, &columns, key_width, &alias)? {
+                        return Err(unsupported());
+                    }
+                } else {
+                    return Ok(true);
                 }
-                Ok(())
+                // Alias columns already use the full evaluation row. Do not
+                // visit the inserted template again as consumer leaf slots.
+                Ok(false)
             })?;
             return Ok(Operand::Expression { value, column });
         }
@@ -799,6 +825,47 @@ pub(in crate::graph_text) fn resolve_operand(
         remap_output_columns(&mut value, &columns);
         Ok(Operand::Expression { value, column: 0 })
     }
+}
+
+struct ValueBounds {
+    nodes: usize,
+    depth: usize,
+    random: bool,
+}
+
+fn value_bounds_error(at: usize) -> GraphPatternTextError {
+    error(
+        at,
+        GraphPatternTextErrorKind::Expected("bounded computed HAVING operand"),
+    )
+}
+
+/// Admission still checks the final bound value's types, locals and effects.
+/// This parse-time budget prevents alias expansion from constructing a tree
+/// beyond those same structural limits before binding or catalog resolution.
+fn value_bounds(
+    value: &mut ReadValueTemplate,
+    at: usize,
+) -> Result<ValueBounds, GraphPatternTextError> {
+    let mut bounds = ValueBounds {
+        nodes: 0,
+        depth: 0,
+        random: false,
+    };
+    super::visit_output_values(value, 0, &mut |value, depth| {
+        bounds.nodes += 1;
+        bounds.depth = bounds.depth.max(depth);
+        if depth > GraphValue::MAX_LIST_DEPTH
+            || bounds.nodes > GraphValue::MAX_LIST_NODES
+            || matches!(value, ReadValueTemplate::Integer { program, .. }
+                if program.len() > crate::MAX_GRAPH_INTEGER_INSTRUCTIONS)
+        {
+            return Err(value_bounds_error(at));
+        }
+        bounds.random |= matches!(value, ReadValueTemplate::Random { .. });
+        Ok(true)
+    })?;
+    Ok(bounds)
 }
 
 fn inline_scalar_aliases(
