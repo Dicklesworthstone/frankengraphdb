@@ -766,12 +766,24 @@ fn indexed_aggregate_values_compose_inside_parentheses_arithmetic_and_case() {
         for expression in [
             "COLLECT(item)[0].value = 7",
             "(COLLECT(item)[0].value) = 7",
+            "(COLLECT(item))[0].value = 7",
+            "((COLLECT(item)))[0].value = 7",
+            "1 + (COLLECT(item))[0].value = 8",
+            "(COLLECT(item))[0].value + 1 = 8",
+            "2 * -(COLLECT(item))[0].value = -14",
+            "-((COLLECT(item))[0].value + 1) = -8",
             "1 + (COLLECT(item)[0].value * 3) = 22",
+            "COUNT(*) + ((2 + 3) * 4) = 21",
             "(CASE WHEN COUNT(*)=1 THEN COLLECT(item)[0].value ELSE 99 END) = 7",
             "(CASE COUNT(*) WHEN 1 THEN COLLECT(item)[0].value ELSE 99 END) = 7",
+            "CASE WHEN COUNT(*)=1 THEN 1 + (COLLECT(item))[0].value ELSE 1/0 END = 8",
             "COALESCE(NULL,COLLECT(item)[0].value) = 7",
+            "COALESCE(NULL,(COLLECT(item))[0].value) = 7",
             "COLLECT(item)[..1][0].value = 7",
+            "(COLLECT(item)[..1])[0].value = 7",
+            "(COLLECT(item)[0]).value = 7",
             "MIN([7])[0] = 7",
+            "MIN((-9223372036854775808)) = -9223372036854775808",
         ] {
             let text = format!("{prefix} {expression} AS value");
             let query = prepare_indexed_output(&text, pipeline);
@@ -818,6 +830,16 @@ fn indexed_aggregate_branches_keep_element_reads_and_errors_lazy() {
                 true,
             ),
             ("COALESCE(NULL,1/(COLLECT(item)[0].value-7))", true),
+            (
+                "CASE WHEN COUNT(*)=1 THEN 7 ELSE 1/((COLLECT(item))[0].value-7) END",
+                false,
+            ),
+            ("COALESCE(7,1/((COLLECT(item))[0].value-7))", false),
+            (
+                "CASE WHEN COUNT(*)=0 THEN 7 ELSE 1/((COLLECT(item))[0].value-7) END",
+                true,
+            ),
+            ("COALESCE(NULL,1/((COLLECT(item))[0].value-7))", true),
         ] {
             for suffix in ["", " LIMIT 0"] {
                 let text = format!("{prefix} ({expression})=7 AS value{suffix}");
@@ -869,6 +891,8 @@ fn aggregate_result_leaf_types_do_not_inherit_input_or_alias_positions() {
     for suffix in [
         "ORDER BY COLLECT(item)[0].value",
         "HAVING COLLECT(1)[0]=1 ORDER BY COLLECT(item)[0].value",
+        "ORDER BY (COLLECT(item))[0].value + 1",
+        "HAVING (COLLECT(1))[0]+1=2 ORDER BY 1 + (COLLECT(item))[0].value",
     ] {
         // Input slot zero and public alias zero are vertices; private leaf
         // zero is the collected list in both result clauses.

@@ -1242,6 +1242,69 @@ fn coalesce_element_receivers_keep_their_fields_inside_scalar_expressions() {
 }
 
 #[test]
+fn parenthesized_postfix_operands_keep_precedence_and_domain_refusals() {
+    let values = [
+        CanonicalScalar::Int(0),
+        CanonicalScalar::Int(2),
+        CanonicalScalar::Null,
+    ];
+    for statement in [
+        "MATCH (n) WITH n,[n.p] AS items RETURN n,1+(items)[0] AS value ORDER BY n",
+        "MATCH (n) WITH n,[n.p] AS items RETURN n,(items)[0]+1 AS value ORDER BY n",
+        "MATCH (n) WITH n,{p:n.p} AS item RETURN n,1+(item).p AS value ORDER BY n",
+    ] {
+        let query = prepare(statement);
+        let result = run_reading(&query, &values, wide(), &mut || Ok(()), true)
+            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+        assert_eq!(
+            ints(&result.value, 1),
+            vec![Some(1), Some(3), None],
+            "{statement}"
+        );
+    }
+
+    // Parentheses without a postfix retain ordinary scalar precedence.
+    let grouped = prepare("MATCH (n) RETURN (1+2)*3 AS value");
+    let result = run(&grouped, &values, wide(), &mut || Ok(())).unwrap();
+    assert_eq!(ints(&result.value, 0), vec![Some(9); 3]);
+
+    // A numeric expression can be NULL, so its list domain is checked at
+    // execution. A non-null scalar must still fail, including under LIMIT 0.
+    for expression in ["1+(1+2)[0]", "(1+2)[0]+1"] {
+        for suffix in ["", " LIMIT 0"] {
+            let text = format!("MATCH (n) RETURN {expression} AS value{suffix}");
+            let query = prepare(&text);
+            let result = run(&query, &values, wide(), &mut || Ok(()));
+            assert!(
+                matches!(
+                    result,
+                    Err(GqlQueryError::Source(GraphSetExecutionError::Projection {
+                        error: fgdb_gql::GraphIntegerError {
+                            kind: fgdb_gql::GraphIntegerErrorKind::IncompatibleOperands,
+                            ..
+                        },
+                        ..
+                    }))
+                ),
+                "{text}"
+            );
+        }
+    }
+    // An arithmetic scalar has no statically admitted property fields.
+    for expression in ["1+(1+2).p", "(1+2).p+1"] {
+        let text = format!("MATCH (n) RETURN {expression} AS value");
+        let calls = Cell::new(0);
+        let failed = PreparedGraphSetText::prepare(&text, |kind, name| {
+            calls.set(calls.get() + 1);
+            symbols(kind, name)
+        })
+        .unwrap_err();
+        assert_eq!(failed.class(), fgdb_gql::GqlRefusalClass::Syntax, "{text}");
+        assert_eq!(calls.get(), 0, "{text}");
+    }
+}
+
+#[test]
 fn nullable_aliases_and_boolean_filters_do_not_turn_unknown_into_true() {
     let values = [
         CanonicalScalar::Null,

@@ -78,6 +78,28 @@ fn aggregate_postfix_at(
     Ok(matches!(lexer.next()?.kind, TokenKind::Punct(b'[')))
 }
 
+/// A parenthesized factor followed by an index, slice or property read is
+/// one value operand. Use the same lexical check in scalar routing and lazy
+/// branches so parentheses cannot detach a postfix or make its reads eager.
+fn parenthesized_postfix_at(
+    token: Token<'_>,
+    lexer: &Lexer<'_>,
+) -> Result<bool, GraphPatternTextError> {
+    if !matches!(token.kind, TokenKind::Punct(b'(')) {
+        return Ok(false);
+    }
+    let mut lexer = lexer.clone();
+    skip_group(&mut lexer)?;
+    Ok(match lexer.next()?.kind {
+        TokenKind::Punct(b'[') => true,
+        TokenKind::Punct(b'.') => matches!(
+            lexer.next()?.kind,
+            TokenKind::Word(_) | TokenKind::DelimitedKeyword(_)
+        ),
+        _ => false,
+    })
+}
+
 impl<'a> ValueResolver<'_, 'a> {
     fn leaf(&mut self, parser: &mut Parser<'a>) -> Result<Option<usize>, GraphPatternTextError> {
         match self {
@@ -919,34 +941,16 @@ impl<'a> Parser<'a> {
         Ok(Some((name, token.at)))
     }
 
-    /// How many parentheses wrap a lone name here, as in `((n))`, when no
-    /// operator, subscript or entry read follows the last one; `None` for
-    /// anything else, which keeps its scalar reading (`(x) + 1`, `(n.p)`).
-    /// A parenthesized group that is not a lone name (parenthesized_name owns
-    /// those), directly followed by `.key` or `[`. Lookahead only.
+    /// A parenthesized factor directly followed by `.key` or `[`. A lone
+    /// name needs this route too: parenthesized_name owns only names without
+    /// an operator or postfix after their closing parentheses.
     pub(super) fn parenthesized_postfix_value(&self) -> Result<bool, GraphPatternTextError> {
-        if !self.is_punct(b'(') {
-            return Ok(false);
-        }
-        let mut lexer = self.lexer.clone();
-        let mut lone = lexer.clone();
-        if matches!(lone.next()?.kind, TokenKind::Word(_))
-            && matches!(lone.next()?.kind, TokenKind::Punct(b')'))
-        {
-            return Ok(false);
-        }
-        skip_group(&mut lexer)?;
-        let mut after = lexer.clone();
-        Ok(match after.next()?.kind {
-            TokenKind::Punct(b'[') => true,
-            TokenKind::Punct(b'.') => matches!(
-                after.next()?.kind,
-                TokenKind::Word(_) | TokenKind::DelimitedKeyword(_)
-            ),
-            _ => false,
-        })
+        parenthesized_postfix_at(self.current, &self.lexer)
     }
 
+    /// How many parentheses wrap a lone name here, as in `((n))`, when no
+    /// operator, subscript or entry read follows the last one; `None` for
+    /// anything else, which keeps its scalar or postfix reading.
     fn parenthesized_name(&self) -> Result<Option<usize>, GraphPatternTextError> {
         if !self.is_punct(b'(') {
             return Ok(None);
@@ -2688,6 +2692,7 @@ impl<'a> Parser<'a> {
         // A named value's subscript reads through the same let slot as an
         // element subscript: `items[0] + 1` must not leave `+ 1` unread.
         let subscript = self.named_subscript_follows()?;
+        let parenthesized = self.parenthesized_postfix_value()?;
         let entry = self.call_element_reads && self.property_dot_follows()?;
         let size = self.is_word("SIZE")
             && matches!(self.lexer.clone().next()?.kind, TokenKind::Punct(b'('));
@@ -2700,6 +2705,7 @@ impl<'a> Parser<'a> {
         let coalesce = self.is_word("COALESCE")
             && matches!(self.lexer.clone().next()?.kind, TokenKind::Punct(b'('));
         if !subscript
+            && !parenthesized
             && !entry
             && !size
             && !metadata
@@ -2716,7 +2722,7 @@ impl<'a> Parser<'a> {
             // The planner has already parsed the complete conditional or
             // collection. Its next token starts the ordinary value postfix.
             lexer.at = end;
-        } else if !entry && !self.is_punct(b'[') {
+        } else if !entry && !parenthesized && !self.is_punct(b'[') {
             lexer.next()?;
             // A dotted temporal call: step over `.name` to its `(`.
             if matches!(self.temporal_call()?, Some((_, true))) {
@@ -3480,6 +3486,11 @@ impl<'a> Parser<'a> {
         let mut property = false;
         loop {
             let token = lexer.next()?;
+            // Postfix reads of a parenthesized value belong to this CASE
+            // arm, including those nested inside ordinary scalar arithmetic.
+            if !property && parenthesized_postfix_at(token, &lexer)? {
+                return Ok(true);
+            }
             match token.kind {
                 TokenKind::Punct(b'(' | b'[' | b'{') => groups += 1,
                 TokenKind::Punct(b')' | b']' | b'}') => groups = groups.saturating_sub(1),
@@ -4871,7 +4882,9 @@ impl<'a> Parser<'a> {
             // a failing percentile/deviation in a later argument must not be
             // evaluated after an earlier non-NULL value already won.
             if !property
-                && (collected_aggregate_at(token, &lexer)? || aggregate_postfix_at(token, &lexer)?)
+                && (collected_aggregate_at(token, &lexer)?
+                    || aggregate_postfix_at(token, &lexer)?
+                    || parenthesized_postfix_at(token, &lexer)?)
             {
                 return Ok(true);
             }

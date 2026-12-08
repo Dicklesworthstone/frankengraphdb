@@ -2412,6 +2412,12 @@ impl<'a> Parser<'a> {
         if self.boolean_operand_at == at && self.bare_pattern_follows() {
             return self.composite_slot(columns, depth, program, at);
         }
+        // Grouping a value does not detach its postfix reads. Consume the
+        // whole factor through the value reader before ordinary parentheses
+        // would stop at `)` and leave `(COLLECT(item))[0].p` unfinished.
+        if self.lets.is_some() && self.parenthesized_postfix_value()? {
+            return self.composite_slot(columns, depth, program, at);
+        }
         if self.take(b'(')? {
             // `NOT ((a)-->(b))`: the Boolean position is inside the parentheses.
             if self.boolean_operand_at == at {
