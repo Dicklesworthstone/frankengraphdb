@@ -48,6 +48,11 @@ pub enum GraphHavingOp {
         operand: GraphHavingOperand,
         is_null: bool,
     },
+    /// A Boolean value used directly as a condition. NULL is UNKNOWN;
+    /// every reached non-Boolean value is a typed expression failure.
+    Predicate {
+        operand: GraphHavingOperand,
+    },
     Truth(Option<bool>),
     And,
     Or,
@@ -90,6 +95,9 @@ pub enum GraphHavingError {
     ExpressionElementRead {
         column: usize,
     },
+    NonBooleanPredicate {
+        predicate: usize,
+    },
     ExpressionInputSchema,
 }
 impl core::fmt::Display for GraphHavingError {
@@ -112,6 +120,9 @@ impl core::fmt::Display for GraphHavingError {
             }
             Self::ExpressionElementRead { column } => {
                 write!(f, "computed alias {column} requires element-property reads")
+            }
+            Self::NonBooleanPredicate { predicate } => {
+                write!(f, "predicate {predicate} requires a Boolean or NULL value")
             }
             Self::ExpressionInputSchema => f.write_str("its computed input schema is invalid"),
         }
@@ -195,6 +206,19 @@ impl GraphHavingExpression {
         let mut depth = 0;
         let mut leaves = 0;
         for (at, op) in program.iter().enumerate() {
+            if let GraphHavingOp::Predicate { operand } = op {
+                let invalid = match operand {
+                    GraphHavingOperand::Integer(_) => true,
+                    GraphHavingOperand::Scalar(value) => !matches!(
+                        value.value(),
+                        CanonicalScalar::Bool(_) | CanonicalScalar::Null
+                    ),
+                    _ => false,
+                };
+                if invalid {
+                    return Err(GraphHavingError::NonBooleanPredicate { predicate: leaves });
+                }
+            }
             match op {
                 GraphHavingOp::And | GraphHavingOp::Or | GraphHavingOp::Xor if depth >= 2 => {
                     depth -= 1
@@ -202,6 +226,7 @@ impl GraphHavingExpression {
                 GraphHavingOp::Not if depth >= 1 => {}
                 GraphHavingOp::Compare { .. }
                 | GraphHavingOp::IsNull { .. }
+                | GraphHavingOp::Predicate { .. }
                 | GraphHavingOp::Truth(_) => {
                     depth += 1;
                     leaves += 1;
@@ -235,6 +260,9 @@ impl GraphHavingExpression {
                 GraphHavingOp::IsNull { operand, is_null } => GraphHavingOp::IsNull {
                     operand: normalize(operand),
                     is_null: *is_null,
+                },
+                GraphHavingOp::Predicate { operand } => GraphHavingOp::Predicate {
+                    operand: normalize(operand),
                 },
                 op => op.clone(),
             })
@@ -270,13 +298,11 @@ impl GraphHavingExpression {
                     Ok(kind)
                 };
             match operand {
-                GraphHavingOperand::Expression { value, column } => {
-                    admit(
-                        value,
-                        types.ok_or(GraphHavingError::ExpressionInputSchema)?,
-                        *column,
-                    )?;
-                }
+                GraphHavingOperand::Expression { value, column } => Ok(Some(admit(
+                    value,
+                    types.ok_or(GraphHavingError::ExpressionInputSchema)?,
+                    *column,
+                )?)),
                 GraphHavingOperand::ResolvedExpression {
                     inputs,
                     value,
@@ -296,21 +322,81 @@ impl GraphHavingExpression {
                         .iter()
                         .map(|input| admit(input, types, *column))
                         .collect::<Result<Vec<_>, _>>()?;
-                    admit(value, &resolved, *column)?;
+                    Ok(Some(admit(value, &resolved, *column)?))
                 }
-                _ => {}
+                GraphHavingOperand::Column(column) => {
+                    let index = match column {
+                        GraphAggregateColumn::GroupKey(index) => *index,
+                        GraphAggregateColumn::Aggregate(index) => keys + index,
+                    };
+                    types
+                        .map(|types| {
+                            types
+                                .get(index)
+                                .copied()
+                                .ok_or(GraphHavingError::ExpressionInputSchema)
+                        })
+                        .transpose()
+                }
+                GraphHavingOperand::Integer(_) | GraphHavingOperand::Scalar(_) => {
+                    Ok(Some(crate::GraphSetColumnType::Scalar))
+                }
             }
-            Ok(())
         };
+        let mut predicate = 0;
         for op in self.program.iter() {
             match op {
                 GraphHavingOp::Compare { left, right, .. } => {
                     validate(left)?;
                     validate(right)?;
                 }
-                GraphHavingOp::IsNull { operand, .. } => validate(operand)?,
-                _ => {}
+                GraphHavingOp::IsNull { operand, .. } => {
+                    validate(operand)?;
+                }
+                GraphHavingOp::Predicate { operand } => {
+                    let kind = validate(operand)?.ok_or(GraphHavingError::ExpressionInputSchema)?;
+                    let (invalid_literal, typed_null) = match operand {
+                        GraphHavingOperand::Expression { value, .. }
+                        | GraphHavingOperand::ResolvedExpression { value, .. } => {
+                            match value.as_ref() {
+                                crate::GraphSetValue::Literal(value) => (
+                                    !matches!(
+                                        value.value(),
+                                        CanonicalScalar::Bool(_) | CanonicalScalar::Null
+                                    ),
+                                    false,
+                                ),
+                                crate::GraphSetValue::Value(value) => (
+                                    !matches!(
+                                        value,
+                                        GraphValue::Scalar(
+                                            CanonicalScalar::Bool(_) | CanonicalScalar::Null
+                                        )
+                                    ),
+                                    false,
+                                ),
+                                crate::GraphSetValue::TypedNull(_) => (false, true),
+                                crate::GraphSetValue::MapLiteral { .. } => (true, false),
+                                _ => (false, false),
+                            }
+                        }
+                        _ => (false, false),
+                    };
+                    // Existing output kinds distinguish collections and
+                    // elements, but Scalar/Stored/Any still require the
+                    // ordinary evaluator's Boolean check at each reached use.
+                    if invalid_literal
+                        || !(typed_null
+                            || kind.is_scalar_like()
+                            || kind == crate::GraphSetColumnType::Any)
+                    {
+                        return Err(GraphHavingError::NonBooleanPredicate { predicate });
+                    }
+                }
+                GraphHavingOp::Truth(_) => {}
+                _ => continue,
             }
+            predicate += 1;
         }
         Ok(())
     }
@@ -349,6 +435,17 @@ impl GraphHavingExpression {
                             .is_null()
                             == *is_null,
                     )
+                }
+                GraphHavingOp::Predicate { operand } => {
+                    let column = match operand {
+                        GraphHavingOperand::Expression { column, .. }
+                        | GraphHavingOperand::ResolvedExpression { column, .. } => *column,
+                        _ => predicate,
+                    };
+                    let value = resolve(operand, group, keys, aggregates, control)?;
+                    let truth = projection::element_truth(value.cell(), column)?;
+                    predicate += 1;
+                    truth
                 }
                 GraphHavingOp::Truth(value) => {
                     predicate += 1;
@@ -412,6 +509,10 @@ impl GraphHavingExpression {
                     bytes.push(1);
                     append_operand(operand, bytes);
                     bytes.push(u8::from(*is_null));
+                }
+                GraphHavingOp::Predicate { operand } => {
+                    bytes.push(7);
+                    append_operand(operand, bytes);
                 }
                 GraphHavingOp::Truth(value) => {
                     bytes.push(2);
@@ -620,7 +721,8 @@ impl PreparedGraphAggregate {
         mut self,
         expression: &GraphHavingExpression,
     ) -> Result<Self, GraphHavingError> {
-        let computed = expression.program.iter().any(|op| match op {
+        let needs_types = expression.program.iter().any(|op| match op {
+            GraphHavingOp::Predicate { .. } => true,
             GraphHavingOp::Compare { left, right, .. } => {
                 matches!(
                     left,
@@ -641,7 +743,7 @@ impl PreparedGraphAggregate {
             }
             _ => false,
         });
-        let types = computed
+        let types = needs_types
             .then(|| self.output_input_types())
             .transpose()
             .map_err(|_| GraphHavingError::ExpressionInputSchema)?;
@@ -840,6 +942,311 @@ mod tests {
             GraphHavingExpression::prepare(&longest),
             Err(GraphHavingError::TooManyInstructions { .. })
         ));
+    }
+
+    fn predicate_definition(offset: u64, count: Option<u64>) -> PreparedGraphAggregate {
+        let mut builder = GraphPatternBuilder::new();
+        builder.vertex("n").unwrap();
+        let input = builder
+            .prepare_values(
+                &[GraphColumn::property("flag", "n", PropertyKeyId(1))],
+                0,
+                None,
+            )
+            .unwrap()
+            .with_duplicates();
+        PreparedGraphAggregate::prepare(
+            input,
+            &[0],
+            &[GraphAggregate::count_rows("copies")],
+            offset,
+            count,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn predicates_share_nullable_boolean_semantics_with_maintained_groups() {
+        for truth in [None, Some(false), Some(true)] {
+            let scalar = truth.map_or(CanonicalScalar::Null, CanonicalScalar::Bool);
+            let key = [ValueRef::Scalar(&scalar)];
+            let state = [Accumulator::Count(2)];
+            let group = Group {
+                key: &key,
+                state: &state,
+            };
+            for operand in [
+                Arg::Column(K(0)),
+                Arg::Expression {
+                    value: Arc::new(crate::GraphSetValue::Column(0)),
+                    column: 7,
+                },
+                Arg::ResolvedExpression {
+                    inputs: vec![crate::GraphSetValue::Column(0)].into(),
+                    value: Arc::new(crate::GraphSetValue::Column(0)),
+                    column: 9,
+                },
+            ] {
+                for (tail, expected) in [
+                    (vec![], truth == Some(true)),
+                    (vec![Op::Not], truth == Some(false)),
+                    (vec![Op::Truth(Some(false)), Op::And], false),
+                    (vec![Op::Truth(Some(true)), Op::Or], true),
+                    (vec![Op::Truth(Some(true)), Op::Xor], truth == Some(false)),
+                ] {
+                    let mut program = vec![Op::Predicate {
+                        operand: operand.clone(),
+                    }];
+                    program.extend(tail);
+                    let expression = expression(&program);
+                    let query = predicate_definition(0, None)
+                        .with_having_expression(&expression)
+                        .unwrap();
+                    let row = query
+                        .materialize_incremental_row(
+                            vec![GraphValue::Scalar(scalar.clone())],
+                            vec![GraphAggregateValue::Count(2)],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        expression
+                            .evaluate(group, &mut |_| {
+                                Ok::<_, GqlQueryError<GraphAggregateError<()>, ()>>(())
+                            })
+                            .unwrap(),
+                        expected,
+                    );
+                    assert_eq!(
+                        query
+                            .evaluate_incremental_having(&row, &mut |_| Ok::<_, ()>(()))
+                            .unwrap(),
+                        Some(expected),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predicates_do_not_coerce_nonbooleans_or_hide_them_behind_decisions_and_pages() {
+        let integer = CanonicalScalar::Int(1);
+        let text = CanonicalScalar::ucs_basic_text("true").unwrap();
+        let list = [GraphValue::Scalar(CanonicalScalar::Bool(true))];
+        for value in [
+            ValueRef::Scalar(&integer),
+            ValueRef::Scalar(&text),
+            ValueRef::List(&list),
+        ] {
+            let groups = BTreeMap::from([(vec![value], vec![Accumulator::Count(1)])]);
+            for (operand, column) in [
+                (Arg::Column(K(0)), 1),
+                (
+                    Arg::Expression {
+                        value: Arc::new(crate::GraphSetValue::Column(0)),
+                        column: 7,
+                    },
+                    7,
+                ),
+                (
+                    Arg::ResolvedExpression {
+                        inputs: vec![crate::GraphSetValue::Column(0)].into(),
+                        value: Arc::new(crate::GraphSetValue::Column(0)),
+                        column: 9,
+                    },
+                    9,
+                ),
+            ] {
+                for (truth, op) in [(false, Op::And), (true, Op::Or)] {
+                    for count in [None, Some(0)] {
+                        let query = predicate_definition(u64::MAX, count)
+                            .with_having_expression(&expression(&[
+                                Op::Truth(Some(truth)),
+                                Op::Predicate {
+                                    operand: operand.clone(),
+                                },
+                                op.clone(),
+                            ]))
+                            .unwrap();
+                        assert!(matches!(
+                            query.finish_groups(&groups, &mut |_| {
+                                Ok::<_, GqlQueryError<GraphAggregateError<()>, ()>>(())
+                            }),
+                            Err(GqlQueryError::Source(GraphAggregateError::OutputExpression {
+                                column: actual,
+                                error: crate::GraphIntegerError {
+                                    kind: crate::GraphIntegerErrorKind::NonBoolean,
+                                    ..
+                                },
+                            })) if actual == column
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predicate_admission_checks_constants_shapes_columns_effects_and_bounds() {
+        let scalar = |value| ScalarPredicate::new(value, IntegerComparison::Equal).unwrap();
+        for operand in [
+            Arg::Integer(1),
+            Arg::Scalar(scalar(CanonicalScalar::Int(1))),
+            Arg::Scalar(scalar(CanonicalScalar::ucs_basic_text("true").unwrap())),
+        ] {
+            assert!(matches!(
+                GraphHavingExpression::prepare(&[Op::Predicate { operand }]),
+                Err(GraphHavingError::NonBooleanPredicate { predicate: 0 })
+            ));
+        }
+        let predicate = |value| {
+            expression(&[Op::Predicate {
+                operand: Arg::Expression {
+                    value: Arc::new(value),
+                    column: 3,
+                },
+            }])
+        };
+        for kind in [
+            crate::GraphSetColumnType::Scalar,
+            crate::GraphSetColumnType::List,
+            crate::GraphSetColumnType::Any,
+            crate::GraphSetColumnType::Vertex,
+        ] {
+            let null = predicate(crate::GraphSetValue::TypedNull(kind));
+            assert!(
+                predicate_definition(0, None)
+                    .with_having_expression(&null)
+                    .is_ok()
+            );
+            assert!(
+                !null
+                    .evaluate(
+                        Group {
+                            key: &[],
+                            state: &[]
+                        },
+                        &mut |_| { Ok::<_, GqlQueryError<GraphAggregateError<()>, ()>>(()) }
+                    )
+                    .unwrap()
+            );
+        }
+        for value in [
+            crate::GraphSetValue::Literal(
+                crate::GqlScalarParameter::new(CanonicalScalar::Int(1)).unwrap(),
+            ),
+            crate::GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Int(1))),
+            crate::GraphSetValue::List(vec![]),
+            crate::GraphSetValue::MapLiteral {
+                keys: Box::new([]),
+                values: vec![],
+                guard: None,
+            },
+        ] {
+            assert!(matches!(
+                predicate_definition(0, None).with_having_expression(&predicate(value)),
+                Err(GraphHavingError::NonBooleanPredicate { predicate: 0 })
+            ));
+        }
+        let vertex = expression(&[Op::Predicate {
+            operand: Arg::Column(K(0)),
+        }]);
+        assert!(matches!(
+            definition(0, None).with_having_expression(&vertex),
+            Err(GraphHavingError::NonBooleanPredicate { predicate: 0 })
+        ));
+        assert!(matches!(
+            predicate_definition(0, None).with_having_expression(&expression(&[Op::Predicate {
+                operand: Arg::Column(K(99))
+            },])),
+            Err(GraphHavingError::UnknownColumn { column: K(99) })
+        ));
+        assert!(matches!(
+            predicate_definition(0, None)
+                .with_having_expression(&predicate(crate::GraphSetValue::Column(99))),
+            Err(GraphHavingError::InvalidExpression {
+                column: 3,
+                error: crate::GraphSetProjectionError::UnknownInput { input: 99, .. },
+            })
+        ));
+        assert!(matches!(
+            definition(0, None).with_having_expression(&predicate(crate::GraphSetValue::MapGet {
+                map: Box::new(crate::GraphSetValue::Column(0)),
+                key: "p".into(),
+                property: crate::GraphElementKey::Property(PropertyKeyId(1)),
+            })),
+            Err(GraphHavingError::ExpressionElementRead { column: 3 })
+        ));
+        let leaf = Op::Predicate {
+            operand: Arg::Scalar(scalar(CanonicalScalar::Bool(true))),
+        };
+        let mut excessive = vec![leaf.clone(); MAX_AGGREGATE_FILTERS + 1];
+        excessive.extend(vec![Op::And; MAX_AGGREGATE_FILTERS]);
+        assert!(matches!(
+            GraphHavingExpression::prepare(&excessive),
+            Err(GraphHavingError::TooManyPredicates { .. })
+        ));
+        let mut longest = vec![leaf];
+        longest.extend(vec![Op::Not; MAX_HAVING_INSTRUCTIONS - 1]);
+        assert!(GraphHavingExpression::prepare(&longest).is_ok());
+        longest.push(Op::Not);
+        assert!(matches!(
+            GraphHavingExpression::prepare(&longest),
+            Err(GraphHavingError::TooManyInstructions { .. })
+        ));
+    }
+
+    #[test]
+    fn predicate_work_checkpoints_and_transcripts_remain_distinct() {
+        let scalar =
+            ScalarPredicate::new(CanonicalScalar::Bool(true), IntegerComparison::Less).unwrap();
+        let predicate = expression(&[Op::Predicate {
+            operand: Arg::Scalar(scalar.clone()),
+        }]);
+        assert_eq!(
+            predicate,
+            expression(&[Op::Predicate {
+                operand: Arg::Scalar(scalar.with_comparison(IntegerComparison::Greater)),
+            }])
+        );
+        let mut bytes = Vec::new();
+        predicate.append_transcript(&mut bytes);
+        let mut comparison = Vec::new();
+        expression(&[cmp(
+            Arg::Scalar(
+                ScalarPredicate::new(CanonicalScalar::Bool(true), IntegerComparison::Equal)
+                    .unwrap(),
+            ),
+            IntegerComparison::Equal,
+            Arg::Scalar(
+                ScalarPredicate::new(CanonicalScalar::Bool(true), IntegerComparison::Equal)
+                    .unwrap(),
+            ),
+        )])
+        .append_transcript(&mut comparison);
+        assert_ne!(bytes, comparison);
+        let group = Group {
+            key: &[],
+            state: &[],
+        };
+        let mut calls = 0;
+        assert!(
+            predicate
+                .evaluate(group, &mut |_| {
+                    calls += 1;
+                    Ok::<_, GqlQueryError<GraphAggregateError<()>, usize>>(())
+                })
+                .unwrap()
+        );
+        assert!(calls > 0);
+        for stop in 1..=calls {
+            let mut seen = 0;
+            assert!(matches!(predicate.evaluate(group, &mut |_| {
+                seen += 1;
+                if seen == stop { Err(GqlQueryError::<GraphAggregateError<()>, _>::Interrupted(stop)) }
+                else { Ok(()) }
+            }), Err(GqlQueryError::Interrupted(at)) if at == stop));
+            assert_eq!(seen, stop);
+        }
     }
 
     #[test]

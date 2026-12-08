@@ -98,9 +98,13 @@ enum Op {
         operand: Operand,
         is_null: bool,
     },
+    Predicate {
+        operand: Operand,
+    },
     Truth(Option<bool>),
     And,
     Or,
+    Xor,
     Not,
 }
 
@@ -170,8 +174,12 @@ impl HavingTemplate {
                         is_null: *is_null,
                     },
                     Op::Truth(value) => Filter::Truth(*value),
+                    // A bare predicate must check its Boolean domain. The
+                    // older row filter's equality cannot perform that check.
+                    Op::Predicate { .. } => return None,
                     Op::And => Filter::And,
                     Op::Or => Filter::Or,
+                    Op::Xor => Filter::Xor,
                     Op::Not => Filter::Not,
                 })
             })
@@ -222,9 +230,13 @@ impl HavingTemplate {
                         operand: operand.bind(values)?,
                         is_null: *is_null,
                     },
+                    Op::Predicate { operand } => GraphHavingOp::Predicate {
+                        operand: operand.bind(values)?,
+                    },
                     Op::Truth(value) => GraphHavingOp::Truth(*value),
                     Op::And => GraphHavingOp::And,
                     Op::Or => GraphHavingOp::Or,
+                    Op::Xor => GraphHavingOp::Xor,
                     Op::Not => GraphHavingOp::Not,
                 })
             })
@@ -319,6 +331,11 @@ impl HavingTemplate {
                 Op::And => bytes.push(3),
                 Op::Or => bytes.push(4),
                 Op::Not => bytes.push(5),
+                Op::Xor => bytes.push(6),
+                Op::Predicate { operand: value } => {
+                    bytes.push(7);
+                    operand(bytes, value);
+                }
             }
         }
     }
@@ -478,11 +495,20 @@ impl HavingParser<'_, '_> {
         self.emit(op)
     }
     fn disjunction(&mut self, depth: usize) -> Result<(), GraphPatternTextError> {
-        self.conjunction(depth)?;
+        self.exclusive_disjunction(depth)?;
         while self.parser.take_word("OR")? {
             self.compound = true;
-            self.conjunction(depth)?;
+            self.exclusive_disjunction(depth)?;
             self.emit(Op::Or)?;
+        }
+        Ok(())
+    }
+    fn exclusive_disjunction(&mut self, depth: usize) -> Result<(), GraphPatternTextError> {
+        self.conjunction(depth)?;
+        while self.parser.take_word("XOR")? {
+            self.compound = true;
+            self.conjunction(depth)?;
+            self.emit(Op::Xor)?;
         }
         Ok(())
     }
@@ -525,6 +551,12 @@ impl HavingParser<'_, '_> {
                     && matches!(lexer.next()?.kind, TokenKind::Word(word)
                         if word.eq_ignore_ascii_case("IN")
                             || word.eq_ignore_ascii_case("BETWEEN")))
+                || (named
+                    && (matches!(next.kind, TokenKind::End | TokenKind::Punct(b')' | b';'))
+                        || matches!(next.kind, TokenKind::Word(word)
+                            if ["AND", "OR", "XOR", "ORDER", "SKIP", "OFFSET", "LIMIT",
+                                "WITH", "RETURN", "UNION", "INTERSECT", "EXCEPT"]
+                                .iter().any(|boundary| word.eq_ignore_ascii_case(boundary)))))
         } else {
             false
         };
@@ -1025,10 +1057,28 @@ impl HavingParser<'_, '_> {
             };
             return self.leaf(Op::Truth(truth));
         }
-        Err(error(
-            at,
-            GraphPatternTextErrorKind::Expected("HAVING comparison or null test"),
-        ))
+        // Keep visibly non-Boolean literals outside the admitted grammar,
+        // before catalog access even when the child has no occurrences.
+        if matches!(
+            &left,
+            Operand::Number {
+                value: Number::Literal(_),
+                ..
+            } | Operand::Expression {
+                value: ReadValueTemplate::List(_) | ReadValueTemplate::MapLiteral { .. },
+                ..
+            }
+        ) {
+            return Err(error(
+                at,
+                GraphPatternTextErrorKind::Expected("Boolean HAVING predicate"),
+            ));
+        }
+        // Resolve and evaluate the original operand once. The shared HAVING
+        // leaf checks TRUE/FALSE/UNKNOWN instead of equating arbitrary values
+        // with TRUE, which would silently filter invalid numeric operands.
+        self.compound = true;
+        self.leaf(Op::Predicate { operand: left })
     }
 
     /// Reuse resolved operands, not text. A left parameter or hidden aggregate

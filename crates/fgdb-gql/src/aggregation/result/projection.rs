@@ -201,7 +201,10 @@ fn input_cell<'g, 'a: 'g>(
     }
 }
 
-fn element_truth<E, C>(cell: Cell<'_>, column: usize) -> Result<Option<bool>, QueryError<E, C>> {
+pub(super) fn element_truth<E, C>(
+    cell: Cell<'_>,
+    column: usize,
+) -> Result<Option<bool>, QueryError<E, C>> {
     match cell {
         cell if cell.is_null() => Ok(None),
         Cell::Value(ValueRef::Scalar(CanonicalScalar::Bool(value))) => Ok(Some(*value)),

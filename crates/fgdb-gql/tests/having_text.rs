@@ -763,6 +763,395 @@ fn computed_alias_operands_preserve_element_identity_and_collection_values() {
 }
 
 #[test]
+fn bare_boolean_having_reads_grouping_keys_computed_aliases_and_value_predicates() {
+    let flags =
+        [true, false, true].map(|flag| CanonicalPropertyValue::from(CanonicalScalar::Bool(flag)));
+    let grouped = prepare("MATCH (a) RETURN a.p AS flag,COUNT(*) AS n GROUP BY a.p HAVING flag")
+        .execute_governed(
+            4,
+            [VId(0), VId(1), VId(2), VId(3)],
+            [],
+            |_, _| Ok::<_, ()>(true),
+            |vid, _| Ok(flags.get(vid.0 as usize)),
+            wide(),
+            || Ok::<_, ()>(()),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(
+        grouped[0].keys(),
+        &[GraphValue::Scalar(CanonicalScalar::Bool(true))]
+    );
+    assert_eq!(grouped[0].values()[0].as_count(), Some(2));
+
+    let values = [1, 7].map(|n| CanonicalPropertyValue::from(CanonicalScalar::Int(n)));
+    for (predicate, accepted) in [
+        ("any(x IN collect(a.p) WHERE x>5)", true),
+        ("all(x IN collect(a.p) WHERE x>0)", true),
+        ("none(x IN collect(a.p) WHERE x<0)", true),
+        ("single(x IN collect(a.p) WHERE x>5)", true),
+        ("any(x IN collect(a.p) WHERE x>10)", false),
+        ("CASE WHEN n=3 THEN TRUE ELSE FALSE END", true),
+        (
+            "COALESCE(CASE WHEN n=3 THEN NULL ELSE TRUE END,FALSE)",
+            false,
+        ),
+        ("CASE WHEN n=3 THEN NULL ELSE TRUE END", false),
+    ] {
+        let text = format!("MATCH (a) RETURN COUNT(*) AS n HAVING {predicate}");
+        let rows = prepare(&text)
+            .execute_governed(
+                3,
+                [VId(0), VId(1), VId(2)],
+                [],
+                |_, _| Ok::<_, ()>(true),
+                |vid, _| Ok(values.get(vid.0 as usize)),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(rows.len(), usize::from(accepted), "{predicate}");
+        if let Some(row) = rows.first() {
+            assert_eq!(row.values()[0].as_count(), Some(3), "{predicate}");
+        }
+    }
+    for (computed, alias, tail, accepted) in [
+        ("COUNT(*)>1", "selected", "HAVING selected", true),
+        ("[COUNT(*)>1][0]", "selected", "HAVING selected", true),
+        ("COUNT(*)>0", "not", "HAVING not", true),
+        ("COUNT(*)>0", "not", "HAVING (not)", true),
+        ("COUNT(*)>0", "not", "HAVING NOT not", false),
+        ("COUNT(*)>0", "not", "HAVING not XOR FALSE", true),
+        ("COUNT(*)>0", "not", "HAVING not ORDER BY n LIMIT 1", true),
+    ] {
+        let rows = prepare(&format!(
+            "MATCH (a) RETURN {computed} AS {alias},COUNT(*) AS n {tail}"
+        ))
+        .execute_governed(
+            2,
+            [VId(0), VId(1)],
+            [],
+            |_, _| Ok::<_, ()>(true),
+            |_, _| Ok(None),
+            wide(),
+            || Ok::<_, ()>(()),
+        )
+        .unwrap()
+        .value;
+        assert_eq!(rows.len(), usize::from(accepted), "{computed} / {tail}");
+        if let Some(row) = rows.first() {
+            assert_eq!(
+                row.values()[0].as_value(),
+                Some(&GraphValue::Scalar(CanonicalScalar::Bool(true)))
+            );
+            assert_eq!(row.values()[1].as_count(), Some(2));
+        }
+    }
+}
+
+#[test]
+fn having_xor_has_three_valued_truth_and_its_own_precedence_level() {
+    let truths = [("FALSE", Some(false)), ("TRUE", Some(true)), ("NULL", None)];
+    let mut cases = Vec::new();
+    for (left_text, left) in truths {
+        for (right_text, right) in truths {
+            cases.push((
+                format!("{left_text} XOR {right_text}"),
+                left.zip(right).is_some_and(|(left, right)| left ^ right),
+            ));
+        }
+    }
+    cases.extend(
+        [
+            ("TRUE OR TRUE XOR TRUE", true),
+            ("(TRUE OR TRUE) XOR TRUE", false),
+            ("TRUE XOR TRUE AND FALSE", true),
+            ("(TRUE XOR TRUE) AND FALSE", false),
+            ("NOT TRUE XOR TRUE", true),
+            ("NOT (TRUE XOR TRUE)", true),
+            ("NULL XOR TRUE OR TRUE", true),
+            ("NULL XOR (TRUE OR TRUE)", false),
+            ("CASE WHEN n=0 THEN TRUE ELSE FALSE END XOR FALSE", true),
+        ]
+        .map(|(text, accepted)| (text.to_owned(), accepted)),
+    );
+    for (predicate, accepted) in cases {
+        let rows = prepare(&format!(
+            "MATCH (a) RETURN COUNT(*) AS n HAVING {predicate}"
+        ))
+        .execute_governed(
+            0,
+            [],
+            [],
+            |_, _| Ok::<_, ()>(true),
+            |_, _| Ok(None),
+            wide(),
+            || Ok::<_, ()>(()),
+        )
+        .unwrap()
+        .value;
+        assert_eq!(rows.len(), usize::from(accepted), "{predicate}");
+        if let Some(row) = rows.first() {
+            assert_eq!(row.values()[0].as_count(), Some(0), "{predicate}");
+        }
+    }
+}
+
+#[test]
+fn bare_boolean_having_parameters_rebind_without_changing_the_template_or_prior_binding() {
+    let template = PreparedGraphAggregateText::prepare_with_parameter_types(
+        "MATCH (a) RETURN COUNT(*) AS n HAVING $enabled XOR FALSE",
+        &[(
+            "enabled",
+            GqlParameterType::Scalar(CanonicalScalarKind::Bool),
+        )],
+        symbols,
+    )
+    .unwrap();
+    assert_eq!(template.parameter_schema().len(), 1);
+    assert_eq!(template.parameter_schema()[0].occurrences, 1);
+    let identity = template.canonical_template_bytes();
+    let first = template
+        .bind_parameters(&GqlParameters::new().with_bool("enabled", true).unwrap())
+        .unwrap();
+    let first_identity = first.canonical_bytes();
+    for enabled in [Some(true), Some(false), None] {
+        let parameters = match enabled {
+            Some(value) => GqlParameters::new().with_bool("enabled", value).unwrap(),
+            None => GqlParameters::new().with_null("enabled").unwrap(),
+        };
+        let rows = template
+            .bind_parameters(&parameters)
+            .unwrap()
+            .execute_governed(
+                0,
+                [],
+                [],
+                |_, _| Ok::<_, ()>(true),
+                |_, _| Ok(None),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(rows.len(), usize::from(enabled == Some(true)));
+        if let Some(row) = rows.first() {
+            assert_eq!(row.values()[0].as_count(), Some(0));
+        }
+    }
+    assert_eq!(template.canonical_template_bytes(), identity);
+    assert_eq!(first.canonical_bytes(), first_identity);
+    assert!(
+        template
+            .bind_parameters(&GqlParameters::new().with_int64("enabled", 1).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
+fn bare_boolean_having_checks_dynamic_domains_even_under_decisive_connectors_and_empty_pages() {
+    for predicate in ["flag", "TRUE OR flag", "FALSE AND flag", "FALSE XOR flag"] {
+        let query = prepare(&format!(
+            "MATCH (a) RETURN MIN(a.p) AS flag HAVING {predicate} LIMIT 0"
+        ));
+        for value in [
+            CanonicalScalar::Int(7),
+            CanonicalScalar::ucs_basic_text("not a Boolean").unwrap(),
+        ] {
+            let stored = CanonicalPropertyValue::from(value);
+            assert!(
+                matches!(
+                    query.execute_governed(
+                        1,
+                        [VId(0)],
+                        [],
+                        |_, _| Ok::<_, ()>(true),
+                        |_, _| Ok(Some(&stored)),
+                        wide(),
+                        || Ok::<_, ()>(()),
+                    ),
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::NonBoolean,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{predicate}"
+            );
+        }
+    }
+    for literal in ["1", "1.5", "'text'", "[]", "[TRUE]", "{flag:TRUE}"] {
+        let mut calls = 0;
+        let text = format!("MATCH (a)-[:R]->(b) RETURN COUNT(*) AS n HAVING {literal}");
+        assert!(
+            PreparedGraphAggregateText::prepare(&text, |kind, name| {
+                calls += 1;
+                symbols(kind, name)
+            })
+            .is_err(),
+            "{literal}"
+        );
+        assert_eq!(calls, 0, "{literal}");
+    }
+}
+
+#[test]
+fn bare_boolean_having_keeps_alias_branches_lazy_and_reached_errors_visible() {
+    for (predicate, skipped) in [
+        ("CASE WHEN TRUE THEN FALSE ELSE bad END", true),
+        ("COALESCE(FALSE,bad)", true),
+        ("any(x IN [] WHERE bad)", true),
+        ("CASE WHEN FALSE THEN FALSE ELSE bad END", false),
+        ("COALESCE(NULL,bad)", false),
+        ("any(x IN [1] WHERE bad)", false),
+        ("TRUE OR bad", false),
+        ("FALSE AND bad", false),
+    ] {
+        let query = prepare(&format!(
+            "MATCH (a) RETURN [COUNT(*)/0=0][0] AS bad HAVING {predicate} LIMIT 0"
+        ));
+        let result = query.execute_governed(
+            1,
+            [VId(0)],
+            [],
+            |_, _| Ok::<_, ()>(true),
+            |_, _| Ok(None),
+            wide(),
+            || Ok::<_, ()>(()),
+        );
+        if skipped {
+            assert!(result.unwrap().value.is_empty(), "{predicate}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::DivisionByZero,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{predicate}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pipeline_boolean_having_preserves_exact_groups_and_domain_errors_without_a_source() {
+    use fgdb_gql::algebra::{GraphValueRow, PreparedGraphPattern};
+    use fgdb_gql::{GqlQueryExecution, PreparedGraphPipelineAggregateText};
+
+    fn no_source(
+        _: &PreparedGraphPattern<GraphValueRow>,
+        _: GqlQueryPolicy,
+    ) -> Result<GqlQueryExecution<GraphValueRow>, GqlQueryError<(), usize>> {
+        panic!("source-free Boolean HAVING must not invoke a graph adapter")
+    }
+
+    let bind = |text: &str| {
+        PreparedGraphPipelineAggregateText::prepare(text, |_, _| {
+            panic!("source-free Boolean HAVING must not resolve graph symbols")
+        })
+        .unwrap()
+        .bind_relation_parameters(&GqlParameters::new())
+        .unwrap()
+    };
+    let groups = bind(
+        "UNWIND [TRUE,FALSE,NULL,TRUE] AS x WITH x \
+         RETURN x AS flag,COUNT(*) AS n HAVING flag",
+    )
+    .execute_governed(wide(), no_source, || Ok(()))
+    .unwrap();
+    assert_eq!(groups.rows.snapshot_records, 0);
+    assert_eq!(groups.value.len(), 1);
+    assert_eq!(
+        groups.value[0].keys(),
+        &[GraphValue::Scalar(CanonicalScalar::Bool(true))]
+    );
+    assert_eq!(groups.value[0].values()[0].as_count(), Some(2));
+    for (predicate, accepted) in [
+        ("any(item IN collect(x) WHERE item>5)", true),
+        ("CASE WHEN n=2 THEN TRUE ELSE FALSE END XOR FALSE", true),
+        (
+            "COALESCE(CASE WHEN n=2 THEN NULL ELSE TRUE END,FALSE)",
+            false,
+        ),
+        ("NULL XOR CASE WHEN n=2 THEN TRUE ELSE FALSE END", false),
+    ] {
+        let text = format!("UNWIND [1,7] AS x WITH x RETURN COUNT(*) AS n HAVING {predicate}");
+        let rows = bind(&text)
+            .execute_governed(wide(), no_source, || Ok(()))
+            .unwrap()
+            .value;
+        assert_eq!(rows.len(), usize::from(accepted), "{predicate}");
+        if let Some(row) = rows.first() {
+            assert_eq!(row.values()[0].as_count(), Some(2), "{predicate}");
+        }
+    }
+    for predicate in ["flag", "TRUE OR flag", "FALSE AND flag"] {
+        let text =
+            format!("UNWIND [7] AS x WITH x RETURN MIN(x) AS flag HAVING {predicate} LIMIT 0");
+        assert!(
+            matches!(
+                bind(&text).execute_governed(wide(), no_source, || Ok(())),
+                Err(GqlQueryError::Source(
+                    GraphAggregateError::OutputExpression {
+                        error: fgdb_gql::GraphIntegerError {
+                            kind: fgdb_gql::GraphIntegerErrorKind::NonBoolean,
+                            ..
+                        },
+                        ..
+                    }
+                ))
+            ),
+            "{predicate}"
+        );
+    }
+    for (predicate, skipped) in [
+        ("CASE WHEN TRUE THEN FALSE ELSE bad END", true),
+        ("COALESCE(FALSE,bad)", true),
+        ("CASE WHEN FALSE THEN FALSE ELSE bad END", false),
+        ("COALESCE(NULL,bad)", false),
+    ] {
+        let text = format!(
+            "UNWIND [] AS x WITH x RETURN [COUNT(*)/0=0][0] AS bad \
+             HAVING {predicate} LIMIT 0"
+        );
+        let result = bind(&text).execute_governed(wide(), no_source, || Ok(()));
+        if skipped {
+            assert!(result.unwrap().value.is_empty(), "{predicate}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::DivisionByZero,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{predicate}"
+            );
+        }
+    }
+}
+
+#[test]
 fn global_empty_null_negation_aliases_and_optional_groups_preserve_semantics() {
     for (condition, expected) in [
         ("NOT (total=0)", 0),
