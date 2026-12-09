@@ -46,7 +46,7 @@ fn result_cell(value: &GraphAggregateValue) -> Cell<'_> {
     }
 }
 
-fn value_ref(value: &GraphValue) -> ValueRef<'_> {
+pub(super) fn value_ref(value: &GraphValue) -> ValueRef<'_> {
     match value {
         GraphValue::Scalar(value) => ValueRef::Scalar(value),
         GraphValue::Vertex(value) => ValueRef::Vertex(*value),
@@ -113,6 +113,74 @@ fn compare_values<E>(
         }
         _ => compare_native(comparison, result_cell(left), result_cell(right), control),
     }
+}
+
+/// Ordinary graph lists lend their values to recursive equality. Stored and
+/// compact element lists lend cells instead, without copying the collection.
+pub(super) enum MembershipMember<'a> {
+    Value(&'a GraphValue),
+    Borrowed(ValueRef<'a>),
+}
+impl MembershipMember<'_> {
+    pub(super) fn cell(&self) -> Cell<'_> {
+        Cell::Value(match self {
+            Self::Value(value) => value_ref(value),
+            Self::Borrowed(value) => *value,
+        })
+    }
+}
+
+/// The shared membership traversal keeps UNKNOWN until an exact match and
+/// visits every admitted member after a match. Equality owns each member's
+/// work checkpoint and comparison policy: HAVING retains its established
+/// domains, while value expressions retain recursive graph-value equality.
+pub(super) fn membership<'a, E, C, F>(
+    list: Cell<'a>,
+    column: usize,
+    control: &mut F,
+    mut equal: impl FnMut(MembershipMember<'a>, &mut F) -> Result<Option<bool>, QueryError<E, C>>,
+) -> Result<Option<bool>, QueryError<E, C>>
+where
+    F: FnMut(GlaExecutionEvent) -> Result<(), QueryError<E, C>>,
+{
+    let mut truth = Some(false);
+    let mut visit = |member| -> Result<(), QueryError<E, C>> {
+        match equal(member, control)? {
+            Some(true) => truth = Some(true),
+            None if truth != Some(true) => truth = None,
+            _ => {}
+        }
+        Ok(())
+    };
+    match list {
+        cell if cell.is_null() => return Ok(None),
+        Cell::Value(ValueRef::List(members)) => {
+            for member in members {
+                visit(MembershipMember::Value(member))?;
+            }
+        }
+        Cell::Value(ValueRef::Vertices(members)) => {
+            for member in members {
+                visit(MembershipMember::Borrowed(ValueRef::Vertex(*member)))?;
+            }
+        }
+        Cell::Value(ValueRef::Edges(members)) => {
+            for member in members {
+                visit(MembershipMember::Borrowed(ValueRef::Edge(*member)))?;
+            }
+        }
+        Cell::Value(ValueRef::Stored(fgdb_types::CanonicalPropertyValue::List(members))) => {
+            for member in members.values() {
+                let member = match member {
+                    fgdb_types::CanonicalPropertyValue::Scalar(value) => ValueRef::Scalar(value),
+                    value => ValueRef::Stored(value),
+                };
+                visit(MembershipMember::Borrowed(member))?;
+            }
+        }
+        _ => return Err(failure(column, GraphIntegerErrorKind::IncompatibleOperands)),
+    }
+    Ok(truth)
 }
 
 impl<'a> OutputValue<'a> {
@@ -587,34 +655,23 @@ where
         GraphSetValue::In { value, list } => {
             let value = expression!($mode, value, input, column, control, reserve)?.into_owned(control)?;
             let list = expression!($mode, list, input, column, control, reserve)?;
-            let truth = match list.cell() {
-                cell if cell.is_null() => None,
-                Cell::Value(ValueRef::List(members)) => match &value {
+            let truth = membership(list.cell(), column, control, |member, control| {
+                match &value {
                     GraphAggregateValue::Value(value) => {
-                        crate::set_ops::evaluate_membership(value, members, control)?
+                        let member = match member {
+                            MembershipMember::Value(value) => Cow::Borrowed(value),
+                            MembershipMember::Borrowed(value) => Cow::Owned(value.copy_owned(control)?),
+                        };
+                        crate::set_ops::evaluate_equality(value, &member, control)
                     }
-                    _ => {
-                        let mut truth = Some(false);
-                        for member in members {
-                            // Keep every member governed after a match, just
-                            // as ordinary membership does. NULL dominates a
-                            // miss, while a later exact match dominates NULL.
-                            match compare_native(
-                                IntegerComparison::Equal,
-                                result_cell(&value),
-                                Cell::Value(value_ref(member)),
-                                control,
-                            )? {
-                                Some(true) => truth = Some(true),
-                                None if truth != Some(true) => truth = None,
-                                _ => {}
-                            }
-                        }
-                        truth
-                    }
-                },
-                _ => return Err(failure(column, GraphIntegerErrorKind::IncompatibleOperands)),
-            };
+                    _ => compare_native(
+                        IntegerComparison::Equal,
+                        result_cell(&value),
+                        member.cell(),
+                        control,
+                    ),
+                }
+            })?;
             control(GlaExecutionEvent::ScratchEntry)?;
             OutputValue::Owned(GraphAggregateValue::Value(GraphValue::Scalar(
                 truth.map_or(CanonicalScalar::Null, CanonicalScalar::Bool),
@@ -2027,6 +2084,61 @@ mod incremental_row_tests {
             });
             assert!(matches!(failure, Err(GqlQueryError::Interrupted(at)) if at == stop));
             assert_eq!(visited, stop);
+        }
+    }
+
+    #[test]
+    fn membership_accepts_compact_and_stored_lists_without_changing_recursive_equality() {
+        let integers = vec![GraphValue::Scalar(CanonicalScalar::Int(1))].into_boxed_slice();
+        let stored = fgdb_types::CanonicalPropertyValue::List(
+            fgdb_types::CanonicalList::try_new(vec![
+                fgdb_types::CanonicalPropertyValue::List(
+                    fgdb_types::CanonicalList::try_new(vec![CanonicalScalar::Int(1).into()])
+                        .unwrap(),
+                ),
+                CanonicalScalar::Null.into(),
+            ])
+            .unwrap(),
+        );
+        let vertices = [VId(1), VId(2)];
+        let edges = [EId(1), EId(2)];
+        let predicate = GraphSetValue::In {
+            value: Box::new(GraphSetValue::Column(0)),
+            list: Box::new(GraphSetValue::Column(1)),
+        };
+        for (value, list, truth) in [
+            (
+                Cell::Value(ValueRef::Vertex(VId(1))),
+                Cell::Value(ValueRef::Vertices(&vertices)),
+                Some(true),
+            ),
+            (
+                Cell::Value(ValueRef::Edge(EId(2))),
+                Cell::Value(ValueRef::Edges(&edges)),
+                Some(true),
+            ),
+            (
+                Cell::Value(ValueRef::Vertex(VId(1))),
+                Cell::Value(ValueRef::Edges(&edges)),
+                Some(false),
+            ),
+            (
+                Cell::Count(1),
+                Cell::Value(ValueRef::Vertices(&vertices)),
+                Some(false),
+            ),
+            (
+                Cell::Value(ValueRef::List(&integers)),
+                Cell::Value(ValueRef::Stored(&stored)),
+                Some(true),
+            ),
+        ] {
+            let cells = [value, list];
+            let result = having_value(&predicate, |column| Ok(cells[column]), 2, 0, &mut |_| {
+                Ok::<_, QueryError<(), ()>>(())
+            })
+            .unwrap();
+            assert_eq!(element_truth::<(), ()>(result.cell(), 0).unwrap(), truth);
         }
     }
 

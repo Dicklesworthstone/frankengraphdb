@@ -1240,7 +1240,7 @@ fn malformed_hidden_columns_and_structural_limits_refuse_before_catalog_access()
         "n>0;",
         "n IS TRUE",
         "1",
-        "n>0 XOR n<3",
+        "n>0 XOR XOR n<3",
         "EXISTS { MATCH (a) }",
         "n>$x LIMIT $x",
         "n>9223372036854775808",
@@ -1461,4 +1461,537 @@ fn full_width_counts_and_sums_reach_having_without_narrowing_or_child_bags() {
         result.value[0].get(0).unwrap().as_integer(),
         Some(2 * i128::from(i64::MAX))
     );
+}
+
+mod evaluated_membership {
+    use super::*;
+    use fgdb_gql::algebra::{GraphValueRow, PreparedGraphPattern};
+    use fgdb_gql::{GqlQueryExecution, GraphAggregateRow, PreparedGraphPipelineAggregateText};
+    use fgdb_types::{CanonicalF64, EId};
+
+    fn int(value: i64) -> GraphValue {
+        GraphValue::Scalar(CanonicalScalar::Int(value))
+    }
+
+    fn null() -> GraphValue {
+        GraphValue::Scalar(CanonicalScalar::Null)
+    }
+
+    fn float(value: f64) -> GraphValue {
+        GraphValue::Scalar(CanonicalScalar::Float(CanonicalF64::new(value)))
+    }
+
+    fn list(values: Vec<GraphValue>) -> GraphValue {
+        GraphValue::List(values.into_boxed_slice())
+    }
+
+    fn run(
+        query: &PreparedGraphAggregate,
+        values: &[CanonicalPropertyValue],
+    ) -> Vec<GraphAggregateRow> {
+        query
+            .execute_governed(
+                values.len() as u64,
+                (0..values.len()).map(|at| VId(at as u128)),
+                [],
+                |_, _| Ok::<_, ()>(true),
+                |vid, _| Ok(values.get(vid.0 as usize)),
+                wide(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value
+    }
+
+    fn no_source(
+        _: &PreparedGraphPattern<GraphValueRow>,
+        _: GqlQueryPolicy,
+    ) -> Result<GqlQueryExecution<GraphValueRow>, GqlQueryError<(), usize>> {
+        panic!("source-free membership must not invoke a graph adapter")
+    }
+
+    #[test]
+    fn list_parameters_infer_rebind_and_keep_template_and_occurrence_identity() {
+        let text = "MATCH (a) RETURN COUNT(*) AS n \
+                    HAVING n IN $allowed OR (n IN $allowed AND FALSE)";
+        let inferred = PreparedGraphAggregateText::prepare(text, symbols).unwrap();
+        let declared = PreparedGraphAggregateText::prepare_with_parameter_types(
+            text,
+            &[("allowed", GqlParameterType::List)],
+            symbols,
+        )
+        .unwrap();
+        assert_eq!(
+            inferred.canonical_template_bytes(),
+            declared.canonical_template_bytes()
+        );
+        for template in [&inferred, &declared] {
+            assert_eq!(template.parameter_schema().len(), 1);
+            assert_eq!(
+                template.parameter_schema()[0].parameter_type,
+                GqlParameterType::List
+            );
+            assert_eq!(template.parameter_schema()[0].occurrences, 2);
+            let identity = template.canonical_template_bytes();
+            let first = template
+                .bind_parameters(
+                    &GqlParameters::new()
+                        .with_list("allowed", vec![int(0)])
+                        .unwrap(),
+                )
+                .unwrap();
+            let first_identity = first.canonical_bytes();
+            let mut identities = Vec::new();
+            for (members, accepted) in [
+                (Some(vec![int(0), int(0), null()]), true),
+                (Some(vec![float(0.0)]), true),
+                (Some(vec![int(1)]), false),
+                (Some(vec![]), false),
+                (Some(vec![null()]), false),
+                (None, false),
+            ] {
+                let arguments = match members {
+                    Some(values) => GqlParameters::new().with_list("allowed", values).unwrap(),
+                    None => GqlParameters::new().with_null("allowed").unwrap(),
+                };
+                let bound = template.bind_parameters(&arguments).unwrap();
+                let rows = run(&bound, &[]);
+                assert_eq!(rows.len(), usize::from(accepted));
+                if let Some(row) = rows.first() {
+                    assert_eq!(row.values()[0].as_count(), Some(0));
+                }
+                identities.push(bound.canonical_bytes());
+            }
+            assert_ne!(
+                identities[3], identities[4],
+                "empty and null-member lists differ"
+            );
+            assert_ne!(identities[3], identities[5], "empty and NULL lists differ");
+            assert_eq!(template.canonical_template_bytes(), identity);
+            assert_eq!(first.canonical_bytes(), first_identity);
+            assert_eq!(run(&first, &[]).len(), 1);
+            for arguments in [
+                GqlParameters::new(),
+                GqlParameters::new().with_int64("allowed", 0).unwrap(),
+                GqlParameters::new().with_map("allowed", vec![]).unwrap(),
+                GqlParameters::new()
+                    .with_list("allowed", vec![])
+                    .unwrap()
+                    .with_int64("extra", 0)
+                    .unwrap(),
+            ] {
+                assert!(template.bind_parameters(&arguments).is_err());
+            }
+        }
+        let null_only = PreparedGraphAggregateText::prepare_with_parameter_types(
+            "MATCH (a) RETURN COUNT(*) AS n HAVING n NOT IN $allowed",
+            &[(
+                "allowed",
+                GqlParameterType::Scalar(CanonicalScalarKind::Null),
+            )],
+            symbols,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new().with_null("allowed").unwrap())
+        .unwrap();
+        assert!(run(&null_only, &[]).is_empty());
+    }
+
+    #[test]
+    fn evaluated_lists_keep_literal_having_truth_for_scalars_nulls_and_composites() {
+        // HAVING's existing comparison contract leaves two composite cells
+        // UNKNOWN; evaluated RHS lists preserve it rather than adopting the
+        // separate recursive equality of RETURN value expressions.
+        let cases = [
+            ("0", "[]", vec![], false, true),
+            ("NULL", "[]", vec![], false, true),
+            ("NULL", "[0]", vec![int(0)], false, false),
+            ("0", "[NULL,1]", vec![null(), int(1)], false, false),
+            ("0", "[NULL,0]", vec![null(), int(0)], true, false),
+            ("0", "[0,NULL]", vec![int(0), null()], true, false),
+            (
+                "0",
+                "[TRUE]",
+                vec![GraphValue::Scalar(CanonicalScalar::Bool(true))],
+                false,
+                true,
+            ),
+            (
+                "TRUE",
+                "[TRUE]",
+                vec![GraphValue::Scalar(CanonicalScalar::Bool(true))],
+                true,
+                false,
+            ),
+            ("0", "[0.0]", vec![float(0.0)], true, false),
+            ("[1]", "[[1]]", vec![list(vec![int(1)])], false, false),
+            (
+                "[NULL,1]",
+                "[[NULL,2]]",
+                vec![list(vec![null(), int(2)])],
+                false,
+                false,
+            ),
+        ];
+        for (left, literal, members, positive, negative) in cases {
+            let arguments = GqlParameters::new().with_list("allowed", members).unwrap();
+            let no_arguments = GqlParameters::new();
+            for (operator, accepted) in [("IN", positive), ("NOT IN", negative)] {
+                for rhs in [literal, "$allowed"] {
+                    let text =
+                        format!("MATCH (a) RETURN COUNT(*) AS n HAVING {left} {operator} {rhs}");
+                    let template = PreparedGraphAggregateText::prepare(&text, symbols).unwrap();
+                    let bound = template
+                        .bind_parameters(if rhs == "$allowed" {
+                            &arguments
+                        } else {
+                            &no_arguments
+                        })
+                        .unwrap();
+                    assert_eq!(run(&bound, &[]).len(), usize::from(accepted), "{text}");
+                }
+            }
+        }
+        for condition in [
+            "0 IN NULL",
+            "0 NOT IN NULL",
+            "NULL IN NULL",
+            "NULL NOT IN NULL",
+        ] {
+            let query = prepare(&format!(
+                "MATCH (a) RETURN COUNT(*) AS n HAVING {condition}"
+            ));
+            assert!(run(&query, &[]).is_empty(), "{condition}");
+        }
+    }
+
+    #[test]
+    fn aliases_hidden_collect_list_functions_and_map_fields_are_membership_values() {
+        let values =
+            [1, 2, 7].map(|value| CanonicalPropertyValue::from(CanonicalScalar::Int(value)));
+        for (condition, accepted) in [
+            ("n IN values", false),
+            ("n - 1 IN values", true),
+            ("7 IN collect(a.p)", true),
+            ("7 IN reverse(values)", true),
+            ("0 NOT IN values", true),
+            ("1 IN CASE WHEN n=3 THEN values ELSE [] END", true),
+            ("1 IN COALESCE(NULL, values)", true),
+            ("1 IN range(1,n)", true),
+        ] {
+            let text =
+                format!("MATCH (a) RETURN COUNT(*) AS n,collect(a.p) AS values HAVING {condition}");
+            let template = PreparedGraphAggregateText::prepare(&text, symbols).unwrap();
+            assert_eq!(template.columns(), &["n", "values"]);
+            let bound = template.bind_parameters(&GqlParameters::new()).unwrap();
+            let rows = run(&bound, &values);
+            assert_eq!(rows.len(), usize::from(accepted), "{condition}");
+            if let Some(row) = rows.first() {
+                assert_eq!(row.values()[0].as_count(), Some(3));
+            }
+        }
+        let template = PreparedGraphAggregateText::prepare_with_parameter_types(
+            "MATCH (a) RETURN COUNT(*) AS n HAVING n IN $options.allowed",
+            &[("options", GqlParameterType::Map)],
+            symbols,
+        )
+        .unwrap();
+        assert_eq!(
+            template.parameter_schema()[0].parameter_type,
+            GqlParameterType::Map
+        );
+        assert_eq!(template.parameter_schema()[0].occurrences, 1);
+        let arguments = GqlParameters::new()
+            .with_map("options", vec![("allowed".into(), list(vec![int(3)]))])
+            .unwrap();
+        assert_eq!(
+            run(&template.bind_parameters(&arguments).unwrap(), &values).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn graph_membership_preserves_full_width_element_identity_and_domains() {
+        for (operator, null_member, expected) in [
+            ("IN", true, vec![VId(u128::MAX)]),
+            ("NOT IN", false, vec![VId(1)]),
+            ("NOT IN", true, vec![]),
+        ] {
+            let text = format!(
+                "MATCH (a) RETURN a,COUNT(*) AS n GROUP BY a HAVING a {operator} $allowed ORDER BY a"
+            );
+            let template = PreparedGraphAggregateText::prepare(&text, symbols).unwrap();
+            let mut members = vec![GraphValue::Edge(EId(1)), GraphValue::Vertex(VId(u128::MAX))];
+            if null_member {
+                members.push(null());
+            }
+            let query = template
+                .bind_parameters(&GqlParameters::new().with_list("allowed", members).unwrap())
+                .unwrap();
+            let rows = query
+                .execute_governed(
+                    2,
+                    [VId(1), VId(u128::MAX)],
+                    [],
+                    |_, _| Ok::<_, ()>(true),
+                    |_, _| Ok(None),
+                    wide(),
+                    || Ok::<_, ()>(()),
+                )
+                .unwrap()
+                .value;
+            assert_eq!(
+                rows.iter()
+                    .map(|row| row.keys()[0].as_vertex().unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{operator}, NULL member={null_member}"
+            );
+            assert!(rows.iter().all(|row| row.values()[0].as_count() == Some(1)));
+        }
+    }
+
+    #[test]
+    fn membership_compares_wide_sums_and_fractional_averages_without_float_rounding() {
+        for (values, aggregate, literal, members, accepted) in [
+            (
+                [i64::MAX, i64::MAX],
+                "SUM",
+                "[18446744073709551616.0]",
+                vec![float(18_446_744_073_709_551_616.0)],
+                false,
+            ),
+            (
+                [i64::MAX, i64::MAX],
+                "AVG",
+                "[9223372036854775808.0]",
+                vec![float(9_223_372_036_854_775_808.0)],
+                false,
+            ),
+            (
+                [9_007_199_254_740_992, 9_007_199_254_740_993],
+                "AVG",
+                "[9007199254740992,9007199254740993,9007199254740992.0]",
+                vec![
+                    int(9_007_199_254_740_992),
+                    int(9_007_199_254_740_993),
+                    float(9_007_199_254_740_992.0),
+                ],
+                false,
+            ),
+            (
+                [9_007_199_254_740_993, 9_007_199_254_740_993],
+                "AVG",
+                "[9007199254740993]",
+                vec![int(9_007_199_254_740_993)],
+                true,
+            ),
+            ([1, 2], "AVG", "[1.5]", vec![float(1.5)], true),
+        ] {
+            let values =
+                values.map(|value| CanonicalPropertyValue::from(CanonicalScalar::Int(value)));
+            let arguments = GqlParameters::new().with_list("allowed", members).unwrap();
+            let no_arguments = GqlParameters::new();
+            for (operator, accepted) in [("IN", accepted), ("NOT IN", !accepted)] {
+                for rhs in [literal, "$allowed"] {
+                    let text = format!(
+                        "MATCH (a) RETURN COUNT(*) AS n HAVING {aggregate}(a.p) {operator} {rhs}"
+                    );
+                    let template = PreparedGraphAggregateText::prepare(&text, symbols).unwrap();
+                    let bound = template
+                        .bind_parameters(if rhs == "$allowed" {
+                            &arguments
+                        } else {
+                            &no_arguments
+                        })
+                        .unwrap();
+                    let rows = run(&bound, &values);
+                    assert_eq!(rows.len(), usize::from(accepted), "{text}");
+                    if let Some(row) = rows.first() {
+                        assert_eq!(row.values()[0].as_count(), Some(2));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collection_domain_and_source_errors_survive_decisive_connectors_and_limit_zero() {
+        for condition in [
+            "1 IN candidate",
+            "TRUE OR 1 IN candidate",
+            "FALSE AND 1 IN candidate",
+        ] {
+            let query = prepare(&format!(
+                "MATCH (a) RETURN MIN(a.p) AS candidate HAVING {condition} LIMIT 0"
+            ));
+            let stored = CanonicalPropertyValue::from(CanonicalScalar::Int(7));
+            assert!(
+                matches!(
+                    query.execute_governed(
+                        1,
+                        [VId(0)],
+                        [],
+                        |_, _| Ok::<_, ()>(true),
+                        |_, _| Ok(Some(&stored)),
+                        wide(),
+                        || Ok::<_, ()>(()),
+                    ),
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::IncompatibleOperands,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{condition}"
+            );
+        }
+        for rhs in ["7", "'text'", "{items:[1]}"] {
+            assert!(
+                PreparedGraphAggregateText::prepare(
+                    &format!("MATCH (a)-[:R]->(b) RETURN COUNT(*) AS n HAVING n IN {rhs} LIMIT 0"),
+                    |_, _| panic!(
+                        "known non-list membership must refuse before catalog resolution"
+                    ),
+                )
+                .is_err(),
+                "{rhs}"
+            );
+        }
+        for kind in [
+            GqlParameterType::Int64,
+            GqlParameterType::Map,
+            GqlParameterType::Scalar(CanonicalScalarKind::Text),
+        ] {
+            assert!(
+                PreparedGraphAggregateText::prepare_with_parameter_types(
+                    "MATCH (a)-[:R]->(b) RETURN COUNT(*) AS n HAVING n IN $allowed",
+                    &[("allowed", kind)],
+                    |_, _| panic!(
+                        "declared non-list membership must refuse before catalog resolution"
+                    ),
+                )
+                .is_err(),
+                "{kind:?}"
+            );
+        }
+        assert!(
+            PreparedGraphAggregateText::prepare(
+                "MATCH (a)-[:R]->(b) RETURN COUNT(*)+$allowed AS n HAVING n IN $allowed",
+                |_, _| panic!("conflicting parameter uses must refuse before catalog resolution"),
+            )
+            .is_err()
+        );
+        let query = PreparedGraphAggregateText::prepare(
+            "MATCH (a) RETURN COUNT(*) AS n HAVING TRUE OR MIN(a.p) IN $allowed LIMIT 0",
+            symbols,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new().with_list("allowed", vec![]).unwrap())
+        .unwrap();
+        assert!(matches!(
+            query.execute_governed(
+                1,
+                [VId(0)],
+                [],
+                |_, _| Ok::<_, &str>(true),
+                |_, _| Err::<Option<&CanonicalPropertyValue>, _>("unreadable input"),
+                wide(),
+                || Ok::<_, ()>(()),
+            ),
+            Err(GqlQueryError::Source(GraphAggregateError::Source(
+                "unreadable input"
+            )))
+        ));
+    }
+
+    #[test]
+    fn source_free_pipeline_membership_keeps_groups_aliases_and_dynamic_errors() {
+        let text = "UNWIND [1,2,2,7,NULL] AS x WITH x \
+                    RETURN x AS value,COUNT(*) AS n HAVING value IN $allowed ORDER BY value";
+        let template = PreparedGraphPipelineAggregateText::prepare(text, |_, _| {
+            panic!("source-free membership must not resolve graph symbols")
+        })
+        .unwrap();
+        assert_eq!(
+            template.parameter_schema()[0].parameter_type,
+            GqlParameterType::List
+        );
+        let rows = template
+            .bind_relation_parameters(
+                &GqlParameters::new()
+                    .with_list("allowed", vec![int(2), null()])
+                    .unwrap(),
+            )
+            .unwrap()
+            .execute_governed(wide(), no_source, || Ok(()))
+            .unwrap()
+            .value;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].keys(), &[int(2)]);
+        assert_eq!(rows[0].values()[0].as_count(), Some(2));
+
+        for (condition, accepted) in [
+            ("2 IN values AND 7 IN collect(x) AND n IN $allowed", true),
+            ("2 NOT IN values", false),
+            ("NULL NOT IN tail([])", true),
+            ("NULL IN tail([])", false),
+        ] {
+            let text = format!(
+                "UNWIND [1,2,7] AS x WITH x RETURN COUNT(*) AS n,collect(x) AS values HAVING {condition}"
+            );
+            let template = PreparedGraphPipelineAggregateText::prepare(&text, |_, _| {
+                panic!("source-free membership must not resolve graph symbols")
+            })
+            .unwrap();
+            let arguments = if condition.contains("$allowed") {
+                GqlParameters::new()
+                    .with_list("allowed", vec![int(3)])
+                    .unwrap()
+            } else {
+                GqlParameters::new()
+            };
+            let rows = template
+                .bind_relation_parameters(&arguments)
+                .unwrap()
+                .execute_governed(wide(), no_source, || Ok(()))
+                .unwrap()
+                .value;
+            assert_eq!(rows.len(), usize::from(accepted), "{condition}");
+        }
+        for condition in [
+            "1 IN candidate",
+            "TRUE OR 1 IN candidate",
+            "FALSE AND 1 IN candidate",
+        ] {
+            let text = format!(
+                "UNWIND [7] AS x WITH x RETURN MIN(x) AS candidate HAVING {condition} LIMIT 0"
+            );
+            let query = PreparedGraphPipelineAggregateText::prepare(&text, |_, _| {
+                panic!("source-free membership must not resolve graph symbols")
+            })
+            .unwrap()
+            .bind_relation_parameters(&GqlParameters::new())
+            .unwrap();
+            assert!(
+                matches!(
+                    query.execute_governed(wide(), no_source, || Ok(())),
+                    Err(GqlQueryError::Source(
+                        GraphAggregateError::OutputExpression {
+                            error: fgdb_gql::GraphIntegerError {
+                                kind: fgdb_gql::GraphIntegerErrorKind::IncompatibleOperands,
+                                ..
+                            },
+                            ..
+                        }
+                    ))
+                ),
+                "{condition}"
+            );
+        }
+    }
 }

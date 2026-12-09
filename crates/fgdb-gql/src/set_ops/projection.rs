@@ -9,9 +9,7 @@ use percentile::percentile;
 mod subscript;
 mod temporal;
 
-pub(crate) use membership::{
-    equal as evaluate_equality, evaluate as evaluate_membership, order as evaluate_order,
-};
+pub(crate) use membership::{equal as evaluate_equality, order as evaluate_order};
 pub use temporal::GqlTimeZones;
 pub(crate) use temporal::{
     arithmetic as temporal_arithmetic, construct as construct_temporal, field as temporal_field,

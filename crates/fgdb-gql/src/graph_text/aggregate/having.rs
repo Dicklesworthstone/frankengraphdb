@@ -3,8 +3,10 @@
 //! Output references and private aggregate calls use the SAME resolver and
 //! bounded registry as ORDER BY. Hidden grouping keys keep evaluation indices.
 //! IN/NOT IN list constructors and BETWEEN/NOT BETWEEN inclusive ranges lower
-//! to the existing eager three-valued comparisons. An operand can be a public
-//! alias, grouping expression, hidden aggregate, scalar literal or parameter,
+//! to the existing eager three-valued comparisons. Evaluated membership lists
+//! use those same comparisons through the shared bounded membership traversal.
+//! An operand can be a public alias, grouping expression, hidden aggregate,
+//! scalar literal or parameter,
 //! composed by the ordinary typed scalar and value expression compiler.
 use super::super::boolean::comparison_tag;
 use super::*;
@@ -101,6 +103,10 @@ enum Op {
     Predicate {
         operand: Operand,
     },
+    In {
+        value: Operand,
+        list: Operand,
+    },
     Truth(Option<bool>),
     And,
     Or,
@@ -174,9 +180,9 @@ impl HavingTemplate {
                         is_null: *is_null,
                     },
                     Op::Truth(value) => Filter::Truth(*value),
-                    // A bare predicate must check its Boolean domain. The
-                    // older row filter's equality cannot perform that check.
-                    Op::Predicate { .. } => return None,
+                    // These leaves need the native HAVING domain checks.
+                    // Row-filter equality has a different membership policy.
+                    Op::Predicate { .. } | Op::In { .. } => return None,
                     Op::And => Filter::And,
                     Op::Or => Filter::Or,
                     Op::Xor => Filter::Xor,
@@ -232,6 +238,10 @@ impl HavingTemplate {
                     },
                     Op::Predicate { operand } => GraphHavingOp::Predicate {
                         operand: operand.bind(values)?,
+                    },
+                    Op::In { value, list } => GraphHavingOp::In {
+                        value: value.bind(values)?,
+                        list: list.bind(values)?,
                     },
                     Op::Truth(value) => GraphHavingOp::Truth(*value),
                     Op::And => GraphHavingOp::And,
@@ -335,6 +345,11 @@ impl HavingTemplate {
                 Op::Predicate { operand: value } => {
                     bytes.push(7);
                     operand(bytes, value);
+                }
+                Op::In { value, list } => {
+                    bytes.push(8);
+                    operand(bytes, value);
+                    operand(bytes, list);
                 }
             }
         }
@@ -1088,8 +1103,10 @@ impl HavingParser<'_, '_> {
         self.compound = true;
         let negate = self.parser.take_word("NOT")?;
         if self.parser.take_word("IN")? {
-            self.parser.punct(b'[', "[")?;
-            if self.parser.take(b']')? {
+            if !self.parser.take(b'[')? {
+                let list = self.membership_list()?;
+                self.leaf(Op::In { value: left, list })?;
+            } else if self.parser.take(b']')? {
                 // Do not prune the left operand's hidden aggregate or its source
                 // errors merely because membership in an empty list is false.
                 self.leaf(Op::IsNull {
@@ -1145,6 +1162,91 @@ impl HavingParser<'_, '_> {
             self.emit(Op::Not)?;
         }
         Ok(())
+    }
+
+    /// A bare list parameter keeps one occurrence and one immutable value.
+    /// Postfix and composed operands constrain their result, never the base
+    /// parameter: `$options.allowed` can be a list inside a declared map.
+    fn membership_list(&mut self) -> Result<Operand, GraphPatternTextError> {
+        let at = self.parser.current.at;
+        if let TokenKind::Parameter(name) = self.parser.current.kind {
+            let next = self.parser.lexer.clone().next()?.kind;
+            let bare = matches!(next, TokenKind::End | TokenKind::Punct(b')' | b';' | b'}'))
+                || matches!(next, TokenKind::Word(word)
+                    if ["AND", "OR", "XOR", "ORDER", "SKIP", "OFFSET", "LIMIT",
+                        "WITH", "RETURN", "UNION", "INTERSECT", "EXCEPT"]
+                        .iter().any(|boundary| word.eq_ignore_ascii_case(boundary)));
+            if bare {
+                let found = self
+                    .parser
+                    .parameter_types
+                    .entry(name.to_owned())
+                    .or_insert(GqlParameterType::List);
+                if !matches!(
+                    found,
+                    GqlParameterType::List
+                        | GqlParameterType::Scalar(fgdb_types::CanonicalScalarKind::Null)
+                ) {
+                    return Err(error(
+                        at,
+                        GraphPatternTextErrorKind::ParameterTypeMismatch {
+                            expected: GqlParameterType::List,
+                            found: *found,
+                        },
+                    ));
+                }
+            }
+        }
+        let list = self.operand()?;
+        let parameter = match &list {
+            Operand::Number {
+                value: Number::Parameter(index),
+                at,
+                ..
+            }
+            | Operand::Expression {
+                value: ReadValueTemplate::Parameter { index, at, .. },
+                ..
+            } => Some((*index, *at)),
+            _ => None,
+        };
+        if let Some((index, at)) = parameter {
+            let found = self.parser.syntax.parameters[index].parameter_type;
+            if !matches!(
+                found,
+                GqlParameterType::List
+                    | GqlParameterType::Scalar(fgdb_types::CanonicalScalarKind::Null)
+            ) {
+                return Err(error(
+                    at,
+                    GraphPatternTextErrorKind::ParameterTypeMismatch {
+                        expected: GqlParameterType::List,
+                        found,
+                    },
+                ));
+            }
+        }
+        // Refuse visibly invalid domains before catalog access. Dynamic
+        // expressions retain the ordinary typed admission and runtime checks.
+        let invalid = match &list {
+            Operand::Number {
+                value: Number::Literal(_),
+                ..
+            }
+            | Operand::Expression {
+                value: ReadValueTemplate::MapLiteral { .. },
+                ..
+            } => true,
+            Operand::Scalar(value) => !matches!(value.value(), CanonicalScalar::Null),
+            _ => false,
+        };
+        if invalid {
+            return Err(error(
+                at,
+                GraphPatternTextErrorKind::Expected("list or NULL after IN"),
+            ));
+        }
+        Ok(list)
     }
 }
 
@@ -1336,7 +1438,7 @@ mod compound_tests {
         for predicate in [
             "MIN(n.p) IN [1,]",
             "MIN(n.p) IN [1 2]",
-            "MIN(n.p) IN $list",
+            "MIN(n.p) IN 1",
             "MIN(n.p) BETWEEN 1",
             "MIN(n.p) NOT BETWEEN 1 OR 2",
         ] {
