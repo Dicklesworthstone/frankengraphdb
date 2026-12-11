@@ -1183,6 +1183,30 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                 input = self.append_private(StandingQuery::Projection(Box::new(state)));
                 checkpoint()?;
             }
+            if let Some(spec) = plan.empty_seed {
+                // An internally filtered global summary needs a real empty
+                // group for each active invocation. Neutral NULL arguments are
+                // introduced only after every original body effect; COUNT(*)
+                // uses the recipe's real-row marker to exclude these seeds.
+                let state = self.database.prepare_standing_projection(
+                    cx,
+                    arguments,
+                    spec,
+                    input_policy,
+                    self.database.standing_queries.len(),
+                )?;
+                let seed = self.append_private(StandingQuery::Projection(Box::new(state)));
+                checkpoint()?;
+                let state = self.database.prepare_standing_set(
+                    cx,
+                    [input, seed],
+                    SetOperation::UnionAll,
+                    input_policy,
+                    self.database.standing_queries.len(),
+                )?;
+                input = self.append_private(StandingQuery::Set(Box::new(state)));
+                checkpoint()?;
+            }
             let state = self.database.prepare_standing_group_rows(
                 cx,
                 input,

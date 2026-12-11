@@ -220,7 +220,8 @@ fn circuit(
     })? {
         // Match the shared invocation-domain circuit exactly: outer keys,
         // DISTINCT arguments, argument/RHS join, ordered body stages (including
-        // UNWIND and its frame-restoring projection), Group,
+        // UNWIND and its frame-restoring projection), optional neutral-seed
+        // projection and UNION ALL for global HAVING, Group,
         // key-only invocation projection, empty-summary completion, post-group
         // stages, optional invocation-local window, restoration join, and the
         // public output projections.
@@ -230,6 +231,7 @@ fn circuit(
             .checked_add(plan.output.len())
             .and_then(|count| count.checked_add(plan.summary.len()))
             .and_then(|count| count.checked_add(usize::from(plan.window.is_some())))
+            .and_then(|count| count.checked_add(2 * usize::from(plan.empty_seed.is_some())))
             .and_then(|count| count.checked_add(7))
             .and_then(|count| u64::try_from(count).ok())
             .ok_or(StandingQueryError::Unsupported)?;

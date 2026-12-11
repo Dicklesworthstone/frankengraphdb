@@ -13,6 +13,7 @@ use crate::{
     GraphHavingOp, GraphHavingOperand, GraphIntegerBinary, GraphIntegerError,
     GraphIntegerErrorKind, GraphSymbol, GraphSymbolKind, PreparedGraphSetText, PreparedGraphText,
 };
+use fgdb_delta_types::zset::set::{IncrementalSet, SetOperation};
 use fgdb_delta_types::{LabelId, LimbLimit, PropertyKeyId, RelationId, ZSet, ZWeight};
 use fgdb_types::VId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -892,6 +893,7 @@ struct FilteredCircuit {
     arguments: IncrementalRowProjection,
     join: IncrementalRowJoin,
     body: Vec<IncrementalRowProjection>,
+    empty_seed: Option<(IncrementalRowProjection, IncrementalSet<GraphValueRow>)>,
     group: IncrementalGroupAggregate<PreparedGraphSetAggregate>,
     invocations: IncrementalRowProjection,
     complete: IncrementalRowJoin,
@@ -921,6 +923,12 @@ impl FilteredCircuit {
                 .into_iter()
                 .map(IncrementalRowProjection::new)
                 .collect(),
+            empty_seed: recipe.empty_seed.map(|spec| {
+                (
+                    IncrementalRowProjection::new(spec),
+                    IncrementalSet::new(SetOperation::UnionAll),
+                )
+            }),
             group: IncrementalGroupAggregate::new(recipe.group, &schema).unwrap(),
             invocations: IncrementalRowProjection::new(recipe.invocations),
             complete: IncrementalRowJoin::new(recipe.complete),
@@ -964,6 +972,16 @@ impl FilteredCircuit {
         for stage in &mut self.body {
             delta = stage
                 .prepare(&delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                .map_err(|_| ())?
+                .commit();
+        }
+        if let Some((seed, union)) = &mut self.empty_seed {
+            let neutral = seed
+                .prepare(&arguments, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                .map_err(|_| ())?
+                .commit();
+            delta = union
+                .prepare(&delta, &neutral, LIMBS, &mut |_| Ok::<_, ()>(()))
                 .map_err(|_| ())?
                 .commit();
         }
@@ -3058,7 +3076,7 @@ fn grouped_having_rejects_wide_sums_before_conversion_then_recovers_on_retractio
 }
 
 #[test]
-fn grouped_having_definition_refusals_preserve_original_and_global_having_stays_explicit() {
+fn grouped_having_definition_refusals_preserve_original_and_global_count_keeps_having() {
     let query = grouped_having_summary(true, true);
     let original = query.canonical_bytes();
     let mut events = Vec::new();
@@ -3113,18 +3131,441 @@ fn grouped_having_definition_refusals_preserve_original_and_global_having_stays_
         )
         .unwrap();
     let query = (*left).optional_apply(*right, imports).unwrap();
-    assert!(
-        query
-            .incremental_filtered_aggregate_with_control(&mut allow)
-            .unwrap()
-            .is_none()
-    );
+    let recipe = query
+        .incremental_filtered_aggregate_with_control(&mut allow)
+        .unwrap()
+        .unwrap();
+    assert!(recipe.empty_seed.is_some());
+    assert_eq!(recipe.complete.kind(), RowJoinKind::Inner);
     assert!(
         query
             .incremental_apply_count_with_control(&mut allow)
             .unwrap()
             .is_none()
     );
+    let mut circuit = FilteredCircuit::from_recipe(recipe);
+    let left = filtered_left(1);
+    circuit.tick(&left, &ZSet::new()).unwrap();
+    assert_eq!(
+        plain(circuit.rows()),
+        left
+            .iter()
+            .map(|(outer, weight)| {
+                let mut values = outer.values().to_vec();
+                values.push(scalar(None));
+                (row(values), weight.to_i128().unwrap())
+            })
+            .collect()
+    );
+    let right = filtered_right(3);
+    circuit.tick(&ZSet::new(), &right).unwrap();
+    let expected = filtered_oracle(&left, &right, 0)
+        .into_iter()
+        .map(|(summary, weight)| {
+            let mut values = summary.values().to_vec();
+            if values.last() == Some(&scalar(Some(0))) {
+                *values.last_mut().unwrap() = scalar(None);
+            }
+            (row(values), weight)
+        })
+        .collect::<Bag>();
+    assert_eq!(plain(circuit.rows()), expected);
+}
+
+fn with_global_count_having(mut query: PreparedGraphSet, zero: bool) -> PreparedGraphSet {
+    let SetNode::Apply { right, .. } = &mut query.node else {
+        unreachable!()
+    };
+    let SetNode::Aggregate(summary) = &mut right.node else {
+        unreachable!()
+    };
+    assert!(summary.group_key_columns().is_empty());
+    **summary = if zero {
+        summary
+            .as_ref()
+            .clone()
+            .with_result_clauses(
+                &[GraphAggregateFilter {
+                    column: GraphAggregateColumn::Aggregate(0),
+                    test: GraphAggregateTest::Integer {
+                        comparison: IntegerComparison::Equal,
+                        value: 0,
+                    },
+                }],
+                &[],
+            )
+            .unwrap()
+    } else {
+        summary
+            .as_ref()
+            .clone()
+            .with_having_expression(
+                &GraphHavingExpression::prepare(&[GraphHavingOp::Compare {
+                    left: GraphHavingOperand::Expression {
+                        value: std::sync::Arc::new(GraphSetValue::Integer(
+                            GraphIntegerExpression::prepare(&[
+                                GraphIntegerOp::Column(0),
+                                GraphIntegerOp::Literal(Some(0)),
+                                GraphIntegerOp::Binary(GraphIntegerBinary::Add),
+                            ])
+                            .unwrap(),
+                        )),
+                        column: 0,
+                    },
+                    comparison: IntegerComparison::Greater,
+                    right: GraphHavingOperand::Integer(3),
+                }])
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    query
+}
+
+// Each input oracle has exactly one ordinary global summary per outer tuple.
+// HAVING either retains it or removes it before OPTIONAL's NULL extension.
+fn select_global_count_having(rows: Bag, optional: bool, zero: bool) -> Bag {
+    rows.into_iter()
+        .filter_map(|(summary, weight)| {
+            let GraphValue::Scalar(CanonicalScalar::Int(count)) = summary.values()[3] else {
+                unreachable!()
+            };
+            let keep = if zero { count == 0 } else { count > 3 };
+            if keep {
+                Some((summary, weight))
+            } else if optional {
+                let mut values = summary.values().to_vec();
+                values[3..].fill(scalar(None));
+                Some((row(values), weight))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn global_having_preserves_empty_lists_null_members_and_ordered_occurrences() {
+    for ordering in 0..3 {
+        for optional in [false, true] {
+            for zero in [false, true] {
+                let query = with_global_count_having(
+                    if ordering == 0 {
+                        collected_summary(optional, false, false)
+                    } else {
+                        ordered_collected_summary(optional, false, ordering == 2)
+                    },
+                    zero,
+                );
+                let recipe = query
+                    .incremental_filtered_aggregate_with_control(&mut allow)
+                    .unwrap()
+                    .unwrap();
+                assert!(recipe.empty_seed.is_some());
+                assert_eq!(recipe.complete.kind(), RowJoinKind::Inner);
+                assert_eq!(
+                    recipe.group.aggregate_specs().next().unwrap().0,
+                    GraphAggregateFunction::Count,
+                );
+                let source = |mask| {
+                    if ordering == 0 {
+                        collected_right(mask)
+                    } else {
+                        ordered_collected_right(mask)
+                    }
+                };
+                let expected = |left: &ZSet<GraphValueRow>, right: &ZSet<GraphValueRow>| {
+                    select_global_count_having(
+                        if ordering == 0 {
+                            collected_oracle(left, right, false, false, false)
+                        } else {
+                            ordered_collected_oracle(left, right, false, false, ordering == 2)
+                        },
+                        optional,
+                        zero,
+                    )
+                };
+                // Activate, change weights and invocation support, remove the
+                // last witness, keep dormant sources, then reactivate and drain.
+                for (before, after) in [
+                    (0, 5),
+                    (5, 7),
+                    (7, 11),
+                    (11, 3),
+                    (3, 12),
+                    (12, 4),
+                    (4, 15),
+                    (15, 0),
+                ] {
+                    let old_left = filtered_left(before & 3);
+                    let old_right = source(before >> 2);
+                    let next_left = filtered_left(after & 3);
+                    let next_right = source(after >> 2);
+                    let old = expected(&old_left, &old_right);
+                    let next = expected(&next_left, &next_right);
+                    let mut circuit = FilteredCircuit::new(&query);
+                    circuit.tick(&old_left, &old_right).unwrap();
+                    assert_eq!(plain(circuit.rows()), old);
+                    let delta = circuit
+                        .tick(
+                            &difference(&next_left, &old_left),
+                            &difference(&next_right, &old_right),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        plain(circuit.rows()),
+                        next,
+                        "{ordering}/{optional}/{zero}/{before}->{after}"
+                    );
+                    assert_eq!(
+                        delta,
+                        bag(next
+                            .into_iter()
+                            .chain(old.into_iter().map(|(row, n)| (row, -n))))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn global_having_filters_exact_sums_before_conversion_without_a_count_marker() {
+    let input = arguments(vec![GraphSetColumnType::Stored])
+        .cross_join(right())
+        .unwrap();
+    let mut body = input
+        .group_by(&[], &[GraphAggregate::sum_int("total", 0)])
+        .unwrap();
+    let SetNode::Aggregate(summary) = &mut body.node else {
+        unreachable!()
+    };
+    **summary = summary
+        .as_ref()
+        .clone()
+        .with_result_clauses(
+            &[GraphAggregateFilter {
+                column: GraphAggregateColumn::Aggregate(0),
+                test: GraphAggregateTest::Integer {
+                    comparison: IntegerComparison::LessOrEqual,
+                    value: i128::from(i64::MAX),
+                },
+            }],
+            &[],
+        )
+        .unwrap();
+    let query = outer().optional_apply(body, vec![0]).unwrap();
+    let recipe = query
+        .incremental_filtered_aggregate_with_control(&mut allow)
+        .unwrap()
+        .unwrap();
+    assert!(recipe.empty_seed.is_some());
+    assert_eq!(
+        recipe.group.aggregate_specs().next(),
+        Some((GraphAggregateFunction::SumInt, Some(0)))
+    );
+    let mut circuit = FilteredCircuit::from_recipe(recipe);
+    let left = bag([(row(vec![scalar(Some(i64::MAX)), vertex(1), vertex(8)]), 2)]);
+    let wide = bag([(row(vec![vertex(100), vertex(9)]), 2)]);
+    circuit.tick(&left, &wide).unwrap();
+    let absent = BTreeMap::from([(
+        row(vec![scalar(Some(i64::MAX)), vertex(1), vertex(8), scalar(None)]),
+        2,
+    )]);
+    assert_eq!(plain(circuit.rows()), absent);
+    let small = bag([(row(vec![vertex(100), vertex(9)]), 1)]);
+    circuit
+        .tick(&ZSet::new(), &difference(&small, &wide))
+        .unwrap();
+    assert_eq!(
+        plain(circuit.rows()),
+        BTreeMap::from([(
+            row(vec![
+                scalar(Some(i64::MAX)),
+                vertex(1),
+                vertex(8),
+                scalar(Some(i64::MAX)),
+            ]),
+            2,
+        )])
+    );
+    circuit
+        .tick(&ZSet::new(), &difference(&ZSet::new(), &small))
+        .unwrap();
+    assert_eq!(plain(circuit.rows()), absent);
+}
+
+#[test]
+fn global_having_evaluates_empty_groups_only_for_active_unit_or_graph_invocations() {
+    let division = || {
+        GraphSetValue::Integer(
+            GraphIntegerExpression::prepare(&[
+                GraphIntegerOp::Literal(Some(1)),
+                GraphIntegerOp::Literal(Some(0)),
+                GraphIntegerOp::Binary(GraphIntegerBinary::Divide),
+            ])
+            .unwrap(),
+        )
+    };
+    for unit in [false, true] {
+        let input = if unit {
+            arguments(Vec::new())
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap()
+        } else {
+            arguments(Vec::new()).cross_join(right()).unwrap()
+        };
+        let mut body = counted(input);
+        let SetNode::Aggregate(summary) = &mut body.node else {
+            unreachable!()
+        };
+        **summary = summary
+            .as_ref()
+            .clone()
+            .with_having_expression(
+                &GraphHavingExpression::prepare(&[GraphHavingOp::Compare {
+                    left: GraphHavingOperand::Expression {
+                        value: std::sync::Arc::new(division()),
+                        column: 0,
+                    },
+                    comparison: IntegerComparison::Greater,
+                    right: GraphHavingOperand::Integer(0),
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        let query = outer().optional_apply(body, Vec::new()).unwrap();
+        let mut circuit = FilteredCircuit::new(&query);
+        let right = if unit {
+            bag([(row(vec![]), 1)])
+        } else {
+            ZSet::new()
+        };
+        circuit.tick(&ZSet::new(), &right).unwrap();
+        assert!(circuit.rows().is_empty());
+        assert!(circuit.tick(&left_rows(1), &ZSet::new()).is_err());
+    }
+    // The neutral row must never execute the body's discarded expression.
+    let body = arguments(Vec::new())
+        .cross_join(right())
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("bad", division())],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    let query = with_global_count_having(
+        outer().apply(counted(body), Vec::new()).unwrap(),
+        true,
+    );
+    let mut circuit = FilteredCircuit::new(&query);
+    let left = left_rows(1);
+    circuit.tick(&left, &ZSet::new()).unwrap();
+    assert_eq!(
+        plain(circuit.rows()),
+        left.iter()
+            .map(|(outer, n)| {
+                let mut cells = outer.values().to_vec();
+                cells.push(scalar(Some(0)));
+                (row(cells), n.to_i128().unwrap())
+            })
+            .collect()
+    );
+    assert!(circuit.tick(&ZSet::new(), &right_rows(1)).is_err());
+}
+
+#[test]
+fn global_having_counts_real_null_rows_from_an_active_unit_body() {
+    let input = arguments(Vec::new())
+        .unwind(
+            "value".into(),
+            GraphSetValue::List(vec![GraphSetValue::Value(scalar(None)); 4]),
+        )
+        .unwrap();
+    let body = input
+        .group_by(
+            &[],
+            &[
+                GraphAggregate::count_rows("rows"),
+                GraphAggregate::count("present", 0),
+                GraphAggregate::sum_int("total", 0),
+            ],
+        )
+        .unwrap();
+    let query = with_global_count_having(outer().apply(body, Vec::new()).unwrap(), false);
+    let mut circuit = FilteredCircuit::new(&query);
+    circuit
+        .tick(&ZSet::new(), &bag([(row(vec![]), 1)]))
+        .unwrap();
+    assert!(circuit.rows().is_empty());
+    let left = left_rows(3);
+    circuit.tick(&left, &ZSet::new()).unwrap();
+    let expected: Bag = left
+        .iter()
+        .map(|(outer, weight)| {
+            let mut cells = outer.values().to_vec();
+            cells.extend([scalar(Some(4)), scalar(Some(0)), scalar(None)]);
+            (row(cells), weight.to_i128().unwrap())
+        })
+        .collect();
+    assert_eq!(plain(circuit.rows()), expected);
+    circuit
+        .tick(&difference(&ZSet::new(), &left), &ZSet::new())
+        .unwrap();
+    assert!(circuit.rows().is_empty());
+}
+
+#[test]
+fn global_having_recipe_preserves_the_complete_seeded_definition_and_cancellation() {
+    let query = with_global_count_having(collected_summary(true, false, false), true);
+    let original = query.canonical_bytes();
+    let mut calls = 0;
+    let recipe = query
+        .incremental_filtered_aggregate_with_control(&mut |_| {
+            calls += 1;
+            Ok::<_, usize>(())
+        })
+        .unwrap()
+        .unwrap();
+    let arguments = recipe
+        .left
+        .clone()
+        .project_incremental_spec(&recipe.outer)
+        .unwrap()
+        .project_incremental_spec(&recipe.arguments)
+        .unwrap();
+    let mut input = arguments
+        .clone()
+        .join(recipe.right.as_ref().clone(), recipe.join.clone())
+        .unwrap();
+    for stage in &recipe.body {
+        input = input.project_incremental_spec(stage).unwrap();
+    }
+    let neutral = arguments
+        .project_incremental_spec(recipe.empty_seed.as_ref().unwrap())
+        .unwrap();
+    let input = input
+        .combine(GraphSetOperation::Union, GraphSetQuantifier::All, neutral)
+        .unwrap();
+    assert_eq!(recipe.group.input(), &input);
+    assert_eq!(recipe.group.having().len(), 1);
+    assert_eq!(
+        recipe.output.last().unwrap().column_types(),
+        query.column_types()
+    );
+    assert!(calls > 0);
+    for stop in 1..=calls {
+        let mut seen = 0;
+        assert!(matches!(
+            query.incremental_filtered_aggregate_with_control(&mut |_| {
+                seen += 1;
+                if seen == stop { Err(stop) } else { Ok(()) }
+            }),
+            Err(at) if at == stop
+        ));
+        assert_eq!(seen, stop);
+        assert_eq!(query.canonical_bytes(), original);
+    }
 }
 
 #[test]

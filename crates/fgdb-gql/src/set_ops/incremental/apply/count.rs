@@ -40,8 +40,10 @@ pub struct MaintainedCountJoin<'a> {
 /// Group by that private key followed by the original grouping keys. Join
 /// through complete to the DISTINCT argument bag, then apply summary and every
 /// ordered post-group projection/filter. Only a global aggregate uses a Left
-/// completion, COUNT's zero-fill and COLLECT's empty list; a grouped aggregate
-/// has no empty group.
+/// completion, COUNT's zero-fill and COLLECT's empty list. When a global body
+/// has internal HAVING, empty_seed instead adds one neutral input per active
+/// invocation after body evaluation; its real group is filtered before Inner
+/// completion. A grouped aggregate has no empty group.
 /// Restore the ORIGINAL keyed outer bag only
 /// after the complete invocation succeeds. Optional calls null-extend only
 /// after their complete post-group tail. Other aggregates retain their native
@@ -58,6 +60,11 @@ pub struct MaintainedFilteredAggregate<'a> {
     pub arguments: RowProjectionSpec,
     pub join: RowJoinSpec,
     pub body: Vec<RowProjectionSpec>,
+    /// Project DISTINCT arguments into neutral aggregate inputs, then UNION
+    /// ALL them with the completed body before grouping. None uses the ordinary
+    /// unseeded body. A real-row presence marker is already included in body
+    /// when COUNT(*) needs to exclude the neutral row.
+    pub empty_seed: Option<RowProjectionSpec>,
     pub group: PreparedGraphSetAggregate,
     pub group_columns: Vec<String>,
     pub group_types: Vec<GraphSetColumnType>,
@@ -113,12 +120,7 @@ fn aggregate_summary<'a, E>(
             aggregate_summary(input, terminal, control)
         }
         SetNode::Aggregate(summary) => {
-            // Global completion currently synthesizes the empty result after
-            // grouping. It cannot distinguish an absent group from one removed
-            // by HAVING, so only original nonempty grouping schemas admit it.
-            if (summary.group_key_columns().is_empty()
-                && (!summary.having().is_empty() || summary.having_expression().is_some()))
-                || summary.has_incremental_output_transform()
+            if summary.has_incremental_output_transform()
                 || summary.has_computed_ordering()
                 || summary.incremental_result_window() != (0, None)
                 || !summary.supports_incremental_maintenance_with_having()
@@ -502,7 +504,10 @@ fn count_summary<'a, E>(
     };
     // The source-restriction fast path restores one scalar count, not the
     // original group domain. Grouped summaries use the invocation recipe.
-    if !summary.group_key_columns().is_empty() {
+    if !summary.group_key_columns().is_empty()
+        || !summary.having().is_empty()
+        || summary.having_expression().is_some()
+    {
         return Ok(None);
     }
     let mut specs = summary.aggregate_specs();
@@ -563,7 +568,13 @@ impl PreparedGraphSet {
     /// Optional Apply preserves a filtered invocation as NULL exports; it does
     /// not evaluate the tail again on that fabricated row. An unfiltered empty
     /// global COUNT remains zero, including under Optional Apply.
-    /// AVG and extrema retain their native output domains. A grouped body's
+    /// A global body with internal HAVING receives one neutral aggregate input
+    /// per active invocation after every body stage. COUNT(*) counts a private
+    /// real-row marker; all other reducers ignore the neutral NULL arguments.
+    /// This gives the native group evaluator the exact empty summary, without
+    /// confusing a rejected summary with an absent input or converting a wide
+    /// value before HAVING. No neutral row executes a body expression.
+    /// AVG and extrema retain their native output domains. Every body's
     /// internal HAVING uses the native exact-domain group evaluator before
     /// scalar output conversion. Private invocation keys are hidden from its
     /// original keys, aggregate operands and nested post-group expressions.
@@ -575,9 +586,9 @@ impl PreparedGraphSet {
     /// page, so SKIP can remove a zero COUNT or empty COLLECT before Optional
     /// null extension. Ordering the completed summaries does not relax the
     /// collection input's separate occurrence-order proof.
-    /// Intermediate or nested pages, other unbounded ordering, global aggregate
-    /// HAVING, internal output transforms,
-    /// unsupported key domains and reader/ordinal effects retain their refusal.
+    /// Intermediate or nested pages, other unbounded ordering, internal output
+    /// transforms, unsupported key domains and reader/ordinal effects retain
+    /// their refusal.
     /// The optimized existing source-restriction recipe remains preferred.
     pub fn incremental_filtered_aggregate_with_control<E>(
         &self,
@@ -611,6 +622,8 @@ impl PreparedGraphSet {
         };
         let original_keys = summary.group_key_columns();
         let grouped_width = original_keys.len();
+        let seed_empty = grouped_width == 0
+            && (!summary.having().is_empty() || summary.having_expression().is_some());
         let input_order = if summary.aggregate_specs().any(|(function, _)| {
             matches!(
                 function,
@@ -778,7 +791,7 @@ impl PreparedGraphSet {
         let Some(frame) = project(&input_types, values, control)? else {
             return Ok(None);
         };
-        let Some((body, collection_order)) =
+        let Some((mut body, collection_order)) =
             summary_steps(frame, stages, &restored, key_width, control)?
         else {
             return Ok(None);
@@ -794,6 +807,12 @@ impl PreparedGraphSet {
         let Some(active) = active.project_incremental_spec(&arguments) else {
             return Ok(None);
         };
+        let seed_input = if seed_empty {
+            charge(active.types.len(), control)?;
+            Some(active.clone())
+        } else {
+            None
+        };
         let Ok(mut active) = active.join(right.as_ref().clone(), join.clone()) else {
             return Ok(None);
         };
@@ -807,6 +826,67 @@ impl PreparedGraphSet {
             };
             active = next;
         }
+        // Every real row has completed its fallible body before the seed is
+        // introduced. Native reducers ignore NULL arguments. COUNT(*) instead
+        // counts a private non-NULL marker present only on real occurrences.
+        let presence = if seed_empty
+            && summary
+                .aggregate_specs()
+                .any(|(function, _)| function == GraphAggregateFunction::CountRows)
+        {
+            charge(active.types.len() + 1, control)?;
+            let mut values: Vec<_> = (0..width).map(GraphSetValue::Column).collect();
+            values.push(GraphSetValue::Value(GraphValue::Scalar(
+                CanonicalScalar::Bool(true),
+            )));
+            values.extend((width..active.types.len()).map(GraphSetValue::Column));
+            let Some(marker) = project(&active.types, values, control)? else {
+                return Ok(None);
+            };
+            let Some(marked) = active.project_incremental_spec(&marker) else {
+                return Ok(None);
+            };
+            active = marked;
+            body.push(marker);
+            Some(width)
+        } else {
+            None
+        };
+        // The marker precedes the private suffix, leaving every original
+        // aggregate argument (and collection-order witness) at its old slot.
+        let width = width + usize::from(presence.is_some());
+        let empty_seed = if let Some(seed_input) = seed_input {
+            charge(active.types.len(), control)?;
+            let values = active
+                .types
+                .iter()
+                .enumerate()
+                .map(|(column, &kind)| {
+                    if (width..width + private_width).contains(&column) {
+                        GraphSetValue::Column(argument_width + column - width)
+                    } else {
+                        GraphSetValue::TypedNull(kind)
+                    }
+                })
+                .collect();
+            let Some(seed) = project(arguments.column_types(), values, control)? else {
+                return Ok(None);
+            };
+            let Some(neutral) = seed_input.project_incremental_spec(&seed) else {
+                return Ok(None);
+            };
+            let Ok(seeded) =
+                active.combine(GraphSetOperation::Union, GraphSetQuantifier::All, neutral)
+            else {
+                return Ok(None);
+            };
+            active = seeded;
+            Some(seed)
+        } else {
+            None
+        };
+        // UNION ALL canonicalizes its output. Restore any proved collection
+        // comparator afterwards; the NULL seed contributes no list member.
         if let Some(order) = &collection_order
             && !order.order.is_empty()
         {
@@ -852,7 +932,10 @@ impl PreparedGraphSet {
             let argument = argument.map(|column| collection_width + column);
             let name = name.as_str();
             let aggregate = match (function, argument) {
-                (GraphAggregateFunction::CountRows, None) => GraphAggregate::count_rows(name),
+                (GraphAggregateFunction::CountRows, None) => match presence {
+                    Some(column) => GraphAggregate::count(name, column),
+                    None => GraphAggregate::count_rows(name),
+                },
                 (GraphAggregateFunction::Count, Some(column)) => {
                     GraphAggregate::count(name, column)
                 }
@@ -958,7 +1041,9 @@ impl PreparedGraphSet {
         // globally with Left, or retain only existing groups with Inner, before
         // post-group filters. Optional Apply's later restoration owns NULL
         // extension; neither empty groups nor filtered summaries are zero-filled
-        // there or evaluated again on fabricated rows.
+        // there or evaluated again on fabricated rows. A seeded global group
+        // already represented empty input before HAVING, so use Inner to keep
+        // a rejected summary absent instead of fabricating a second one.
         // Retain raw values only for explicit argument reattachment. Other
         // signatures, including repeated imports, need only their join key.
         charge(private_width, control)?;
@@ -973,7 +1058,7 @@ impl PreparedGraphSet {
         let Ok(complete) = RowJoinSpec::new(invocations.column_types(), &group_types, &keys) else {
             return Ok(None);
         };
-        let complete = complete.with_kind(if grouped_width == 0 {
+        let complete = complete.with_kind(if grouped_width == 0 && empty_seed.is_none() {
             RowJoinKind::Left
         } else {
             RowJoinKind::Inner
@@ -1110,6 +1195,7 @@ impl PreparedGraphSet {
             arguments,
             join,
             body,
+            empty_seed,
             group,
             group_columns,
             group_types,

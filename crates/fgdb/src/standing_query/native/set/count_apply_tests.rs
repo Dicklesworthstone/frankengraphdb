@@ -793,6 +793,337 @@ fn grouped_having_calls_track_thresholds_null_keys_and_optional_absence() {
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
+// Concrete edge-occurrence lists are the independent fixture oracle. Empty
+// aggregates retain their zero/NULL/empty-list cells; a rejected optional
+// invocation has NULL in every exported cell, including COUNT and COLLECT.
+fn global_having_bag(
+    entries: &[(u128, Option<i64>, &[u128])],
+    optional: bool,
+    empty: bool,
+    descending: bool,
+) -> Bag {
+    let mut result = Bag::new();
+    for &(owner, value, neighbors) in entries {
+        let degree = i64::try_from(neighbors.len()).unwrap();
+        let keep = if empty { degree == 0 } else { degree > 1 };
+        if !keep && !optional {
+            continue;
+        }
+        let mut values = vec![integer(7), vertex(Some(owner))];
+        if keep {
+            let numeric = value.filter(|_| degree > 0);
+            let mut collected = neighbors.to_vec();
+            collected.sort_unstable();
+            if descending {
+                collected.reverse();
+            }
+            values.extend([
+                integer(degree),
+                integer(if value.is_some() { degree } else { 0 }),
+                numeric.map_or_else(|| vertex(None), |value| integer(value * degree)),
+                numeric.map_or_else(|| vertex(None), |value| floating(value as f64)),
+                vertex(neighbors.iter().copied().min()),
+                GraphValue::List(
+                    collected
+                        .into_iter()
+                        .map(|neighbor| vertex(Some(neighbor)))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ),
+            ]);
+        } else {
+            values.extend(vec![vertex(None); 6]);
+        }
+        result.insert(row(values), 2);
+    }
+    result
+}
+
+#[test]
+fn global_having_calls_keep_empty_summaries_distinct_from_filtered_absence() {
+    let ((), report) = run_async_under_lab(0x6861_7668, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0x75)).await.unwrap();
+        db.write(&commit, seed()).await.unwrap();
+        let initial: &[(u128, Option<i64>, &[u128])] = &[
+            (1, Some(10), &[2, 2]),
+            (3, Some(10), &[4]),
+            (5, Some(10), &[]),
+        ];
+        let mut queries = Vec::new();
+        for optional in [false, true] {
+            for empty in [false, true] {
+                for descending in [false, true] {
+                    let call = if optional { "OPTIONAL CALL" } else { "CALL" };
+                    let having = if empty { "degree=0" } else { "degree>1" };
+                    let order = if descending {
+                        "WITH b,value ORDER BY b DESC "
+                    } else {
+                        ""
+                    };
+                    let text = format!(
+                        "MATCH (a:L) UNWIND [7,7] AS token WITH token,a,a.p AS value \
+                         {call} (a,value) {{ MATCH (a)-[:R]->(b:M) \
+                         {order}RETURN count(*) AS degree,count(value) AS present,\
+                         sum(value) AS total,avg(value) AS mean,min(b) AS smallest,\
+                         collect(b) AS neighbors HAVING {having} }} \
+                         RETURN token,a,degree,present,total,mean,smallest,neighbors"
+                    );
+                    let query = bind(&text);
+                    let expected = global_having_bag(initial, optional, empty, descending);
+                    let parameters = GqlParameters::new();
+                    let prepared = PreparedNativeRead::prepare(&text, &parameters, symbols).unwrap();
+                    let (nodes, _) = prepared.subscription_footprint(&cx, &parameters).unwrap();
+                    let first = db.standing_queries.len();
+                    let exact = GqlQueryPolicy::new(
+                        1_000,
+                        u64::try_from(expected.values().sum::<i128>()).unwrap(),
+                        50_000_000,
+                        50_000_000,
+                    );
+                    let handle = prepared
+                        .register_standing(&mut db, &cx, &parameters, exact)
+                        .unwrap();
+                    assert!(nodes >= u64::try_from(db.standing_queries.len() - first).unwrap());
+                    check(&db, &cx, &text, &query, &handle, &expected, exact);
+                    check_delivery_limits(&db, &cx, &handle, &expected);
+                    // Future fixture ticks may emit more public rows. Widen
+                    // the retained policy only after proving private seeds do
+                    // not consume this exact public occurrence budget.
+                    db.rebuild_standing_query(&cx, &handle, policy()).unwrap();
+                    queries.push((text, query, handle, optional, empty, descending, expected));
+                }
+            }
+        }
+        let before = saved(&db.standing_queries);
+        for (text, _, handle, _, _, _, _) in &queries {
+            for refused in [
+                GqlQueryPolicy::new(1_000, 100, 0, 50_000_000),
+                GqlQueryPolicy::new(1_000, 100, 50_000_000, 0),
+                GqlQueryPolicy::new(1_000, 0, 50_000_000, 50_000_000),
+            ] {
+                assert!(
+                    db.register_standing_native(&cx, text, &GqlParameters::new(), symbols, refused)
+                        .is_err()
+                );
+                assert_eq!(saved(&db.standing_queries), before);
+                assert!(db.rebuild_standing_query(&cx, handle, refused).is_err());
+                assert_eq!(saved(&db.standing_queries), before);
+            }
+        }
+        for phase in 0..12 {
+            let from = db.frontier().unwrap();
+            let mut change = WriteBatch::new(R);
+            match phase {
+                0 => change.delete_edge(EId(11)),
+                1 => {
+                    change.delete_edge(EId(12));
+                    change.delete_edge(EId(13));
+                }
+                2 => change.add_edge(EId(15), VId(5), VId(2), vec![]),
+                3 => {
+                    change.add_edge(EId(16), VId(1), VId(4), vec![]);
+                    change.add_edge(EId(17), VId(1), VId(4), vec![]);
+                }
+                4 => change.set_vertex_property(VId(1), P, None),
+                5 => change.add_edge(EId(18), VId(5), VId(4), vec![]),
+                6 => change.delete_vertex(VId(2)),
+                7 => change.set_vertex_label(VId(3), L, false),
+                8 => {
+                    change.delete_edge(EId(16));
+                    change.delete_edge(EId(17));
+                }
+                9 => {
+                    change.set_vertex_label(VId(1), L, false);
+                    change.set_vertex_label(VId(5), L, false);
+                }
+                10 => {
+                    change.set_vertex_label(VId(1), L, true);
+                    change.set_vertex_property(VId(1), P, Some(CanonicalScalar::Int(0)));
+                    change.add_edge(EId(19), VId(1), VId(4), vec![]);
+                }
+                11 => change.add_edge(EId(20), VId(1), VId(4), vec![]),
+                _ => unreachable!(),
+            };
+            db.write(&commit, change).await.unwrap();
+            let entries: &[(u128, Option<i64>, &[u128])] = match phase {
+                0 => &[(1, Some(10), &[2]), (3, Some(10), &[4]), (5, Some(10), &[])],
+                1 => &[(1, Some(10), &[]), (3, Some(10), &[]), (5, Some(10), &[])],
+                2 => &[(1, Some(10), &[]), (3, Some(10), &[]), (5, Some(10), &[2])],
+                3 => &[(1, Some(10), &[4, 4]), (3, Some(10), &[]), (5, Some(10), &[2])],
+                4 => &[(1, None, &[4, 4]), (3, Some(10), &[]), (5, Some(10), &[2])],
+                5 => &[(1, None, &[4, 4]), (3, Some(10), &[]), (5, Some(10), &[2, 4])],
+                6 => &[(1, None, &[4, 4]), (3, Some(10), &[]), (5, Some(10), &[4])],
+                7 => &[(1, None, &[4, 4]), (5, Some(10), &[4])],
+                8 => &[(1, None, &[]), (5, Some(10), &[4])],
+                9 => &[],
+                10 => &[(1, Some(0), &[4])],
+                11 => &[(1, Some(0), &[4, 4])],
+                _ => unreachable!(),
+            };
+            for (text, query, handle, optional, empty, descending, expected) in &mut queries {
+                let next = global_having_bag(entries, *optional, *empty, *descending);
+                check(&db, &cx, text, query, handle, &next, policy());
+                check_delta(&db, &cx, handle, from, expected, &next);
+                *expected = next;
+            }
+        }
+        for (text, query, handle, _, _, _, expected) in &queries {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+            check(&db, &cx, text, query, handle, expected, policy());
+        }
+        super::tests::check_first_tick_after_rebuild(
+            &mut db,
+            &cx,
+            &commit,
+            queries.iter().map(|entry| &entry.2),
+        )
+        .await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+fn nullable_global_having_bag(
+    entries: &[(u128, Option<u128>, i64, Option<i64>, i128)],
+    optional: bool,
+    empty: bool,
+) -> Bag {
+    let mut result = Bag::new();
+    for &(owner, imported, degree, total, multiplicity) in entries {
+        let keep = if empty { degree == 0 } else { degree > 1 };
+        if keep || optional {
+            result.insert(
+                row(vec![
+                    vertex(Some(owner)),
+                    vertex(imported),
+                    if keep { integer(degree) } else { vertex(None) },
+                    if keep {
+                        total.map_or_else(|| vertex(None), integer)
+                    } else {
+                        vertex(None)
+                    },
+                ]),
+                multiplicity,
+            );
+        }
+    }
+    result
+}
+
+#[test]
+fn global_having_shared_nullable_imports_survive_last_support_and_outer_retractions() {
+    let ((), report) = run_async_under_lab(0x6861_7669, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0x76)).await.unwrap();
+        db.write(&commit, seed()).await.unwrap();
+        let initial = [
+            (1, Some(2), 0, None, 2),
+            (3, Some(4), 0, None, 1),
+            (5, None, 0, None, 1),
+        ];
+        let mut queries = Vec::new();
+        for optional in [false, true] {
+            for empty in [false, true] {
+                let call = if optional { "OPTIONAL CALL" } else { "CALL" };
+                let having = if empty { "degree=0" } else { "degree>1" };
+                let text = format!(
+                    "MATCH (a:L) WITH a OPTIONAL MATCH (a)-[:R]->(b:M) WITH a,b \
+                     {call} (b) {{ MATCH (b)-[:R]->(c:M) \
+                     RETURN count(*) AS degree,sum(id(c)) AS total HAVING {having} }} \
+                     RETURN a,b,degree,total"
+                );
+                let query = bind(&text);
+                let handle = db
+                    .register_standing_native(&cx, &text, &GqlParameters::new(), symbols, policy())
+                    .unwrap();
+                let expected = nullable_global_having_bag(&initial, optional, empty);
+                check(&db, &cx, &text, &query, &handle, &expected, policy());
+                queries.push((text, query, handle, optional, empty, expected));
+            }
+        }
+        for phase in 0..9 {
+            let from = db.frontier().unwrap();
+            let mut change = WriteBatch::new(R);
+            match phase {
+                0 => {
+                    change.add_edge(EId(20), VId(2), VId(4), vec![]);
+                    change.add_edge(EId(21), VId(2), VId(4), vec![]);
+                }
+                1 => change.delete_edge(EId(20)),
+                2 => change.delete_edge(EId(21)),
+                3 => change.set_vertex_label(VId(2), M, false),
+                4 => change.set_vertex_label(VId(2), M, true),
+                5 => change.add_edge(EId(22), VId(4), VId(2), vec![]),
+                6 => change.add_edge(EId(23), VId(4), VId(2), vec![]),
+                7 => change.delete_vertex(VId(4)),
+                8 => change.set_vertex_label(VId(5), L, false),
+                _ => unreachable!(),
+            };
+            db.write(&commit, change).await.unwrap();
+            // These counts, sums and outer multiplicities follow only the
+            // explicitly named graph edits. In phase 3 both missing targets
+            // share one NULL argument while retaining their distinct owners.
+            let entries: &[(u128, Option<u128>, i64, Option<i64>, i128)] = match phase {
+                0 => &[
+                    (1, Some(2), 2, Some(8), 2),
+                    (3, Some(4), 0, None, 1),
+                    (5, None, 0, None, 1),
+                ],
+                1 => &[
+                    (1, Some(2), 1, Some(4), 2),
+                    (3, Some(4), 0, None, 1),
+                    (5, None, 0, None, 1),
+                ],
+                2 | 4 => &initial,
+                3 => &[
+                    (1, None, 0, None, 1),
+                    (3, Some(4), 0, None, 1),
+                    (5, None, 0, None, 1),
+                ],
+                5 => &[
+                    (1, Some(2), 0, None, 2),
+                    (3, Some(4), 1, Some(2), 1),
+                    (5, None, 0, None, 1),
+                ],
+                6 => &[
+                    (1, Some(2), 0, None, 2),
+                    (3, Some(4), 2, Some(4), 1),
+                    (5, None, 0, None, 1),
+                ],
+                7 => &[
+                    (1, Some(2), 0, None, 2),
+                    (3, None, 0, None, 1),
+                    (5, None, 0, None, 1),
+                ],
+                8 => &[(1, Some(2), 0, None, 2), (3, None, 0, None, 1)],
+                _ => unreachable!(),
+            };
+            for (text, query, handle, optional, empty, expected) in &mut queries {
+                let next = nullable_global_having_bag(entries, *optional, *empty);
+                check(&db, &cx, text, query, handle, &next, policy());
+                check_delta(&db, &cx, handle, from, expected, &next);
+                *expected = next;
+            }
+        }
+        for (text, query, handle, _, _, expected) in &queries {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+            check(&db, &cx, text, query, handle, expected, policy());
+        }
+        super::tests::check_first_tick_after_rebuild(
+            &mut db,
+            &cx,
+            &commit,
+            queries.iter().map(|entry| &entry.2),
+        )
+        .await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 fn policy() -> GqlQueryPolicy {
     GqlQueryPolicy::new(100_000, 100_000, 50_000_000, 50_000_000)
 }
