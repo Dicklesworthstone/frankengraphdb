@@ -9,7 +9,8 @@ use crate::row_projection::IncrementalRowProjection;
 use crate::row_window::IncrementalRowWindow;
 use crate::spill_set::SpillSetAggregateRowError;
 use crate::{
-    GqlParameters, GraphAggregateError, GraphIntegerBinary, GraphIntegerError,
+    GqlParameters, GraphAggregateError, GraphAggregateTest, GraphHavingExpression,
+    GraphHavingOp, GraphHavingOperand, GraphIntegerBinary, GraphIntegerError,
     GraphIntegerErrorKind, GraphSymbol, GraphSymbolKind, PreparedGraphSetText, PreparedGraphText,
 };
 use fgdb_delta_types::{LabelId, LimbLimit, PropertyKeyId, RelationId, ZSet, ZWeight};
@@ -2835,6 +2836,295 @@ fn grouped_summary_oracle(
         }
     }
     output
+}
+
+fn grouped_having_summary(optional: bool, expression: bool) -> PreparedGraphSet {
+    let SetNode::Apply {
+        left,
+        mut right,
+        imports,
+        ..
+    } = grouped_filtered_summary(optional, 0).node
+    else {
+        unreachable!()
+    };
+    let SetNode::Aggregate(summary) = &mut right.node else {
+        unreachable!()
+    };
+    **summary = if expression {
+        let degree = GraphIntegerExpression::prepare(&[
+            GraphIntegerOp::Column(2),
+            GraphIntegerOp::Literal(Some(0)),
+            GraphIntegerOp::Binary(GraphIntegerBinary::Add),
+        ])
+        .unwrap();
+        summary
+            .as_ref()
+            .clone()
+            .with_having_expression(
+                &GraphHavingExpression::prepare(&[
+                    GraphHavingOp::IsNull {
+                        operand: GraphHavingOperand::Column(GraphAggregateColumn::GroupKey(0)),
+                        is_null: false,
+                    },
+                    GraphHavingOp::In {
+                        value: GraphHavingOperand::Column(GraphAggregateColumn::GroupKey(1)),
+                        list: GraphHavingOperand::Expression {
+                            value: std::sync::Arc::new(GraphSetValue::List(vec![
+                                GraphSetValue::Value(vertex(9)),
+                                GraphSetValue::Value(vertex(0)),
+                                GraphSetValue::Value(scalar(None)),
+                            ])),
+                            column: 1,
+                        },
+                    },
+                    GraphHavingOp::And,
+                    GraphHavingOp::Compare {
+                        left: GraphHavingOperand::Expression {
+                            value: std::sync::Arc::new(GraphSetValue::Integer(degree)),
+                            column: 2,
+                        },
+                        comparison: IntegerComparison::Greater,
+                        right: GraphHavingOperand::Integer(3),
+                    },
+                    GraphHavingOp::And,
+                ])
+                .unwrap(),
+            )
+            .unwrap()
+    } else {
+        summary
+            .as_ref()
+            .clone()
+            .with_result_clauses(
+                &[
+                    GraphAggregateFilter {
+                        column: GraphAggregateColumn::GroupKey(0),
+                        test: GraphAggregateTest::IsNotNull,
+                    },
+                    GraphAggregateFilter {
+                        column: GraphAggregateColumn::GroupKey(1),
+                        test: GraphAggregateTest::IsNotNull,
+                    },
+                    GraphAggregateFilter {
+                        column: GraphAggregateColumn::Aggregate(0),
+                        test: GraphAggregateTest::Integer {
+                            comparison: IntegerComparison::Greater,
+                            value: 3,
+                        },
+                    },
+                ],
+                &[],
+            )
+            .unwrap()
+    };
+    if optional {
+        (*left).optional_apply(*right, imports).unwrap()
+    } else {
+        (*left).apply(*right, imports).unwrap()
+    }
+}
+
+fn grouped_having_oracle(
+    left: &ZSet<GraphValueRow>,
+    right: &ZSet<GraphValueRow>,
+    optional: bool,
+) -> Bag {
+    let mut selected = grouped_summary_oracle(left, right, false, 0);
+    selected.retain(|row, _| {
+        let values = row.values();
+        !values[3].is_null()
+            && !values[4].is_null()
+            && matches!(values[5], GraphValue::Scalar(CanonicalScalar::Int(count)) if count > 3)
+    });
+    if optional {
+        for (outer, weight) in left.iter() {
+            if !selected
+                .keys()
+                .any(|row| row.values().get(..3) == Some(outer.values()))
+            {
+                let mut values = outer.values().to_vec();
+                values.extend(vec![scalar(None); 7]);
+                selected.insert(row(values), weight.to_i128().unwrap());
+            }
+        }
+    }
+    selected
+}
+
+#[test]
+fn grouped_having_matches_weighted_threshold_crossings_and_null_invocations() {
+    for optional in [false, true] {
+        for expression in [false, true] {
+            let query = grouped_having_summary(optional, expression);
+            for before in 0..16 {
+                for after in 0..16 {
+                    let old_left = filtered_left(before & 3);
+                    let old_right = filtered_right(before >> 2);
+                    let next_left = filtered_left(after & 3);
+                    let next_right = filtered_right(after >> 2);
+                    let old = grouped_having_oracle(&old_left, &old_right, optional);
+                    let next = grouped_having_oracle(&next_left, &next_right, optional);
+                    let mut circuit = FilteredCircuit::new(&query);
+                    circuit.tick(&old_left, &old_right).unwrap();
+                    assert_eq!(plain(circuit.rows()), old);
+                    let delta = circuit
+                        .tick(
+                            &difference(&next_left, &old_left),
+                            &difference(&next_right, &old_right),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        plain(circuit.rows()),
+                        next,
+                        "optional {optional}, expression {expression}, {before}->{after}"
+                    );
+                    assert_eq!(
+                        delta,
+                        bag(next
+                            .into_iter()
+                            .chain(old.into_iter().map(|(row, weight)| (row, -weight)))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_having_rejects_wide_sums_before_conversion_then_recovers_on_retraction() {
+    let SetNode::Apply {
+        left,
+        mut right,
+        imports,
+        ..
+    } = grouped_filtered_summary(true, 0).node
+    else {
+        unreachable!()
+    };
+    let SetNode::Aggregate(summary) = &mut right.node else {
+        unreachable!()
+    };
+    **summary = summary
+        .as_ref()
+        .clone()
+        .with_having_expression(
+            &GraphHavingExpression::prepare(&[GraphHavingOp::Compare {
+                left: GraphHavingOperand::Expression {
+                    value: std::sync::Arc::new(GraphSetValue::Integer(
+                        GraphIntegerExpression::prepare(&[
+                            GraphIntegerOp::Column(5),
+                            GraphIntegerOp::Literal(Some(0)),
+                            GraphIntegerOp::Binary(GraphIntegerBinary::Add),
+                        ])
+                        .unwrap(),
+                    )),
+                    column: 5,
+                },
+                comparison: IntegerComparison::LessOrEqual,
+                right: GraphHavingOperand::Integer(i128::from(i64::MAX)),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    let query = (*left).optional_apply(*right, imports).unwrap();
+    let left = bag([(row(vec![scalar(Some(3)), vertex(1), vertex(8)]), 2)]);
+    let wide = bag([(
+        row(vec![vertex(101), vertex(9)]),
+        i128::from(i64::MAX) / 3 + 1,
+    )]);
+    let mut circuit = FilteredCircuit::new(&query);
+    circuit.tick(&left, &wide).unwrap();
+    let mut absent = vec![scalar(Some(3)), vertex(1), vertex(8)];
+    absent.extend(vec![scalar(None); 7]);
+    assert_eq!(plain(circuit.rows()), BTreeMap::from([(row(absent), 2)]));
+    let small = bag([(row(vec![vertex(101), vertex(9)]), 1)]);
+    circuit
+        .tick(&ZSet::new(), &difference(&small, &wide))
+        .unwrap();
+    assert_eq!(
+        plain(circuit.rows()),
+        grouped_summary_oracle(&left, &small, true, 0)
+    );
+    circuit
+        .tick(&ZSet::new(), &difference(&wide, &small))
+        .unwrap();
+    assert!(
+        circuit
+            .rows()
+            .iter()
+            .all(|(row, _)| row.values()[3..].iter().all(GraphValue::is_null))
+    );
+}
+
+#[test]
+fn grouped_having_definition_refusals_preserve_original_and_global_having_stays_explicit() {
+    let query = grouped_having_summary(true, true);
+    let original = query.canonical_bytes();
+    let mut events = Vec::new();
+    query
+        .incremental_filtered_aggregate_with_control(&mut |event| {
+            events.push(event);
+            Ok::<_, usize>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, GlaExecutionEvent::ScratchEntry))
+    );
+    for stop in 1..=events.len() {
+        let mut seen = 0;
+        assert!(matches!(
+            query.incremental_filtered_aggregate_with_control(&mut |_| {
+                seen += 1;
+                if seen == stop { Err(stop) } else { Ok(()) }
+            }),
+            Err(at) if at == stop
+        ));
+        assert_eq!(seen, stop);
+        assert_eq!(query.canonical_bytes(), original);
+    }
+    let SetNode::Apply {
+        left,
+        mut right,
+        imports,
+        ..
+    } = filtered_count(0).node
+    else {
+        unreachable!()
+    };
+    let SetNode::Aggregate(summary) = &mut right.node else {
+        unreachable!()
+    };
+    **summary = summary
+        .as_ref()
+        .clone()
+        .with_result_clauses(
+            &[GraphAggregateFilter {
+                column: GraphAggregateColumn::Aggregate(0),
+                test: GraphAggregateTest::Integer {
+                    comparison: IntegerComparison::Greater,
+                    value: 0,
+                },
+            }],
+            &[],
+        )
+        .unwrap();
+    let query = (*left).optional_apply(*right, imports).unwrap();
+    assert!(
+        query
+            .incremental_filtered_aggregate_with_control(&mut allow)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        query
+            .incremental_apply_count_with_control(&mut allow)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

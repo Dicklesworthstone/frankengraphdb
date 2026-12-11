@@ -657,6 +657,142 @@ fn grouped_witnesses_preserve_public_quotas_and_failed_registration_atomicity() 
     assert!(report.lab_test_passed(), "{report:?}");
 }
 
+#[test]
+fn grouped_having_calls_track_thresholds_null_keys_and_optional_absence() {
+    let ((), report) = run_async_under_lab(0x6861_7667, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0x73)).await.unwrap();
+        db.write(&commit, seed()).await.unwrap();
+        let mut queries = Vec::new();
+        for optional in [false, true] {
+            for computed in [false, true] {
+                let call = if optional { "OPTIONAL CALL" } else { "CALL" };
+                let having = if computed {
+                    "category IS NOT NULL AND bucket IN [1,2] AND degree+0>1"
+                } else {
+                    "degree>1"
+                };
+                let text = format!(
+                    "MATCH (a:L) UNWIND [7,7] AS token WITH a,token,a.p AS value \
+                     {call} (a,value) {{ MATCH (a)-[:R]->(b:M) \
+                     RETURN value AS category,id(b)%3 AS bucket,count(*) AS degree,\
+                     sum(id(b)) AS total,min(b) AS smallest HAVING {having} }} \
+                     RETURN a,category,bucket,degree,total,smallest"
+                );
+                let query = bind(&text);
+                let handle = db
+                    .register_standing_native(&cx, &text, &GqlParameters::new(), symbols, policy())
+                    .unwrap();
+                let expected = grouped_call_bag(
+                    &[1, 3, 5],
+                    &[(1, Some(10), 2, 2, 4, 2), (3, Some(10), 1, 1, 4, 4)],
+                    optional,
+                    true,
+                );
+                check(&db, &cx, &text, &query, &handle, &expected, policy());
+                queries.push((text, query, handle, optional, computed, expected));
+            }
+        }
+        let before = saved(&db.standing_queries);
+        for (text, _, handle, _, _, _) in &queries {
+            for refused in [
+                GqlQueryPolicy::new(1_000, 100, 0, 50_000_000),
+                GqlQueryPolicy::new(1_000, 100, 50_000_000, 0),
+                GqlQueryPolicy::new(1_000, 0, 50_000_000, 50_000_000),
+            ] {
+                assert!(
+                    db.register_standing_native(&cx, text, &GqlParameters::new(), symbols, refused)
+                        .is_err()
+                );
+                assert_eq!(saved(&db.standing_queries), before);
+                assert!(db.rebuild_standing_query(&cx, handle, refused).is_err());
+                assert_eq!(saved(&db.standing_queries), before);
+            }
+        }
+        for phase in 0..8 {
+            let from = db.frontier().unwrap();
+            let mut change = WriteBatch::new(R);
+            match phase {
+                0 => {
+                    change.add_edge(EId(15), VId(1), VId(4), vec![]);
+                    change.add_edge(EId(16), VId(3), VId(4), vec![]);
+                }
+                1 => change.set_vertex_property(VId(1), P, None),
+                2 => change.delete_edge(EId(11)),
+                3 => change.delete_edge(EId(16)),
+                4 => change.add_edge(EId(17), VId(1), VId(2), vec![]),
+                5 => change.set_vertex_property(VId(1), P, Some(CanonicalScalar::Int(20))),
+                6 => change.set_vertex_label(VId(4), M, false),
+                7 => change.set_vertex_label(VId(5), L, false),
+                _ => unreachable!(),
+            };
+            db.write(&commit, change).await.unwrap();
+            // Literal groups describe edge occurrences, independently of the
+            // incremental aggregate and HAVING evaluators under test.
+            let groups = match phase {
+                0 => vec![
+                    (1, Some(10), 2, 2, 4, 2),
+                    (1, Some(10), 1, 1, 4, 4),
+                    (3, Some(10), 1, 2, 8, 4),
+                ],
+                1 => vec![
+                    (1, None, 2, 2, 4, 2),
+                    (1, None, 1, 1, 4, 4),
+                    (3, Some(10), 1, 2, 8, 4),
+                ],
+                2 => vec![
+                    (1, None, 2, 1, 2, 2),
+                    (1, None, 1, 1, 4, 4),
+                    (3, Some(10), 1, 2, 8, 4),
+                ],
+                3 => vec![
+                    (1, None, 2, 1, 2, 2),
+                    (1, None, 1, 1, 4, 4),
+                    (3, Some(10), 1, 1, 4, 4),
+                ],
+                4 => vec![
+                    (1, None, 2, 2, 4, 2),
+                    (1, None, 1, 1, 4, 4),
+                    (3, Some(10), 1, 1, 4, 4),
+                ],
+                5 => vec![
+                    (1, Some(20), 2, 2, 4, 2),
+                    (1, Some(20), 1, 1, 4, 4),
+                    (3, Some(10), 1, 1, 4, 4),
+                ],
+                6 | 7 => vec![(1, Some(20), 2, 2, 4, 2)],
+                _ => unreachable!(),
+            };
+            let owners: &[u128] = if phase == 7 { &[1, 3] } else { &[1, 3, 5] };
+            for (text, query, handle, optional, computed, expected) in &mut queries {
+                let visible: Vec<_> = groups
+                    .iter()
+                    .copied()
+                    .filter(|group| !*computed || group.1.is_some())
+                    .collect();
+                let next = grouped_call_bag(owners, &visible, *optional, true);
+                check(&db, &cx, text, query, handle, &next, policy());
+                check_delta(&db, &cx, handle, from, expected, &next);
+                *expected = next;
+            }
+        }
+        for (text, query, handle, _, _, expected) in &queries {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+            check(&db, &cx, text, query, handle, expected, policy());
+        }
+        super::tests::check_first_tick_after_rebuild(
+            &mut db,
+            &cx,
+            &commit,
+            queries.iter().map(|entry| &entry.2),
+        )
+        .await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 fn policy() -> GqlQueryPolicy {
     GqlQueryPolicy::new(100_000, 100_000, 50_000_000, 50_000_000)
 }

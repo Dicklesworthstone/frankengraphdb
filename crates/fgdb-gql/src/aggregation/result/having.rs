@@ -147,6 +147,9 @@ impl core::error::Error for GraphHavingError {}
 #[derive(Clone, PartialEq, Eq)]
 pub struct GraphHavingExpression {
     program: Arc<[GraphHavingOp]>,
+    // Maintained correlated groups prepend a private invocation identity.
+    // Keep the checked program in its original key/aggregate coordinate space.
+    key_prefix: usize,
 }
 impl core::fmt::Debug for GraphHavingExpression {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -162,6 +165,27 @@ impl core::fmt::Debug for GraphHavingExpression {
 pub(super) trait GroupCells<'a>: Copy {
     fn cell(self, column: GraphAggregateColumn) -> Cell<'a>;
     fn schema(self) -> (usize, usize);
+}
+
+#[derive(Clone, Copy)]
+struct HavingGroup<G> {
+    group: G,
+    key_prefix: usize,
+}
+impl<'a, G: GroupCells<'a>> GroupCells<'a> for HavingGroup<G> {
+    fn cell(self, column: GraphAggregateColumn) -> Cell<'a> {
+        self.group.cell(match column {
+            GraphAggregateColumn::GroupKey(at) => {
+                GraphAggregateColumn::GroupKey(self.key_prefix + at)
+            }
+            column => column,
+        })
+    }
+    fn schema(self) -> (usize, usize) {
+        let (keys, aggregates) = self.group.schema();
+        // validate_columns checks the prefix before a definition can execute.
+        (keys - self.key_prefix, aggregates)
+    }
 }
 impl<'g, 'a: 'g> GroupCells<'g> for Group<'g, 'a> {
     fn cell(self, column: GraphAggregateColumn) -> Cell<'g> {
@@ -295,6 +319,18 @@ impl GraphHavingExpression {
             .collect::<Vec<_>>();
         Ok(Self {
             program: normalized.into(),
+            key_prefix: 0,
+        })
+    }
+
+    /// Hide newly prepended private keys from the original checked program.
+    /// Both direct operands and nested scalar/alias expressions retain their
+    /// original coordinates. The group adapter borrows exact aggregate cells;
+    /// it never materializes or narrows them to an ordinary value row.
+    pub(crate) fn with_group_key_prefix(&self, prefix: usize) -> Option<Self> {
+        Some(Self {
+            program: Arc::clone(&self.program),
+            key_prefix: self.key_prefix.checked_add(prefix)?,
         })
     }
 
@@ -304,6 +340,16 @@ impl GraphHavingExpression {
         aggregates: usize,
         types: Option<&[crate::GraphSetColumnType]>,
     ) -> Result<(), GraphHavingError> {
+        let keys = keys
+            .checked_sub(self.key_prefix)
+            .ok_or(GraphHavingError::ExpressionInputSchema)?;
+        let types = types
+            .map(|types| {
+                types
+                    .get(self.key_prefix..)
+                    .ok_or(GraphHavingError::ExpressionInputSchema)
+            })
+            .transpose()?;
         let validate = |operand: &GraphHavingOperand| {
             if let GraphHavingOperand::Column(column) = operand {
                 let valid = match column {
@@ -460,6 +506,10 @@ impl GraphHavingExpression {
             GlaExecutionEvent,
         ) -> Result<(), GqlQueryError<GraphAggregateError<E>, C>>,
     ) -> Result<bool, GqlQueryError<GraphAggregateError<E>, C>> {
+        let group = HavingGroup {
+            group,
+            key_prefix: self.key_prefix,
+        };
         let (keys, aggregates) = group.schema();
         let mut stack = [None::<bool>; MAX_AGGREGATE_FILTERS];
         let mut depth = 0;
@@ -558,6 +608,12 @@ impl GraphHavingExpression {
     }
 
     pub(crate) fn append_transcript(&self, bytes: &mut Vec<u8>) {
+        if self.key_prefix != 0 {
+            // Preserve existing unprefixed identities while binding the
+            // private frame of a reconstructed maintained definition.
+            bytes.extend_from_slice(b"fgdb:aggregate-having-expression:key-prefix:v1\0");
+            bytes.extend_from_slice(&(self.key_prefix as u64).to_be_bytes());
+        }
         bytes.extend_from_slice(b"fgdb:aggregate-having-expression:v1\0");
         bytes.extend_from_slice(&(self.program.len() as u64).to_be_bytes());
         for op in self.program.iter() {
@@ -986,6 +1042,149 @@ mod tests {
             count,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn private_key_prefix_keeps_nested_expressions_and_exact_cells_in_original_frame() {
+        use crate::{GraphSetColumnType, GraphSetValue};
+
+        let program = expression(&[
+            cmp(Arg::Column(K(0)), IntegerComparison::Equal, Arg::Integer(7)),
+            Op::IsNull {
+                operand: Arg::Column(K(1)),
+                is_null: true,
+            },
+            Op::And,
+            Op::In {
+                value: Arg::Expression {
+                    value: Arc::new(GraphSetValue::Column(0)),
+                    column: 0,
+                },
+                list: Arg::Expression {
+                    value: Arc::new(GraphSetValue::Let {
+                        values: vec![GraphSetValue::Column(0)],
+                        body: Box::new(GraphSetValue::List(vec![
+                            GraphSetValue::Local(0),
+                            GraphSetValue::Value(GraphValue::Scalar(CanonicalScalar::Null)),
+                        ])),
+                    }),
+                    column: 0,
+                },
+            },
+            Op::And,
+            cmp(
+                Arg::Column(A(0)),
+                IntegerComparison::Greater,
+                Arg::Integer(i128::from(i64::MAX)),
+            ),
+            Op::And,
+            cmp(
+                Arg::ResolvedExpression {
+                    inputs: vec![GraphSetValue::Column(3), GraphSetValue::Column(0)].into(),
+                    value: Arc::new(GraphSetValue::Column(0)),
+                    column: 3,
+                },
+                IntegerComparison::Greater,
+                Arg::Integer(3),
+            ),
+            Op::And,
+        ]);
+        let row = GraphAggregateRow {
+            keys: vec![
+                GraphValue::Scalar(CanonicalScalar::Int(7)),
+                GraphValue::Scalar(CanonicalScalar::Null),
+            ]
+            .into_boxed_slice(),
+            values: vec![
+                GraphAggregateValue::Integer(i128::from(i64::MAX) + 1),
+                GraphAggregateValue::Average(GraphExactAverage::new(7, 2).unwrap()),
+            ]
+            .into_boxed_slice(),
+        };
+        let mut keys = vec![
+            GraphValue::Vertex(VId(101)),
+            GraphValue::Scalar(CanonicalScalar::Int(-99)),
+        ];
+        keys.extend(row.keys.iter().cloned());
+        let prefixed = GraphAggregateRow {
+            keys: keys.into_boxed_slice(),
+            values: row.values.clone(),
+        };
+        let shifted = program.with_group_key_prefix(2).unwrap();
+        assert!(Arc::ptr_eq(&program.program, &shifted.program));
+        program
+            .validate_columns(2, 2, Some(&[GraphSetColumnType::Scalar; 4]))
+            .unwrap();
+        shifted
+            .validate_columns(
+                4,
+                2,
+                Some(&[
+                    GraphSetColumnType::Vertex,
+                    GraphSetColumnType::Scalar,
+                    GraphSetColumnType::Scalar,
+                    GraphSetColumnType::Scalar,
+                    GraphSetColumnType::Scalar,
+                    GraphSetColumnType::Scalar,
+                ]),
+            )
+            .unwrap();
+        for (expression, row) in [(&program, &row), (&shifted, &prefixed)] {
+            assert!(
+                expression
+                    .evaluate(MaintainedGroup(row), &mut |_| {
+                        Ok::<_, GqlQueryError<GraphAggregateError<()>, ()>>(())
+                    })
+                    .unwrap()
+            );
+        }
+        let key_value = CanonicalScalar::Int(7);
+        let private_value = CanonicalScalar::Int(-99);
+        let keys = [
+            ValueRef::Vertex(VId(101)),
+            ValueRef::Scalar(&private_value),
+            ValueRef::Scalar(&key_value),
+            ValueRef::Scalar(&CanonicalScalar::Null),
+        ];
+        let state = [
+            Accumulator::Sum {
+                value: i128::from(i64::MAX) + 1,
+                present: true,
+            },
+            Accumulator::Count(4),
+        ];
+        for (expression, keys) in [(&program, &keys[2..]), (&shifted, &keys[..])] {
+            assert!(
+                expression
+                    .evaluate(Group { key: keys, state: &state }, &mut |_| {
+                        Ok::<_, GqlQueryError<GraphAggregateError<()>, ()>>(())
+                    })
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            shifted.validate_columns(1, 2, None),
+            Err(GraphHavingError::ExpressionInputSchema)
+        );
+        assert!(
+            program
+                .with_group_key_prefix(usize::MAX)
+                .unwrap()
+                .with_group_key_prefix(1)
+                .is_none()
+        );
+        let mut original_bytes = Vec::new();
+        program.append_transcript(&mut original_bytes);
+        let mut unchanged_bytes = Vec::new();
+        program
+            .with_group_key_prefix(0)
+            .unwrap()
+            .append_transcript(&mut unchanged_bytes);
+        assert_eq!(original_bytes, unchanged_bytes);
+        let mut shifted_bytes = Vec::new();
+        shifted.append_transcript(&mut shifted_bytes);
+        assert_ne!(original_bytes, shifted_bytes);
+        assert!(shifted_bytes.ends_with(&original_bytes));
     }
 
     #[test]

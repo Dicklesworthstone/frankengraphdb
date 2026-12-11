@@ -6,8 +6,8 @@ use crate::algebra::{BindingSlot, GlaPlan, GraphValueOrder, GraphValueRow, Prepa
 use crate::row_aggregate::definition::GroupDefinition;
 use crate::row_window::RowWindowSpec;
 use crate::{
-    GraphAggregate, GraphAggregateFunction, GraphIntegerExpression, GraphIntegerOp,
-    PreparedGraphSetAggregate,
+    GraphAggregate, GraphAggregateColumn, GraphAggregateFilter, GraphAggregateFunction,
+    GraphIntegerExpression, GraphIntegerOp, PreparedGraphSetAggregate,
 };
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -113,8 +113,11 @@ fn aggregate_summary<'a, E>(
             aggregate_summary(input, terminal, control)
         }
         SetNode::Aggregate(summary) => {
-            if !summary.having().is_empty()
-                || summary.having_expression().is_some()
+            // Global completion currently synthesizes the empty result after
+            // grouping. It cannot distinguish an absent group from one removed
+            // by HAVING, so only original nonempty grouping schemas admit it.
+            if (summary.group_key_columns().is_empty()
+                && (!summary.having().is_empty() || summary.having_expression().is_some()))
                 || summary.has_incremental_output_transform()
                 || summary.has_computed_ordering()
                 || summary.incremental_result_window() != (0, None)
@@ -560,7 +563,10 @@ impl PreparedGraphSet {
     /// Optional Apply preserves a filtered invocation as NULL exports; it does
     /// not evaluate the tail again on that fabricated row. An unfiltered empty
     /// global COUNT remains zero, including under Optional Apply.
-    /// AVG and extrema retain their native output domains.
+    /// AVG and extrema retain their native output domains. A grouped body's
+    /// internal HAVING uses the native exact-domain group evaluator before
+    /// scalar output conversion. Private invocation keys are hidden from its
+    /// original keys, aggregate operands and nested post-group expressions.
     ///
     /// One terminal finite page may follow the complete post-group tail. Its
     /// exact invocation key partitions the existing weighted row window;
@@ -569,8 +575,8 @@ impl PreparedGraphSet {
     /// page, so SKIP can remove a zero COUNT or empty COLLECT before Optional
     /// null extension. Ordering the completed summaries does not relax the
     /// collection input's separate occurrence-order proof.
-    /// Intermediate or nested pages, other unbounded ordering, internal exact-domain
-    /// HAVING/output transforms,
+    /// Intermediate or nested pages, other unbounded ordering, global aggregate
+    /// HAVING, internal output transforms,
     /// unsupported key domains and reader/ordinal effects retain their refusal.
     /// The optimized existing source-restriction recipe remains preferred.
     pub fn incremental_filtered_aggregate_with_control<E>(
@@ -911,6 +917,42 @@ impl PreparedGraphSet {
         else {
             return Ok(None);
         };
+        // Preserve exact-domain HAVING at its native group boundary. The
+        // added invocation keys are not user grouping keys, and converting
+        // sums/averages first could overflow or round a rejected group.
+        let mut group = *group;
+        if let Some(expression) = summary.having_expression() {
+            charge(1, control)?;
+            let Some(expression) = expression.with_group_key_prefix(key_width) else {
+                return Ok(None);
+            };
+            let Ok(filtered) = group.with_having_expression(&expression) else {
+                return Ok(None);
+            };
+            group = filtered;
+        } else if !summary.having().is_empty() {
+            let mut having = Vec::new();
+            for filter in summary.having() {
+                charge(1, control)?;
+                let column = match filter.column {
+                    GraphAggregateColumn::GroupKey(column) => {
+                        let Some(column) = key_width.checked_add(column) else {
+                            return Ok(None);
+                        };
+                        GraphAggregateColumn::GroupKey(column)
+                    }
+                    column => column,
+                };
+                having.push(GraphAggregateFilter {
+                    column,
+                    test: filter.test,
+                });
+            }
+            let Ok(filtered) = group.with_result_clauses(&having, &[]) else {
+                return Ok(None);
+            };
+            group = filtered;
+        }
         // Only an empty GLOBAL aggregate has one row for each active invocation.
         // A grouped aggregate's last retraction removes its group. Complete
         // globally with Left, or retain only existing groups with Inner, before
@@ -1068,7 +1110,7 @@ impl PreparedGraphSet {
             arguments,
             join,
             body,
-            group: *group,
+            group,
             group_columns,
             group_types,
             invocations,
