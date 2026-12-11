@@ -3,8 +3,8 @@
 //! Serializes the committed edge-identity arrangement (`CommittedEdgeInput`)
 //! together with the materialized directed closure pairs `(VId, VId)` without
 //! `serde` (`Doctrine #1, #7`). Decoding validates coordinate bindings,
-//! strictly ordered keys, positive edge support, and closure boundary
-//! consistency under caller `ZSetEvent` admission before returning both the
+//! strictly ordered keys, positive edge support, and exact closure consistency
+//! under caller `ZSetEvent` admission before returning both the
 //! restored `CommittedReachability` and its canonical `ZSet<(VId, VId)>` rows.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -387,22 +387,8 @@ impl CommittedReachability {
             rows.accumulate(pair, ZWeight::ONE, limbs, control)?;
         }
 
-        for (&src, dsts) in &outgoing {
-            let Some(reach_row) = reachable.get(&src) else {
-                return Err(ReachabilityCheckpointError::Malformed(
-                    "direct edge missing from closure",
-                ));
-            };
-            for dst in dsts {
-                if !reach_row.contains(dst) {
-                    return Err(ReachabilityCheckpointError::Malformed(
-                        "direct edge missing from closure",
-                    ));
-                }
-            }
-        }
-
         cur.finish()?;
+        validate_closure(&outgoing, &incoming, &reachable, control)?;
         let committed = Self {
             input: CommittedEdgeInput {
                 graph,
@@ -422,6 +408,148 @@ impl CommittedReachability {
         };
         Ok((committed, rows))
     }
+}
+
+/// Check the saved relation without constructing another all-pairs closure.
+/// Edge inclusions prove that every real nonempty path is present. They also
+/// force equal closure rows inside each strongly connected component. The
+/// reverse DFS then checks one such row against actual component exits: every
+/// external destination must be supported by a direct exit or its saved row.
+/// The component graph is acyclic, so this support cannot justify a phantom
+/// destination by referring around a cycle. Singleton self pairs additionally
+/// require a real self-loop. Together these checks prove the least closure.
+///
+/// Only O(V) DFS/component entries supplement the decoded arrangements. Each
+/// adjacency and closure probe is admitted, including the O(V*E) worst-case
+/// number of indexed membership probes. BTree lookups retain their logarithmic
+/// cost; no authoritative graph scan or replacement closure is needed.
+fn validate_closure<E>(
+    outgoing: &BTreeMap<VId, BTreeSet<VId>>,
+    incoming: &BTreeMap<VId, BTreeSet<VId>>,
+    reachable: &BTreeMap<VId, BTreeSet<VId>>,
+    control: &mut impl FnMut(ZSetEvent) -> Result<(), E>,
+) -> Result<(), ReachabilityCheckpointError<E>> {
+    for (&source, destinations) in outgoing {
+        event(control, ZSetEvent::Work)?;
+        let Some(row) = reachable.get(&source) else {
+            return Err(ReachabilityCheckpointError::Malformed(
+                "direct edge missing from closure",
+            ));
+        };
+        for destination in destinations {
+            event(control, ZSetEvent::Work)?;
+            if !row.contains(destination) {
+                return Err(ReachabilityCheckpointError::Malformed(
+                    "direct edge missing from closure",
+                ));
+            }
+            for next in reachable.get(destination).into_iter().flatten() {
+                event(control, ZSetEvent::Work)?;
+                if !row.contains(next) {
+                    return Err(ReachabilityCheckpointError::Malformed(
+                        "transitive path missing from closure",
+                    ));
+                }
+            }
+        }
+    }
+
+    // Iterative Kosaraju: the saved closure cannot determine component
+    // membership because it is precisely the untrusted derived state.
+    let mut visited = BTreeSet::new();
+    let mut finished = Vec::new();
+    for &root in outgoing.keys().chain(incoming.keys()) {
+        event(control, ZSetEvent::Work)?;
+        if visited.contains(&root) {
+            continue;
+        }
+        event(control, ZSetEvent::ScratchEntry)?;
+        visited.insert(root);
+        event(control, ZSetEvent::ScratchEntry)?;
+        let mut pending = vec![(root, outgoing.get(&root).map(|row| row.iter()))];
+        while let Some((vertex, neighbors)) = pending.last_mut() {
+            event(control, ZSetEvent::Work)?;
+            let next = neighbors.as_mut().and_then(Iterator::next).copied();
+            if let Some(next) = next {
+                if !visited.contains(&next) {
+                    event(control, ZSetEvent::ScratchEntry)?;
+                    visited.insert(next);
+                    event(control, ZSetEvent::ScratchEntry)?;
+                    pending.push((next, outgoing.get(&next).map(|row| row.iter())));
+                }
+            } else {
+                let vertex = *vertex;
+                pending.pop();
+                event(control, ZSetEvent::ScratchEntry)?;
+                finished.push(vertex);
+            }
+        }
+    }
+
+    let mut assigned = BTreeSet::new();
+    for root in finished.into_iter().rev() {
+        event(control, ZSetEvent::Work)?;
+        if assigned.contains(&root) {
+            continue;
+        }
+        event(control, ZSetEvent::ScratchEntry)?;
+        assigned.insert(root);
+        event(control, ZSetEvent::ScratchEntry)?;
+        let mut members = BTreeSet::from([root]);
+        event(control, ZSetEvent::ScratchEntry)?;
+        let mut pending = vec![root];
+        while let Some(vertex) = pending.pop() {
+            event(control, ZSetEvent::Work)?;
+            for &neighbor in incoming.get(&vertex).into_iter().flatten() {
+                event(control, ZSetEvent::Work)?;
+                if !assigned.contains(&neighbor) {
+                    event(control, ZSetEvent::ScratchEntry)?;
+                    assigned.insert(neighbor);
+                    event(control, ZSetEvent::ScratchEntry)?;
+                    members.insert(neighbor);
+                    event(control, ZSetEvent::ScratchEntry)?;
+                    pending.push(neighbor);
+                }
+            }
+        }
+
+        for destination in reachable.get(&root).into_iter().flatten() {
+            event(control, ZSetEvent::Work)?;
+            if members.contains(destination) {
+                if members.len() == 1
+                    && !outgoing.get(&root).is_some_and(|row| row.contains(&root))
+                {
+                    return Err(ReachabilityCheckpointError::Malformed(
+                        "self pair has no nonempty cycle",
+                    ));
+                }
+                continue;
+            }
+            let mut supported = false;
+            'members: for member in &members {
+                event(control, ZSetEvent::Work)?;
+                for neighbor in outgoing.get(member).into_iter().flatten() {
+                    event(control, ZSetEvent::Work)?;
+                    if !members.contains(neighbor)
+                        && (neighbor == destination
+                            || reachable
+                                .get(neighbor)
+                                .is_some_and(|row| row.contains(destination)))
+                    {
+                        supported = true;
+                        break 'members;
+                    }
+                }
+            }
+            if !supported {
+                return Err(ReachabilityCheckpointError::Malformed(
+                    "closure pair has no path support",
+                ));
+            }
+        }
+    }
+    event(control, ZSetEvent::Work)?;
+    Ok(())
 }
 
 fn add_encoded_rows<E>(
@@ -587,5 +715,249 @@ mod encoding_tests {
             Err(ReachabilityCheckpointEncodeError::SizeOverflow)
         );
         assert_eq!(add_encoded_rows::<()>(71, 0, 32), Ok(71));
+    }
+
+    /// Keep a canonical envelope and ordered edge identities, but allow arbitrary
+    /// saved closure rows. Encoding deliberately trusts its private live state;
+    /// decoding must validate the derived rows supplied by serialized bytes.
+    fn checkpoint_with_pairs(
+        edges: &[(u128, u128)],
+        pairs: &BTreeSet<(u128, u128)>,
+    ) -> Vec<u8> {
+        let mut state = fixture();
+        state.input.edges = edges
+            .iter()
+            .enumerate()
+            .map(|(index, &(source, destination))| {
+                (
+                    EId(index as u128 + 1),
+                    (RelationId(7), VId(source), VId(destination)),
+                )
+            })
+            .collect();
+        state.reachability.reachable.clear();
+        for &(source, destination) in pairs {
+            state
+                .reachability
+                .reachable
+                .entry(VId(source))
+                .or_default()
+                .insert(VId(destination));
+        }
+        state.encode_checkpoint(&mut |_| Ok::<_, ()>(())).unwrap()
+    }
+
+    fn decode_candidate(
+        bytes: &[u8],
+    ) -> Result<(CommittedReachability, ReachabilityClosure), ReachabilityCheckpointError<()>> {
+        CommittedReachability::decode_checkpoint(
+            bytes,
+            GraphId(1),
+            BranchId(2),
+            RelationId(7),
+            LimbLimit::new(4),
+            &mut |_| Ok(()),
+        )
+    }
+
+    #[test]
+    fn decoder_refuses_missing_transitive_pairs_and_unsupported_destinations() {
+        let chain = [(1, 2), (2, 3)];
+        let missing = checkpoint_with_pairs(&chain, &BTreeSet::from([(1, 2), (2, 3)]));
+        assert!(matches!(
+            decode_candidate(&missing),
+            Err(ReachabilityCheckpointError::Malformed(
+                "transitive path missing from closure"
+            ))
+        ));
+
+        let phantom = checkpoint_with_pairs(
+            &[(1, 2), (3, 4)],
+            &BTreeSet::from([(1, 2), (1, 4), (3, 4)]),
+        );
+        assert!(matches!(
+            decode_candidate(&phantom),
+            Err(ReachabilityCheckpointError::Malformed(
+                "closure pair has no path support"
+            ))
+        ));
+
+        // Vertex 2 has both incoming and outgoing edges, but no nonempty path
+        // back to itself. Endpoint checks and edge inclusions alone accept it.
+        let reflexive = checkpoint_with_pairs(
+            &chain,
+            &BTreeSet::from([(1, 2), (1, 3), (2, 2), (2, 3)]),
+        );
+        assert!(matches!(
+            decode_candidate(&reflexive),
+            Err(ReachabilityCheckpointError::Malformed(
+                "self pair has no nonempty cycle"
+            ))
+        ));
+    }
+
+    #[test]
+    fn disconnected_cycles_cannot_justify_phantom_cross_component_pairs() {
+        let edges = [(1, 2), (2, 1), (3, 4), (4, 3)];
+        let mut pairs = BTreeSet::from([
+            (1, 1),
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (3, 3),
+            (3, 4),
+            (4, 3),
+            (4, 4),
+        ]);
+        assert!(decode_candidate(&checkpoint_with_pairs(&edges, &pairs)).is_ok());
+        pairs.extend([(1, 3), (1, 4), (2, 3), (2, 4)]);
+        // Every asserted pair now has local predecessor/successor support,
+        // and all rows are transitively closed, but the two cycles are disjoint.
+        for reciprocal in [false, true] {
+            if reciprocal {
+                pairs.extend([(3, 1), (3, 2), (4, 1), (4, 2)]);
+            }
+            assert!(matches!(
+                decode_candidate(&checkpoint_with_pairs(&edges, &pairs)),
+                Err(ReachabilityCheckpointError::Malformed(
+                    "closure pair has no path support"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn decoder_accepts_component_exits_from_nonrepresentative_members() {
+        let edges = [(1, 2), (2, 1), (2, 3), (3, 4), (4, 3), (4, 5), (6, 6)];
+        let mut pairs = BTreeSet::from([(6, 6)]);
+        for source in [1, 2] {
+            for destination in [1, 2, 3, 4, 5] {
+                pairs.insert((source, destination));
+            }
+        }
+        for source in [3, 4] {
+            for destination in [3, 4, 5] {
+                pairs.insert((source, destination));
+            }
+        }
+        let bytes = checkpoint_with_pairs(&edges, &pairs);
+        let (restored, rows) = decode_candidate(&bytes).unwrap();
+        assert_eq!(
+            restored
+                .pairs()
+                .map(|(source, destination)| (source.0, destination.0))
+                .collect::<BTreeSet<_>>(),
+            pairs
+        );
+        assert_eq!(rows.len(), pairs.len());
+        assert_eq!(
+            restored.encode_checkpoint(&mut |_| Ok::<_, ()>(())).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn all_three_vertex_topologies_reject_every_single_pair_mutation() {
+        let possible: Vec<_> = (0..3)
+            .flat_map(|source| (0..3).map(move |destination| (source, destination)))
+            .collect();
+        for mask in 0..(1_u16 << possible.len()) {
+            let mut oracle = [[false; 3]; 3];
+            let mut edges = Vec::new();
+            for (bit, &(source, destination)) in possible.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    oracle[source][destination] = true;
+                    edges.push((source as u128 + 1, destination as u128 + 1));
+                }
+            }
+            // Independent Boolean Floyd-Warshall oracle: the diagonal starts
+            // false unless an actual edge supplies it, preserving one+ paths.
+            for via in 0..3 {
+                for source in 0..3 {
+                    for destination in 0..3 {
+                        oracle[source][destination] |=
+                            oracle[source][via] && oracle[via][destination];
+                    }
+                }
+            }
+            let pairs: BTreeSet<_> = possible
+                .iter()
+                .filter(|&&(source, destination)| oracle[source][destination])
+                .map(|&(source, destination)| (source as u128 + 1, destination as u128 + 1))
+                .collect();
+            let bytes = checkpoint_with_pairs(&edges, &pairs);
+            let (restored, rows) = decode_candidate(&bytes).unwrap();
+            assert_eq!(rows.len(), pairs.len(), "mask={mask}");
+            assert_eq!(
+                restored
+                    .pairs()
+                    .map(|(source, destination)| (source.0, destination.0))
+                    .collect::<BTreeSet<_>>(),
+                pairs,
+                "mask={mask}"
+            );
+            for &(source, destination) in &possible {
+                let pair = (source as u128 + 1, destination as u128 + 1);
+                let mut changed = pairs.clone();
+                if !changed.remove(&pair) {
+                    changed.insert(pair);
+                }
+                assert!(
+                    matches!(
+                        decode_candidate(&checkpoint_with_pairs(&edges, &changed)),
+                        Err(ReachabilityCheckpointError::Malformed(_))
+                    ),
+                    "mask={mask}, changed pair={pair:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_decoding_and_semantic_validation_event_can_refuse_without_publication() {
+        let state = fixture();
+        let bytes = state.encode_checkpoint(&mut |_| Ok::<_, ()>(())).unwrap();
+        let mut calls = 0;
+        let (restored, _) = CommittedReachability::decode_checkpoint(
+            &bytes,
+            GraphId(1),
+            BranchId(2),
+            RelationId(7),
+            LimbLimit::new(4),
+            &mut |_| {
+                calls += 1;
+                Ok::<_, usize>(())
+            },
+        )
+        .unwrap();
+        assert!(restored == state);
+        assert!(calls > 10);
+        for at in 1..=calls {
+            let mut visited = 0;
+            let result = CommittedReachability::decode_checkpoint(
+                &bytes,
+                GraphId(1),
+                BranchId(2),
+                RelationId(7),
+                LimbLimit::new(4),
+                &mut |_| {
+                    visited += 1;
+                    if visited == at { Err(at) } else { Ok(()) }
+                },
+            );
+            let Err(error) = result else {
+                panic!("decoder published despite refusal at event {at}");
+            };
+            assert_eq!(
+                error,
+                ReachabilityCheckpointError::from(ZSetError::Control(at))
+            );
+            assert_eq!(visited, at);
+            assert_eq!(
+                state.encode_checkpoint(&mut |_| Ok::<_, ()>(())).unwrap(),
+                bytes
+            );
+        }
+        assert!(decode_candidate(&bytes).unwrap().0 == state);
     }
 }
