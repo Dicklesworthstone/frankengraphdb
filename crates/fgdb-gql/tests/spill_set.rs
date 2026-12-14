@@ -3674,6 +3674,146 @@ mod async_elements {
             .collect()
     }
 
+    fn cold_metadata_text_rows(
+        text: &str,
+    ) -> (Vec<GraphValueRow>, Vec<(ElementId, GraphElementMetadata)>) {
+        let query = PreparedGraphSetText::prepare_with_parameter_types_and_resolver(
+            text,
+            &[],
+            &mut MetadataCatalog,
+        )
+        .unwrap_or_else(|error| panic!("{text}: {error:?}"))
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+        let plan = AsyncSpillSetPlan::compile_with_cold_element_metadata(&query).unwrap();
+        let mut rows = plan
+            .source_pattern()
+            .unwrap()
+            .plan()
+            .execute_governed_with_element_properties(
+                3,
+                [VId(1), VId(u128::MAX)],
+                [(EId(u128::MAX), VId(1), R, VId(u128::MAX))],
+                |_, _| Ok::<_, Infallible>(true),
+                |_, _| Ok::<_, Infallible>(None),
+                |_, _| Ok::<_, Infallible>(None),
+                policy(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .value;
+        let mut reader = MetadataReader::default();
+        let frames = Frames::new(usize::MAX, None);
+        for stage in plan.stages() {
+            let mut next = Vec::new();
+            for row in rows {
+                next.extend(run_source(stage, row, &mut reader, &frames, &mut |_| Ok(())).unwrap());
+            }
+            if let Some(order) = stage.order() {
+                next.sort_by(|left, right| compare(left, right, order));
+            }
+            if stage.distinct() {
+                next.dedup();
+            }
+            rows = next
+                .into_iter()
+                .skip(stage.offset() as usize)
+                .take(stage.count().map_or(usize::MAX, |count| count as usize))
+                .collect();
+        }
+        assert_eq!(reader.live.load(AtomicOrdering::SeqCst), 0, "{text}");
+        assert_eq!(frames.state.current.load(AtomicOrdering::SeqCst), 0, "{text}");
+        (rows, reader.calls)
+    }
+
+    #[test]
+    fn cold_direct_keys_reads_names_without_materializing_property_maps() {
+        let keys = GraphValue::List(
+            vec![GraphValue::Scalar(
+                CanonicalScalar::ucs_basic_text("p").unwrap(),
+            )]
+            .into_boxed_slice(),
+        );
+        let vertex_calls = vec![
+            (ElementId::Vertex(VId(1)), GraphElementMetadata::Keys),
+            (ElementId::Vertex(VId(u128::MAX)), GraphElementMetadata::Keys),
+        ];
+        for (text, expected, calls) in [
+            (
+                "MATCH (n) RETURN keys(n) AS names",
+                vec![row(vec![keys.clone()]), row(vec![keys.clone()])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN keys(r) AS names",
+                vec![row(vec![keys.clone()])],
+                vec![(ElementId::Edge(EId(u128::MAX)), GraphElementMetadata::Keys)],
+            ),
+            (
+                "MATCH (n) RETURN DISTINCT keys(n) AS names",
+                vec![row(vec![keys.clone()])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (n) RETURN keys(n) AS names ORDER BY n DESC SKIP 1 LIMIT 1",
+                vec![row(vec![keys.clone()])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (n) RETURN keys(n) AS names LIMIT 0",
+                Vec::new(),
+                vertex_calls,
+            ),
+        ] {
+            let (actual, actual_calls) = cold_metadata_text_rows(text);
+            assert_eq!(actual, expected, "{text}");
+            assert_eq!(actual_calls, calls, "{text}");
+        }
+    }
+
+    #[test]
+    fn cold_direct_keys_retains_full_map_consumers_and_prior_pages() {
+        let keys = GraphValue::List(
+            vec![GraphValue::Scalar(
+                CanonicalScalar::ucs_basic_text("p").unwrap(),
+            )]
+            .into_boxed_slice(),
+        );
+        let properties = |value| GraphValue::map(vec![("p".into(), scalar(value))]).unwrap();
+        for (text, expected) in [
+            (
+                "MATCH (n) RETURN keys(n) AS names, properties(n) AS fields",
+                vec![
+                    row(vec![keys.clone(), properties(2)]),
+                    row(vec![keys.clone(), properties(7)]),
+                ],
+            ),
+            (
+                "MATCH (n) RETURN keys(properties(n)) AS names",
+                vec![row(vec![keys.clone()]), row(vec![keys.clone()])],
+            ),
+            (
+                "MATCH (n) WITH n, properties(n) AS fields ORDER BY fields DESC LIMIT 1 \
+                 RETURN n, keys(fields) AS names",
+                vec![row(vec![GraphValue::Vertex(VId(u128::MAX)), keys.clone()])],
+            ),
+        ] {
+            let (actual, calls) = cold_metadata_text_rows(text);
+            assert_eq!(actual, expected, "{text}");
+            assert_eq!(
+                calls,
+                vec![
+                    (ElementId::Vertex(VId(1)), GraphElementMetadata::Properties),
+                    (
+                        ElementId::Vertex(VId(u128::MAX)),
+                        GraphElementMetadata::Properties,
+                    ),
+                ],
+                "{text}"
+            );
+        }
+    }
+
     #[test]
     fn cold_leaf_metadata_uses_governed_stages_before_its_hidden_page() {
         let pattern = PreparedGraphText::prepare_with_resolver(

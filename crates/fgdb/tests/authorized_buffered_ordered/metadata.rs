@@ -992,6 +992,150 @@ fn cold_keys_keep_large_property_values_out_of_the_bounded_output_row() {
 }
 
 #[test]
+fn cold_direct_keys_keep_large_values_out_of_vertex_and_edge_rows() {
+    let ((), report) = run_async_under_lab(0xa8_0235, |root| async move {
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let commit = contexts.commit();
+        let cx = contexts.query();
+        let (vfs, mut db, _, _) = fixture(&commit, false).await;
+        let value = CanonicalPropertyValue::List(
+            CanonicalList::try_new(vec![CanonicalScalar::Int(7).into(); 200]).unwrap(),
+        );
+        assert!(value.canonical_encoded_len().unwrap() < 16 * 1024);
+        let mut edit = WriteBatch::new(R);
+        edit.set_vertex_property_value(VId(1), P, Some(value.clone()));
+        edit.set_edge_property_value(EId(101), P, Some(value));
+        let at = db.write(&commit, edit).await.unwrap();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(200, 8), 100).unwrap();
+        let pool = memory();
+        let (scratch, _) = file(&cx, &pool).await;
+        let (destination, _) = file(&cx, &pool).await;
+        let (auxiliary, _) = file(&cx, &pool).await;
+        let mut bounded = limits();
+        bounded.max_row_bytes = 512;
+        let mut ordered = Database::open_buffered_publication_with_vfs(
+            &commit,
+            vfs.clone(),
+            vfs.memory.database_dir(),
+            keys(),
+            pool.clone(),
+            cold_limits(),
+        )
+        .await
+        .unwrap()
+        .into_authorized_ordered_read_session(
+            &commit,
+            &cx,
+            &authority,
+            &token,
+            "main",
+            at,
+            policy(8),
+            || 100,
+            scratch,
+            destination,
+            auxiliary,
+            bounded,
+        )
+        .await
+        .unwrap();
+        let args = GqlParameters::new();
+
+        // A direct bare keys() must use the names-only reader just like the
+        // carried-identity spelling. The 200 values cannot fit this row bound;
+        // their single property name can. Final ordering, DISTINCT and pages
+        // belong to the completed key lists, not the discarded property maps.
+        for (text, copies) in [
+            ("MATCH (n:L) RETURN keys(n) AS names", 5),
+            ("MATCH (n:L) RETURN DISTINCT keys(n) AS names", 1),
+            ("MATCH (n:L) RETURN keys(n) AS names ORDER BY n LIMIT 1", 1),
+            ("MATCH (n:L) RETURN keys(n) AS names LIMIT 0", 0),
+            ("MATCH (a)-[r:R]->(b) RETURN keys(r) AS names", 3),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN keys(r) AS names ORDER BY r LIMIT 1",
+                1,
+            ),
+        ] {
+            let prepared = ordered.prepare(&cx, text, &args).unwrap();
+            let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+            assert_send(&execution);
+            let mut cursor = execution.await.unwrap();
+            assert_eq!(cursor.snapshot_seq(), at);
+            assert_eq!(
+                values(&mut cursor).await,
+                vec![vec![score_keys(true)]; copies],
+                "{text}"
+            );
+            drop(cursor);
+            assert!(!ordered.is_closed());
+        }
+
+        // Aggregate inputs use the same cold relation, including deduplicated
+        // key lists and grouping. None of these reducers observes map values.
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN count(keys(n)) AS rows",
+                vec![vec![GraphAggregateValue::Count(5)]],
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN count(keys(r)) AS rows",
+                vec![vec![GraphAggregateValue::Count(3)]],
+            ),
+            (
+                "MATCH (n:L) RETURN count(DISTINCT keys(n)) AS rows",
+                vec![vec![GraphAggregateValue::Count(1)]],
+            ),
+            (
+                "MATCH (n:L) RETURN keys(n) AS names,count(*) AS rows",
+                vec![vec![
+                    GraphAggregateValue::Value(score_keys(true)),
+                    GraphAggregateValue::Count(5),
+                ]],
+            ),
+        ] {
+            let prepared = ordered.prepare(&cx, text, &args).unwrap();
+            let execution = ordered
+                .execute_ordered_aggregate(&cx, &prepared, &args)
+                .unwrap();
+            assert_send(&execution);
+            let mut cursor = execution.await.unwrap();
+            assert_eq!(cursor.snapshot_seq(), at);
+            assert_eq!(aggregates(&mut cursor).await, expected, "{text}");
+            drop(cursor);
+            assert!(!ordered.is_closed());
+        }
+
+        // A separately reached map still owns its complete payload and bound.
+        // keys(properties(n)) deliberately reaches that map before taking keys;
+        // a private map rank also cannot be replaced by a names-only rank.
+        for text in [
+            "MATCH (n:L) RETURN keys(n) AS names,properties(n) AS fields LIMIT 1",
+            "MATCH (a)-[r:R]->(b) RETURN keys(r) AS names,properties(r) AS fields LIMIT 1",
+            "MATCH (n:L) RETURN keys(properties(n)) AS names LIMIT 1",
+            "MATCH (n:L) RETURN keys(n) AS names ORDER BY properties(n) LIMIT 1",
+            "MATCH (n:L) RETURN properties(n) AS fields LIMIT 0",
+        ] {
+            let prepared = ordered.prepare(&cx, text, &args).unwrap();
+            let error = ordered
+                .execute_ordered(&cx, &prepared, &args)
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error,
+                    NativeSpoolError::RowTooLarge { bytes, limit: 512 } if *bytes > 512),
+                "{text}: {error:?}"
+            );
+            assert!(!ordered.is_closed());
+        }
+        drop(ordered);
+        assert_eq!(pool.used(), 0);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn cold_complete_metadata_pending_drop_retires_stage_and_aggregate_sources() {
     let ((), report) = run_async_under_lab(0xa8_0232, |root| async move {
         let contexts = PurposeContexts::narrow_runtime_root(&root);

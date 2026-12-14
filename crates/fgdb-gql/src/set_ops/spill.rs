@@ -1094,7 +1094,18 @@ fn lower_cold_metadata(
         return Err(unsupported());
     }
 
-    let types: Vec<_> = columns.iter().map(GraphSetColumnType::from).collect();
+    let names_only = lower_cold_keys_projection(columns, &tail, stages);
+    let types: Vec<_> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            if names_only.as_ref().is_some_and(|keys| keys[index]) {
+                GraphSetColumnType::List
+            } else {
+                GraphSetColumnType::from(column)
+            }
+        })
+        .collect();
     let mut names = pattern.columns().to_vec();
     for index in names.len()..columns.len() {
         let mut name = format!("__fgdb_spill_hidden_{index}");
@@ -1106,17 +1117,21 @@ fn lower_cold_metadata(
     let mut raw_columns = Vec::with_capacity(columns.len());
     let mut projection = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
+        let properties = if names_only.as_ref().is_some_and(|keys| keys[index]) {
+            GraphElementMetadata::Keys
+        } else {
+            GraphElementMetadata::Properties
+        };
         let (raw, metadata) = match *column {
-            ValueProjection::Properties { slot } => (
-                ValueProjection::Vertex { slot },
-                Some(GraphElementMetadata::Properties),
-            ),
+            ValueProjection::Properties { slot } => {
+                (ValueProjection::Vertex { slot }, Some(properties))
+            }
             ValueProjection::EdgeProperties { capture } => (
                 ValueProjection::Path {
                     capture,
                     function: GraphPathFunction::Edge,
                 },
-                Some(GraphElementMetadata::Properties),
+                Some(properties),
             ),
             ValueProjection::Labels { slot } => (
                 ValueProjection::Vertex { slot },
@@ -1200,6 +1215,98 @@ fn lower_cold_metadata(
     lowered.append(stages);
     *stages = lowered;
     Ok(pattern.with_physical_projection(logical, names))
+}
+
+/// Elide complete property values only across a transparent graph boundary.
+/// The first consuming projection must use a map solely for direct keys()
+/// and restore canonical or explicit output order. Source selection, hidden
+/// ranks, and expressions with their own failure or row-order effects retain
+/// the full-map path. Explicit keys(properties(n)) uses ElementMetadata, so
+/// its reached properties() operation is not removed by this optimization.
+fn lower_cold_keys_projection(
+    columns: &[ValueProjection],
+    tail: &ScanSortTail,
+    stages: &mut [SpillSetStage],
+) -> Option<Vec<bool>> {
+    if tail.distinct()
+        || tail.offset() != 0
+        || tail.count().is_some()
+        || tail.has_explicit_order()
+        || tail.visible_width() != tail.evaluation_width()
+    {
+        return None;
+    }
+    let project_at = stages
+        .iter()
+        .position(|stage| !matches!(stage.operation, Operation::Identity))?;
+    if stages[..project_at].iter().any(|stage| {
+        stage.distinct
+            || stage.offset != 0
+            || stage.count.is_some()
+            || stage.order.as_ref().is_some_and(|order| !order.is_empty())
+            || stage.input != stage.types
+            || stage.types.len() != columns.len()
+    }) {
+        return None;
+    }
+    let stage = &stages[project_at];
+    let Operation::Project { projection, .. } = &stage.operation else {
+        return None;
+    };
+    if stage.order.is_none() || stage.input.len() != columns.len() {
+        return None;
+    }
+
+    let mut names_only = vec![false; columns.len()];
+    let mut observed = vec![false; columns.len()];
+    for output in projection {
+        match output.value() {
+            GraphSetValue::Column(index) => *observed.get_mut(*index)? = true,
+            GraphSetValue::Keys(value) => {
+                let GraphSetValue::Column(index) = value.as_ref() else {
+                    return None;
+                };
+                if !matches!(
+                    columns.get(*index)?,
+                    ValueProjection::Properties { .. } | ValueProjection::EdgeProperties { .. }
+                ) {
+                    return None;
+                }
+                names_only[*index] = true;
+            }
+            _ => return None,
+        }
+    }
+    for (keys, observed) in names_only.iter_mut().zip(observed) {
+        *keys &= !observed;
+    }
+    if !names_only.iter().any(|keys| *keys) {
+        return None;
+    }
+
+    for stage in &mut stages[..=project_at] {
+        for (index, keys) in names_only.iter().enumerate() {
+            if *keys {
+                stage.input[index] = GraphSetColumnType::List;
+                if matches!(stage.operation, Operation::Identity) {
+                    stage.types[index] = GraphSetColumnType::List;
+                }
+            }
+        }
+    }
+    if let Operation::Project { projection, .. } = &mut stages[project_at].operation {
+        for output in projection {
+            if let GraphSetValue::Keys(value) = output.value()
+                && let GraphSetValue::Column(index) = value.as_ref()
+                && names_only[*index]
+            {
+                let index = *index;
+                let name = output.name().to_owned();
+                *output = GraphSetProjection::new(name, GraphSetValue::Column(index));
+            }
+        }
+    }
+    Some(names_only)
 }
 
 #[derive(Clone)]
