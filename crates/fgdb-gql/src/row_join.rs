@@ -1,8 +1,8 @@
 //! Typed incremental equality, theta and outer/presence joins of exact row bags.
 //!
 //! This is the row/schema adapter for the existing Z-set join derivative, not
-//! a second matcher, parser, scheduler or graph store. Equality uses canonical
-//! scalar/vertex domains without coercion; any NULL key makes a row unmatchable.
+//! a second matcher, parser, scheduler or graph store. Explicit keys use exact
+//! canonical identity without coercion; any NULL key makes a row unmatchable.
 //! Input and output multiplicities stay exact and compressed. Only changed key
 //! groups are probed, including the simultaneous-input cross term.
 
@@ -85,8 +85,9 @@ impl RowJoinKind {
 /// Immutable positional schema. Inner/outer output concatenates both inputs;
 /// semi/anti output contains only the left columns. `new` requires equality
 /// keys; `cross` chooses an unrestricted candidate domain. `with_predicate`
-/// adds a checked ON predicate to either, for every join kind. Keys are scalar or vertex
-/// columns; non-key payloads may use any bounded native value domain.
+/// adds a checked ON predicate to either, for every join kind. Ordinary keys
+/// are scalar/stored values or element identities. Compiler-owned invocation
+/// keys may use any bounded native value domain through `new_identity`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RowJoinSpec {
     left: Box<[GraphSetColumnType]>,
@@ -100,6 +101,34 @@ impl RowJoinSpec {
         left: &[GraphSetColumnType],
         right: &[GraphSetColumnType],
         keys: &[(usize, usize)],
+    ) -> Result<Self, RowJoinBuildError> {
+        Self::checked_keys(left, right, keys, false)
+    }
+
+    /// Exact non-NULL value identity for compiler-owned invocation keys.
+    /// Every bounded native domain is admissible, including nested NULLs,
+    /// maps, paths and captured lists. Different numeric representations and
+    /// list/capture variants remain different identities. This is not the
+    /// language's three-valued or numeric-coercing comparison relation.
+    ///
+    /// Top-level NULL still cannot match. Nullable invocation keys must first
+    /// retain a NULL flag and replace NULL by a same-domain non-NULL filler.
+    /// All schema, width, key-position and payload checks remain unchanged.
+    /// This constructor adds no execution mode or transcript field: a schema
+    /// accepted by `new` has exactly the same checked definition and identity.
+    pub(crate) fn new_identity(
+        left: &[GraphSetColumnType],
+        right: &[GraphSetColumnType],
+        keys: &[(usize, usize)],
+    ) -> Result<Self, RowJoinBuildError> {
+        Self::checked_keys(left, right, keys, true)
+    }
+
+    fn checked_keys(
+        left: &[GraphSetColumnType],
+        right: &[GraphSetColumnType],
+        keys: &[(usize, usize)],
+        invocation_identity: bool,
     ) -> Result<Self, RowJoinBuildError> {
         if left.is_empty() || right.is_empty() {
             return Err(RowJoinBuildError::EmptyInput);
@@ -126,6 +155,7 @@ impl RowJoinSpec {
                 // A vertex or edge key is its identity: a relationship carried
                 // past WITH into a later MATCH correlates as a vertex does.
                 if is_key
+                    && !invocation_identity
                     && !kind.is_scalar_like()
                     && !matches!(kind, GraphSetColumnType::Vertex | GraphSetColumnType::Edge)
                 {

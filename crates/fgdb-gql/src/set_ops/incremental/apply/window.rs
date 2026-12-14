@@ -148,8 +148,8 @@ impl PreparedGraphSet {
     ///
     /// Only a terminal window, optionally wrapped in transparent scopes, is
     /// admitted. Intermediate/nested pages, unbounded ordering, aggregation,
-    /// nested calls, reader/ordinal effects and unsupported argument domains
-    /// keep their refusal. Every source still needs ordinary authorization
+    /// nested calls and reader/ordinal effects keep their refusal.
+    /// Every source still needs ordinary authorization
     /// and admission, including for an empty or LIMIT-zero body.
     /// Stored vertex fields are admitted only when a preceding flat integer
     /// comparison on that same binding and property proves a scalar value.

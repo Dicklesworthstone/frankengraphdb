@@ -4,6 +4,7 @@
 //! the original outer bag. No ordinal or synthetic element identity is stored.
 
 use super::*;
+use crate::algebra::GraphPath;
 use crate::{GraphIntegerExpression, GraphIntegerOp};
 use fgdb_types::{EId, VId};
 use std::borrow::Cow;
@@ -64,12 +65,15 @@ pub(super) fn keyed_outer<E>(
     for &column in columns {
         charge(4, control)?;
         let filler = match input[column] {
-            GraphSetColumnType::Scalar | GraphSetColumnType::Stored => {
+            GraphSetColumnType::Scalar | GraphSetColumnType::Stored | GraphSetColumnType::Any => {
                 GraphValue::Scalar(CanonicalScalar::Bool(false))
             }
             GraphSetColumnType::Vertex => GraphValue::Vertex(VId(0)),
             GraphSetColumnType::Edge => GraphValue::Edge(EId(0)),
-            _ => return Ok(None),
+            GraphSetColumnType::Path => GraphValue::Path(GraphPath::new(VId(0), Box::new([]))),
+            GraphSetColumnType::Vertices => GraphValue::Vertices(Box::new([])),
+            GraphSetColumnType::Edges => GraphValue::Edges(Box::new([])),
+            GraphSetColumnType::List => GraphValue::List(Box::new([])),
         };
         let Ok(presence) = GraphIntegerExpression::prepare_scalar(&[
             GraphIntegerOp::PresenceColumn(column),
@@ -108,9 +112,9 @@ impl PreparedGraphSet {
     ///
     /// The complete independent source obeys the same conditional-effect proof
     /// as the row/count recipes. The argument side can reorder/repeat imports;
-    /// its scalar/stored/vertex/edge values are keyed by exact canonical value,
-    /// including NULL. Native row-local projections and filters retain their
-    /// execution order. Each DISTINCT includes the invocation key, so unrelated
+    /// every bounded native value is keyed by exact canonical identity,
+    /// including NULL, nested collections and paths. Native row-local stages
+    /// retain their execution order. Each DISTINCT includes the invocation key, so unrelated
     /// invocations cannot collapse one another. Later ALL projections retain
     /// any multiplicity they introduce. Duplicate outer occurrences rejoin only
     /// AFTER all body barriers, so they never become one occurrence themselves.
@@ -126,9 +130,9 @@ impl PreparedGraphSet {
     /// export per outer occurrence, without evaluating an expression on a
     /// fabricated row. A genuine all-NULL export is still a matching row.
     ///
-    /// Pages/order, grouping, nested invocation, reader/ordinal effects and
-    /// unsupported argument-key domains refuse. This proves canonical bags;
-    /// positional windows retain their existing separate admission. The recipe
+    /// Pages/order, grouping, nested invocation and reader/ordinal effects
+    /// refuse. This proves canonical bags; positional windows retain their
+    /// existing separate admission. The recipe
     /// is derived without changing the original query or its identity.
     pub fn incremental_apply_distinct_with_control<E>(
         &self,
@@ -295,7 +299,7 @@ impl PreparedGraphSet {
         let keys: Vec<_> = (0..key_width)
             .map(|key| (left_width + key, width + key))
             .collect();
-        let Ok(restore) = RowJoinSpec::new(outer.column_types(), types, &keys) else {
+        let Ok(restore) = RowJoinSpec::new_identity(outer.column_types(), types, &keys) else {
             return Ok(None);
         };
         let restore = restore.with_kind(if *kind == ApplyKind::Optional {

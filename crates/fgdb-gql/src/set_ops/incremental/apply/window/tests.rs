@@ -435,6 +435,134 @@ fn scalar_property_guard_requires_a_preceding_same_slot_and_key_comparison() {
 }
 
 #[test]
+fn composite_invocation_pages_preserve_weighted_occurrences_and_optional_empty_rows() {
+    let values = [
+        null(),
+        GraphValue::List(Box::new([])),
+        GraphValue::List(Box::new([null()])),
+        GraphValue::List(Box::new([null()])),
+        GraphValue::Vertices(Box::new([])),
+        GraphValue::map(vec![("p".into(), null())]).unwrap(),
+    ];
+    for optional in [false, true] {
+        for distinct in [false, true] {
+            let outer = leaf("MATCH (n) RETURN n AS id")
+                .project(
+                    vec![
+                        GraphSetProjection::new("owner", GraphSetValue::Column(0)),
+                        GraphSetProjection::new(
+                            "imported",
+                            GraphSetValue::TypedNull(GraphSetColumnType::Any),
+                        ),
+                    ],
+                    GraphSetQuantifier::All,
+                )
+                .unwrap();
+            let body =
+                PreparedGraphSet::arguments(vec!["key".into()], vec![GraphSetColumnType::Any])
+                    .unwrap()
+                    .cross_join(source(
+                        "child",
+                        &[GraphSetColumnType::Vertex, GraphSetColumnType::Scalar],
+                    ))
+                    .unwrap()
+                    .project(
+                        vec![
+                            GraphSetProjection::new("copied", GraphSetValue::Column(0)),
+                            GraphSetProjection::new("candidate", GraphSetValue::Column(1)),
+                            GraphSetProjection::new("rank", GraphSetValue::Column(2)),
+                        ],
+                        if distinct {
+                            GraphSetQuantifier::Distinct
+                        } else {
+                            GraphSetQuantifier::All
+                        },
+                    )
+                    .unwrap()
+                    .with_order_by(&[GraphValueOrder::descending(2)])
+                    .unwrap()
+                    .with_page(1, Some(2));
+            let query = if optional {
+                outer.optional_apply(body, vec![1]).unwrap()
+            } else {
+                outer.apply(body, vec![1]).unwrap()
+            };
+            let mut circuit = Circuit::new(&query);
+            let mut old_left = ZSet::new();
+            let mut old_right = ZSet::new();
+            let mut old = ZSet::new();
+            for tick in 0..=24 {
+                let mask = (tick * 5) % 8;
+                let left = bag(values.iter().enumerate().filter_map(|(index, value)| {
+                    (mask & (1 << (index % 3)) != 0).then(|| {
+                        (
+                            row(vec![
+                                GraphValue::Vertex(VId(index as u128 + 1)),
+                                value.clone(),
+                            ]),
+                            2 + (index % 2) as i128,
+                        )
+                    })
+                }));
+                let mask = (tick * 3) % 4;
+                let right = bag([
+                    (
+                        row(vec![GraphValue::Vertex(VId(10)), int(9)]),
+                        if mask & 1 != 0 { 3 } else { 0 },
+                    ),
+                    (
+                        row(vec![GraphValue::Vertex(VId(20)), int(3)]),
+                        if mask & 2 != 0 { 2 } else { 0 },
+                    ),
+                ]);
+                let mut candidates = Vec::new();
+                if mask & 1 != 0 {
+                    candidates.extend(std::iter::repeat_n(
+                        vec![GraphValue::Vertex(VId(10)), int(9)],
+                        if distinct { 1 } else { 3 },
+                    ));
+                }
+                if mask & 2 != 0 {
+                    candidates.extend(std::iter::repeat_n(
+                        vec![GraphValue::Vertex(VId(20)), int(3)],
+                        if distinct { 1 } else { 2 },
+                    ));
+                }
+                let selected: Vec<_> = candidates.into_iter().skip(1).take(2).collect();
+                let mut expected = Vec::new();
+                for (outer, weight) in left.iter() {
+                    if optional && selected.is_empty() {
+                        let mut cells = outer.values().to_vec();
+                        cells.extend([null(), null(), null()]);
+                        expected.push((row(cells), weight.to_i128().unwrap()));
+                    }
+                    for candidate in &selected {
+                        let mut cells = outer.values().to_vec();
+                        cells.push(outer.values()[1].clone());
+                        cells.extend_from_slice(candidate);
+                        expected.push((row(cells), weight.to_i128().unwrap()));
+                    }
+                }
+                let expected = bag(expected);
+                let delta = circuit.tick(
+                    &difference(&left, &old_left),
+                    &difference(&right, &old_right),
+                );
+                assert_eq!(
+                    circuit.rows(),
+                    &expected,
+                    "optional {optional}, distinct {distinct}, tick {tick}"
+                );
+                assert_eq!(delta, difference(&expected, &old));
+                old_left = left;
+                old_right = right;
+                old = expected;
+            }
+        }
+    }
+}
+
+#[test]
 fn page_proof_is_cancellable_and_preserves_other_sequence_barriers() {
     let query = definition(true, true, 1, 1);
     let frozen = query.canonical_bytes();

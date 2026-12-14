@@ -814,3 +814,141 @@ fn native_unwind_dormant_errors_do_not_publish_partial_circuits_or_results() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn native_structured_invocations_share_whole_values_and_restore_outer_bags() {
+    let ((), report) = run_async_under_lab(0x6473_7006, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0xd6)).await.unwrap();
+        let mut initial = WriteBatch::new(R);
+        for owner in [1, 3] {
+            initial.create_vertex(VId(owner), vec![L], vec![(P, CanonicalScalar::Int(2))]);
+        }
+        db.write(&commit, initial).await.unwrap();
+        let parameters = GqlParameters::new();
+        let head = "MATCH (a:L) UNWIND [7,7] AS token WITH a,a.p AS p ";
+        let tails = [
+            "WITH a,[p,NULL,p] AS xs CALL(xs) { UNWIND xs AS x RETURN DISTINCT x AS value } RETURN a,value",
+            "WITH a,[p,NULL,p] AS xs OPTIONAL CALL(xs) { UNWIND xs AS x WITH x WHERE x IS NOT NULL RETURN DISTINCT x AS value } RETURN a,value",
+            "WITH a,[p,NULL,p] AS xs CALL(xs) { UNWIND xs AS x WITH x ORDER BY x RETURN count(*) AS n,collect(x) AS values } RETURN a,n,values",
+            "WITH a,[p,NULL,p] AS xs CALL(xs) { UNWIND xs AS x RETURN x AS value ORDER BY value LIMIT 1 } RETURN a,value",
+            "UNWIND [p,[p,NULL],{v:p},a] AS key WITH a,key CALL(key) { RETURN DISTINCT key AS value } RETURN a,value",
+        ];
+        // Literal source facts define the public bags independently of any
+        // private key encoding or join/group implementation. Two owners can
+        // share one list invocation; their duplicate outer rows still survive.
+        let expected = |profile: usize, owners: &[(u128, Option<i64>)]| {
+            let mut rows = Bag::new();
+            for &(owner, score) in owners {
+                let value = score.map_or_else(
+                    || scalar(CanonicalScalar::Null),
+                    |value| scalar(CanonicalScalar::Int(value)),
+                );
+                let owner = GraphValue::Vertex(VId(owner));
+                match profile {
+                    0 => {
+                        for member in [value, scalar(CanonicalScalar::Null)] {
+                            rows.insert(row(vec![owner.clone(), member]), 2);
+                        }
+                    }
+                    1 | 3 => {
+                        rows.insert(row(vec![owner, value]), 2);
+                    }
+                    2 => {
+                        let members = if score.is_some() {
+                            vec![value.clone(), value]
+                        } else {
+                            Vec::new()
+                        };
+                        rows.insert(
+                            row(vec![
+                                owner,
+                                scalar(CanonicalScalar::Int(3)),
+                                GraphValue::List(members.into_boxed_slice()),
+                            ]),
+                            2,
+                        );
+                    }
+                    4 => {
+                        for member in [
+                            value.clone(),
+                            GraphValue::List(
+                                vec![value.clone(), scalar(CanonicalScalar::Null)]
+                                    .into_boxed_slice(),
+                            ),
+                            GraphValue::map(vec![("v".into(), value)]).unwrap(),
+                            owner.clone(),
+                        ] {
+                            rows.insert(row(vec![owner.clone(), member]), 2);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            rows
+        };
+        let mut queries = Vec::new();
+        let mut previous = Vec::new();
+        for (profile, tail) in tails.into_iter().enumerate() {
+            let text = format!("{head}{tail}");
+            let query = bind(&text);
+            let prepared = PreparedNativeRead::prepare(&text, &parameters, symbols).unwrap();
+            let (nodes, _) = prepared.subscription_footprint(&cx, &parameters).unwrap();
+            let first = db.standing_queries.len();
+            let handle = prepared
+                .register_standing(&mut db, &cx, &parameters, policy())
+                .unwrap();
+            assert!(u64::try_from(db.standing_queries.len() - first).unwrap() <= nodes);
+            let rows = expected(profile, &[(1, Some(2)), (3, Some(2))]);
+            check(&db, &cx, &query, &handle, &rows, policy());
+            queries.push((query, handle));
+            previous.push(rows);
+        }
+        for phase in 0..6 {
+            let from = db.frontier().unwrap();
+            let mut edit = WriteBatch::new(R);
+            let owners = match phase {
+                0 => {
+                    edit.set_vertex_property(VId(1), P, Some(CanonicalScalar::Int(3)));
+                    vec![(1, Some(3)), (3, Some(2))]
+                }
+                1 => {
+                    edit.set_vertex_property(VId(3), P, None);
+                    vec![(1, Some(3)), (3, None)]
+                }
+                2 => {
+                    edit.set_vertex_property(VId(3), P, Some(CanonicalScalar::Int(3)));
+                    vec![(1, Some(3)), (3, Some(3))]
+                }
+                3 => {
+                    edit.set_vertex_label(VId(1), L, false);
+                    vec![(3, Some(3))]
+                }
+                4 => {
+                    edit.set_vertex_label(VId(3), L, false);
+                    Vec::new()
+                }
+                5 => {
+                    edit.set_vertex_label(VId(1), L, true);
+                    vec![(1, Some(3))]
+                }
+                _ => unreachable!(),
+            };
+            db.write(&commit, edit).await.unwrap();
+            for (profile, (query, handle)) in queries.iter().enumerate() {
+                let next = expected(profile, &owners);
+                check(&db, &cx, query, handle, &next, policy());
+                check_delta(&db, &cx, handle, from, &previous[profile], &next);
+                previous[profile] = next;
+            }
+        }
+        db.compact(&commit).await.unwrap();
+        for (profile, (query, handle)) in queries.iter().enumerate() {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+            check(&db, &cx, query, handle, &previous[profile], policy());
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

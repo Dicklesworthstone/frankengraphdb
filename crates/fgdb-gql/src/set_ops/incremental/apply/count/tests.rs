@@ -5813,3 +5813,186 @@ fn ordered_collections_keep_unordered_pages_and_unproved_later_stages_refused() 
         );
     }
 }
+
+#[test]
+fn composite_invocations_keep_group_completion_and_weighted_restoration() {
+    use crate::algebra::GraphPath;
+    use fgdb_types::{CanonicalF64, EId};
+    let empty = || GraphValue::List(Box::new([]));
+    for (kind, values) in [
+        (
+            GraphSetColumnType::List,
+            vec![
+                scalar(None),
+                empty(),
+                collected_list(vec![scalar(None)]),
+                collected_list(vec![scalar(Some(1))]),
+            ],
+        ),
+        (
+            GraphSetColumnType::Path,
+            vec![
+                scalar(None),
+                GraphValue::Path(GraphPath::new(VId(0), Box::new([]))),
+                GraphValue::Path(GraphPath::new(VId(1), Box::new([(EId(2), VId(3))]))),
+            ],
+        ),
+        (
+            GraphSetColumnType::Vertices,
+            vec![
+                scalar(None),
+                GraphValue::Vertices(Box::new([])),
+                GraphValue::Vertices(Box::new([VId(1), VId(2)])),
+                GraphValue::Vertices(Box::new([VId(2), VId(1)])),
+            ],
+        ),
+        (
+            GraphSetColumnType::Edges,
+            vec![
+                scalar(None),
+                GraphValue::Edges(Box::new([])),
+                GraphValue::Edges(Box::new([EId(1), EId(2)])),
+                GraphValue::Edges(Box::new([EId(2), EId(1)])),
+            ],
+        ),
+        (
+            GraphSetColumnType::Any,
+            vec![
+                scalar(None),
+                GraphValue::Scalar(CanonicalScalar::Bool(false)),
+                scalar(Some(1)),
+                GraphValue::Scalar(CanonicalScalar::Float(CanonicalF64::new(1.0))),
+                empty(),
+                GraphValue::map(vec![("p".into(), scalar(None))]).unwrap(),
+            ],
+        ),
+    ] {
+        for optional in [false, true] {
+            for grouped in [false, true] {
+                let input = right()
+                    .project(
+                        vec![
+                            GraphSetProjection::new("owner", GraphSetValue::Column(0)),
+                            GraphSetProjection::new("imported", GraphSetValue::TypedNull(kind)),
+                        ],
+                        GraphSetQuantifier::All,
+                    )
+                    .unwrap();
+                // Repeat the import to exercise complete normalized tuples,
+                // rather than relying on a unique or prefix argument slot.
+                let body = arguments(vec![kind, kind])
+                    .cross_join(right())
+                    .unwrap()
+                    .project(
+                        vec![
+                            GraphSetProjection::new("key", GraphSetValue::Column(1)),
+                            GraphSetProjection::new(
+                                "amount",
+                                GraphSetValue::Integer(
+                                    GraphIntegerExpression::prepare(&[
+                                        GraphIntegerOp::IdentityColumn {
+                                            column: 2,
+                                            text: false,
+                                        },
+                                    ])
+                                    .unwrap(),
+                                ),
+                            ),
+                        ],
+                        GraphSetQuantifier::All,
+                    )
+                    .unwrap()
+                    .group_by(
+                        if grouped { &[0] } else { &[] },
+                        &[
+                            GraphAggregate::count_rows("n"),
+                            GraphAggregate::sum_int("total", 1),
+                        ],
+                    )
+                    .unwrap();
+                let query = if optional {
+                    input.optional_apply(body, vec![1, 1]).unwrap()
+                } else {
+                    input.apply(body, vec![1, 1]).unwrap()
+                };
+                let original = query.canonical_bytes();
+                let mut circuit = FilteredCircuit::new(&query);
+                let mut old_left = ZSet::new();
+                let mut old_right = ZSet::new();
+                let mut old = ZSet::new();
+                for tick in 0..=16 {
+                    let mask = (tick * 5) % 16;
+                    let mut incoming = Vec::new();
+                    for (index, value) in values.iter().enumerate() {
+                        if mask & (1 << (index % 4)) != 0 {
+                            for copy in 0..2 {
+                                incoming.push((
+                                    row(vec![
+                                        vertex((index * 2 + copy + 1) as u128),
+                                        value.clone(),
+                                    ]),
+                                    2 + copy as i128,
+                                ));
+                            }
+                        }
+                    }
+                    let left = bag(incoming);
+                    let mask = (tick * 3) % 4;
+                    let rhs = bag([
+                        (
+                            row(vec![vertex(10), vertex(20)]),
+                            if mask & 1 != 0 { 2 } else { 0 },
+                        ),
+                        (
+                            row(vec![vertex(11), vertex(21)]),
+                            if mask & 2 != 0 { 3 } else { 0 },
+                        ),
+                    ]);
+                    // Literal occurrence arithmetic, independent of the group
+                    // kernel and the private invocation-key representation.
+                    let count =
+                        if mask & 1 != 0 { 2 } else { 0 } + if mask & 2 != 0 { 3 } else { 0 };
+                    let sum =
+                        if mask & 1 != 0 { 20 } else { 0 } + if mask & 2 != 0 { 33 } else { 0 };
+                    let mut expected = Vec::new();
+                    for (outer, weight) in left.iter() {
+                        if count == 0 && grouped && !optional {
+                            continue;
+                        }
+                        let mut cells = outer.values().to_vec();
+                        if count == 0 && grouped {
+                            cells.extend([scalar(None), scalar(None), scalar(None)]);
+                        } else {
+                            if grouped {
+                                cells.push(outer.values()[1].clone());
+                            }
+                            cells.extend([
+                                scalar(Some(count)),
+                                if count == 0 {
+                                    scalar(None)
+                                } else {
+                                    scalar(Some(sum))
+                                },
+                            ]);
+                        }
+                        expected.push((row(cells), weight.to_i128().unwrap()));
+                    }
+                    let expected = bag(expected);
+                    let delta = circuit
+                        .tick(&difference(&left, &old_left), &difference(&rhs, &old_right))
+                        .unwrap();
+                    assert_eq!(
+                        circuit.rows(),
+                        &expected,
+                        "{kind:?}, optional {optional}, grouped {grouped}, tick {tick}"
+                    );
+                    assert_eq!(delta, difference(&expected, &old));
+                    old_left = left;
+                    old_right = rhs;
+                    old = expected;
+                }
+                assert_eq!(query.canonical_bytes(), original);
+            }
+        }
+    }
+}

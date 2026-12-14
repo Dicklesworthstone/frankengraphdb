@@ -713,7 +713,7 @@ impl PreparedGraphSet {
     /// HAVING seeds happen after selection, so LIMIT 0 still executes its input
     /// and then produces the native empty summary. Additional input pages,
     /// unproved enumeration, other unbounded ordering, internal output
-    /// transforms, unsupported key domains and reader/ordinal effects refuse.
+    /// transforms and reader/ordinal effects refuse.
     /// The optimized existing source-restriction recipe remains preferred.
     pub fn incremental_filtered_aggregate_with_control<E>(
         &self,
@@ -1249,7 +1249,9 @@ impl PreparedGraphSet {
         };
         charge(key_width + private_width + group_types.len(), control)?;
         let keys: Vec<_> = (0..key_width).map(|key| (key, key)).collect();
-        let Ok(complete) = RowJoinSpec::new(invocations.column_types(), &group_types, &keys) else {
+        let Ok(complete) =
+            RowJoinSpec::new_identity(invocations.column_types(), &group_types, &keys)
+        else {
             return Ok(None);
         };
         let complete = complete.with_kind(if grouped_width == 0 && empty_seed.is_none() {
@@ -1353,7 +1355,7 @@ impl PreparedGraphSet {
         let keys: Vec<_> = (0..key_width)
             .map(|key| (left_width + key, width + key))
             .collect();
-        let Ok(restore) = RowJoinSpec::new(outer.column_types(), types, &keys) else {
+        let Ok(restore) = RowJoinSpec::new_identity(outer.column_types(), types, &keys) else {
             return Ok(None);
         };
         let restore = restore.with_kind(if *kind == ApplyKind::Optional {

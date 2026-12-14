@@ -3298,6 +3298,33 @@ fn correlated_unwind_subscriptions_activate_arguments_and_retain_exact_receipts(
 
 #[test]
 fn correlated_unwind_rows_preserve_shared_invocations_and_signed_delivery() {
+    check_correlated_unwind_rows_delivery(
+        concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,a.score AS score OPTIONAL CALL (score) { ",
+            "UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score,score+1,NULL] END AS value RETURN value ",
+            "} RETURN a,value"
+        ),
+        "subscription-correlated-unwind-rows",
+    );
+}
+
+#[test]
+fn correlated_list_imports_preserve_shared_invocations_and_signed_delivery() {
+    check_correlated_unwind_rows_delivery(
+        concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,[a.score] AS scores OPTIONAL CALL (scores) { ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score,score+1,NULL] END AS value RETURN value ",
+            "} RETURN a,value"
+        ),
+        "subscription-correlated-list-imports",
+    );
+}
+
+fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'static str) {
     use fgdb::WriteBatch;
     use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
     use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
@@ -3305,7 +3332,7 @@ fn correlated_unwind_rows_preserve_shared_invocations_and_signed_delivery() {
     use fgdb_warden::Scope;
 
     let ((), report) = run_async_under_lab(0x79a0_c020, |root| async move {
-        let (server, token, _) = served(&root, "subscription-correlated-unwind-rows").await;
+        let (server, token, _) = served(&root, database_name).await;
         let db = &server.databases["test"];
         let contexts = PurposeContexts::narrow_runtime_root(&root);
         let mut names = SymbolCatalog::default();
@@ -3348,13 +3375,7 @@ fn correlated_unwind_rows_preserve_shared_invocations_and_signed_delivery() {
             .unwrap()
             .attenuate(Restriction::MaxRows(16))
             .unwrap();
-        let statement = request(concat!(
-            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
-            "WITH a,token,a.score AS score OPTIONAL CALL (score) { ",
-            "UNWIND CASE WHEN score IS NULL THEN [] ",
-            "ELSE [score,score,score+1,NULL] END AS value RETURN value ",
-            "} RETURN a,value"
-        ));
+        let statement = request(query);
         let mut subscription = success(subscribe(&root, db, &scoped, &statement).await);
         assert_eq!(subscription.columns, ["a", "value"]);
         let row = |owner, value| vec![WireValue::Vertex(owner), WireValue::Int(value)];

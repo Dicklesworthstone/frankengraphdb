@@ -355,7 +355,7 @@ fn every_weighted_transition_preserves_outer_occurrences_and_per_invocation_dist
 }
 
 #[test]
-fn null_invocation_keys_do_not_collide_with_scalar_or_element_fillers() {
+fn null_invocation_keys_do_not_collide_with_any_native_domain_filler() {
     for (kind, values) in [
         (
             GraphSetColumnType::Scalar,
@@ -386,6 +386,73 @@ fn null_invocation_keys_do_not_collide_with_scalar_or_element_fillers() {
         (
             GraphSetColumnType::Edge,
             vec![null(), GraphValue::Edge(EId(0)), GraphValue::Edge(EId(1))],
+        ),
+        (
+            GraphSetColumnType::List,
+            vec![
+                null(),
+                GraphValue::List(Box::new([])),
+                GraphValue::List(vec![null()].into()),
+                GraphValue::List(vec![int(1)].into()),
+                GraphValue::List(
+                    vec![GraphValue::Scalar(CanonicalScalar::Float(
+                        CanonicalF64::new(1.0),
+                    ))]
+                    .into(),
+                ),
+                GraphValue::List(vec![GraphValue::map(vec![("p".into(), null())]).unwrap()].into()),
+            ],
+        ),
+        (
+            GraphSetColumnType::Path,
+            vec![
+                null(),
+                GraphValue::Path(GraphPath::new(VId(0), Box::new([]))),
+                GraphValue::Path(GraphPath::new(VId(1), Box::new([]))),
+                GraphValue::Path(GraphPath::new(
+                    VId(1),
+                    Box::new([(EId(2), VId(3)), (EId(4), VId(1))]),
+                )),
+                GraphValue::Path(GraphPath::new(
+                    VId(1),
+                    Box::new([(EId(4), VId(3)), (EId(2), VId(1))]),
+                )),
+            ],
+        ),
+        (
+            GraphSetColumnType::Vertices,
+            vec![
+                null(),
+                GraphValue::Vertices(Box::new([])),
+                GraphValue::Vertices(Box::new([VId(0), VId(u128::MAX)])),
+                GraphValue::Vertices(Box::new([VId(u128::MAX), VId(0)])),
+            ],
+        ),
+        (
+            GraphSetColumnType::Edges,
+            vec![
+                null(),
+                GraphValue::Edges(Box::new([])),
+                GraphValue::Edges(Box::new([EId(0), EId(u128::MAX)])),
+                GraphValue::Edges(Box::new([EId(u128::MAX), EId(0)])),
+            ],
+        ),
+        (
+            GraphSetColumnType::Any,
+            vec![
+                null(),
+                GraphValue::Scalar(CanonicalScalar::Bool(false)),
+                int(1),
+                GraphValue::Scalar(CanonicalScalar::Float(CanonicalF64::new(1.0))),
+                GraphValue::List(Box::new([])),
+                GraphValue::Vertices(Box::new([])),
+                GraphValue::Edges(Box::new([])),
+                GraphValue::List(vec![GraphValue::Vertex(VId(1))].into()),
+                GraphValue::Vertices(Box::new([VId(1)])),
+                GraphValue::map(vec![("p".into(), null())]).unwrap(),
+                GraphValue::map(vec![("p".into(), int(1))]).unwrap(),
+                GraphValue::Path(GraphPath::new(VId(0), Box::new([]))),
+            ],
         ),
     ] {
         let body = arguments(vec![kind])
@@ -708,28 +775,7 @@ fn every_preparation_checkpoint_preserves_definition_identity_and_recipe() {
 }
 
 #[test]
-fn unsupported_argument_domains_and_real_windows_remain_typed_refusals() {
-    for kind in [
-        GraphSetColumnType::Any,
-        GraphSetColumnType::List,
-        GraphSetColumnType::Path,
-    ] {
-        let body = arguments(vec![kind])
-            .cross_join(leaf())
-            .unwrap()
-            .project(
-                vec![GraphSetProjection::new("child", GraphSetValue::Column(1))],
-                GraphSetQuantifier::Distinct,
-            )
-            .unwrap();
-        let query = source("outer", &[kind]).apply(body, vec![0]).unwrap();
-        assert!(
-            query
-                .incremental_apply_distinct_with_control(&mut allow)
-                .unwrap()
-                .is_none()
-        );
-    }
+fn real_outer_windows_remain_typed_refusals() {
     let query = query(false);
     assert!(
         query
