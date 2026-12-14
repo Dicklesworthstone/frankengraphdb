@@ -102,6 +102,32 @@ fn pattern_width(
     )
 }
 
+fn union_body_footprint(
+    cx: &QueryCx,
+    body: &fgdb_gql::MaintainedUnionBody<'_>,
+    scoped: bool,
+) -> Result<Footprint, StandingQueryError> {
+    cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
+    match body {
+        fgdb_gql::MaintainedUnionBody::Arm(arm) => {
+            let stages = arm
+                .body
+                .len()
+                .checked_add(2)
+                .and_then(|count| u64::try_from(count).ok())
+                .ok_or(StandingQueryError::Unsupported)?;
+            // Source, DISTINCT arguments from the shared outer owner, source
+            // join and every ordered row stage. The common outer is counted
+            // once by the complete invocation, never once per UNION arm.
+            circuit(cx, arm.right.as_ref(), scoped)?.append(stages)
+        }
+        fgdb_gql::MaintainedUnionBody::Union { left, right, .. } => {
+            union_body_footprint(cx, left, scoped)?
+                .combine(union_body_footprint(cx, right, scoped)?, 1)
+        }
+    }
+}
+
 fn circuit(
     cx: &QueryCx,
     query: &PreparedGraphSet,
@@ -193,6 +219,21 @@ fn circuit(
         // The exact reducer and checked row sink share ONE registry node and
         // its meter. Count the complete child, not only its first graph leaf.
         return circuit(cx, definition.input(), scoped)?.append(1);
+    }
+    if let Some(plan) = query.incremental_apply_union_with_control(&mut |_| {
+        cx.checkpoint().map_err(StandingQueryError::Interrupted)
+    })? {
+        let stages = plan
+            .output
+            .len()
+            .checked_add(2)
+            .and_then(|count| u64::try_from(count).ok())
+            .ok_or(StandingQueryError::Unsupported)?;
+        // One common outer normalization and one restoration join enclose
+        // all arms. Their private set operators retain invocation keys until
+        // after duplicate suppression and OPTIONAL empty-result completion.
+        return circuit(cx, plan.left, scoped)?
+            .combine(union_body_footprint(cx, &plan.body, scoped)?, stages);
     }
     if let Some(plan) = query.incremental_apply_count_with_control(&mut |_| {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)

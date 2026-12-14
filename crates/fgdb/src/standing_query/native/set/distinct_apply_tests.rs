@@ -952,3 +952,277 @@ fn native_structured_invocations_share_whole_values_and_restore_outer_bags() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn native_correlated_unions_keep_branch_support_and_extend_optional_rows_once() {
+    let ((), report) = run_async_under_lab(0x6473_7008, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0xd8)).await.unwrap();
+        db.write(&commit, seed()).await.unwrap();
+        let parameters = GqlParameters::new();
+        // These are literal per-arm occurrence counts, independent of both
+        // the maintained set operator and the batch correlated evaluator.
+        let expected = |optional: bool,
+                        all: bool,
+                        arm_distinct: bool,
+                        owners: &[u128],
+                        support: &[(u128, u128, i128, i128)]| {
+            let mut output = Bag::new();
+            for &owner in owners {
+                let mut matched = false;
+                for &(source, child, first, second) in support {
+                    if source != owner {
+                        continue;
+                    }
+                    let count = if arm_distinct {
+                        i128::from(first > 0) + i128::from(second > 0)
+                    } else {
+                        first + second
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    matched = true;
+                    output.insert(
+                        row(vec![
+                            scalar(CanonicalScalar::Int(7)),
+                            GraphValue::Vertex(VId(owner)),
+                            GraphValue::Vertex(VId(child)),
+                        ]),
+                        2 * if all { count } else { 1 },
+                    );
+                }
+                if optional && !matched {
+                    output.insert(
+                        row(vec![
+                            scalar(CanonicalScalar::Int(7)),
+                            GraphValue::Vertex(VId(owner)),
+                            scalar(CanonicalScalar::Null),
+                        ]),
+                        2,
+                    );
+                }
+            }
+            output
+        };
+        let mut queries = Vec::new();
+        for optional in [false, true] {
+            for all in [false, true] {
+                for arm_distinct in [false, true] {
+                    let call = if optional { "OPTIONAL CALL" } else { "CALL" };
+                    let quantifier = if all { "ALL " } else { "" };
+                    let arm = if arm_distinct { "DISTINCT " } else { "" };
+                    let text = format!(
+                        "MATCH (a:L) UNWIND [7,7] AS token WITH token,a \
+                         {call} (a) {{ \
+                           MATCH (a)-[r:R]->(b:M) RETURN {arm}b AS child \
+                           UNION {quantifier}\
+                           MATCH (a)-[r:R]->(b:L) RETURN {arm}b AS child \
+                         }} RETURN token,a,child"
+                    );
+                    let definition = bind(&text);
+                    let identity = definition.canonical_bytes();
+                    let prepared =
+                        PreparedNativeRead::prepare(&text, &parameters, symbols).unwrap();
+                    let (nodes, width) = prepared.subscription_footprint(&cx, &parameters).unwrap();
+                    let start = db.standing_queries.len();
+                    let handle = prepared
+                        .register_standing(&mut db, &cx, &parameters, policy())
+                        .unwrap();
+                    assert!(u64::try_from(db.standing_queries.len() - start).unwrap() <= nodes);
+                    assert!(width > 0);
+                    assert_eq!(definition.canonical_bytes(), identity);
+                    let rows = expected(
+                        optional,
+                        all,
+                        arm_distinct,
+                        &[1, 3, 5],
+                        &[(1, 2, 2, 0), (3, 2, 1, 0)],
+                    );
+                    check(&db, &cx, &definition, &handle, &rows, policy());
+                    queries.push((optional, all, arm_distinct, definition, handle, rows));
+                }
+            }
+        }
+        let frozen = db
+            .standing_native_bag(&cx, &queries[0].4, policy())
+            .unwrap();
+        for phase in 0..11 {
+            let from = db.frontier().unwrap();
+            let mut change = WriteBatch::new(R);
+            let (owners, support) = match phase {
+                0 => {
+                    change.set_vertex_property(VId(2), P, Some(CanonicalScalar::Int(9)));
+                    (vec![1, 3, 5], vec![(1, 2, 2, 0), (3, 2, 1, 0)])
+                }
+                1 => {
+                    change.delete_edge(EId(11));
+                    (vec![1, 3, 5], vec![(1, 2, 1, 0), (3, 2, 1, 0)])
+                }
+                2 => {
+                    change.set_vertex_label(VId(2), L, true);
+                    (vec![1, 2, 3, 5], vec![(1, 2, 1, 1), (3, 2, 1, 1)])
+                }
+                3 => {
+                    change.delete_edge(EId(12));
+                    (vec![1, 2, 3, 5], vec![(3, 2, 1, 1)])
+                }
+                4 => {
+                    change.add_edge(EId(15), VId(1), VId(4), vec![]);
+                    change.add_edge(EId(16), VId(1), VId(4), vec![]);
+                    change.set_vertex_label(VId(4), L, true);
+                    (vec![1, 2, 3, 4, 5], vec![(1, 4, 2, 2), (3, 2, 1, 1)])
+                }
+                5 => {
+                    change.set_vertex_label(VId(2), M, false);
+                    (vec![1, 2, 3, 4, 5], vec![(1, 4, 2, 2), (3, 2, 0, 1)])
+                }
+                6 => {
+                    change.delete_vertex(VId(4));
+                    (vec![1, 2, 3, 5], vec![(3, 2, 0, 1)])
+                }
+                7 => {
+                    change.set_vertex_label(VId(2), L, false);
+                    (vec![1, 3, 5], Vec::new())
+                }
+                8 => {
+                    change.set_vertex_label(VId(6), M, true);
+                    change.add_edge(EId(18), VId(1), VId(6), vec![]);
+                    (vec![1, 3, 5], vec![(1, 6, 1, 0), (5, 6, 1, 0)])
+                }
+                9 => {
+                    change.set_vertex_label(VId(1), L, false);
+                    (vec![3, 5], vec![(5, 6, 1, 0)])
+                }
+                10 => {
+                    change.set_vertex_label(VId(6), M, false);
+                    (vec![3, 5], Vec::new())
+                }
+                _ => unreachable!(),
+            };
+            db.write(&commit, change).await.unwrap();
+            for (optional, all, arm_distinct, definition, handle, previous) in &mut queries {
+                let next = expected(*optional, *all, *arm_distinct, &owners, &support);
+                check(&db, &cx, definition, handle, &next, policy());
+                check_delta(&db, &cx, handle, from, previous, &next);
+                if phase == 4 || phase == 8 {
+                    db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+                    check(&db, &cx, definition, handle, &next, policy());
+                }
+                *previous = next;
+            }
+        }
+        assert_eq!(native_bag(&frozen.1), call_bag(&[(1, 2), (3, 2)]));
+        db.compact(&commit).await.unwrap();
+        for (_, _, _, definition, handle, previous) in &queries {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+            check(&db, &cx, definition, handle, previous, policy());
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn native_union_private_support_and_failed_admissions_preserve_existing_circuits() {
+    let ((), report) = run_async_under_lab(0x6473_7009, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0xd9)).await.unwrap();
+        let mut initial = WriteBatch::new(R);
+        initial.create_vertex(VId(1), vec![L], vec![]);
+        initial.create_vertex(VId(2), vec![M], vec![]);
+        for edge in 10..74 {
+            initial.add_edge(EId(edge), VId(1), VId(2), vec![]);
+        }
+        db.write(&commit, initial).await.unwrap();
+        let sibling = db
+            .register_standing_native(
+                &cx,
+                "MATCH (n) RETURN n",
+                &GqlParameters::new(),
+                symbols,
+                policy(),
+            )
+            .unwrap();
+        let query = bind(concat!(
+            "MATCH (a:L) UNWIND [7,7] AS token WITH token,a CALL (a) { ",
+            "MATCH (a)-[r:R]->(b:M) RETURN b AS child UNION ",
+            "MATCH (a)-[r:R]->(b:M) RETURN b AS child ",
+            "} RETURN token,a,child"
+        ));
+        let two = GqlQueryPolicy::new(1_000, 2, 50_000_000, 50_000_000);
+        let before = saved(&db.standing_queries);
+        let mut calls = 0;
+        {
+            let mut staged = Staging::new(&mut db);
+            staged
+                .compile(&cx, &query, two, &mut || {
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(calls > 0);
+        assert_eq!(saved(&db.standing_queries), before);
+        for stop in 1..=calls {
+            let mut seen = 0;
+            {
+                let mut staged = Staging::new(&mut db);
+                assert!(
+                    staged
+                        .compile(&cx, &query, two, &mut || {
+                            seen += 1;
+                            if seen == stop {
+                                Err(StandingQueryError::Maintenance(
+                                    StandingQueryFailure::Interrupted,
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .is_err()
+                );
+            }
+            assert_eq!(seen, stop);
+            assert_eq!(saved(&db.standing_queries), before);
+        }
+        for refused in [
+            GqlQueryPolicy::new(0, 2, 50_000_000, 50_000_000),
+            GqlQueryPolicy::new(1_000, 1, 50_000_000, 50_000_000),
+            GqlQueryPolicy::new(1_000, 2, 0, 50_000_000),
+            GqlQueryPolicy::new(1_000, 2, 50_000_000, 0),
+        ] {
+            assert!(db.register_standing_relation(&cx, &query, refused).is_err());
+            assert_eq!(saved(&db.standing_queries), before);
+        }
+        // A later finite policy must still distinguish private arm support
+        // from the two public occurrences, even after a complete rebuild.
+        let unlimited = GqlQueryPolicy {
+            rows: fgdb_gql::GqlExecutionBudget::snapshot_records(1_000),
+            evaluator: two.evaluator,
+        };
+        let handle = db
+            .register_standing_relation(&cx, &query, unlimited)
+            .unwrap();
+        db.rebuild_standing_query(&cx, &handle, two).unwrap();
+        let expected = call_bag(&[(1, 2)]);
+        check(&db, &cx, &query, &handle, &expected, two);
+        let from = db.frontier().unwrap();
+        let mut change = WriteBatch::new(R);
+        change.add_edge(EId(1000), VId(1), VId(2), vec![]);
+        db.write(&commit, change).await.unwrap();
+        check(&db, &cx, &query, &handle, &expected, two);
+        check_delta(&db, &cx, &handle, from, &expected, &expected);
+        let from = db.frontier().unwrap();
+        let mut change = WriteBatch::new(R);
+        change.delete_vertex(VId(2));
+        db.write(&commit, change).await.unwrap();
+        check(&db, &cx, &query, &handle, &Bag::new(), two);
+        check_delta(&db, &cx, &handle, from, &expected, &Bag::new());
+        db.standing_native_query(&cx, &sibling, policy()).unwrap();
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

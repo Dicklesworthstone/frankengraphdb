@@ -15,7 +15,9 @@ mod existence;
 mod window;
 
 pub use count::{MaintainedCollectedCount, MaintainedCountJoin, MaintainedFilteredAggregate};
-pub use distinct::MaintainedDistinctApply;
+pub use distinct::{
+    MaintainedDistinctApply, MaintainedUnionApply, MaintainedUnionArm, MaintainedUnionBody,
+};
 pub use existence::MaintainedExistenceJoin;
 pub use window::MaintainedWindowApply;
 

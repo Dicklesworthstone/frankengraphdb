@@ -30,6 +30,125 @@ pub struct MaintainedDistinctApply<'a> {
     pub output: Vec<RowProjectionSpec>,
 }
 
+/// One branch of an invocation-local set expression. Its argument projection
+/// consumes the shared normalized outer bag. The final body frame contains
+/// exactly its public exports followed by the common invocation key; temporary
+/// restored originals have already been removed. No branch restores outer
+/// multiplicity or supplies OPTIONAL null extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaintainedUnionArm<'a> {
+    pub right: Cow<'a, PreparedGraphSet>,
+    pub arguments: RowProjectionSpec,
+    pub join: RowJoinSpec,
+    pub body: Vec<RowProjectionSpec>,
+}
+
+/// Preserve the checked binary tree and each ALL/DISTINCT quantifier. Both
+/// native set forms canonicalize rows; UNION ALL is not ordered concatenation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaintainedUnionBody<'a> {
+    Arm(Box<MaintainedUnionArm<'a>>),
+    Union {
+        quantifier: GraphSetQuantifier,
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+}
+
+/// Maintain all branches over one complete invocation identity, then restore
+/// the original outer occurrences once. The key contains every declared
+/// import, including values used by only one sibling. DISTINCT therefore
+/// remains local to one invocation, while OPTIONAL observes the combined body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaintainedUnionApply<'a> {
+    pub left: &'a PreparedGraphSet,
+    pub outer: RowProjectionSpec,
+    pub body: MaintainedUnionBody<'a>,
+    pub restore: RowJoinSpec,
+    pub output: Vec<RowProjectionSpec>,
+}
+
+fn restoration<E>(
+    left: &PreparedGraphSet,
+    right: &PreparedGraphSet,
+    kind: ApplyKind,
+    outer: &RowProjectionSpec,
+    types: &[GraphSetColumnType],
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<(RowJoinSpec, Vec<RowProjectionSpec>)>, E> {
+    let left_width = left.types.len();
+    let width = right.types.len();
+    let key_width = outer.column_types().len() - left_width;
+    charge(key_width, control)?;
+    let keys: Vec<_> = (0..key_width)
+        .map(|key| (left_width + key, width + key))
+        .collect();
+    let Ok(restore) = RowJoinSpec::new_identity(outer.column_types(), types, &keys) else {
+        return Ok(None);
+    };
+    let restore = restore.with_kind(if kind == ApplyKind::Optional {
+        RowJoinKind::Left
+    } else {
+        RowJoinKind::Inner
+    });
+    let input_types: Vec<_> = restore.column_types().collect();
+    charge(left_width + width, control)?;
+    let values = (0..left_width)
+        .chain(left_width + key_width..left_width + key_width + width)
+        .map(GraphSetValue::Column)
+        .collect();
+    let Some(public) = project(&input_types, values, control)? else {
+        return Ok(None);
+    };
+    charge(left_width + width, control)?;
+    let types: Vec<_> = left.types.iter().chain(&right.types).copied().collect();
+    if public.column_types() != types.as_slice() {
+        return Ok(None);
+    }
+    let columns = left.columns.iter().chain(&right.columns).cloned().collect();
+    let Ok(named) =
+        RowProjectionSpec::selection(types, columns, &[GraphSetPredicateOp::Truth(Some(true))])
+    else {
+        return Ok(None);
+    };
+    control(GlaExecutionEvent::Work)?;
+    Ok(Some((restore, vec![public, named])))
+}
+
+/// CALL lowering restores return names with an identity ALL projection after
+/// each UNION. It neither changes the already-canonical bag nor evaluates an
+/// expression. Peel only that exact shape and transparent scopes; no page,
+/// filter, DISTINCT or computed projection may move across a set boundary.
+fn union_input<'a, E>(
+    mut query: &'a PreparedGraphSet,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<&'a PreparedGraphSet, E> {
+    loop {
+        control(GlaExecutionEvent::Work)?;
+        if !query.unadorned_incremental_node() {
+            return Ok(query);
+        }
+        match &query.node {
+            SetNode::Scope(input) => query = input,
+            SetNode::Project {
+                input,
+                projection,
+                quantifier: GraphSetQuantifier::All,
+                ..
+            } if query.types == input.types => {
+                for (column, cell) in projection.iter().enumerate() {
+                    control(GlaExecutionEvent::Work)?;
+                    if cell.value() != &GraphSetValue::Column(column) {
+                        return Ok(query);
+                    }
+                }
+                query = input;
+            }
+            _ => return Ok(query),
+        }
+    }
+}
+
 pub(super) fn projection<E>(
     input: &[GraphSetColumnType],
     values: Vec<GraphSetValue>,
@@ -146,6 +265,15 @@ impl PreparedGraphSet {
         terminal: Option<&PreparedGraphSet>,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
     ) -> Result<Option<MaintainedDistinctApply<'_>>, E> {
+        self.keyed_apply_body_with_control(None, terminal, control)
+    }
+
+    fn keyed_apply_body_with_control<'a, E>(
+        &'a self,
+        branch: Option<&'a PreparedGraphSet>,
+        terminal: Option<&PreparedGraphSet>,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<MaintainedDistinctApply<'a>>, E> {
         control(GlaExecutionEvent::Work)?;
         if !self.unadorned_incremental_node() {
             return Ok(None);
@@ -162,6 +290,8 @@ impl PreparedGraphSet {
         if matches!(kind, ApplyKind::Collect { .. }) {
             return Ok(None);
         }
+        let union_arm = branch.is_some();
+        let right = branch.unwrap_or(right);
         let mut stages = Vec::new();
         let Some(source) =
             count::summary_stages(right, imports, terminal, None, &mut stages, control)?
@@ -183,7 +313,7 @@ impl PreparedGraphSet {
                 }
             }
         }
-        if !has_distinct && !has_unwind && terminal.is_none() {
+        if !has_distinct && !has_unwind && terminal.is_none() && !union_arm {
             return Ok(None);
         }
         let (argument_source, right_source, source_join) = match &source.node {
@@ -197,7 +327,10 @@ impl PreparedGraphSet {
             }
             SetNode::Values => (None, Cow::Borrowed(source), None),
             _ => {
-                let Some(base) = body_base(source, imports.is_empty()) else {
+                // A legacy UNION sibling can omit imports entirely even when
+                // the shared frame includes another sibling's declarations.
+                // Its source still passes the same conditional-effect proof.
+                let Some(base) = body_base(source, imports.is_empty() || union_arm) else {
                     return Ok(None);
                 };
                 let independent = if terminal.is_some() {
@@ -220,8 +353,9 @@ impl PreparedGraphSet {
             }
             None => Vec::new(),
         };
-        charge(arguments.len(), control)?;
-        let mut key_slots = arguments.clone();
+        let key_columns = if union_arm { imports } else { &arguments };
+        charge(key_columns.len(), control)?;
+        let mut key_slots = key_columns.to_vec();
         let restored = count::restored_columns(stages.iter(), &mut key_slots, control)?;
         let Some(outer) = keyed_outer(&left.types, &key_slots, control)? else {
             return Ok(None);
@@ -295,39 +429,10 @@ impl PreparedGraphSet {
             body.push(output);
         }
         let types = body.last().expect("body frame").column_types();
-        charge(key_width, control)?;
-        let keys: Vec<_> = (0..key_width)
-            .map(|key| (left_width + key, width + key))
-            .collect();
-        let Ok(restore) = RowJoinSpec::new_identity(outer.column_types(), types, &keys) else {
+        let Some((restore, output)) = restoration(left, right, *kind, &outer, types, control)?
+        else {
             return Ok(None);
         };
-        let restore = restore.with_kind(if *kind == ApplyKind::Optional {
-            RowJoinKind::Left
-        } else {
-            RowJoinKind::Inner
-        });
-        let input_types: Vec<_> = restore.column_types().collect();
-        charge(left_width + width, control)?;
-        let values = (0..left_width)
-            .chain(left_width + key_width..left_width + key_width + width)
-            .map(GraphSetValue::Column)
-            .collect();
-        let Some(public) = project(&input_types, values, control)? else {
-            return Ok(None);
-        };
-        if public.column_types() != self.types.as_slice() {
-            return Ok(None);
-        }
-        charge(self.types.len(), control)?;
-        let Ok(named) = RowProjectionSpec::selection(
-            self.types.clone(),
-            self.columns.clone(),
-            &[GraphSetPredicateOp::Truth(Some(true))],
-        ) else {
-            return Ok(None);
-        };
-        control(GlaExecutionEvent::Work)?;
         Ok(Some(MaintainedDistinctApply {
             left,
             right: right_source,
@@ -336,8 +441,130 @@ impl PreparedGraphSet {
             join,
             body,
             restore,
-            output: vec![public, named],
+            output,
         }))
+    }
+
+    /// Prove an unpaged Inner/Optional Apply whose body combines row-local
+    /// branches through UNION or UNION ALL. Each complete source retains the
+    /// ordinary keyed-Apply effect proof and independent host admission. All
+    /// branch expressions are downstream of active arguments, including a
+    /// sibling with no imports or a source-free body.
+    ///
+    /// Preserve the binary tree and quantifiers, then restore outer occurrence
+    /// weights once. The shared key includes ALL declared imports, not merely
+    /// the slots used by an individual branch. NULLs, nested values and scoped
+    /// restoration keep the same exact identity contract as a single body.
+    /// Only transparent scopes and positional identity ALL projections may
+    /// wrap a union. Aggregate, nested-call, reader/ordinal, order/page and
+    /// arbitrary post-union stages retain their existing refusals.
+    pub fn incremental_apply_union_with_control<E>(
+        &self,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<MaintainedUnionApply<'_>>, E> {
+        control(GlaExecutionEvent::Work)?;
+        if !self.unadorned_incremental_node() {
+            return Ok(None);
+        }
+        let SetNode::Apply {
+            left,
+            right,
+            imports,
+            kind,
+        } = &self.node
+        else {
+            return Ok(None);
+        };
+        if matches!(kind, ApplyKind::Collect { .. }) {
+            return Ok(None);
+        }
+        let root = union_input(right, control)?;
+        if !root.unadorned_incremental_node()
+            || !matches!(
+                root.node,
+                SetNode::Binary {
+                    operation: GraphSetOperation::Union,
+                    ..
+                }
+            )
+        {
+            return Ok(None);
+        }
+        let Some(outer) = keyed_outer(&left.types, imports, control)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.union_body_with_control(root, &outer, control)? else {
+            return Ok(None);
+        };
+        charge(
+            right.types.len() + outer.column_types().len() - left.types.len(),
+            control,
+        )?;
+        let types: Vec<_> = right
+            .types
+            .iter()
+            .chain(&outer.column_types()[left.types.len()..])
+            .copied()
+            .collect();
+        let Some((restore, output)) = restoration(left, right, *kind, &outer, &types, control)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(MaintainedUnionApply {
+            left,
+            outer,
+            body,
+            restore,
+            output,
+        }))
+    }
+
+    fn union_body_with_control<'a, E>(
+        &'a self,
+        query: &'a PreparedGraphSet,
+        outer: &RowProjectionSpec,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<MaintainedUnionBody<'a>>, E> {
+        let query = union_input(query, control)?;
+        if !query.unadorned_incremental_node() {
+            return Ok(None);
+        }
+        if let SetNode::Binary {
+            operation: GraphSetOperation::Union,
+            quantifier,
+            left,
+            right,
+        } = &query.node
+        {
+            let Some(left) = self.union_body_with_control(left, outer, control)? else {
+                return Ok(None);
+            };
+            let Some(right) = self.union_body_with_control(right, outer, control)? else {
+                return Ok(None);
+            };
+            charge(2, control)?;
+            return Ok(Some(MaintainedUnionBody::Union {
+                quantifier: *quantifier,
+                left: Box::new(left),
+                right: Box::new(right),
+            }));
+        }
+        let Some(arm) = self.keyed_apply_body_with_control(Some(query), None, control)? else {
+            return Ok(None);
+        };
+        charge(outer.column_types().len(), control)?;
+        if &arm.outer != outer {
+            return Ok(None);
+        }
+        control(GlaExecutionEvent::ScratchEntry)?;
+        Ok(Some(MaintainedUnionBody::Arm(Box::new(
+            MaintainedUnionArm {
+                right: arm.right,
+                arguments: arm.arguments,
+                join: arm.join,
+                body: arm.body,
+            },
+        ))))
     }
 }
 

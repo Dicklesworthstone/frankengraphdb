@@ -3307,6 +3307,7 @@ fn correlated_unwind_rows_preserve_shared_invocations_and_signed_delivery() {
             "} RETURN a,value"
         ),
         "subscription-correlated-unwind-rows",
+        false,
     );
 }
 
@@ -3321,10 +3322,49 @@ fn correlated_list_imports_preserve_shared_invocations_and_signed_delivery() {
             "} RETURN a,value"
         ),
         "subscription-correlated-list-imports",
+        false,
     );
 }
 
-fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'static str) {
+#[test]
+fn correlated_union_all_subscriptions_preserve_outer_bags_and_signed_delivery() {
+    check_correlated_unwind_rows_delivery(
+        concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,[a.score] AS scores OPTIONAL CALL (scores) { ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score+1] END AS value RETURN value UNION ALL ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,NULL] END AS value RETURN value UNION ALL ",
+            "UNWIND [] AS value RETURN value } RETURN a,value"
+        ),
+        "subscription-correlated-union-all",
+        false,
+    );
+}
+
+#[test]
+fn correlated_union_subscriptions_preserve_outer_bags_and_signed_delivery() {
+    check_correlated_unwind_rows_delivery(
+        concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,[a.score] AS scores OPTIONAL CALL (scores) { ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score+1] END AS value RETURN value UNION ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,NULL] END AS value RETURN value UNION ",
+            "UNWIND [] AS value RETURN value } RETURN a,value"
+        ),
+        "subscription-correlated-union-distinct",
+        true,
+    );
+}
+
+fn check_correlated_unwind_rows_delivery(
+    query: &'static str,
+    database_name: &'static str,
+    distinct: bool,
+) {
     use fgdb::WriteBatch;
     use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
     use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
@@ -3380,10 +3420,19 @@ fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'s
         assert_eq!(subscription.columns, ["a", "value"]);
         let row = |owner, value| vec![WireValue::Vertex(owner), WireValue::Int(value)];
         let null = |owner| vec![WireValue::Vertex(owner), WireValue::Null];
+        // The overlapping arms contribute two copies under ALL and one under
+        // DISTINCT. Both retain the two original outer occurrences. An empty
+        // third arm contributes no optional NULL while another arm has rows.
+        let primary_weight = if distinct { 2 } else { 4 };
         let baseline = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
         assert!(baseline.batch.is_snapshot());
         assert_eq!(baseline.entries.len(), 4);
-        for entry in [(4, row(1, 2)), (2, row(1, 3)), (2, null(1)), (2, null(3))] {
+        for entry in [
+            (primary_weight, row(1, 2)),
+            (2, row(1, 3)),
+            (2, null(1)),
+            (2, null(3)),
+        ] {
             assert!(baseline.entries.contains(&entry));
         }
 
@@ -3407,8 +3456,14 @@ fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'s
             .unwrap();
         let changed = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
         assert_eq!(changed.batch.from(), Some(baseline.batch.frontier()));
-        assert_eq!(changed.entries.len(), 3);
-        for entry in [(-4, row(1, 2)), (2, row(1, 3)), (2, row(1, 4))] {
+        let expected_change = if distinct {
+            // Value 3 survives with the same two outer occurrences.
+            vec![(-2, row(1, 2)), (2, row(1, 4))]
+        } else {
+            vec![(-4, row(1, 2)), (2, row(1, 3)), (2, row(1, 4))]
+        };
+        assert_eq!(changed.entries.len(), expected_change.len());
+        for entry in expected_change {
             assert!(changed.entries.contains(&entry));
         }
         subscription
@@ -3432,7 +3487,7 @@ fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'s
         let shared = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
         assert_eq!(shared.batch.from(), Some(changed.batch.frontier()));
         assert_eq!(shared.entries.len(), 2);
-        assert!(shared.entries.contains(&(4, row(3, 3))));
+        assert!(shared.entries.contains(&(primary_weight, row(3, 3))));
         assert!(shared.entries.contains(&(2, row(3, 4))));
         subscription
             .consumer
@@ -3467,7 +3522,7 @@ fn check_correlated_unwind_rows_delivery(query: &'static str, database_name: &'s
         let removed = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
         assert_eq!(removed.batch.from(), Some(shared.batch.frontier()));
         assert_eq!(removed.entries.len(), 3);
-        for entry in [(-4, row(1, 3)), (-2, row(1, 4)), (-2, null(1))] {
+        for entry in [(-primary_weight, row(1, 3)), (-2, row(1, 4)), (-2, null(1))] {
             assert!(removed.entries.contains(&entry));
         }
         subscription

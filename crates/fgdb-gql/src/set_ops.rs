@@ -27,7 +27,8 @@ pub use filter::incremental as row_filter;
 pub use filter::{GraphSetFilterError, GraphSetOperand, GraphSetPredicateOp};
 pub use incremental::{
     MaintainedApplyJoin, MaintainedCollectedCount, MaintainedCountJoin, MaintainedDistinctApply,
-    MaintainedExistenceJoin, MaintainedFilteredAggregate, MaintainedWindowApply,
+    MaintainedExistenceJoin, MaintainedFilteredAggregate, MaintainedUnionApply, MaintainedUnionArm,
+    MaintainedUnionBody, MaintainedWindowApply,
 };
 pub(crate) use merge::InPlaceSort;
 pub(crate) use procedure::WithOwnedRows;

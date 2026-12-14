@@ -9,7 +9,8 @@ mod window;
 
 pub use apply::{
     MaintainedApplyJoin, MaintainedCollectedCount, MaintainedCountJoin, MaintainedDistinctApply,
-    MaintainedExistenceJoin, MaintainedFilteredAggregate, MaintainedWindowApply,
+    MaintainedExistenceJoin, MaintainedFilteredAggregate, MaintainedUnionApply, MaintainedUnionArm,
+    MaintainedUnionBody, MaintainedWindowApply,
 };
 
 impl PreparedGraphSet {

@@ -20,7 +20,7 @@ use fgdb_gql::row_projection::RowProjectionSpec;
 use fgdb_gql::row_window::RowWindowSpec;
 use fgdb_gql::{
     GraphSetColumnType, GraphSetExecutionError, GraphSetOperation, GraphSetProjection,
-    GraphSetQuantifier, GraphSetValue, PreparedGraphSet,
+    GraphSetQuantifier, GraphSetValue, MaintainedUnionBody, PreparedGraphSet,
 };
 use fgdb_prism::{
     Directedness, FnxAlgorithm, FnxOutput, FnxWeightSpec, FoundationAlgorithm, ParallelEdgePolicy,
@@ -1091,6 +1091,73 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
         Ok(Some(index))
     }
 
+    fn compile_union_body(
+        &mut self,
+        cx: &QueryCx,
+        outer: usize,
+        body: MaintainedUnionBody<'_>,
+        policy: GqlQueryPolicy,
+        checkpoint: &mut impl FnMut() -> Result<(), StandingQueryError>,
+    ) -> Result<usize, StandingQueryError> {
+        checkpoint()?;
+        match body {
+            MaintainedUnionBody::Arm(arm) => {
+                // Every arm reads its complete independently admitted source.
+                // Argument expressions remain downstream of active invocations,
+                // and every arm carries the same private identity suffix.
+                let right = self.compile_group_input(cx, arm.right.as_ref(), policy, checkpoint)?;
+                let state = self.database.prepare_standing_projection(
+                    cx,
+                    outer,
+                    arm.arguments,
+                    policy,
+                    self.database.standing_queries.len(),
+                )?;
+                let arguments = self.append_private(StandingQuery::Projection(Box::new(state)));
+                checkpoint()?;
+                let state = self.database.prepare_standing_join_spec(
+                    cx,
+                    [arguments, right],
+                    &arm.join,
+                    policy,
+                    self.database.standing_queries.len(),
+                )?;
+                let mut input = self.append_private(StandingQuery::Join(Box::new(state)));
+                checkpoint()?;
+                for spec in arm.body {
+                    let state = self.database.prepare_standing_projection(
+                        cx,
+                        input,
+                        spec,
+                        policy,
+                        self.database.standing_queries.len(),
+                    )?;
+                    input = self.append_private(StandingQuery::Projection(Box::new(state)));
+                    checkpoint()?;
+                }
+                Ok(input)
+            }
+            MaintainedUnionBody::Union {
+                quantifier,
+                left,
+                right,
+            } => {
+                let left = self.compile_union_body(cx, outer, *left, policy, checkpoint)?;
+                let right = self.compile_union_body(cx, outer, *right, policy, checkpoint)?;
+                let state = self.database.prepare_standing_set(
+                    cx,
+                    [left, right],
+                    operation_of(GraphSetOperation::Union, quantifier),
+                    policy,
+                    self.database.standing_queries.len(),
+                )?;
+                let input = self.append_private(StandingQuery::Set(Box::new(state)));
+                checkpoint()?;
+                Ok(input)
+            }
+        }
+    }
+
     fn compile_apply(
         &mut self,
         cx: &QueryCx,
@@ -1099,6 +1166,50 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
         checkpoint: &mut impl FnMut() -> Result<(), StandingQueryError>,
     ) -> Result<Option<usize>, StandingQueryError> {
         let index = if let Some(plan) =
+            query.incremental_apply_union_with_control(&mut |_| checkpoint())?
+        {
+            let left = self.compile(cx, plan.left, policy, checkpoint)?;
+            let state = self.database.prepare_standing_projection(
+                cx,
+                left,
+                plan.outer,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            let outer = self.append(StandingQuery::Projection(Box::new(state)));
+            checkpoint()?;
+            let body = self.compile_union_body(
+                cx,
+                outer,
+                plan.body,
+                group::input_policy(policy),
+                checkpoint,
+            )?;
+            // UNION DISTINCT sees the complete invocation identity but never
+            // outer multiplicity. OPTIONAL adds NULL exports only when the
+            // combined body is empty, not when an individual arm is empty.
+            let state = self.database.prepare_standing_join_spec(
+                cx,
+                [outer, body],
+                &plan.restore,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            let mut input = self.append(StandingQuery::Join(Box::new(state)));
+            checkpoint()?;
+            for spec in plan.output {
+                let state = self.database.prepare_standing_projection(
+                    cx,
+                    input,
+                    spec,
+                    policy,
+                    self.database.standing_queries.len(),
+                )?;
+                input = self.append(StandingQuery::Projection(Box::new(state)));
+                checkpoint()?;
+            }
+            input
+        } else if let Some(plan) =
             query.incremental_apply_count_with_control(&mut |_| checkpoint())?
         {
             self.compile_count_recipe(

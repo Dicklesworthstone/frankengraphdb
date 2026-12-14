@@ -2,7 +2,8 @@ use super::*;
 use crate::algebra::IntegerComparison;
 use crate::row_join::IncrementalRowJoin;
 use crate::row_projection::IncrementalRowProjection;
-use crate::{GqlParameters, GraphIntegerBinary, PreparedGraphText};
+use crate::{GqlParameters, GraphIntegerBinary, PreparedGraphSetText, PreparedGraphText};
+use fgdb_delta_types::zset::set::{IncrementalSet, SetOperation};
 use fgdb_delta_types::{LimbLimit, ZSet, ZWeight};
 use fgdb_types::CanonicalF64;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1147,4 +1148,729 @@ fn unwind_recipe_cancellation_preserves_both_definition_and_owned_unit() {
             .unwrap(),
         expected
     );
+}
+
+struct UnionArmCircuit {
+    arguments: IncrementalRowProjection,
+    join: IncrementalRowJoin,
+    body: Vec<IncrementalRowProjection>,
+}
+
+enum UnionBodyCircuit {
+    Arm(Box<UnionArmCircuit>),
+    Union {
+        left: Box<Self>,
+        right: Box<Self>,
+        set: IncrementalSet<GraphValueRow>,
+    },
+}
+
+impl UnionBodyCircuit {
+    fn new(body: MaintainedUnionBody<'_>) -> Self {
+        match body {
+            MaintainedUnionBody::Arm(arm) => Self::Arm(Box::new(UnionArmCircuit {
+                arguments: IncrementalRowProjection::new(arm.arguments),
+                join: IncrementalRowJoin::new(arm.join),
+                body: arm
+                    .body
+                    .into_iter()
+                    .map(IncrementalRowProjection::new)
+                    .collect(),
+            })),
+            MaintainedUnionBody::Union {
+                quantifier,
+                left,
+                right,
+            } => Self::Union {
+                left: Box::new(Self::new(*left)),
+                right: Box::new(Self::new(*right)),
+                set: IncrementalSet::new(match quantifier {
+                    GraphSetQuantifier::All => SetOperation::UnionAll,
+                    GraphSetQuantifier::Distinct => SetOperation::UnionDistinct,
+                }),
+            },
+        }
+    }
+
+    fn tick(
+        &mut self,
+        outer: &ZSet<GraphValueRow>,
+        sources: &[&ZSet<GraphValueRow>],
+        source: &mut usize,
+    ) -> Result<ZSet<GraphValueRow>, ()> {
+        match self {
+            Self::Arm(arm) => {
+                let arguments = arm
+                    .arguments
+                    .prepare(outer, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                    .map_err(|_| ())?
+                    .commit();
+                let right = sources[*source];
+                *source += 1;
+                let mut delta = arm
+                    .join
+                    .prepare(&arguments, right, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                    .map_err(|_| ())?
+                    .commit();
+                for projection in &mut arm.body {
+                    delta = projection
+                        .prepare(&delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                        .map_err(|_| ())?
+                        .commit();
+                }
+                Ok(delta)
+            }
+            Self::Union { left, right, set } => {
+                let left = left.tick(outer, sources, source)?;
+                let right = right.tick(outer, sources, source)?;
+                Ok(set
+                    .prepare(&left, &right, LIMBS, &mut |_| Ok::<_, ()>(()))
+                    .map_err(|_| ())?
+                    .commit())
+            }
+        }
+    }
+}
+
+struct UnionCircuit {
+    outer: IncrementalRowProjection,
+    body: UnionBodyCircuit,
+    restore: IncrementalRowJoin,
+    output: Vec<IncrementalRowProjection>,
+}
+
+impl UnionCircuit {
+    fn new(query: &PreparedGraphSet) -> Self {
+        let recipe = query
+            .incremental_apply_union_with_control(&mut allow)
+            .unwrap()
+            .expect("a complete invocation-local union recipe");
+        Self {
+            outer: IncrementalRowProjection::new(recipe.outer),
+            body: UnionBodyCircuit::new(recipe.body),
+            restore: IncrementalRowJoin::new(recipe.restore),
+            output: recipe
+                .output
+                .into_iter()
+                .map(IncrementalRowProjection::new)
+                .collect(),
+        }
+    }
+
+    fn tick(
+        &mut self,
+        left: &ZSet<GraphValueRow>,
+        sources: &[&ZSet<GraphValueRow>],
+    ) -> Result<ZSet<GraphValueRow>, ()> {
+        let outer = self
+            .outer
+            .prepare(left, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+            .map_err(|_| ())?
+            .commit();
+        let mut source = 0;
+        let mut delta = self.body.tick(&outer, sources, &mut source)?;
+        assert_eq!(source, sources.len());
+        delta = self
+            .restore
+            .prepare(&outer, &delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+            .map_err(|_| ())?
+            .commit();
+        for projection in &mut self.output {
+            delta = projection
+                .prepare(&delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                .map_err(|_| ())?
+                .commit();
+        }
+        Ok(delta)
+    }
+
+    fn rows(&self) -> &ZSet<GraphValueRow> {
+        self.output.last().unwrap().rows()
+    }
+}
+
+fn union_definition(optional: bool, distinct: bool, arm_distinct: bool) -> PreparedGraphSet {
+    let imports = vec![GraphSetColumnType::Any; 2];
+    let first = arguments(imports.clone())
+        .project(
+            vec![GraphSetProjection::new("items", GraphSetValue::Column(0))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .cross_join(leaf())
+        .unwrap()
+        .unwind("item".into(), GraphSetValue::Column(0))
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("value", GraphSetValue::Column(2))],
+            if arm_distinct {
+                GraphSetQuantifier::Distinct
+            } else {
+                GraphSetQuantifier::All
+            },
+        )
+        .unwrap()
+        // Model an explicit CALL scope restoring a sibling-only import after
+        // WITH. The restored original must disappear before the set merge.
+        .cross_join(
+            arguments(imports.clone())
+                .project(
+                    vec![GraphSetProjection::new("saved", GraphSetValue::Column(1))],
+                    GraphSetQuantifier::All,
+                )
+                .unwrap(),
+        )
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("value", GraphSetValue::Column(0))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    let second = arguments(imports)
+        .project(
+            vec![GraphSetProjection::new("other", GraphSetValue::Column(1))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .cross_join(leaf())
+        .unwrap()
+        // A concrete Scalar arm combines with the first arm's open Any domain.
+        .project(
+            vec![GraphSetProjection::new(
+                "value",
+                GraphSetValue::Value(null()),
+            )],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    let body = first
+        .combine(
+            GraphSetOperation::Union,
+            if distinct {
+                GraphSetQuantifier::Distinct
+            } else {
+                GraphSetQuantifier::All
+            },
+            second,
+        )
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("renamed", GraphSetValue::Column(0))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .nested()
+        .unwrap();
+    let outer = source(
+        "outer",
+        &[
+            GraphSetColumnType::Vertex,
+            GraphSetColumnType::Any,
+            GraphSetColumnType::Any,
+        ],
+    );
+    if optional {
+        outer.optional_apply(body, vec![1, 2]).unwrap()
+    } else {
+        outer.apply(body, vec![1, 2]).unwrap()
+    }
+}
+
+fn union_left(mask: usize) -> ZSet<GraphValueRow> {
+    let nested_null = GraphValue::List(Box::new([null()]));
+    let repeated = GraphValue::List(Box::new([int(1), int(1), null()]));
+    bag([
+        (
+            row(vec![
+                GraphValue::Vertex(VId(1)),
+                nested_null.clone(),
+                int(1),
+            ]),
+            2,
+        ),
+        (
+            row(vec![
+                GraphValue::Vertex(VId(2)),
+                nested_null.clone(),
+                int(1),
+            ]),
+            3,
+        ),
+        (
+            row(vec![GraphValue::Vertex(VId(3)), nested_null, int(2)]),
+            5,
+        ),
+        (row(vec![GraphValue::Vertex(VId(4)), null(), int(1)]), 7),
+        (
+            row(vec![
+                GraphValue::Vertex(VId(5)),
+                GraphValue::List(Box::new([])),
+                GraphValue::map(vec![("p".into(), null())]).unwrap(),
+            ]),
+            2,
+        ),
+        (row(vec![GraphValue::Vertex(VId(6)), repeated, null()]), 4),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(index, value)| (mask & (1 << (index % 4)) != 0).then_some(value)))
+}
+
+// Ordinary occurrence enumeration: no private invocation encoding, derivative
+// terms or native projection/join/set implementation is used by this oracle.
+fn union_oracle(
+    left: &ZSet<GraphValueRow>,
+    first: &ZSet<GraphValueRow>,
+    second: &ZSet<GraphValueRow>,
+    optional: bool,
+    distinct: bool,
+    arm_distinct: bool,
+) -> Bag {
+    let first_count: i128 = first
+        .iter()
+        .map(|(_, weight)| weight.to_i128().unwrap())
+        .sum();
+    let second_count: i128 = second
+        .iter()
+        .map(|(_, weight)| weight.to_i128().unwrap())
+        .sum();
+    let mut output = Bag::new();
+    for (outer, weight) in left.iter() {
+        let mut values = BTreeMap::new();
+        if let GraphValue::List(items) = &outer.values()[1]
+            && first_count > 0
+        {
+            for item in items.iter() {
+                *values.entry(item.clone()).or_insert(0_i128) += first_count;
+            }
+        }
+        if arm_distinct {
+            values.values_mut().for_each(|count| *count = 1);
+        }
+        if second_count > 0 {
+            *values.entry(null()).or_insert(0) += second_count;
+        }
+        if distinct {
+            values.values_mut().for_each(|count| *count = 1);
+        }
+        if values.is_empty() && optional {
+            values.insert(null(), 1);
+        }
+        for (value, count) in values {
+            let mut cells = outer.values().to_vec();
+            cells.push(value);
+            *output.entry(row(cells)).or_default() += count * weight.to_i128().unwrap();
+        }
+    }
+    output
+}
+
+#[test]
+fn union_keeps_shared_full_imports_branch_distinct_and_outer_occurrence_weights() {
+    for optional in [false, true] {
+        for distinct in [false, true] {
+            for arm_distinct in [false, true] {
+                let query = union_definition(optional, distinct, arm_distinct);
+                let original = query.canonical_bytes();
+                let mut circuit = UnionCircuit::new(&query);
+                let mut previous_left = ZSet::new();
+                let mut previous_first = ZSet::new();
+                let mut previous_second = ZSet::new();
+                let mut previous = ZSet::new();
+                // Cover all independent outer/source lifetime combinations,
+                // with simultaneous insertions, retractions and hidden support.
+                for tick in 0..=256 {
+                    let state = (tick * 149) % 256;
+                    let left = union_left(state & 15);
+                    let first = unwind_right((state >> 4) & 3);
+                    let second = unwind_right((state >> 6) & 3);
+                    let expected = bag(union_oracle(
+                        &left,
+                        &first,
+                        &second,
+                        optional,
+                        distinct,
+                        arm_distinct,
+                    ));
+                    let delta = circuit
+                        .tick(
+                            &difference(&left, &previous_left),
+                            &[
+                                &difference(&first, &previous_first),
+                                &difference(&second, &previous_second),
+                            ],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        circuit.rows(),
+                        &expected,
+                        "optional {optional}, distinct {distinct}, arm {arm_distinct}, tick {tick}"
+                    );
+                    assert_eq!(delta, difference(&expected, &previous));
+                    previous_left = left;
+                    previous_first = first;
+                    previous_second = second;
+                    previous = expected;
+                }
+                assert_eq!(query.canonical_bytes(), original);
+            }
+        }
+    }
+}
+
+#[test]
+fn union_binary_quantifiers_keep_their_tree_and_source_free_arms_stay_conditional() {
+    let arm = arguments(vec![GraphSetColumnType::Any])
+        .unwind("item".into(), GraphSetValue::Column(0))
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("item", GraphSetValue::Column(1))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    let body = arm
+        .clone()
+        .combine(
+            GraphSetOperation::Union,
+            GraphSetQuantifier::Distinct,
+            arm.clone(),
+        )
+        .unwrap()
+        .nested()
+        .unwrap()
+        .combine(GraphSetOperation::Union, GraphSetQuantifier::All, arm)
+        .unwrap();
+    let query = source(
+        "outer",
+        &[GraphSetColumnType::Vertex, GraphSetColumnType::Any],
+    )
+    .apply(body, vec![1])
+    .unwrap();
+    let mut circuit = UnionCircuit::new(&query);
+    let unit = bag([(row(vec![]), 1)]);
+    // Unit admission has no effect until an invocation becomes active.
+    assert!(
+        circuit
+            .tick(&ZSet::new(), &[&unit, &unit, &unit])
+            .unwrap()
+            .is_empty()
+    );
+    let list = GraphValue::List(Box::new([int(1), int(1), null()]));
+    let left = bag([(row(vec![GraphValue::Vertex(VId(1)), list.clone()]), 5)]);
+    let expected = bag([
+        (
+            row(vec![GraphValue::Vertex(VId(1)), list.clone(), int(1)]),
+            15,
+        ),
+        (row(vec![GraphValue::Vertex(VId(1)), list, null()]), 10),
+    ]);
+    assert_eq!(
+        circuit
+            .tick(&left, &[&ZSet::new(), &ZSet::new(), &ZSet::new()])
+            .unwrap(),
+        expected
+    );
+    assert_eq!(circuit.rows(), &expected);
+    assert_eq!(
+        circuit
+            .tick(
+                &difference(&ZSet::new(), &left),
+                &[&ZSet::new(), &ZSet::new(), &ZSet::new()]
+            )
+            .unwrap(),
+        difference(&ZSet::new(), &expected)
+    );
+    assert!(circuit.rows().is_empty());
+}
+
+#[test]
+fn union_values_siblings_keep_null_and_exact_value_identity_with_or_without_imports() {
+    for no_imports in [false, true] {
+        for distinct in [false, true] {
+            let literal = || {
+                PreparedGraphSet::singleton()
+                    .project(
+                        vec![GraphSetProjection::new(
+                            "value",
+                            GraphSetValue::Value(int(7)),
+                        )],
+                        GraphSetQuantifier::All,
+                    )
+                    .unwrap()
+            };
+            let first = if no_imports {
+                literal()
+            } else {
+                arguments(vec![GraphSetColumnType::Any])
+                    .project(
+                        vec![GraphSetProjection::new("value", GraphSetValue::Column(0))],
+                        GraphSetQuantifier::All,
+                    )
+                    .unwrap()
+            };
+            let body = first
+                .combine(
+                    GraphSetOperation::Union,
+                    if distinct {
+                        GraphSetQuantifier::Distinct
+                    } else {
+                        GraphSetQuantifier::All
+                    },
+                    literal(),
+                )
+                .unwrap();
+            let query = source(
+                "outer",
+                &[GraphSetColumnType::Vertex, GraphSetColumnType::Any],
+            )
+            .apply(body, if no_imports { vec![] } else { vec![1] })
+            .unwrap();
+            let mut circuit = UnionCircuit::new(&query);
+            let values = [
+                int(7),
+                GraphValue::Scalar(CanonicalScalar::Float(CanonicalF64::new(7.0))),
+                null(),
+                GraphValue::map(vec![("p".into(), null())]).unwrap(),
+                GraphValue::List(Box::new([null()])),
+            ];
+            let left = bag(values.into_iter().enumerate().map(|(index, value)| {
+                (
+                    row(vec![GraphValue::Vertex(VId(index as u128 + 1)), value]),
+                    index as i128 + 2,
+                )
+            }));
+            let mut expected = Vec::new();
+            for (outer, weight) in left.iter() {
+                let first = if no_imports {
+                    int(7)
+                } else {
+                    outer.values()[1].clone()
+                };
+                let mut cells = outer.values().to_vec();
+                cells.push(first.clone());
+                expected.push((row(cells), weight.to_i128().unwrap()));
+                if !distinct || first != int(7) {
+                    let mut cells = outer.values().to_vec();
+                    cells.push(int(7));
+                    expected.push((row(cells), weight.to_i128().unwrap()));
+                }
+            }
+            let expected = bag(expected);
+            let unit = bag([(row(vec![]), 1)]);
+            assert_eq!(circuit.tick(&left, &[&unit, &unit]).unwrap(), expected);
+            assert_eq!(circuit.rows(), &expected);
+            circuit
+                .tick(
+                    &difference(&ZSet::new(), &left),
+                    &[&ZSet::new(), &ZSet::new()],
+                )
+                .unwrap();
+            assert!(circuit.rows().is_empty());
+        }
+    }
+}
+
+#[test]
+fn union_dormant_failures_and_filters_preserve_conditional_stage_execution() {
+    for before in [false, true] {
+        let mut failing = PreparedGraphSet::singleton();
+        if before {
+            failing = failing
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap();
+        }
+        failing = failing
+            .unwind("item".into(), GraphSetValue::Value(int(7)))
+            .unwrap();
+        if !before {
+            failing = failing
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap();
+        }
+        failing = failing
+            .project(
+                vec![GraphSetProjection::new(
+                    "value",
+                    GraphSetValue::Value(int(9)),
+                )],
+                GraphSetQuantifier::All,
+            )
+            .unwrap();
+        let first = arguments(vec![GraphSetColumnType::Scalar])
+            .project(
+                vec![GraphSetProjection::new("value", GraphSetValue::Column(0))],
+                GraphSetQuantifier::All,
+            )
+            .unwrap();
+        let body = first
+            .combine(GraphSetOperation::Union, GraphSetQuantifier::All, failing)
+            .unwrap();
+        let query = source("outer", &[GraphSetColumnType::Scalar])
+            .optional_apply(body, vec![0])
+            .unwrap();
+        let mut circuit = UnionCircuit::new(&query);
+        let unit = bag([(row(vec![]), 1)]);
+        assert!(
+            circuit
+                .tick(&ZSet::new(), &[&unit, &unit])
+                .unwrap()
+                .is_empty()
+        );
+        let result = circuit.tick(
+            &bag([(row(vec![int(4)]), 3)]),
+            &[&ZSet::new(), &ZSet::new()],
+        );
+        if before {
+            result.unwrap();
+            assert_eq!(
+                plain(circuit.rows()),
+                Bag::from([(row(vec![int(4), int(4)]), 3)])
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "a later FALSE cannot erase the second branch's scalar UNWIND"
+            );
+            assert!(
+                circuit.rows().is_empty(),
+                "the first arm cannot publish a partial union"
+            );
+        }
+    }
+}
+
+#[test]
+fn parsed_union_calls_keep_legacy_import_alignment_scopes_and_complete_sources() {
+    for text in [
+        "MATCH (n) CALL (n) { RETURN n AS value UNION ALL RETURN n AS value } RETURN n, value",
+        "MATCH (n) CALL { WITH n RETURN n AS value UNION MATCH (m) RETURN m AS value } RETURN n, value",
+        "MATCH (n) WITH n, id(n) AS a, 0 AS b CALL { WITH a RETURN a AS value UNION WITH b, a RETURN b AS value } RETURN n, value",
+        "MATCH (n) CALL (n) { WITH 1 AS local RETURN n AS value UNION ALL WITH n AS kept RETURN kept AS value } RETURN n, value",
+        "MATCH (n) CALL { WITH n RETURN id(n) AS value UNION RETURN 7 AS value } RETURN n, value",
+        "MATCH (n) CALL (n) { RETURN n AS a, id(n) AS b UNION ALL RETURN id(n) AS b, n AS a } RETURN n, a, b",
+    ] {
+        let query = PreparedGraphSetText::prepare(text, |_, _: &str| None)
+            .unwrap()
+            .bind_parameters(&GqlParameters::new())
+            .unwrap();
+        let original = query.canonical_bytes();
+        assert!(query.incremental_window_sequence_compatible());
+        let mut node = &query;
+        loop {
+            match &node.node {
+                SetNode::Scope(input)
+                | SetNode::Project { input, .. }
+                | SetNode::Filter { input, .. }
+                | SetNode::Unwind { input, .. } => node = input,
+                SetNode::Apply { .. } => {
+                    assert!(
+                        node.incremental_apply_union_with_control(&mut allow)
+                            .unwrap()
+                            .is_some(),
+                        "{text}"
+                    );
+                    break;
+                }
+                _ => panic!("the compiled CALL must retain its Apply"),
+            }
+        }
+        assert_eq!(query.canonical_bytes(), original);
+    }
+}
+
+#[test]
+fn union_recipe_cancellation_and_sequence_barriers_leave_the_original_definition_intact() {
+    let query = union_definition(true, true, true);
+    let original = query.canonical_bytes();
+    let mut calls = 0;
+    let expected = query
+        .incremental_apply_union_with_control(&mut |_| {
+            calls += 1;
+            Ok::<_, usize>(())
+        })
+        .unwrap()
+        .unwrap();
+    for stop in 1..=calls {
+        let mut seen = 0;
+        let result = query.incremental_apply_union_with_control(&mut |_| {
+            seen += 1;
+            if seen == stop { Err(stop) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(at) if at == stop));
+        assert_eq!(seen, stop);
+        assert_eq!(query.canonical_bytes(), original);
+    }
+    assert_eq!(
+        query
+            .incremental_apply_union_with_control(&mut allow)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+    assert!(
+        query
+            .with_page(0, Some(0))
+            .incremental_apply_union_with_control(&mut allow)
+            .unwrap()
+            .is_none()
+    );
+    let arm = arguments(vec![GraphSetColumnType::Scalar])
+        .project(
+            vec![GraphSetProjection::new("value", GraphSetValue::Column(0))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    let union = arm
+        .clone()
+        .combine(
+            GraphSetOperation::Union,
+            GraphSetQuantifier::All,
+            arm.clone(),
+        )
+        .unwrap();
+    for body in [
+        union.clone().with_page(0, Some(0)),
+        union
+            .clone()
+            .project(
+                vec![GraphSetProjection::new(
+                    "value",
+                    GraphSetValue::Value(int(1)),
+                )],
+                GraphSetQuantifier::All,
+            )
+            .unwrap(),
+        union
+            .clone()
+            .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+            .unwrap(),
+        arm.clone()
+            .with_page(0, Some(0))
+            .combine(
+                GraphSetOperation::Union,
+                GraphSetQuantifier::All,
+                arm.clone(),
+            )
+            .unwrap(),
+        arm.clone()
+            .combine(
+                GraphSetOperation::Intersect,
+                GraphSetQuantifier::All,
+                arm.clone(),
+            )
+            .unwrap(),
+        arm.clone()
+            .combine(GraphSetOperation::Except, GraphSetQuantifier::Distinct, arm)
+            .unwrap(),
+    ] {
+        let query = source("outer", &[GraphSetColumnType::Scalar])
+            .apply(body, vec![0])
+            .unwrap();
+        assert!(
+            query
+                .incremental_apply_union_with_control(&mut allow)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
