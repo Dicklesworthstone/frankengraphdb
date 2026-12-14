@@ -31,6 +31,489 @@ fn native_rows(result: QueryResult) -> Vec<Vec<GraphValue>> {
         .collect()
 }
 
+fn metadata_argument_query(source: &str, cutoff: &str, tail: &str) -> String {
+    format!(
+        "UNWIND $refs AS ref CALL (ref) {{ \
+         CALL fnx.single_source_dijkstra_path_length(\
+         {{relations:['R'],weight:'score',missing:'reject',\
+         direction:'directed',parallel:'min',self_loops:'drop'}},\
+         {source},{cutoff},true) YIELD vertex,distance RETURN vertex,distance }} {tail}"
+    )
+}
+
+#[test]
+fn cold_fnx_metadata_arguments_keep_their_cut_and_capability_induced_graph() {
+    let ((), report) = run_async_under_lab(0xa8_0404, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let commit = c.commit();
+        let cx = c.query();
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100, 100), 100).unwrap();
+        for hidden in [false, true] {
+            let (vfs, db, old, current) = fixture(&commit, hidden).await;
+            for at in [old, current, old] {
+                let distance = if at == old { 7.0 } else { 9.0 };
+                let all = || {
+                    [(1, 0.0), (2, distance), (3, distance + 5.0)]
+                        .map(|(id, cost)| vec![GraphValue::Vertex(VId(id)), float(cost)])
+                        .to_vec()
+                };
+                let pool = memory();
+                let (mut ordered, _) = session(
+                    &commit,
+                    &cx,
+                    &vfs,
+                    &pool,
+                    &authority,
+                    &token,
+                    at,
+                    || 100,
+                    policy(100),
+                )
+                .await;
+                for (reference, source, cutoff, expected) in [
+                    (
+                        GraphValue::Vertex(VId(1)),
+                        "1",
+                        "properties(ref).score",
+                        if at == old {
+                            all()[..1].to_vec()
+                        } else {
+                            all()
+                        },
+                    ),
+                    (
+                        // The private secret key must not change the source
+                        // from vertex 1 to vertex 2.
+                        GraphValue::Vertex(VId(1)),
+                        "size(keys(ref))",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Vertex(VId(1)),
+                        "coalesce(properties(ref).secret,1)",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Vertex(VId(1)),
+                        "CASE WHEN labels(ref)=['L'] THEN 1 ELSE 5 END",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Edge(EId(101)),
+                        "CASE WHEN type(ref)='R' THEN startNode(ref) ELSE endNode(ref) END",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Edge(EId(101)),
+                        "endNode(ref)",
+                        "NULL",
+                        vec![
+                            vec![GraphValue::Vertex(VId(2)), float(0.0)],
+                            vec![GraphValue::Vertex(VId(3)), float(5.0)],
+                        ],
+                    ),
+                    (
+                        GraphValue::Edge(EId(101)),
+                        "1",
+                        "properties(ref).score",
+                        if at == old {
+                            all()[..2].to_vec()
+                        } else {
+                            all()
+                        },
+                    ),
+                    (
+                        GraphValue::Vertex(VId(10)),
+                        "coalesce(properties(ref).score,1)",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Edge(EId(201)),
+                        "coalesce(startNode(ref),1)",
+                        "NULL",
+                        all(),
+                    ),
+                    (
+                        GraphValue::Vertex(VId(99)),
+                        "coalesce(size(keys(ref)),1)",
+                        "NULL",
+                        all(),
+                    ),
+                ] {
+                    let args = GqlParameters::new()
+                        .with_list("refs", vec![reference])
+                        .unwrap();
+                    let text = metadata_argument_query(
+                        source,
+                        cutoff,
+                        "RETURN vertex,distance ORDER BY vertex",
+                    );
+                    let catalog = db.symbol_catalog_at(at).unwrap();
+                    let query =
+                        fgdb_gql::PreparedGraphSetText::prepare_with_parameter_types_and_resolver(
+                            &text,
+                            &[],
+                            &mut CatalogSymbolResolver::new(&catalog),
+                        )
+                        .unwrap()
+                        .bind_parameters(&args)
+                        .unwrap();
+                    let plan =
+                        fgdb_gql::spill_set::AsyncSpillSetPlan::compile_with_cold_element_metadata(
+                            &query,
+                        )
+                        .unwrap();
+                    assert!(
+                        plan.procedure_source()
+                            .unwrap()
+                            .arguments_may_read_element_metadata()
+                    );
+                    if at == current {
+                        let mut resident = db
+                            .authorized_read_session(
+                                &cx,
+                                &authority,
+                                &token,
+                                "main",
+                                CatalogSymbolResolver::new(&catalog),
+                                policy(100),
+                                || 100,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            native_rows(resident.query(&cx, &text, &args).unwrap()),
+                            expected,
+                            "resident: {text}; hidden={hidden}"
+                        );
+                    }
+                    let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+                    let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+                    assert_send(&execution);
+                    let mut cursor = execution.await.unwrap();
+                    assert_eq!(cursor.snapshot_seq(), at);
+                    assert_eq!(
+                        values(&mut cursor).await,
+                        expected,
+                        "cold: {text}; hidden={hidden}; at={at:?}"
+                    );
+                    drop(cursor);
+                    assert!(!ordered.is_closed());
+                }
+                drop(ordered);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_fnx_metadata_arguments_share_call_budgets_even_before_an_empty_page() {
+    let ((), report) = run_async_under_lab(0xa8_0405, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let commit = c.commit();
+        let cx = c.query();
+        let authority = issuer();
+        for hidden in [false, true] {
+            let (vfs, _db, at, _) = fixture(&commit, hidden).await;
+            for empty_page in [false, true] {
+                let text = metadata_argument_query(
+                    "size(keys(ref))",
+                    "NULL",
+                    if empty_page {
+                        "RETURN vertex LIMIT 0"
+                    } else {
+                        "RETURN vertex ORDER BY vertex LIMIT 1"
+                    },
+                );
+                // Each invocation spends one visible metadata read followed
+                // by five kernel vertices and three edges: six signed nodes,
+                // nine records, and thirteen projection source-work units.
+                // The source-work ceiling receives the residual record budget
+                // AFTER the reached argument, including previous invocations.
+                for (calls, nodes, records, passes) in [
+                    (1, 6, 14, true),
+                    (1, 5, 64, false),
+                    (1, 6, 13, false),
+                    (2, 12, 23, true),
+                    (2, 11, 64, false),
+                    (2, 12, 22, false),
+                ] {
+                    let args = GqlParameters::new()
+                        .with_list("refs", vec![GraphValue::Vertex(VId(1)); calls])
+                        .unwrap();
+                    let token = authority.issue_at(&grant(nodes, 1), 100).unwrap();
+                    let pool = memory();
+                    let (mut ordered, _) = session(
+                        &commit,
+                        &cx,
+                        &vfs,
+                        &pool,
+                        &authority,
+                        &token,
+                        at,
+                        || 100,
+                        GqlQueryPolicy::new(records, 100, 1_000_000, 1_000_000),
+                    )
+                    .await;
+                    let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+                    let result = ordered
+                        .execute_ordered(&cx, &prepared, &args)
+                        .unwrap()
+                        .await;
+                    if passes {
+                        let mut cursor = result.unwrap();
+                        assert_eq!(
+                            values(&mut cursor).await,
+                            if empty_page {
+                                Vec::new()
+                            } else {
+                                vec![vec![GraphValue::Vertex(VId(1))]]
+                            },
+                            "{text}; calls={calls}; hidden={hidden}"
+                        );
+                    } else if nodes < 6 * calls as u64 {
+                        assert!(matches!(result.unwrap_err(),
+                            NativeSpoolError::Authorized(error) if matches!(*error,
+                                QueryError::Authorization(Error::LimitExceeded(LimitDimension::Nodes))
+                            )
+                        ));
+                    } else {
+                        let NativeSpoolError::Authorized(error) = result.unwrap_err() else {
+                            panic!("the argument must retain the source-work refusal");
+                        };
+                        let QueryError::Set(fgdb_gql::GqlQueryError::Source(
+                            fgdb_gql::GraphSetExecutionError::Source(fgdb::GqlError::Procedure(
+                                fgdb::ProcedureError::Read(error),
+                            )),
+                        )) = *error
+                        else {
+                            panic!("expected the original typed procedure source refusal");
+                        };
+                        assert!(matches!(
+                            *error,
+                            fgdb_prism::FnxReadError::SourceLimit {
+                                resource: "work units",
+                                limit: 12,
+                                requested: 13,
+                            }
+                        ));
+                    }
+                    assert!(!ordered.is_closed());
+                    drop(ordered);
+                    assert_eq!(pool.used(), 0);
+                }
+            }
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_fnx_metadata_arguments_remain_lazy_and_keep_reached_errors() {
+    let ((), report) = run_async_under_lab(0xa8_0406, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let commit = c.commit();
+        let cx = c.query();
+        let (vfs, _db, at, _) = fixture(&commit, true).await;
+        let authority = issuer();
+        let refs = GqlParameters::new()
+            .with_list("refs", vec![GraphValue::Vertex(VId(1))])
+            .unwrap();
+        for source in [
+            "CASE WHEN true THEN 1 ELSE size(keys(ref)) END",
+            "coalesce(1,properties(ref).score)",
+        ] {
+            // Exactly the procedure's five vertices and thirteen source-work
+            // units fit. Evaluating the unused metadata branch would refuse.
+            let token = authority.issue_at(&grant(5, 3), 100).unwrap();
+            let pool = memory();
+            let (mut ordered, _) = session(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                at,
+                || 100,
+                GqlQueryPolicy::new(13, 100, 1_000_000, 1_000_000),
+            )
+            .await;
+            let text =
+                metadata_argument_query(source, "NULL", "RETURN vertex,distance ORDER BY vertex");
+            let prepared = ordered.prepare(&cx, &text, &refs).unwrap();
+            let mut cursor = ordered
+                .execute_ordered(&cx, &prepared, &refs)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(
+                values(&mut cursor).await,
+                [(1, 0.0), (2, 7.0), (3, 12.0)]
+                    .map(|(id, cost)| vec![GraphValue::Vertex(VId(id)), float(cost)])
+                    .to_vec(),
+                "{text}"
+            );
+            drop(cursor);
+            drop(ordered);
+            assert_eq!(pool.used(), 0);
+        }
+
+        for (active, source, cutoff, nodes) in [
+            (false, "1/(size(keys(ref))-1)", "NULL", 0),
+            (true, "1/(size(keys(ref))-1)", "NULL", 1),
+            (true, "1/0", "size(keys(ref))", 0),
+        ] {
+            let token = authority.issue_at(&grant(nodes, 1), 100).unwrap();
+            let pool = memory();
+            let (mut ordered, _) = session(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                at,
+                || 100,
+                GqlQueryPolicy::new(nodes, 100, 1_000_000, 1_000_000),
+            )
+            .await;
+            let args = if active {
+                refs.clone()
+            } else {
+                GqlParameters::new().with_list("refs", Vec::new()).unwrap()
+            };
+            let text = metadata_argument_query(source, cutoff, "RETURN vertex LIMIT 0");
+            let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+            vfs.reset();
+            let result = ordered
+                .execute_ordered(&cx, &prepared, &args)
+                .unwrap()
+                .await;
+            if active {
+                assert!(matches!(result.unwrap_err(),
+                    NativeSpoolError::Authorized(error) if matches!(*error,
+                        QueryError::Set(fgdb_gql::GqlQueryError::Source(
+                            fgdb_gql::GraphSetExecutionError::Projection { error, .. }
+                        )) if error.kind == fgdb_gql::GraphIntegerErrorKind::DivisionByZero
+                    )
+                ));
+            } else {
+                let mut cursor = result.unwrap();
+                assert!(values(&mut cursor).await.is_empty());
+            }
+            if nodes == 0 {
+                assert_eq!(vfs.reads.load(Ordering::SeqCst), 0, "{text}");
+            }
+            assert!(!ordered.is_closed());
+            let retry_args = GqlParameters::new();
+            let retry = ordered
+                .prepare(&cx, "RETURN 7 AS value", &retry_args)
+                .unwrap();
+            let mut cursor = ordered
+                .execute_ordered(&cx, &retry, &retry_args)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(values(&mut cursor).await, vec![vec![scalar(7)]]);
+            drop(cursor);
+            drop(ordered);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn cold_fnx_pending_metadata_arguments_retain_and_retire_the_affine_source() {
+    let ((), report) = run_async_under_lab(0xa8_0407, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let commit = c.commit();
+        let cx = c.query();
+        let (vfs, _db, at, _) = fixture(&commit, true).await;
+        let authority = issuer();
+        let token = authority.issue_at(&grant(100, 100), 100).unwrap();
+        let args = GqlParameters::new()
+            .with_list("refs", vec![GraphValue::Vertex(VId(1))])
+            .unwrap();
+        let text = metadata_argument_query("1", "properties(ref).score", "RETURN vertex");
+        for expire in [false, true] {
+            let now = Arc::new(AtomicU64::new(100));
+            let clock = Arc::clone(&now);
+            let pool = memory();
+            let (mut ordered, files) = session(
+                &commit,
+                &cx,
+                &vfs,
+                &pool,
+                &authority,
+                &token,
+                at,
+                move || clock.load(Ordering::SeqCst),
+                policy(100),
+            )
+            .await;
+            let prepared = ordered.prepare(&cx, &text, &args).unwrap();
+            let baseline = pool.used();
+            let before = observations(&files);
+            vfs.reset();
+            drop(ordered.execute_ordered(&cx, &prepared, &args).unwrap());
+            assert!(!ordered.is_closed());
+            assert_eq!(pool.used(), baseline);
+            assert_eq!(observations(&files), before);
+            assert_eq!(vfs.reads.load(Ordering::SeqCst), 0);
+
+            // Supplied identities and their imported frame need no graph
+            // access. The first blocked read is therefore the argument's
+            // properties() request, before kernel graph construction.
+            vfs.pause.store(true, Ordering::SeqCst);
+            let mut pending = Box::pin(ordered.execute_ordered(&cx, &prepared, &args).unwrap());
+            let mut polls = 0;
+            poll_fn(|task| {
+                polls += 1;
+                assert!(polls <= 1024, "metadata argument must reach its cold read");
+                assert!(pending.as_mut().poll(task).is_pending());
+                if vfs.reads.load(Ordering::SeqCst) != 0 {
+                    Poll::Ready(())
+                } else {
+                    task.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert!(
+                pool.used() > baseline,
+                "pending argument/source frames remain charged"
+            );
+            if expire {
+                now.store(1001, Ordering::SeqCst);
+                let error = poll_fn(|task| match pending.as_mut().poll(task) {
+                    Poll::Ready(result) => Poll::Ready(result.unwrap_err()),
+                    Poll::Pending => {
+                        panic!("expired authority must interrupt the pending argument")
+                    }
+                })
+                .await;
+                assert!(matches!(error, NativeSpoolError::Authorized(error)
+                    if matches!(*error, QueryError::Authorization(Error::Expired))));
+            }
+            drop(pending);
+            assert!(ordered.is_closed());
+            drop(ordered);
+            assert_eq!(pool.used(), 0);
+            vfs.pause.store(false, Ordering::SeqCst);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
 #[test]
 fn cold_fnx_repeated_calls_share_source_and_signed_node_budgets() {
     let ((), report) = run_async_under_lab(0xa8_0403, |root| async move {

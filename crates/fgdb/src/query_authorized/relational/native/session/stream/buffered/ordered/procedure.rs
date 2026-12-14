@@ -34,7 +34,13 @@ enum Projected {
 }
 
 pub(super) fn admit(source: &SpillSetProcedurePlan) -> bool {
-    !source.arguments_may_read_element_metadata() && shared::admit(source)
+    // The cold host's argument evaluator owns the same complete Elements
+    // reader as relational projections: property maps, keys, labels and edge
+    // topology stay at this session's cut and capability. Its argument charge
+    // and record usage remain live through graph projection and kernel opening.
+    // Only inspect the registered call here; reached arguments (including lazy
+    // metadata children) execute once per invocation in execute below.
+    shared::admit(source)
 }
 
 fn input_error(error: InputError) -> NativeSpoolError {
