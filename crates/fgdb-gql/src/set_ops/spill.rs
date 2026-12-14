@@ -1218,16 +1218,31 @@ fn lower_cold_metadata(
 }
 
 /// Elide complete property values only across a transparent graph boundary.
-/// The first consuming projection must use a map solely for direct keys()
-/// and restore canonical or explicit output order. Source selection, hidden
-/// ranks, and expressions with their own failure or row-order effects retain
-/// the full-map path. Explicit keys(properties(n)) uses ElementMetadata, so
-/// its reached properties() operation is not removed by this optimization.
+/// The first consuming projection may only copy cells or read direct keys()
+/// and size(keys()) from native map columns, and must restore output order.
+/// Size retains its ordinary NULL, checked length and control semantics.
+/// Source selection, hidden ranks and other expressions retain the full-map
+/// path. Explicit keys(properties(n)) uses ElementMetadata, so its reached
+/// properties() operation is not removed by this optimization.
 fn lower_cold_keys_projection(
     columns: &[ValueProjection],
     tail: &ScanSortTail,
     stages: &mut [SpillSetStage],
 ) -> Option<Vec<bool>> {
+    fn keys_column(value: &GraphSetValue) -> Option<usize> {
+        let value = match value {
+            GraphSetValue::Size(value) => value.as_ref(),
+            value => value,
+        };
+        let GraphSetValue::Keys(value) = value else {
+            return None;
+        };
+        let GraphSetValue::Column(index) = value.as_ref() else {
+            return None;
+        };
+        Some(*index)
+    }
+
     if tail.distinct()
         || tail.offset() != 0
         || tail.count().is_some()
@@ -1262,19 +1277,16 @@ fn lower_cold_keys_projection(
     for output in projection {
         match output.value() {
             GraphSetValue::Column(index) => *observed.get_mut(*index)? = true,
-            GraphSetValue::Keys(value) => {
-                let GraphSetValue::Column(index) = value.as_ref() else {
-                    return None;
-                };
+            value => {
+                let index = keys_column(value)?;
                 if !matches!(
-                    columns.get(*index)?,
+                    columns.get(index)?,
                     ValueProjection::Properties { .. } | ValueProjection::EdgeProperties { .. }
                 ) {
                     return None;
                 }
-                names_only[*index] = true;
+                names_only[index] = true;
             }
-            _ => return None,
         }
     }
     for (keys, observed) in names_only.iter_mut().zip(observed) {
@@ -1296,14 +1308,20 @@ fn lower_cold_keys_projection(
     }
     if let Operation::Project { projection, .. } = &mut stages[project_at].operation {
         for output in projection {
-            if let GraphSetValue::Keys(value) = output.value()
-                && let GraphSetValue::Column(index) = value.as_ref()
-                && names_only[*index]
-            {
-                let index = *index;
-                let name = output.name().to_owned();
-                *output = GraphSetProjection::new(name, GraphSetValue::Column(index));
+            let Some(index) = keys_column(output.value()) else {
+                continue;
+            };
+            if !names_only[index] {
+                continue;
             }
+            let mut value = output.value().clone();
+            let inner = match &mut value {
+                GraphSetValue::Size(inner) => inner.as_mut(),
+                other => other,
+            };
+            *inner = GraphSetValue::Column(index);
+            let name = output.name().to_owned();
+            *output = GraphSetProjection::new(name, value);
         }
     }
     Some(names_only)

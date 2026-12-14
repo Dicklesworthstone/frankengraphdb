@@ -67,11 +67,11 @@ impl<V: Vfs + Clone> BufferedReadPublication<V> {
     /// Direct metadata leaves carry identities into governed same-cut point
     /// stages before their original ordering, DISTINCT and page. Unproved
     /// nested scopes still refuse recursively before candidate or scratch access.
-    /// Direct keys() projections use the names-only reader when complete
-    /// property values are unobserved and the consuming projection restores
-    /// result order. Shared maps, earlier ordering or pages, and unproved
-    /// expression forms retain complete-map admission. Composed keys() over a
-    /// carried element uses the same names-only point reader.
+    /// Direct keys() and size(keys()) projections use the names-only reader
+    /// when complete property values are unobserved and the consuming
+    /// projection restores result order. Shared maps, earlier ordering or
+    /// pages, and unproved expression forms retain complete-map admission.
+    /// Composed keys() over a carried element uses the same names-only reader.
     /// Selected leaf properties, including both endpoints of a single edge,
     /// retain the same staged visibility admission before value decoding.
     /// This is an explicit cold execution capability, not a server default or

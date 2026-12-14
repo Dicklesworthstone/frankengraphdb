@@ -1071,9 +1071,64 @@ fn cold_direct_keys_keep_large_values_out_of_vertex_and_edge_rows() {
             assert!(!ordered.is_closed());
         }
 
+        // Counting names keeps the scalar SIZE evaluator but needs no stored
+        // property payload. A shared keys()/size(keys()) source is still one
+        // names-only read, including when its counts feed aggregate inputs.
+        for (text, expected) in [
+            (
+                "MATCH (n:L) RETURN size(keys(n)) AS width",
+                vec![vec![scalar(1)]; 5],
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN size(keys(r)) AS width",
+                vec![vec![scalar(1)]; 3],
+            ),
+            (
+                "MATCH (n:L) RETURN keys(n) AS names,size(keys(n)) AS width",
+                vec![vec![score_keys(true), scalar(1)]; 5],
+            ),
+            (
+                "MATCH (n:L) RETURN DISTINCT size(keys(n)) AS width",
+                vec![vec![scalar(1)]],
+            ),
+            (
+                "MATCH (n:L) RETURN size(keys(n)) AS width ORDER BY n DESC LIMIT 1",
+                vec![vec![scalar(1)]],
+            ),
+            (
+                "MATCH (n:L) RETURN size(keys(n)) AS width LIMIT 0",
+                Vec::new(),
+            ),
+        ] {
+            let prepared = ordered.prepare(&cx, text, &args).unwrap();
+            let execution = ordered.execute_ordered(&cx, &prepared, &args).unwrap();
+            assert_send(&execution);
+            let mut cursor = execution.await.unwrap();
+            assert_eq!(cursor.snapshot_seq(), at);
+            assert_eq!(values(&mut cursor).await, expected, "{text}");
+            drop(cursor);
+            assert!(!ordered.is_closed());
+        }
+
         // Aggregate inputs use the same cold relation, including deduplicated
         // key lists and grouping. None of these reducers observes map values.
         for (text, expected) in [
+            (
+                "MATCH (n:L) WITH size(keys(n)) AS width \
+                 RETURN count(width) AS rows,sum(width) AS total",
+                vec![vec![
+                    GraphAggregateValue::Count(5),
+                    GraphAggregateValue::Integer(5),
+                ]],
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) WITH size(keys(r)) AS width \
+                 RETURN count(width) AS rows,sum(width) AS total",
+                vec![vec![
+                    GraphAggregateValue::Count(3),
+                    GraphAggregateValue::Integer(3),
+                ]],
+            ),
             (
                 "MATCH (n:L) RETURN count(keys(n)) AS rows",
                 vec![vec![GraphAggregateValue::Count(5)]],
@@ -1115,6 +1170,9 @@ fn cold_direct_keys_keep_large_values_out_of_vertex_and_edge_rows() {
             "MATCH (n:L) RETURN keys(properties(n)) AS names LIMIT 1",
             "MATCH (n:L) RETURN keys(n) AS names ORDER BY properties(n) LIMIT 1",
             "MATCH (n:L) RETURN properties(n) AS fields LIMIT 0",
+            "MATCH (n:L) RETURN size(keys(n)) AS width,properties(n) AS fields LIMIT 1",
+            "MATCH (a)-[r:R]->(b) RETURN size(keys(r)) AS width,properties(r) AS fields LIMIT 1",
+            "MATCH (n:L) RETURN size(keys(properties(n))) AS width LIMIT 1",
         ] {
             let prepared = ordered.prepare(&cx, text, &args).unwrap();
             let error = ordered

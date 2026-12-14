@@ -3815,6 +3815,182 @@ mod async_elements {
     }
 
     #[test]
+    fn cold_direct_key_sizes_read_names_and_keep_scalar_outputs() {
+        let keys = GraphValue::List(
+            vec![GraphValue::Scalar(
+                CanonicalScalar::ucs_basic_text("p").unwrap(),
+            )]
+            .into_boxed_slice(),
+        );
+        let vertex_calls = vec![
+            (ElementId::Vertex(VId(1)), GraphElementMetadata::Keys),
+            (ElementId::Vertex(VId(u128::MAX)), GraphElementMetadata::Keys),
+        ];
+        for (text, expected, calls) in [
+            (
+                "MATCH (n) RETURN size(keys(n)) AS width",
+                vec![row(vec![scalar(1)]), row(vec![scalar(1)])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (a)-[r:R]->(b) RETURN size(keys(r)) AS width",
+                vec![row(vec![scalar(1)])],
+                vec![(ElementId::Edge(EId(u128::MAX)), GraphElementMetadata::Keys)],
+            ),
+            (
+                "MATCH (n) RETURN keys(n) AS names, size(keys(n)) AS width",
+                vec![
+                    row(vec![keys.clone(), scalar(1)]),
+                    row(vec![keys.clone(), scalar(1)]),
+                ],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (n) RETURN DISTINCT size(keys(n)) AS width",
+                vec![row(vec![scalar(1)])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (n) RETURN size(keys(n)) AS width ORDER BY n DESC SKIP 1 LIMIT 1",
+                vec![row(vec![scalar(1)])],
+                vertex_calls.clone(),
+            ),
+            (
+                "MATCH (n) RETURN size(keys(n)) AS width LIMIT 0",
+                Vec::new(),
+                vertex_calls,
+            ),
+        ] {
+            let (actual, actual_calls) = cold_metadata_text_rows(text);
+            assert_eq!(actual, expected, "{text}");
+            assert_eq!(actual_calls, calls, "{text}");
+        }
+    }
+
+    #[test]
+    fn cold_direct_key_sizes_retain_full_map_consumers_and_prior_pages() {
+        let properties = |value| GraphValue::map(vec![("p".into(), scalar(value))]).unwrap();
+        for (text, expected) in [
+            (
+                "MATCH (n) RETURN size(keys(n)) AS width, properties(n) AS fields",
+                vec![
+                    row(vec![scalar(1), properties(2)]),
+                    row(vec![scalar(1), properties(7)]),
+                ],
+            ),
+            (
+                "MATCH (n) RETURN size(keys(properties(n))) AS width",
+                vec![row(vec![scalar(1)]), row(vec![scalar(1)])],
+            ),
+            (
+                "MATCH (n) WITH n, properties(n) AS fields ORDER BY fields DESC LIMIT 1 \
+                 RETURN n, size(keys(fields)) AS width",
+                vec![row(vec![GraphValue::Vertex(VId(u128::MAX)), scalar(1)])],
+            ),
+        ] {
+            let (actual, calls) = cold_metadata_text_rows(text);
+            assert_eq!(actual, expected, "{text}");
+            assert_eq!(
+                calls,
+                vec![
+                    (ElementId::Vertex(VId(1)), GraphElementMetadata::Properties),
+                    (
+                        ElementId::Vertex(VId(u128::MAX)),
+                        GraphElementMetadata::Properties,
+                    ),
+                ],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_direct_key_sizes_preserve_null_empty_and_size_control() {
+        let query = PreparedGraphSetText::prepare_with_parameter_types_and_resolver(
+            "MATCH (n) RETURN size(keys(n)) AS width",
+            &[],
+            &mut MetadataCatalog,
+        )
+        .unwrap()
+        .bind_parameters(&GqlParameters::new())
+        .unwrap();
+        let plan = AsyncSpillSetPlan::compile_with_cold_element_metadata(&query).unwrap();
+        let stage = plan
+            .stages()
+            .iter()
+            .find(|stage| {
+                stage.input_types() == [GraphSetColumnType::List]
+                    && stage.column_types() == [GraphSetColumnType::Scalar]
+            })
+            .expect("the keys list must feed the existing scalar Size evaluator");
+        let keys = |names: &[&str]| {
+            GraphValue::List(
+                names
+                    .iter()
+                    .map(|name| {
+                        GraphValue::Scalar(CanonicalScalar::ucs_basic_text(name).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        };
+        let null = GraphValue::Scalar(CanonicalScalar::Null);
+        let mut reader = MetadataReader::default();
+        let frames = Frames::new(usize::MAX, None);
+        for (input, expected) in [
+            (null.clone(), null),
+            (keys(&[]), scalar(0)),
+            (keys(&["a", "p"]), scalar(2)),
+        ] {
+            assert_eq!(
+                run_source(stage, row(vec![input]), &mut reader, &frames, &mut |_| Ok(()))
+                    .unwrap(),
+                vec![row(vec![expected])]
+            );
+        }
+
+        let mut events = Vec::new();
+        run_source(
+            stage,
+            row(vec![keys(&["a", "p"])]),
+            &mut reader,
+            &frames,
+            &mut |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // The retained Size evaluator must still admit its scalar output.
+        let output_at = events
+            .iter()
+            .rposition(|event| matches!(event, GlaExecutionEvent::ScratchEntry))
+            .unwrap();
+        let mut observed = Vec::new();
+        assert_eq!(
+            run_source(
+                stage,
+                row(vec![keys(&["a", "p"])]),
+                &mut reader,
+                &frames,
+                &mut |event| {
+                    observed.push(event);
+                    if observed.len() == output_at + 1 {
+                        Err("size output refused")
+                    } else {
+                        Ok(())
+                    }
+                },
+            ),
+            Err(SpillSetRowError::Control("size output refused"))
+        );
+        assert_eq!(observed, events[..=output_at]);
+        assert!(reader.calls.is_empty());
+        assert_eq!(reader.live.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(frames.state.current.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
     fn cold_leaf_metadata_uses_governed_stages_before_its_hidden_page() {
         let pattern = PreparedGraphText::prepare_with_resolver(
             "MATCH (n) RETURN properties(n) AS fields ORDER BY n DESC SKIP 1 LIMIT 1",
