@@ -3295,3 +3295,167 @@ fn correlated_unwind_subscriptions_activate_arguments_and_retain_exact_receipts(
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn correlated_unwind_rows_preserve_shared_invocations_and_signed_delivery() {
+    use fgdb::WriteBatch;
+    use fgdb_delta_types::catalog::{CatalogSymbol, SymbolCatalog};
+    use fgdb_delta_types::{LabelId, PropertyKeyId, RelationId};
+    use fgdb_types::{CanonicalScalar, VId};
+    use fgdb_warden::Scope;
+
+    let ((), report) = run_async_under_lab(0x79a0_c020, |root| async move {
+        let (server, token, _) = served(&root, "subscription-correlated-unwind-rows").await;
+        let db = &server.databases["test"];
+        let contexts = PurposeContexts::narrow_runtime_root(&root);
+        let mut names = SymbolCatalog::default();
+        names
+            .bind_all([
+                ("Owner", CatalogSymbol::Label(LabelId(1))),
+                ("Secret", CatalogSymbol::Label(LabelId(2))),
+                ("score", CatalogSymbol::Property(PropertyKeyId(1))),
+                ("secret", CatalogSymbol::Property(PropertyKeyId(2))),
+            ])
+            .unwrap();
+        {
+            let mut writer = db.db.write(&root).await.unwrap();
+            writer
+                .register_symbols(&contexts.commit(), &names)
+                .await
+                .unwrap();
+            let mut seed = WriteBatch::new(RelationId(1));
+            seed.create_vertex(
+                VId(1),
+                vec![LabelId(1)],
+                vec![(PropertyKeyId(1), CanonicalScalar::Int(2))],
+            );
+            seed.create_vertex(VId(3), vec![LabelId(1)], vec![]);
+            seed.create_vertex(
+                VId(9),
+                vec![LabelId(2)],
+                vec![(PropertyKeyId(1), CanonicalScalar::Int(99))],
+            );
+            writer.write(&contexts.commit(), seed).await.unwrap();
+        }
+        let scoped = token
+            .attenuate(Restriction::Labels(Scope::only([LabelId(1)])))
+            .unwrap()
+            .attenuate(Restriction::Properties(Scope::only([PropertyKeyId(1)])))
+            .unwrap()
+            .attenuate(Restriction::MaxNodes(40_000))
+            .unwrap()
+            .attenuate(Restriction::MaxWork(800_000))
+            .unwrap()
+            .attenuate(Restriction::MaxRows(16))
+            .unwrap();
+        let statement = request(concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,a.score AS score OPTIONAL CALL (score) { ",
+            "UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score,score+1,NULL] END AS value RETURN value ",
+            "} RETURN a,value"
+        ));
+        let mut subscription = success(subscribe(&root, db, &scoped, &statement).await);
+        assert_eq!(subscription.columns, ["a", "value"]);
+        let row = |owner, value| vec![WireValue::Vertex(owner), WireValue::Int(value)];
+        let null = |owner| vec![WireValue::Vertex(owner), WireValue::Null];
+        let baseline = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
+        assert!(baseline.batch.is_snapshot());
+        assert_eq!(baseline.entries.len(), 4);
+        for entry in [(4, row(1, 2)), (2, row(1, 3)), (2, null(1)), (2, null(3))] {
+            assert!(baseline.entries.contains(&entry));
+        }
+
+        // Replacing one argument retracts its old list. The still-pending
+        // baseline and its receipt remain immutable until acknowledged.
+        let mut edit = WriteBatch::new(RelationId(1));
+        edit.set_vertex_property(VId(1), PropertyKeyId(1), Some(CanonicalScalar::Int(3)));
+        db.db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&contexts.commit(), edit)
+            .await
+            .unwrap();
+        let repeated = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
+        assert!(Arc::ptr_eq(&baseline.batch, &repeated.batch));
+        assert_eq!(baseline.entries, repeated.entries);
+        subscription
+            .consumer
+            .acknowledge(baseline.batch.receipt())
+            .unwrap();
+        let changed = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
+        assert_eq!(changed.batch.from(), Some(baseline.batch.frontier()));
+        assert_eq!(changed.entries.len(), 3);
+        for entry in [(-4, row(1, 2)), (2, row(1, 3)), (2, row(1, 4))] {
+            assert!(changed.entries.contains(&entry));
+        }
+        subscription
+            .consumer
+            .acknowledge(changed.batch.receipt())
+            .unwrap();
+
+        // A second outer row shares exactly the same invocation. It gains
+        // that list once per outer occurrence, without multiplying the first
+        // owner's list. Its optional NULL becomes a real NULL occurrence and
+        // therefore cancels in the signed delta.
+        let mut activate = WriteBatch::new(RelationId(1));
+        activate.set_vertex_property(VId(3), PropertyKeyId(1), Some(CanonicalScalar::Int(3)));
+        db.db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&contexts.commit(), activate)
+            .await
+            .unwrap();
+        let shared = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
+        assert_eq!(shared.batch.from(), Some(changed.batch.frontier()));
+        assert_eq!(shared.entries.len(), 2);
+        assert!(shared.entries.contains(&(4, row(3, 3))));
+        assert!(shared.entries.contains(&(2, row(3, 4))));
+        subscription
+            .consumer
+            .acknowledge(shared.batch.receipt())
+            .unwrap();
+
+        let mut hidden = WriteBatch::new(RelationId(1));
+        hidden.set_vertex_property(VId(1), PropertyKeyId(2), Some(CanonicalScalar::Int(13)));
+        hidden.set_vertex_property(VId(9), PropertyKeyId(1), Some(CanonicalScalar::Int(3)));
+        db.db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&contexts.commit(), hidden)
+            .await
+            .unwrap();
+        assert!(success(poll(&root, db, &scoped, &mut subscription).await).is_none());
+        assert_eq!(
+            subscription.consumer.acknowledged_frontier(),
+            Some(shared.batch.frontier())
+        );
+
+        let mut remove = WriteBatch::new(RelationId(1));
+        remove.set_vertex_label(VId(1), LabelId(1), false);
+        db.db
+            .write(&root)
+            .await
+            .unwrap()
+            .write(&contexts.commit(), remove)
+            .await
+            .unwrap();
+        let removed = success(poll(&root, db, &scoped, &mut subscription).await).unwrap();
+        assert_eq!(removed.batch.from(), Some(shared.batch.frontier()));
+        assert_eq!(removed.entries.len(), 3);
+        for entry in [(-4, row(1, 3)), (-2, row(1, 4)), (-2, null(1))] {
+            assert!(removed.entries.contains(&entry));
+        }
+        subscription
+            .consumer
+            .acknowledge(removed.batch.receipt())
+            .unwrap();
+        assert!(success(poll(&root, db, &scoped, &mut subscription).await).is_none());
+        drop(subscription);
+        server.finish_shutdown(&root).await;
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

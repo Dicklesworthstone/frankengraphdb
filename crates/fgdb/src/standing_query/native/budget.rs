@@ -251,7 +251,8 @@ fn circuit(
             .and_then(|count| count.checked_add(5))
             .and_then(|count| u64::try_from(count).ok())
             .ok_or(StandingQueryError::Unsupported)?;
-        return circuit(cx, plan.left, scoped)?.combine(circuit(cx, plan.right, scoped)?, stages);
+        return circuit(cx, plan.left, scoped)?
+            .combine(circuit(cx, plan.right.as_ref(), scoped)?, stages);
     }
     if let Some(plan) = query.incremental_apply_distinct_with_control(&mut |_| {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)
@@ -266,7 +267,8 @@ fn circuit(
             .and_then(|count| count.checked_add(4))
             .and_then(|count| u64::try_from(count).ok())
             .ok_or(StandingQueryError::Unsupported)?;
-        return circuit(cx, plan.left, scoped)?.combine(circuit(cx, plan.right, scoped)?, stages);
+        return circuit(cx, plan.left, scoped)?
+            .combine(circuit(cx, plan.right.as_ref(), scoped)?, stages);
     }
     if let Some(plan) = query.incremental_apply_exists_with_control(&mut |_| {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)

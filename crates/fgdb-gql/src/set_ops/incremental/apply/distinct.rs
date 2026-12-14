@@ -1,4 +1,4 @@
-//! Per-invocation DISTINCT without losing duplicate outer occurrences.
+//! Per-invocation DISTINCT and UNWIND without losing duplicate outer occurrences.
 //! The native projection owner maintains each argument tuple's support. All
 //! body barriers retain a private exact argument key, and a final join restores
 //! the original outer bag. No ordinal or synthetic element identity is stored.
@@ -6,18 +6,21 @@
 use super::*;
 use crate::{GraphIntegerExpression, GraphIntegerOp};
 use fgdb_types::{EId, VId};
+use std::borrow::Cow;
 
-/// A DISTINCT-bearing correlated body expressed entirely by native operators.
+/// A keyed correlated body expressed entirely by native operators.
 ///
 /// `outer` appends private keys to the ORIGINAL left bag. `arguments` projects
 /// that bag to distinct imported tuples. Join those tuples with the complete
 /// right source and apply `body` in order. Finally `restore` joins the original
 /// keyed outer bag to those results, then `output` restores the public schema.
 /// Every source is shared, including across simultaneous left/right changes.
+/// An argument-only body owns a zero-column unit source; its expressions run
+/// only after that unit joins an active invocation, never during preparation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaintainedDistinctApply<'a> {
     pub left: &'a PreparedGraphSet,
-    pub right: &'a PreparedGraphSet,
+    pub right: Cow<'a, PreparedGraphSet>,
     pub outer: RowProjectionSpec,
     pub arguments: RowProjectionSpec,
     pub join: RowJoinSpec,
@@ -101,7 +104,7 @@ pub(super) fn keyed_outer<E>(
 }
 
 impl PreparedGraphSet {
-    /// Prove an unpaged Inner/Optional Apply with per-invocation DISTINCT.
+    /// Prove an unpaged Inner/Optional Apply with per-invocation DISTINCT or UNWIND.
     ///
     /// The complete independent source obeys the same conditional-effect proof
     /// as the row/count recipes. The argument side can reorder/repeat imports;
@@ -111,6 +114,12 @@ impl PreparedGraphSet {
     /// invocations cannot collapse one another. Later ALL projections retain
     /// any multiplicity they introduce. Duplicate outer occurrences rejoin only
     /// AFTER all body barriers, so they never become one occurrence themselves.
+    /// Reader-free list/range UNWIND keeps its original position among those
+    /// barriers. Each expansion restores the original public frame before the
+    /// private invocation suffix, preserving repeated elements and later
+    /// expression addresses. NULL and empty lists produce no body rows.
+    /// Argument-only and no-import source-free bodies use a fixed unit source;
+    /// only active argument tuples can evaluate their expressions or fail.
     ///
     /// Optional null extension belongs to the final restoration join, after
     /// every body filter/projection. An empty body emits one entirely NULL
@@ -155,10 +164,8 @@ impl PreparedGraphSet {
         else {
             return Ok(None);
         };
-        let Some(base) = body_base(source, imports.is_empty()) else {
-            return Ok(None);
-        };
         let mut has_distinct = false;
+        let mut has_unwind = false;
         for stage in &stages {
             control(GlaExecutionEvent::Work)?;
             match stage {
@@ -166,23 +173,41 @@ impl PreparedGraphSet {
                     has_distinct |= *quantifier == GraphSetQuantifier::Distinct;
                 }
                 count::SummaryStage::Filter(_) | count::SummaryStage::Restore(_, _) => {}
-                count::SummaryStage::Unwind(_, _) | count::SummaryStage::CollectionOrder(_) => {
+                count::SummaryStage::Unwind(_, _) => has_unwind = true,
+                count::SummaryStage::CollectionOrder(_) => {
                     return Ok(None);
                 }
             }
         }
-        if !has_distinct && terminal.is_none() {
+        if !has_distinct && !has_unwind && terminal.is_none() {
             return Ok(None);
         }
-        let independent = if terminal.is_some() {
-            window::independent_window(base.right, control)?
-        } else {
-            independent(base.right, control)?
+        let (argument_source, right_source, source_join) = match &source.node {
+            SetNode::Arguments => {
+                charge(1, control)?;
+                (
+                    Some(source),
+                    Cow::Owned(PreparedGraphSet::singleton()),
+                    None,
+                )
+            }
+            SetNode::Values => (None, Cow::Borrowed(source), None),
+            _ => {
+                let Some(base) = body_base(source, imports.is_empty()) else {
+                    return Ok(None);
+                };
+                let independent = if terminal.is_some() {
+                    window::independent_window(base.right, control)?
+                } else {
+                    independent(base.right, control)?
+                };
+                if !independent {
+                    return Ok(None);
+                }
+                (base.arguments, Cow::Borrowed(base.right), base.spec)
+            }
         };
-        if !independent {
-            return Ok(None);
-        }
-        let arguments = match base.arguments {
+        let arguments = match argument_source {
             Some(input) => {
                 let Some(slots) = argument_slots(input, imports, control)? else {
                     return Ok(None);
@@ -201,7 +226,7 @@ impl PreparedGraphSet {
         let argument_width = arguments.len();
         let key_width = outer.column_types().len() - left_width;
         let private_width = key_width + restored.len();
-        let right_width = base.right.types.len();
+        let right_width = right_source.types.len();
         charge(argument_width + private_width, control)?;
         let mut values: Vec<_> = arguments.into_iter().map(GraphSetValue::Column).collect();
         values.extend((left_width..left_width + key_width).map(GraphSetValue::Column));
@@ -215,17 +240,17 @@ impl PreparedGraphSet {
         else {
             return Ok(None);
         };
-        let joined = if let Some(spec) = base.spec
+        let joined = if let Some(spec) = source_join
             && !spec.keys().is_empty()
         {
-            RowJoinSpec::new(arguments.column_types(), &base.right.types, spec.keys())
+            RowJoinSpec::new(arguments.column_types(), &right_source.types, spec.keys())
         } else {
-            RowJoinSpec::cross(arguments.column_types(), &base.right.types)
+            RowJoinSpec::cross(arguments.column_types(), &right_source.types)
         };
         let Ok(mut join) = joined else {
             return Ok(None);
         };
-        if let Some(code) = base.spec.and_then(RowJoinSpec::predicate) {
+        if let Some(code) = source_join.and_then(RowJoinSpec::predicate) {
             charge(argument_width + right_width, control)?;
             let slots: Vec<_> = (0..argument_width)
                 .chain((0..right_width).map(|column| argument_width + private_width + column))
@@ -301,7 +326,7 @@ impl PreparedGraphSet {
         control(GlaExecutionEvent::Work)?;
         Ok(Some(MaintainedDistinctApply {
             left,
-            right: base.right,
+            right: right_source,
             outer,
             arguments,
             join,

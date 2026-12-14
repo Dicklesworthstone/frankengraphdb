@@ -642,3 +642,175 @@ fn distinct_private_witnesses_respect_delivery_limits_and_all_failed_admissions_
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn native_unwind_unit_and_expansion_are_budgeted_and_admitted_atomically() {
+    let ((), report) = run_async_under_lab(0x6473_7004, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0xd4)).await.unwrap();
+        let mut initial = WriteBatch::new(R);
+        initial.create_vertex(VId(1), vec![L], vec![]);
+        initial.create_vertex(VId(2), vec![M], vec![]);
+        db.write(&commit, initial).await.unwrap();
+        let params = GqlParameters::new();
+        let two = GqlQueryPolicy::new(1_000, 2, 50_000_000, 50_000_000);
+        let expected = Bag::from([(
+            row(vec![
+                scalar(CanonicalScalar::Int(7)),
+                GraphValue::Vertex(VId(1)),
+                scalar(CanonicalScalar::Int(9)),
+            ]),
+            2,
+        )]);
+        let mut queries = Vec::new();
+        for page in ["", " ORDER BY value LIMIT 1"] {
+            let text = format!(
+                "MATCH (a:L) UNWIND [7,7] AS token WITH token,a \
+                 CALL() {{ UNWIND range(1,64) AS candidate \
+                 RETURN DISTINCT 9 AS value{page} }} RETURN token,a,value"
+            );
+            let query = bind(&text);
+            let prepared = PreparedNativeRead::prepare(&text, &params, symbols).unwrap();
+            let (nodes, _) = prepared.subscription_footprint(&cx, &params).unwrap();
+            let before = saved(&db.standing_queries);
+            let mut calls = 0;
+            {
+                let mut staged = Staging::new(&mut db);
+                staged
+                    .compile(&cx, &query, two, &mut || {
+                        calls += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert!(calls > 0);
+            assert_eq!(saved(&db.standing_queries), before);
+            for stop in 1..=calls {
+                let mut seen = 0;
+                {
+                    let mut staged = Staging::new(&mut db);
+                    assert!(
+                        staged
+                            .compile(&cx, &query, two, &mut || {
+                                seen += 1;
+                                if seen == stop {
+                                    Err(StandingQueryError::Maintenance(
+                                        StandingQueryFailure::Interrupted,
+                                    ))
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .is_err()
+                    );
+                }
+                assert_eq!(seen, stop);
+                assert_eq!(saved(&db.standing_queries), before);
+            }
+            for refused in [
+                GqlQueryPolicy::new(0, 2, 50_000_000, 50_000_000),
+                GqlQueryPolicy::new(1_000, 1, 50_000_000, 50_000_000),
+                GqlQueryPolicy::new(1_000, 2, 0, 50_000_000),
+                GqlQueryPolicy::new(1_000, 2, 50_000_000, 0),
+            ] {
+                assert!(db.register_standing_relation(&cx, &query, refused).is_err());
+                assert_eq!(saved(&db.standing_queries), before);
+            }
+            let first = db.standing_queries.len();
+            let handle = prepared
+                .register_standing(&mut db, &cx, &params, two)
+                .unwrap();
+            assert!(u64::try_from(db.standing_queries.len() - first).unwrap() <= nodes);
+            assert_eq!(
+                db.standing_queries[first..]
+                    .iter()
+                    .filter(|query| matches!(query, StandingQuery::Constant(_)))
+                    .count(),
+                1,
+                "the independently admitted unit has one budgeted owner"
+            );
+            check(&db, &cx, &query, &handle, &expected, two);
+            queries.push((query, handle));
+        }
+        let mut before = expected.clone();
+        for phase in 0..3 {
+            let from = db.frontier().unwrap();
+            let mut change = WriteBatch::new(R);
+            let next = match phase {
+                0 => {
+                    change.set_vertex_property(VId(2), P, Some(CanonicalScalar::Int(3)));
+                    expected.clone()
+                }
+                1 => {
+                    change.set_vertex_label(VId(1), L, false);
+                    Bag::new()
+                }
+                2 => {
+                    change.set_vertex_label(VId(1), L, true);
+                    expected.clone()
+                }
+                _ => unreachable!(),
+            };
+            db.write(&commit, change).await.unwrap();
+            for (query, handle) in &queries {
+                check(&db, &cx, query, handle, &next, two);
+                check_delta(&db, &cx, handle, from, &before, &next);
+            }
+            before = next;
+        }
+        for (query, handle) in &queries {
+            db.rebuild_standing_query(&cx, handle, two).unwrap();
+            check(&db, &cx, query, handle, &expected, two);
+        }
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn native_unwind_dormant_errors_do_not_publish_partial_circuits_or_results() {
+    let ((), report) = run_async_under_lab(0x6473_7005, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0xd5)).await.unwrap();
+        let mut initial = WriteBatch::new(R);
+        initial.create_vertex(VId(2), vec![M], vec![]);
+        db.write(&commit, initial).await.unwrap();
+        let params = GqlParameters::new();
+        let text = "MATCH (a:L) WITH a CALL() { UNWIND 7 AS item RETURN item } RETURN a,item";
+        let query = bind(text);
+        let handle = db
+            .register_standing_native(&cx, text, &params, symbols, policy())
+            .unwrap();
+        check(&db, &cx, &query, &handle, &Bag::new(), policy());
+        let from = db.frontier().unwrap();
+        let mut unrelated = WriteBatch::new(R);
+        unrelated.set_vertex_property(VId(2), P, Some(CanonicalScalar::Int(9)));
+        db.write(&commit, unrelated).await.unwrap();
+        check(&db, &cx, &query, &handle, &Bag::new(), policy());
+        check_delta(&db, &cx, &handle, from, &Bag::new(), &Bag::new());
+
+        let mut activate = WriteBatch::new(R);
+        activate.create_vertex(VId(1), vec![L], vec![]);
+        db.write(&commit, activate).await.unwrap();
+        assert!(db.query(&cx, text, &params, symbols, policy()).is_err());
+        assert!(db.standing_native_query(&cx, &handle, policy()).is_err());
+        let failed = saved(&db.standing_queries);
+        assert!(db.rebuild_standing_query(&cx, &handle, policy()).is_err());
+        assert_eq!(saved(&db.standing_queries), failed);
+        assert!(
+            db.register_standing_native(&cx, text, &params, symbols, policy())
+                .is_err()
+        );
+        assert_eq!(saved(&db.standing_queries), failed);
+
+        let mut deactivate = WriteBatch::new(R);
+        deactivate.delete_vertex(VId(1));
+        db.write(&commit, deactivate).await.unwrap();
+        db.rebuild_standing_query(&cx, &handle, policy()).unwrap();
+        check(&db, &cx, &query, &handle, &Bag::new(), policy());
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

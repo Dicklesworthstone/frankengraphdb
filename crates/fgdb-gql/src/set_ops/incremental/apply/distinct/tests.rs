@@ -819,3 +819,286 @@ fn null_default_proof_keeps_the_admitted_domain_and_refuses_arbitrary_type_asser
     .unwrap();
     assert!(expanded.with_null_default(0, no).is_err());
 }
+
+fn unwind_definition(optional: bool, distinct: bool, graph: bool) -> PreparedGraphSet {
+    let outer = source(
+        "outer",
+        &[GraphSetColumnType::Vertex, GraphSetColumnType::Stored],
+    );
+    let mut body = arguments(vec![GraphSetColumnType::Stored; 2])
+        .project(
+            vec![
+                GraphSetProjection::new("repeated", GraphSetValue::Column(1)),
+                GraphSetProjection::new("original", GraphSetValue::Column(0)),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    if graph {
+        body = body.cross_join(leaf()).unwrap();
+    }
+    let item = body.column_types().len();
+    let body = body
+        .unwind("item".into(), GraphSetValue::Column(0))
+        .unwrap()
+        .project(
+            vec![
+                GraphSetProjection::new("item", GraphSetValue::Column(item)),
+                GraphSetProjection::new("imported", GraphSetValue::Column(1)),
+            ],
+            if distinct {
+                GraphSetQuantifier::Distinct
+            } else {
+                GraphSetQuantifier::All
+            },
+        )
+        .unwrap()
+        .unwind(
+            "copy".into(),
+            GraphSetValue::List(vec![GraphSetValue::Column(0), GraphSetValue::Column(0)]),
+        )
+        .unwrap()
+        .project(
+            vec![
+                GraphSetProjection::new("item", GraphSetValue::Column(2)),
+                GraphSetProjection::new("imported", GraphSetValue::Column(1)),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap();
+    if optional {
+        outer.optional_apply(body, vec![1, 1]).unwrap()
+    } else {
+        outer.apply(body, vec![1, 1]).unwrap()
+    }
+}
+
+fn unwind_left(mask: usize) -> ZSet<GraphValueRow> {
+    let repeated = GraphValue::List(vec![int(1), int(1), null()].into_boxed_slice());
+    bag([
+        (row(vec![GraphValue::Vertex(VId(1)), repeated.clone()]), 2),
+        (row(vec![GraphValue::Vertex(VId(2)), repeated]), 3),
+        (
+            row(vec![
+                GraphValue::Vertex(VId(3)),
+                GraphValue::List(Box::new([])),
+            ]),
+            5,
+        ),
+        (row(vec![GraphValue::Vertex(VId(4)), null()]), 7),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(at, item)| (mask & (1 << at) != 0).then_some(item)))
+}
+
+fn unwind_right(mask: usize) -> ZSet<GraphValueRow> {
+    bag([
+        (row(vec![GraphValue::Vertex(VId(50))]), 3),
+        (row(vec![GraphValue::Vertex(VId(60))]), 5),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(at, item)| (mask & (1 << at) != 0).then_some(item)))
+}
+
+// Enumerate each invocation from its public source values, independently of
+// normalized keys, private frames and the derivative's operator decomposition.
+fn unwind_oracle(
+    left: &ZSet<GraphValueRow>,
+    right: &ZSet<GraphValueRow>,
+    optional: bool,
+    distinct: bool,
+) -> Bag {
+    let right_count: i128 = right
+        .iter()
+        .map(|(_, weight)| weight.to_i128().unwrap())
+        .sum();
+    let mut output = Bag::new();
+    for (outer, weight) in left.iter() {
+        let mut local = BTreeMap::new();
+        if let GraphValue::List(values) = &outer.values()[1]
+            && right_count > 0
+        {
+            for value in values.iter() {
+                *local.entry(value.clone()).or_insert(0_i128) += right_count;
+            }
+        }
+        if local.is_empty() && optional {
+            let mut values = outer.values().to_vec();
+            values.extend([null(), null()]);
+            *output.entry(row(values)).or_default() += weight.to_i128().unwrap();
+        }
+        for (value, count) in local {
+            let mut values = outer.values().to_vec();
+            values.extend([value, outer.values()[1].clone()]);
+            // The second UNWIND follows DISTINCT and introduces two genuine
+            // occurrences even when the first expansion deduplicates them.
+            let count = if distinct { 1 } else { count };
+            *output.entry(row(values)).or_default() += 2 * count * weight.to_i128().unwrap();
+        }
+    }
+    output
+}
+
+#[test]
+fn weighted_unwind_invocations_preserve_shared_arguments_nulls_and_nested_expansion() {
+    for optional in [false, true] {
+        for distinct in [false, true] {
+            for graph in [false, true] {
+                let query = unwind_definition(optional, distinct, graph);
+                let frozen = query.canonical_bytes();
+                let mut circuit = Circuit::new(&query);
+                let mut old_left = ZSet::new();
+                let mut old_right = ZSet::new();
+                let mut old_output = ZSet::new();
+                // An odd permutation visits every combination of the four
+                // outer lifetimes and the two independent graph witnesses.
+                for step in 0..=64 {
+                    let state = if step == 64 { 0 } else { (step * 37) % 64 };
+                    let left = unwind_left(state & 15);
+                    let right = if graph {
+                        unwind_right(state >> 4)
+                    } else {
+                        bag([(row(vec![]), 1)])
+                    };
+                    let expected = bag(unwind_oracle(&left, &right, optional, distinct));
+                    let delta = circuit
+                        .tick(
+                            &difference(&left, &old_left),
+                            &difference(&right, &old_right),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        circuit.rows(),
+                        &expected,
+                        "optional={optional}, distinct={distinct}, graph={graph}, step={step}"
+                    );
+                    assert_eq!(delta, difference(&expected, &old_output));
+                    old_left = left;
+                    old_right = right;
+                    old_output = expected;
+                }
+                assert_eq!(query.canonical_bytes(), frozen);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_import_range_activates_once_and_restores_each_outer_occurrence() {
+    let body = PreparedGraphSet::singleton()
+        .unwind(
+            "item".into(),
+            GraphSetValue::Range {
+                start: Box::new(GraphSetValue::Value(int(3))),
+                end: Box::new(GraphSetValue::Value(int(-1))),
+                step: Some(Box::new(GraphSetValue::Value(int(-2)))),
+            },
+        )
+        .unwrap();
+    let query = source("outer", &[GraphSetColumnType::Scalar])
+        .apply(body, vec![])
+        .unwrap();
+    let unit = bag([(row(vec![]), 1)]);
+    let left = bag([(row(vec![int(2)]), 3), (row(vec![int(4)]), 5)]);
+    let mut circuit = Circuit::new(&query);
+    circuit.tick(&ZSet::new(), &unit).unwrap();
+    assert!(circuit.rows().is_empty());
+    circuit.tick(&left, &ZSet::new()).unwrap();
+    let expected = bag([(2, 3), (4, 5)].into_iter().flat_map(|(outer, count)| {
+        [3, 1, -1]
+            .into_iter()
+            .map(move |item| (row(vec![int(outer), int(item)]), count))
+    }));
+    assert_eq!(circuit.rows(), &expected);
+    let delta = circuit
+        .tick(&difference(&ZSet::new(), &left), &ZSet::new())
+        .unwrap();
+    assert_eq!(delta, difference(&ZSet::new(), &expected));
+    assert!(circuit.rows().is_empty());
+    circuit.tick(&left, &ZSet::new()).unwrap();
+    assert_eq!(circuit.rows(), &expected);
+}
+
+#[test]
+fn uninvoked_unwind_errors_remain_conditional_and_prior_filters_keep_their_order() {
+    for before in [false, true] {
+        let mut body = PreparedGraphSet::singleton();
+        if before {
+            body = body
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap();
+        }
+        body = body
+            .unwind("item".into(), GraphSetValue::Value(int(7)))
+            .unwrap();
+        if !before {
+            body = body
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap();
+        }
+        let body = body
+            .project(
+                vec![GraphSetProjection::new(
+                    "literal",
+                    GraphSetValue::Value(int(9)),
+                )],
+                GraphSetQuantifier::All,
+            )
+            .unwrap();
+        let query = source("outer", &[GraphSetColumnType::Scalar])
+            .optional_apply(body, vec![])
+            .unwrap();
+        let mut circuit = Circuit::new(&query);
+        circuit
+            .tick(&ZSet::new(), &bag([(row(vec![]), 1)]))
+            .unwrap();
+        assert!(circuit.rows().is_empty());
+        let result = circuit.tick(&bag([(row(vec![int(2)]), 3)]), &ZSet::new());
+        if before {
+            result.unwrap();
+            assert_eq!(
+                plain(circuit.rows()),
+                Bag::from([(row(vec![int(2), null()]), 3)])
+            );
+        } else {
+            assert!(result.is_err(), "a later FALSE cannot hide a scalar UNWIND");
+            assert!(circuit.rows().is_empty(), "no public partial result");
+        }
+    }
+}
+
+#[test]
+fn unwind_recipe_cancellation_preserves_both_definition_and_owned_unit() {
+    let query = unwind_definition(true, false, false);
+    let frozen = query.canonical_bytes();
+    let mut calls = 0;
+    let expected = query
+        .incremental_apply_distinct_with_control(&mut |_| {
+            calls += 1;
+            Ok::<_, usize>(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&expected.right, Cow::Owned(_)));
+    assert_eq!(expected.right.operand_count(), 0);
+    assert!(expected.right.column_types().is_empty());
+    for stop in 1..=calls {
+        let mut seen = 0;
+        let result = query.incremental_apply_distinct_with_control(&mut |_| {
+            seen += 1;
+            if seen == stop { Err(stop) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(at) if at == stop));
+        assert_eq!(seen, stop);
+        assert_eq!(query.canonical_bytes(), frozen);
+    }
+    assert_eq!(
+        query
+            .incremental_apply_distinct_with_control(&mut allow)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+}

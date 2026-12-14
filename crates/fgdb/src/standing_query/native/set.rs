@@ -1295,7 +1295,8 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             // and restore every outer occurrence only after the body stages.
             let left = self.compile(cx, plan.left, policy, checkpoint)?;
             let input_policy = group::input_policy(policy);
-            let right = self.compile_group_input(cx, plan.right, input_policy, checkpoint)?;
+            let right =
+                self.compile_group_input(cx, plan.right.as_ref(), input_policy, checkpoint)?;
             let state = self.database.prepare_standing_projection(
                 cx,
                 left,
