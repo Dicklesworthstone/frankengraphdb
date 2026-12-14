@@ -385,6 +385,92 @@ fn source_free_unwind_fanout_spends_only_public_summary_quota() {
 }
 
 #[test]
+fn input_page_fanout_preserves_public_quota_and_every_admission_checkpoint() {
+    let ((), report) = run_async_under_lab(0x756e_7705, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys(0x77)).await.unwrap();
+        let mut initial = WriteBatch::new(R);
+        initial.create_vertex(VId(1), vec![L], vec![]);
+        db.write(&commit, initial).await.unwrap();
+        db.register_standing_relation(&cx, &bind("MATCH (a:L) RETURN a"), policy())
+            .unwrap();
+        let text = concat!(
+            "MATCH (a:L) UNWIND [7,7] AS token WITH token,a ",
+            "CALL (a) { UNWIND range(1,64) AS item ",
+            "WITH item ORDER BY item DESC SKIP 1 LIMIT 2 ",
+            "RETURN count(*) AS degree } RETURN token,a,degree"
+        );
+        let query = bind(text);
+        let parameters = GqlParameters::new();
+        let prepared = PreparedNativeRead::prepare(text, &parameters, symbols).unwrap();
+        let (nodes, _) = prepared.subscription_footprint(&cx, &parameters).unwrap();
+        let two = GqlQueryPolicy::new(1_000, 2, 50_000_000, 50_000_000);
+        let before = saved(&db.standing_queries);
+        let mut calls = 0;
+        {
+            let mut staged = Staging::new(&mut db);
+            staged
+                .compile(&cx, &query, two, &mut || {
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(calls > 0);
+        assert_eq!(saved(&db.standing_queries), before);
+        for stop in 1..=calls {
+            let mut seen = 0;
+            {
+                let mut staged = Staging::new(&mut db);
+                assert!(
+                    staged
+                        .compile(&cx, &query, two, &mut || {
+                            seen += 1;
+                            if seen == stop {
+                                Err(StandingQueryError::Maintenance(
+                                    StandingQueryFailure::Interrupted,
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .is_err()
+                );
+            }
+            assert_eq!(seen, stop);
+            assert_eq!(saved(&db.standing_queries), before);
+        }
+        // One public occurrence cannot hold the two duplicate outer rows;
+        // refusing that grant must preserve the existing sibling circuit.
+        let one = GqlQueryPolicy::new(1_000, 1, 50_000_000, 50_000_000);
+        assert!(
+            prepared
+                .register_standing(&mut db, &cx, &parameters, one)
+                .is_err()
+        );
+        assert_eq!(saved(&db.standing_queries), before);
+        let first = db.standing_queries.len();
+        let handle = prepared
+            .register_standing(&mut db, &cx, &parameters, two)
+            .unwrap();
+        assert!(u64::try_from(db.standing_queries.len() - first).unwrap() <= nodes);
+        assert_eq!(
+            db.standing_queries[first..]
+                .iter()
+                .filter(|query| matches!(query, StandingQuery::Window(_)))
+                .count(),
+            1,
+            "the private pre-aggregate page has one registered window owner"
+        );
+        let expected = bag([(row(vec![integer(7), vertex(Some(1)), integer(2)]), 2)]);
+        check(&db, &cx, text, &query, &handle, &expected, two);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
 fn empty_outer_skips_source_free_unwind_errors_and_rebuild_restores_demand() {
     let ((), report) = run_async_under_lab(0x756e_7704, |root| async move {
         let c = PurposeContexts::narrow_runtime_root(&root);

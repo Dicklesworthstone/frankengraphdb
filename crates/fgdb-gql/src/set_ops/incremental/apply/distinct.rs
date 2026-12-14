@@ -174,7 +174,7 @@ impl PreparedGraphSet {
                 }
                 count::SummaryStage::Filter(_) | count::SummaryStage::Restore(_, _) => {}
                 count::SummaryStage::Unwind(_, _) => has_unwind = true,
-                count::SummaryStage::CollectionOrder(_) => {
+                count::SummaryStage::CollectionOrder(_) | count::SummaryStage::InputWindow(_) => {
                     return Ok(None);
                 }
             }

@@ -231,6 +231,7 @@ fn circuit(
             .checked_add(plan.output.len())
             .and_then(|count| count.checked_add(plan.summary.len()))
             .and_then(|count| count.checked_add(usize::from(plan.window.is_some())))
+            .and_then(|count| count.checked_add(usize::from(plan.body_window.is_some())))
             .and_then(|count| count.checked_add(2 * usize::from(plan.empty_seed.is_some())))
             .and_then(|count| count.checked_add(7))
             .and_then(|count| u64::try_from(count).ok())

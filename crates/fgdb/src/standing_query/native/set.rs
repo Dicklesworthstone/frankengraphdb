@@ -1172,7 +1172,7 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             checkpoint()?;
             // Expansion and its frame-restoring projection are ordinary
             // private stages, with no public-row charge on their fanout.
-            for spec in plan.body {
+            for (index, spec) in plan.body.into_iter().enumerate() {
                 let state = self.database.prepare_standing_projection(
                     cx,
                     input,
@@ -1182,6 +1182,21 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                 )?;
                 input = self.append_private(StandingQuery::Projection(Box::new(state)));
                 checkpoint()?;
+                if let Some((after, spec)) = &plan.body_window
+                    && index + 1 == *after
+                {
+                    // The page belongs to each active argument tuple, before
+                    // later body expressions, grouping and empty completion.
+                    let state = self.database.prepare_standing_window(
+                        cx,
+                        input,
+                        spec.clone(),
+                        input_policy,
+                        self.database.standing_queries.len(),
+                    )?;
+                    input = self.append_private(StandingQuery::Window(Box::new(state)));
+                    checkpoint()?;
+                }
             }
             if let Some(spec) = plan.empty_seed {
                 // An internally filtered global summary needs a real empty

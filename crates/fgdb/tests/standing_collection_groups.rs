@@ -1127,3 +1127,205 @@ fn ordered_correlated_collections_replay_hidden_ranks_and_distinct_refills() {
     });
     assert!(report.lab_test_passed(), "{report:?}");
 }
+
+#[test]
+fn correlated_input_pages_maintain_counts_sums_collections_and_empty_having() {
+    let ((), report) = run_async_under_lab(0x4c47_010d, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let mut seed = WriteBatch::new(RelationId(1));
+        for id in [1, 2, 3, 4, 6, 8] {
+            seed.create_vertex(VId(id), vec![], vec![]);
+        }
+        for (edge, source, destination) in
+            [(11, 1, 2), (12, 1, 2), (14, 1, 4), (16, 1, 6), (34, 3, 4)]
+        {
+            seed.add_edge(EId(edge), VId(source), VId(destination), vec![]);
+        }
+        db.write(&commit, seed).await.unwrap();
+        let args = GqlParameters::new();
+        let texts = [
+            "MATCH (a) WITH a UNWIND [1,1] AS copy WITH a CALL(a) { MATCH (a)-[:R]->(b) WITH b,id(b) AS value ORDER BY value DESC SKIP 1 LIMIT 2 RETURN COUNT(*) AS c,SUM(value) AS total,collect(b) AS values } RETURN a,c,total,values",
+            "MATCH (a) WITH a UNWIND [1,1] AS copy WITH a OPTIONAL CALL(a) { MATCH (a)-[:R]->(b) WITH b,id(b) AS value ORDER BY value DESC SKIP 1 LIMIT 2 RETURN COUNT(*) AS c,SUM(value) AS total,collect(b) AS values } RETURN a,c,total,values",
+            "MATCH (a) WITH a UNWIND [1,1] AS copy WITH a CALL(a) { MATCH (a)-[:R]->(b) WITH b,id(b) AS value ORDER BY value DESC LIMIT 0 RETURN COUNT(*) AS c,SUM(value) AS total,collect(b) AS values HAVING c=0 } RETURN a,c,total,values",
+            "MATCH (a) WITH a UNWIND [1,1] AS copy WITH a OPTIONAL CALL(a) { MATCH (a)-[:R]->(b) WITH b,id(b) AS value ORDER BY value DESC LIMIT 0 RETURN COUNT(*) AS c,SUM(value) AS total,collect(b) AS values HAVING c>0 } RETURN a,c,total,values",
+            // The aggregate projection discards rank; retain its complete-row
+            // tie breaker across the page and the later argument projection.
+            "MATCH (a) WITH a UNWIND [1,1] AS copy WITH a CALL(a) { MATCH (a)-[r:R]->(b) WITH b,id(r)%7 AS rank ORDER BY rank DESC SKIP 1 LIMIT 2 RETURN collect(b) AS values,collect(DISTINCT b) AS unique } RETURN a,values,unique",
+        ];
+        let handles: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                let prepared = PreparedNativeRead::prepare(text, &args, symbols).unwrap();
+                assert!(
+                    prepared.subscription_footprint(&cx, &args).is_ok(),
+                    "{text}"
+                );
+                prepared
+                    .register_standing(&mut db, &cx, &args, policy())
+                    .unwrap()
+            })
+            .collect();
+        let vertex_list = |ids: &[u128]| {
+            GraphValue::List(ids.iter().map(|id| GraphValue::Vertex(VId(*id))).collect())
+        };
+        let assert_rows = |db: &Database<MemVfs>, selected: &[u128]| {
+            for (profile, (text, handle)) in texts.iter().zip(&handles).enumerate() {
+                matches_snapshot(db, &cx, text, &args, handle);
+                if profile == 4 {
+                    continue;
+                }
+                let rows = result_rows(db.standing_native_query(&cx, handle, policy()).unwrap().1);
+                assert_eq!(rows.len(), 12, "outer duplicates survive empty pages");
+                let (pairs, remainder) = rows.as_chunks::<2>();
+                assert!(remainder.is_empty());
+                for (owner, copies) in [1, 2, 3, 4, 6, 8].into_iter().zip(pairs) {
+                    for row in copies {
+                        assert_eq!(row[0].as_value(), Some(&GraphValue::Vertex(VId(owner))));
+                        if profile == 3 {
+                            for cell in &row[1..] {
+                                assert_eq!(
+                                    cell.as_value(),
+                                    Some(&GraphValue::Scalar(CanonicalScalar::Null))
+                                );
+                            }
+                            continue;
+                        }
+                        let ids = if owner == 1 && profile < 2 {
+                            selected
+                        } else {
+                            &[]
+                        };
+                        assert_eq!(
+                            row[1].as_value(),
+                            Some(&GraphValue::Scalar(CanonicalScalar::Int(ids.len() as i64)))
+                        );
+                        if ids.is_empty() {
+                            assert_eq!(
+                                row[2].as_value(),
+                                Some(&GraphValue::Scalar(CanonicalScalar::Null))
+                            );
+                        } else {
+                            assert_eq!(
+                                row[2].as_value(),
+                                Some(&GraphValue::Scalar(CanonicalScalar::Int(
+                                    ids.iter().map(|id| *id as i64).sum()
+                                )))
+                            );
+                        }
+                        assert_eq!(row[3].as_value(), Some(&vertex_list(ids)));
+                    }
+                }
+            }
+        };
+        // Owner 1 has [6,4,2,2]: select [4,2]. Owner 3 has only
+        // [4], which SKIP removes independently of the other invocation.
+        assert_rows(&db, &[4, 2]);
+        let hidden = result_rows(
+            db.standing_native_query(&cx, &handles[4], policy())
+                .unwrap()
+                .1,
+        );
+        assert_eq!(hidden[0][1].as_value(), Some(&vertex_list(&[2, 6])));
+        assert_eq!(hidden[0][2].as_value(), Some(&vertex_list(&[2, 6])));
+        let mut subscription = db.open_standing_subscription(&cx, &handles[0]).unwrap();
+        let baseline = subscription.poll(&db, &cx, policy()).unwrap().unwrap();
+        let mut accepted = copy(baseline.rows());
+        subscription.acknowledge(baseline.receipt()).unwrap();
+        let expected: [&[u128]; 6] = [&[2, 2], &[4, 2], &[2, 2], &[2], &[], &[]];
+        for (step, selected) in expected.into_iter().enumerate() {
+            let mut edit = WriteBatch::new(RelationId(1));
+            match step {
+                0 => {
+                    edit.delete_edge(EId(16));
+                }
+                1 => {
+                    edit.add_edge(EId(18), VId(1), VId(8), vec![]);
+                }
+                2 => {
+                    edit.delete_edge(EId(14));
+                }
+                3 => {
+                    edit.delete_edge(EId(11));
+                }
+                4 => {
+                    edit.delete_edge(EId(12));
+                }
+                _ => {
+                    edit.delete_edge(EId(18));
+                }
+            }
+            let at = db.write(&commit, edit).await.unwrap();
+            assert_rows(&db, selected);
+            let frame = subscription.poll(&db, &cx, policy()).unwrap().unwrap();
+            assert_eq!(frame.frontier(), at);
+            if frame.is_snapshot() {
+                accepted = copy(frame.rows());
+            } else {
+                accepted
+                    .integrate(frame.rows(), LimbLimit::new(4), &mut |_| Ok::<_, ()>(()))
+                    .unwrap();
+            }
+            assert_eq!(
+                accepted,
+                db.standing_native_bag(&cx, &handles[0], policy())
+                    .unwrap()
+                    .1
+            );
+            subscription.acknowledge(frame.receipt()).unwrap();
+        }
+        db.compact(&commit).await.unwrap();
+        for handle in &handles {
+            db.rebuild_standing_query(&cx, handle, policy()).unwrap();
+        }
+        assert_rows(&db, &[]);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}
+
+#[test]
+fn correlated_zero_input_page_preserves_operand_failure_and_rebuild() {
+    let ((), report) = run_async_under_lab(0x4c47_010e, |root| async move {
+        let c = PurposeContexts::narrow_runtime_root(&root);
+        let cx = c.query();
+        let commit = c.commit();
+        let mut db = Database::open_memory(&commit, keys()).await.unwrap();
+        let args = GqlParameters::new();
+        let text = "MATCH (a) CALL(a) { UNWIND [id(a)] AS x WITH x,1/x AS discarded ORDER BY x LIMIT 0 RETURN COUNT(*) AS c } RETURN a,c";
+        let healthy = "MATCH (a) CALL(a) { UNWIND [id(a)] AS x WITH x ORDER BY x LIMIT 0 RETURN COUNT(*) AS c } RETURN a,c";
+        let failed = db
+            .register_standing_native(&cx, text, &args, symbols, policy())
+            .unwrap();
+        let other = db
+            .register_standing_native(&cx, healthy, &args, symbols, policy())
+            .unwrap();
+        assert!(
+            result_rows(db.standing_native_query(&cx, &failed, policy()).unwrap().1).is_empty()
+        );
+        let mut seed = WriteBatch::new(RelationId(1));
+        seed.create_vertex(VId(1), vec![], vec![]);
+        db.write(&commit, seed).await.unwrap();
+        matches_snapshot(&db, &cx, text, &args, &failed);
+        let mut edit = WriteBatch::new(RelationId(1));
+        edit.create_vertex(VId(0), vec![], vec![]);
+        let durable = db.write(&commit, edit).await.unwrap();
+        assert_eq!(db.frontier().unwrap(), durable);
+        assert!(matches!(
+            db.standing_native_query(&cx, &failed, policy()),
+            Err(StandingQueryError::Unavailable { .. })
+        ));
+        assert!(db.query(&cx, text, &args, symbols, policy()).is_err());
+        matches_snapshot(&db, &cx, healthy, &args, &other);
+        assert!(db.rebuild_standing_query(&cx, &failed, policy()).is_err());
+        let mut repair = WriteBatch::new(RelationId(1));
+        repair.delete_vertex(VId(0));
+        db.write(&commit, repair).await.unwrap();
+        assert!(db.standing_native_query(&cx, &failed, policy()).is_err());
+        db.rebuild_standing_query(&cx, &failed, policy()).unwrap();
+        matches_snapshot(&db, &cx, text, &args, &failed);
+        matches_snapshot(&db, &cx, healthy, &args, &other);
+    });
+    assert!(report.lab_test_passed(), "{report:?}");
+}

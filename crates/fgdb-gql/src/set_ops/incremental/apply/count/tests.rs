@@ -893,6 +893,7 @@ struct FilteredCircuit {
     arguments: IncrementalRowProjection,
     join: IncrementalRowJoin,
     body: Vec<IncrementalRowProjection>,
+    body_window: Option<(usize, IncrementalRowWindow)>,
     empty_seed: Option<(IncrementalRowProjection, IncrementalSet<GraphValueRow>)>,
     group: IncrementalGroupAggregate<PreparedGraphSetAggregate>,
     invocations: IncrementalRowProjection,
@@ -923,6 +924,9 @@ impl FilteredCircuit {
                 .into_iter()
                 .map(IncrementalRowProjection::new)
                 .collect(),
+            body_window: recipe
+                .body_window
+                .map(|(after, spec)| (after, IncrementalRowWindow::new(spec))),
             empty_seed: recipe.empty_seed.map(|spec| {
                 (
                     IncrementalRowProjection::new(spec),
@@ -969,11 +973,19 @@ impl FilteredCircuit {
             .prepare(&arguments, right, LIMBS, None, &mut |_| Ok::<_, ()>(()))
             .map_err(|_| ())?
             .commit();
-        for stage in &mut self.body {
+        for (index, stage) in self.body.iter_mut().enumerate() {
             delta = stage
                 .prepare(&delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
                 .map_err(|_| ())?
                 .commit();
+            if let Some((after, window)) = &mut self.body_window
+                && index + 1 == *after
+            {
+                delta = window
+                    .prepare(&delta, LIMBS, None, &mut |_| Ok::<_, ()>(()))
+                    .map_err(|_| ())?
+                    .commit();
+            }
         }
         if let Some((seed, union)) = &mut self.empty_seed {
             let neutral = seed
@@ -5178,6 +5190,15 @@ fn ranked_collection_pages_preserve_lists_completion_and_optional_absence() {
 }
 
 fn ordered_collected_summary(optional: bool, grouped: bool, descending: bool) -> PreparedGraphSet {
+    ordered_collected_page_summary(optional, grouped, descending, None)
+}
+
+fn ordered_collected_page_summary(
+    optional: bool,
+    grouped: bool,
+    descending: bool,
+    page: Option<(u64, u64)>,
+) -> PreparedGraphSet {
     let frame = || arguments(vec![GraphSetColumnType::Stored, GraphSetColumnType::Vertex]);
     let args = frame();
     let source = right();
@@ -5225,7 +5246,12 @@ fn ordered_collected_summary(optional: bool, grouped: bool, descending: bool) ->
         )
         .unwrap()
         .with_order_by(&[order])
-        .unwrap()
+        .unwrap();
+    let body = match page {
+        Some((offset, count)) => body.with_page(offset, Some(count)),
+        None => body,
+    };
+    let body = body
         // Both the explicit sort key and the complete-row tie breaker
         // disappear before grouping. Sorting only the retained member would
         // reverse the rank-zero tie between ordinals 100 and 102.
@@ -5288,6 +5314,17 @@ fn ordered_collected_oracle(
     grouped: bool,
     descending: bool,
 ) -> Bag {
+    ordered_collected_page_oracle(left, right, optional, grouped, descending, None)
+}
+
+fn ordered_collected_page_oracle(
+    left: &ZSet<GraphValueRow>,
+    right: &ZSet<GraphValueRow>,
+    optional: bool,
+    grouped: bool,
+    descending: bool,
+    page: Option<(u64, u64)>,
+) -> Bag {
     let ordinals = if descending {
         [None, Some(101), Some(103), Some(100), Some(102), Some(104)]
     } else {
@@ -5301,6 +5338,7 @@ fn ordered_collected_oracle(
         if !grouped {
             groups.insert(scalar(None), Vec::new());
         }
+        let mut position = 0_u64;
         for ordinal in ordinals {
             let identity = ordinal.map_or_else(|| scalar(None), vertex);
             for (inner, weight) in right.iter() {
@@ -5308,14 +5346,24 @@ fn ordered_collected_oracle(
                 if inner.values()[0] == identity
                     && (other.is_null() || (!member.is_null() && member != other))
                 {
-                    groups
-                        .entry(if grouped {
-                            member.clone()
-                        } else {
-                            scalar(None)
-                        })
-                        .or_default()
-                        .push((member.clone(), weight.to_i128().unwrap()));
+                    // Enumerate individual source occurrences in the literal
+                    // order above. The page resets once for this invocation,
+                    // before grouping, regardless of its outer multiplicity.
+                    for _ in 0..weight.to_i128().unwrap() {
+                        if page
+                            .is_none_or(|(skip, take)| position >= skip && position - skip < take)
+                        {
+                            groups
+                                .entry(if grouped {
+                                    member.clone()
+                                } else {
+                                    scalar(None)
+                                })
+                                .or_default()
+                                .push((member.clone(), 1));
+                        }
+                        position += 1;
+                    }
                 }
             }
         }
@@ -5410,10 +5458,193 @@ fn ordered_collections_keep_hidden_rank_ties_and_restored_imports() {
 }
 
 #[test]
+fn ordered_input_pages_keep_weighted_invocations_and_hidden_collection_ranks() {
+    for descending in [false, true] {
+        for optional in [false, true] {
+            for grouped in [false, true] {
+                for page in [(0, 0), (1, 3), (99, 2)] {
+                    let query =
+                        ordered_collected_page_summary(optional, grouped, descending, Some(page));
+                    let recipe = query
+                        .incremental_filtered_aggregate_with_control(&mut allow)
+                        .unwrap()
+                        .unwrap();
+                    assert!(recipe.body_window.is_some());
+                    assert!(recipe.window.is_none());
+                    let mut circuit = FilteredCircuit::from_recipe(recipe);
+                    let mut old_left = ZSet::new();
+                    let mut old_right = ZSet::new();
+                    let mut old = Bag::new();
+                    // Delete the earliest weighted support, empty an entire
+                    // invocation, refill from retained suffix rows, retract
+                    // and recreate duplicate/NULL-bearing outer frames.
+                    for (left_mask, right_mask) in
+                        [(3, 3), (3, 2), (1, 0), (3, 1), (2, 3), (0, 3), (3, 3)]
+                    {
+                        let left = filtered_left(left_mask);
+                        let right = ordered_collected_right(right_mask);
+                        let next = ordered_collected_page_oracle(
+                            &left,
+                            &right,
+                            optional,
+                            grouped,
+                            descending,
+                            Some(page),
+                        );
+                        let delta = circuit
+                            .tick(
+                                &difference(&left, &old_left),
+                                &difference(&right, &old_right),
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            plain(circuit.rows()),
+                            next,
+                            "descending {descending}, optional {optional}, grouped {grouped}, page {page:?}, masks {left_mask}/{right_mask}"
+                        );
+                        assert_eq!(
+                            delta,
+                            bag(next
+                                .iter()
+                                .map(|(row, n)| (row.clone(), *n))
+                                .chain(old.into_iter().map(|(row, n)| (row, -n))))
+                        );
+                        old = next;
+                        old_left = left;
+                        old_right = right;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_collect_after_an_input_page_keeps_null_first_row_order() {
+    let frame = arguments(vec![GraphSetColumnType::Vertex]);
+    let source = right();
+    let join = RowJoinSpec::cross(frame.column_types(), source.column_types()).unwrap();
+    let body = frame
+        .join(source, join)
+        .unwrap()
+        .project(
+            vec![
+                GraphSetProjection::new("rank", GraphSetValue::Column(1)),
+                GraphSetProjection::new("member", GraphSetValue::Column(2)),
+            ],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .with_order_by(&[GraphValueOrder::descending(0)])
+        .unwrap()
+        .with_page(0, Some(10))
+        .project(
+            vec![
+                GraphSetProjection::new("rank", GraphSetValue::Column(0)),
+                GraphSetProjection::new("member", GraphSetValue::Column(1)),
+            ],
+            GraphSetQuantifier::Distinct,
+        )
+        .unwrap()
+        .group_by(&[], &[GraphAggregate::collect("members", 1)])
+        .unwrap();
+    let query = outer().apply(body, vec![1]).unwrap();
+    let recipe = query
+        .incremental_filtered_aggregate_with_control(&mut allow)
+        .unwrap()
+        .unwrap();
+    assert!(
+        recipe
+            .group
+            .input()
+            .incremental_result_order()
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let mut circuit = FilteredCircuit::from_recipe(recipe);
+    let left = bag([(row(vec![scalar(Some(3)), vertex(1), vertex(8)]), 2)]);
+    let right = bag([
+        (row(vec![vertex(100), vertex(9)]), 2),
+        (row(vec![scalar(None), vertex(6)]), 3),
+    ]);
+    circuit.tick(&left, &right).unwrap();
+    // DISTINCT resets the preceding explicit NULLS LAST ordering. Canonical
+    // rows put the NULL rank first, even though member 6 is not itself NULL.
+    assert_eq!(
+        plain(circuit.rows()),
+        BTreeMap::from([(
+            row(vec![
+                scalar(Some(3)),
+                vertex(1),
+                vertex(8),
+                collected_list(vec![vertex(6), vertex(9)]),
+            ]),
+            2,
+        )])
+    );
+}
+
+#[test]
+fn canonical_collect_after_an_input_page_keeps_mixed_value_type_order() {
+    let values = vec![
+        scalar(Some(1)),
+        GraphValue::Scalar(CanonicalScalar::ucs_basic_text("x").unwrap()),
+        collected_list(vec![]),
+    ];
+    let body = arguments(vec![GraphSetColumnType::Vertex])
+        .unwind(
+            "rank".into(),
+            GraphSetValue::List(values.iter().cloned().map(GraphSetValue::Value).collect()),
+        )
+        .unwrap()
+        .project(
+            vec![GraphSetProjection::new("rank", GraphSetValue::Column(1))],
+            GraphSetQuantifier::All,
+        )
+        .unwrap()
+        .with_order_by(&[GraphValueOrder::ascending(0).with_nulls_first(true)])
+        .unwrap()
+        .with_page(0, Some(3))
+        .project(
+            vec![GraphSetProjection::new("rank", GraphSetValue::Column(0))],
+            GraphSetQuantifier::Distinct,
+        )
+        .unwrap()
+        .group_by(&[], &[GraphAggregate::collect("members", 0)])
+        .unwrap();
+    let query = outer().apply(body, vec![1]).unwrap();
+    let recipe = query
+        .incremental_filtered_aggregate_with_control(&mut allow)
+        .unwrap()
+        .unwrap();
+    assert!(
+        recipe
+            .group
+            .input()
+            .incremental_result_order()
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let mut circuit = FilteredCircuit::from_recipe(recipe);
+    let outer = vec![scalar(Some(3)), vertex(1), vertex(8)];
+    let left = bag([(row(outer.clone()), 2)]);
+    circuit.tick(&left, &bag([(row(vec![]), 1)])).unwrap();
+    // Canonical tags sort integer, text, list. Explicit ORDER BY uses GQL
+    // orderability and would instead sort list, text, integer. A later
+    // DISTINCT resets to canonical order before COLLECT observes the rows.
+    let mut expected = outer;
+    expected.push(collected_list(values));
+    assert_eq!(plain(circuit.rows()), BTreeMap::from([(row(expected), 2)]));
+}
+
+#[test]
 fn ordered_collection_recipes_preserve_identity_and_every_cancellation_checkpoint() {
     for query in [
         ordered_collected_summary(true, false, false),
         ordered_collected_summary(false, true, true),
+        ordered_collected_page_summary(true, false, true, Some((1, 3))),
     ] {
         let original = query.canonical_bytes();
         let mut calls = 0;
@@ -5449,7 +5680,80 @@ fn ordered_collection_recipes_preserve_identity_and_every_cancellation_checkpoin
 }
 
 #[test]
-fn ordered_collections_keep_input_pages_and_unproved_later_stages_refused() {
+fn input_pages_preserve_reached_errors_and_suppress_only_later_stages() {
+    let divide = GraphSetValue::Integer(
+        GraphIntegerExpression::prepare(&[
+            GraphIntegerOp::Literal(Some(1)),
+            GraphIntegerOp::Literal(Some(0)),
+            GraphIntegerOp::Binary(GraphIntegerBinary::Divide),
+        ])
+        .unwrap(),
+    );
+    for profile in 0..3 {
+        let mut body = arguments(vec![]);
+        if profile == 1 {
+            body = body
+                .filter(&[GraphSetPredicateOp::Truth(Some(false))])
+                .unwrap();
+        }
+        body = body
+            .project(
+                vec![GraphSetProjection::new(
+                    "rank",
+                    if profile == 2 {
+                        GraphSetValue::Value(scalar(Some(1)))
+                    } else {
+                        divide.clone()
+                    },
+                )],
+                GraphSetQuantifier::All,
+            )
+            .unwrap()
+            .with_order_by(&[GraphValueOrder::ascending(0)])
+            .unwrap()
+            .with_page(0, Some(0));
+        if profile == 2 {
+            body = body
+                .project(
+                    vec![GraphSetProjection::new("later", divide.clone())],
+                    GraphSetQuantifier::All,
+                )
+                .unwrap();
+        }
+        let body = body
+            .group_by(&[], &[GraphAggregate::count_rows("n")])
+            .unwrap();
+        let query = outer().optional_apply(body, vec![]).unwrap();
+        let mut circuit = FilteredCircuit::new(&query);
+        circuit
+            .tick(&ZSet::new(), &bag([(row(vec![]), 1)]))
+            .unwrap();
+        assert!(
+            circuit.rows().is_empty(),
+            "no uninvoked expression executes"
+        );
+        let result = circuit.tick(&left_rows(1), &ZSet::new());
+        assert_eq!(
+            result.is_ok(),
+            profile != 0,
+            "LIMIT 0 preserves preceding errors but prevents later row evaluation"
+        );
+        if profile != 0 {
+            let expected = left_rows(1)
+                .iter()
+                .map(|(outer, weight)| {
+                    let mut values = outer.values().to_vec();
+                    values.push(scalar(Some(0)));
+                    (row(values), weight.to_i128().unwrap())
+                })
+                .collect();
+            assert_eq!(plain(circuit.rows()), expected);
+        }
+    }
+}
+
+#[test]
+fn ordered_collections_keep_unordered_pages_and_unproved_later_stages_refused() {
     let ordered = || {
         base()
             .with_order_by(&[GraphValueOrder::descending(3)])
@@ -5464,7 +5768,14 @@ fn ordered_collections_keep_input_pages_and_unproved_later_stages_refused() {
         .unwrap(),
     );
     for body in [
-        ordered().with_page(0, Some(1)),
+        base().with_page(0, Some(1)),
+        ordered()
+            .with_page(0, Some(1))
+            .nested()
+            .unwrap()
+            .with_order_by(&[GraphValueOrder::ascending(3)])
+            .unwrap()
+            .with_page(0, Some(1)),
         ordered()
             .filter(&[GraphSetPredicateOp::Truth(Some(true))])
             .unwrap(),

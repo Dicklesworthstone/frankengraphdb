@@ -60,6 +60,10 @@ pub struct MaintainedFilteredAggregate<'a> {
     pub arguments: RowProjectionSpec,
     pub join: RowJoinSpec,
     pub body: Vec<RowProjectionSpec>,
+    /// One finite ordered input page, after the named number of body stages.
+    /// The existing window owner partitions by the private invocation key;
+    /// aggregate completion and neutral HAVING seeds run only after this page.
+    pub body_window: Option<(usize, RowWindowSpec)>,
     /// Project DISTINCT arguments into neutral aggregate inputs, then UNION
     /// ALL them with the completed body before grouping. None uses the ordinary
     /// unseeded body. A real-row presence marker is already included in body
@@ -172,6 +176,7 @@ enum CollectionInputOrder<'a> {
 fn collection_input_order<'a, E>(
     query: &'a PreparedGraphSet,
     imports: &[usize],
+    input_page: Option<&PreparedGraphSet>,
     control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
 ) -> Result<Option<CollectionInputOrder<'a>>, E> {
     control(GlaExecutionEvent::Work)?;
@@ -184,13 +189,14 @@ fn collection_input_order<'a, E>(
     let mut current = query;
     loop {
         control(GlaExecutionEvent::Work)?;
-        if current.offset != 0 || current.count.is_some() {
+        let consumed_page = input_page.is_some_and(|page| core::ptr::eq(page, current));
+        if (current.offset != 0 || current.count.is_some()) && !consumed_page {
             return Ok(None);
         }
         if !current.order.is_empty() {
             // A filter with its own order needs a separate staged predicate
             // proof. The ordinary filter accessor admits unadorned nodes only.
-            if matches!(current.node, SetNode::Filter { .. }) {
+            if matches!(current.node, SetNode::Filter { .. }) && !consumed_page {
                 return Ok(None);
             }
             return Ok(Some(CollectionInputOrder::Witness(current)));
@@ -242,6 +248,7 @@ pub(super) enum SummaryStage<'a> {
     Restore(&'a PreparedGraphSet, Vec<usize>),
     Unwind(&'a PreparedGraphSet, &'a GraphSetValue),
     CollectionOrder(&'a PreparedGraphSet),
+    InputWindow(&'a PreparedGraphSet),
 }
 
 pub(super) struct CapturedCollectionOrder<'a> {
@@ -250,6 +257,43 @@ pub(super) struct CapturedCollectionOrder<'a> {
 }
 
 type SummarySteps<'a> = (Vec<RowProjectionSpec>, Option<CapturedCollectionOrder<'a>>);
+type PagedSummarySteps<'a> = (
+    Vec<RowProjectionSpec>,
+    Option<CapturedCollectionOrder<'a>>,
+    Option<(usize, RowWindowSpec)>,
+);
+
+/// Find one explicitly ordered finite page in the aggregate's row stages.
+/// This is shape discovery only. The stage compiler still validates every
+/// descendant and rejects any second page or other unconsumed ordering.
+fn aggregate_input_page<'a, E>(
+    mut query: &'a PreparedGraphSet,
+    imports: &[usize],
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<&'a PreparedGraphSet>, E> {
+    let mut page = None;
+    loop {
+        control(GlaExecutionEvent::Work)?;
+        if query.count.is_some() {
+            if page.is_some() || query.order.is_empty() {
+                return Ok(None);
+            }
+            page = Some(query);
+        }
+        query = match &query.node {
+            SetNode::Scope(input)
+            | SetNode::Project { input, .. }
+            | SetNode::Filter { input, .. }
+            | SetNode::Unwind { input, .. } => input,
+            SetNode::CrossJoin { left, right }
+                if argument_slots(right, imports, control)?.is_some() =>
+            {
+                left
+            }
+            _ => return Ok(page),
+        };
+    }
+}
 
 /// A scoped WITH may reintroduce an original, nullable argument after a
 /// DISTINCT. Include it in the invocation key and retain its unmapped value.
@@ -289,11 +333,34 @@ pub(super) fn summary_stages<'a, E>(
     stages: &mut Vec<SummaryStage<'a>>,
     control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
 ) -> Result<Option<&'a PreparedGraphSet>, E> {
+    summary_stages_with_page(
+        query,
+        imports,
+        terminal,
+        collection_order,
+        None,
+        stages,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summary_stages_with_page<'a, E>(
+    query: &'a PreparedGraphSet,
+    imports: &[usize],
+    terminal: Option<&PreparedGraphSet>,
+    collection_order: Option<&PreparedGraphSet>,
+    input_page: Option<&PreparedGraphSet>,
+    stages: &mut Vec<SummaryStage<'a>>,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<&'a PreparedGraphSet>, E> {
     control(GlaExecutionEvent::Work)?;
     let capture_order = collection_order.is_some_and(|ordered| core::ptr::eq(ordered, query));
+    let capture_page = input_page.is_some_and(|page| core::ptr::eq(page, query));
     if !query.unadorned_incremental_node()
         && !terminal.is_some_and(|page| core::ptr::eq(page, query))
         && !capture_order
+        && !capture_page
     {
         return Ok(None);
     }
@@ -333,8 +400,15 @@ pub(super) fn summary_stages<'a, E>(
         _ => None,
     };
     let base = if let Some((input, stage)) = next {
-        let Some(base) =
-            summary_stages(input, imports, terminal, collection_order, stages, control)?
+        let Some(base) = summary_stages_with_page(
+            input,
+            imports,
+            terminal,
+            collection_order,
+            input_page,
+            stages,
+            control,
+        )?
         else {
             return Ok(None);
         };
@@ -346,6 +420,10 @@ pub(super) fn summary_stages<'a, E>(
     } else {
         query
     };
+    if capture_page {
+        control(GlaExecutionEvent::ScratchEntry)?;
+        stages.push(SummaryStage::InputWindow(query));
+    }
     if capture_order {
         control(GlaExecutionEvent::ScratchEntry)?;
         stages.push(SummaryStage::CollectionOrder(query));
@@ -365,19 +443,59 @@ pub(super) fn summary_steps<'a, E>(
     key_width: usize,
     control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
 ) -> Result<Option<SummarySteps<'a>>, E> {
+    Ok(
+        summary_steps_with_page(initial, stages, restored, key_width, control)?
+            .and_then(|(steps, order, page)| page.is_none().then_some((steps, order))),
+    )
+}
+
+fn summary_steps_with_page<'a, E>(
+    initial: RowProjectionSpec,
+    stages: Vec<SummaryStage<'a>>,
+    restored: &[usize],
+    key_width: usize,
+    control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+) -> Result<Option<PagedSummarySteps<'a>>, E> {
     let mut steps = vec![initial];
     let private_width = key_width + restored.len();
     let mut captured: Option<CapturedCollectionOrder<'a>> = None;
+    let mut body_window = None;
+    let mut consumed_page = None;
     for stage in stages {
         control(GlaExecutionEvent::Work)?;
         let types = steps.last().expect("initial frame").column_types();
         let retained_width = private_width + captured.as_ref().map_or(0, |order| order.width);
         let width = types.len() - retained_width;
         let (query, mut values, quantifier) = match stage {
+            SummaryStage::InputWindow(query) => {
+                if body_window.is_some()
+                    || query.order.is_empty()
+                    || query.count.is_none()
+                    || types.get(..width) != Some(query.types.as_slice())
+                {
+                    return Ok(None);
+                }
+                charge(types.len() + query.order.len() + key_width, control)?;
+                let Ok(window) = RowWindowSpec::new(
+                    types.to_vec(),
+                    query.order.clone(),
+                    GraphSetQuantifier::All,
+                    query.offset,
+                    query.count.expect("input page is finite"),
+                )
+                .and_then(|window| {
+                    window.with_partition_columns((width..width + key_width).collect())
+                }) else {
+                    return Ok(None);
+                };
+                body_window = Some((steps.len(), window));
+                consumed_page = Some(query);
+                continue;
+            }
             SummaryStage::CollectionOrder(query) => {
                 if captured.is_some()
-                    || query.offset != 0
-                    || query.count.is_some()
+                    || ((query.offset != 0 || query.count.is_some())
+                        && !consumed_page.is_some_and(|page| core::ptr::eq(page, query)))
                     || types.get(..width) != Some(query.types.as_slice())
                 {
                     return Ok(None);
@@ -490,7 +608,7 @@ pub(super) fn summary_steps<'a, E>(
         };
         steps.push(reordered);
     }
-    Ok(Some((steps, captured)))
+    Ok(Some((steps, captured, body_window)))
 }
 
 // The source-restriction recipe below is specific to COUNT. In particular,
@@ -586,9 +704,16 @@ impl PreparedGraphSet {
     /// page, so SKIP can remove a zero COUNT or empty COLLECT before Optional
     /// null extension. Ordering the completed summaries does not relax the
     /// collection input's separate occurrence-order proof.
-    /// Intermediate or nested pages, other unbounded ordering, internal output
-    /// transforms, unsupported key domains and reader/ordinal effects retain
-    /// their refusal.
+    /// One explicitly ordered finite input page may also precede grouping.
+    /// It runs at its original row-stage boundary for each distinct invocation,
+    /// after every preceding expression and before any later expression or
+    /// aggregate. Its complete source remains retained for winner retractions.
+    /// COLLECT keeps the original complete-row ordering witness, including
+    /// private sort cells that later projections discard. Empty completion and
+    /// HAVING seeds happen after selection, so LIMIT 0 still executes its input
+    /// and then produces the native empty summary. Additional input pages,
+    /// unproved enumeration, other unbounded ordering, internal output
+    /// transforms, unsupported key domains and reader/ordinal effects refuse.
     /// The optimized existing source-restriction recipe remains preferred.
     pub fn incremental_filtered_aggregate_with_control<E>(
         &self,
@@ -624,13 +749,16 @@ impl PreparedGraphSet {
         let grouped_width = original_keys.len();
         let seed_empty = grouped_width == 0
             && (!summary.having().is_empty() || summary.having_expression().is_some());
+        let input_page = aggregate_input_page(summary.input(), imports, control)?;
         let input_order = if summary.aggregate_specs().any(|(function, _)| {
             matches!(
                 function,
                 GraphAggregateFunction::Collect | GraphAggregateFunction::CollectDistinct
             )
         }) {
-            let Some(order) = collection_input_order(summary.input(), imports, control)? else {
+            let Some(order) =
+                collection_input_order(summary.input(), imports, input_page, control)?
+            else {
                 return Ok(None);
             };
             Some(order)
@@ -642,11 +770,12 @@ impl PreparedGraphSet {
             _ => None,
         };
         let mut stages = Vec::new();
-        let Some(source) = summary_stages(
+        let Some(source) = summary_stages_with_page(
             summary.input(),
             imports,
             None,
             collection_boundary,
+            input_page,
             &mut stages,
             control,
         )?
@@ -791,8 +920,8 @@ impl PreparedGraphSet {
         let Some(frame) = project(&input_types, values, control)? else {
             return Ok(None);
         };
-        let Some((mut body, collection_order)) =
-            summary_steps(frame, stages, &restored, key_width, control)?
+        let Some((mut body, collection_order, body_window)) =
+            summary_steps_with_page(frame, stages, &restored, key_width, control)?
         else {
             return Ok(None);
         };
@@ -813,19 +942,84 @@ impl PreparedGraphSet {
         } else {
             None
         };
-        let Ok(mut active) = active.join(right.as_ref().clone(), join.clone()) else {
-            return Ok(None);
-        };
-        for step in &body {
-            charge(
-                step.input_types().len() + step.column_types().len(),
-                control,
-            )?;
-            let Some(next) = active.project_incremental_spec(step) else {
+        let mut active = if let Some((after, window)) = &body_window {
+            // A global LIMIT would mix different invocation keys. Retain the
+            // complete logical input as ordinary Apply over the DISTINCT
+            // argument frames, with the page inside each invocation. The host
+            // executes the equivalent shared join and partitioned window.
+            let argument_columns = active.types.len();
+            charge(argument_columns, control)?;
+            let Ok(frame) =
+                PreparedGraphSet::arguments(active.columns.clone(), active.types.clone())
+            else {
                 return Ok(None);
             };
-            active = next;
-        }
+            let Ok(mut scoped) = frame.join(right.as_ref().clone(), join.clone()) else {
+                return Ok(None);
+            };
+            for (index, step) in body.iter().enumerate() {
+                charge(
+                    step.input_types().len() + step.column_types().len(),
+                    control,
+                )?;
+                let Some(next) = scoped.project_incremental_spec(step) else {
+                    return Ok(None);
+                };
+                scoped = next;
+                if index + 1 == *after {
+                    charge(window.order().len(), control)?;
+                    let Ok(ordered) = scoped.with_order_by(window.order()) else {
+                        return Ok(None);
+                    };
+                    scoped = ordered.with_page(window.offset(), Some(window.count()));
+                }
+            }
+            charge(argument_columns + scoped.types.len(), control)?;
+            let Ok(completed) = active.apply(scoped, (0..argument_columns).collect()) else {
+                return Ok(None);
+            };
+            let Some(output) = project(
+                &completed.types,
+                (argument_columns..completed.types.len())
+                    .map(GraphSetValue::Column)
+                    .collect(),
+                control,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(completed) = completed.project_incremental_spec(&output) else {
+                return Ok(None);
+            };
+            // The physical shared circuit retains a canonical row bag. The
+            // native join with a zero-column unit preserves every occurrence
+            // and gives this complete logical definition that same canonical
+            // order. Explicit ORDER BY is not interchangeable: its mixed-value
+            // orderability differs from canonical variant/type order.
+            charge(completed.types.len(), control)?;
+            let Ok(canonical) = RowJoinSpec::cross(&completed.types, &[]) else {
+                return Ok(None);
+            };
+            let Ok(completed) = completed.join(PreparedGraphSet::singleton(), canonical) else {
+                return Ok(None);
+            };
+            completed
+        } else {
+            let Ok(mut active) = active.join(right.as_ref().clone(), join.clone()) else {
+                return Ok(None);
+            };
+            for step in &body {
+                charge(
+                    step.input_types().len() + step.column_types().len(),
+                    control,
+                )?;
+                let Some(next) = active.project_incremental_spec(step) else {
+                    return Ok(None);
+                };
+                active = next;
+            }
+            active
+        };
         // Every real row has completed its fallible body before the seed is
         // introduced. Native reducers ignore NULL arguments. COUNT(*) instead
         // counts a private non-NULL marker present only on real occurrences.
@@ -1195,6 +1389,7 @@ impl PreparedGraphSet {
             arguments,
             join,
             body,
+            body_window,
             empty_seed,
             group,
             group_columns,
