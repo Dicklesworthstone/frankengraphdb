@@ -768,12 +768,14 @@ impl AsyncSpillSetPlan {
         ) {
             // Choose the source contract from the complete native program,
             // never by retrying a failed single-edge plan or storage operation.
-            // A capture-only probe still requires the asynchronous join driver.
+            // Correlated probes and collections require the asynchronous join
+            // driver even when the outer match has only its root edge.
             if pattern.plan().operators().iter().any(|op| {
                 matches!(
                     op,
                     GlaOperator::Expand { .. }
                         | GlaOperator::Probe { .. }
+                        | GlaOperator::Collect { .. }
                         | GlaOperator::Optional { .. }
                 )
             }) {

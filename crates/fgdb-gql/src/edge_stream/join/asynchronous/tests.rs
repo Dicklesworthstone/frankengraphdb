@@ -1084,7 +1084,71 @@ fn selected_join_properties_bound_the_entire_correlated_scope() {
 }
 
 #[test]
-fn selected_join_properties_refuse_unproved_scopes_before_execution() {
+fn selected_join_properties_include_collection_predicates_and_hidden_order() {
+    use crate::spill_set::{AsyncSpillSetPlan, AsyncSpillSetSourcePlan};
+
+    let definition = selected_definition(
+        "MATCH (a {p0:1})-[r:R]->(b) RETURN r,a,b.p1,\
+         [(b)-[s:S]->(c {p2:2}) WHERE s.p3 > 0 AND b.p4 = c.p5 | s] AS edges,\
+         [p = (b)-[t:S]->(d) WHERE t.p6 > 0 | p] AS paths \
+         ORDER BY r.p7 DESC SKIP 1 LIMIT 0",
+    );
+    let frozen = definition.canonical_bytes();
+    assert_eq!(
+        definition
+            .plan()
+            .operators()
+            .iter()
+            .filter(|operator| matches!(operator, GlaOperator::Collect { .. }))
+            .count(),
+        2,
+    );
+    let plan =
+        AsyncSpillSetPlan::compile_pattern_with_cold_element_metadata(definition.clone()).unwrap();
+    let AsyncSpillSetSourcePlan::Join(compiled) = plan.source() else {
+        panic!("native collections must retain their complete asynchronous join source");
+    };
+    let selected = compiled.selected_property_demand().unwrap();
+    assert_eq!(
+        selected.edge.keys(),
+        &[selected_key(3), selected_key(6), selected_key(7)],
+    );
+    assert_eq!(
+        selected.endpoints.keys(),
+        &[
+            selected_key(0),
+            selected_key(1),
+            selected_key(2),
+            selected_key(4),
+            selected_key(5),
+        ],
+    );
+    let (_, tail) = AsyncEdgeJoinPlan::compile_sort_input(definition.plan()).unwrap();
+    assert_eq!(tail.offset(), 1);
+    assert_eq!(tail.count(), Some(0));
+    assert_eq!(definition.canonical_bytes(), frozen);
+}
+
+#[test]
+fn selected_collection_properties_bound_the_complete_predicate_union() {
+    for (outer, local) in [("b", "c"), ("r", "s")] {
+        let predicates = (0..PropertySelection::CAPACITY)
+            .map(|key| format!("{outer}.p{key} = 1"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        for extra in [0, PropertySelection::CAPACITY] {
+            let definition = selected_definition(&format!(
+                "MATCH (a)-[r:R]->(b) WHERE {predicates} RETURN r,\
+                 [(b)-[s:S]->(c) WHERE {local}.p{extra} = 1 | s] AS found LIMIT 0",
+            ));
+            let compiled = AsyncEdgeJoinPlan::compile(definition.plan()).unwrap();
+            assert_eq!(compiled.selected_property_demand().is_some(), extra == 0);
+        }
+    }
+}
+
+#[test]
+fn selected_join_properties_distinguish_fixed_collections_from_unproved_walks() {
     use crate::algebra::{GraphColumn, GraphMatchClause, GraphPatternBuilder};
 
     let probe = plan(
@@ -1113,5 +1177,7 @@ fn selected_join_properties_refuse_unproved_scopes_before_execution() {
         )
         .unwrap();
     let collection = AsyncEdgeJoinPlan::compile(definition.plan()).unwrap();
-    assert!(collection.selected_property_demand().is_none());
+    let selected = collection.selected_property_demand().unwrap();
+    assert!(selected.edge.is_empty());
+    assert!(selected.endpoints.is_empty());
 }

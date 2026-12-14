@@ -48,6 +48,9 @@ mod sealed_prism;
 #[path = "authorized_buffered_ordered/optional.rs"]
 mod optional;
 
+#[path = "authorized_buffered_ordered/collections.rs"]
+mod collections;
+
 const NS: DatabaseSecurityNamespaceId = DatabaseSecurityNamespaceId([0xa8; 32]);
 const L: LabelId = LabelId(1);
 const H: LabelId = LabelId(2);

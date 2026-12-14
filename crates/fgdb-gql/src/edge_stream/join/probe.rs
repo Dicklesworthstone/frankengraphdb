@@ -1150,6 +1150,21 @@ impl Probe {
 }
 
 impl Collection {
+    /// A collection retains only the compiler-checked vertex/edge/path
+    /// witnesses. Its fixed-hop predicates read the same selected records as
+    /// an EXISTS scope; retaining those witnesses does not require complete
+    /// property payloads or change the source's relation authority.
+    pub(crate) fn include_selected_properties(
+        &self,
+        selected: &mut EdgeScanPropertySelection,
+    ) -> Option<()> {
+        self.probe.include_selected_properties(selected)?;
+        for value in self.value.iter().chain(self.tuple.iter().flatten()) {
+            selected.include_projection(value)?;
+        }
+        Some(())
+    }
+
     pub(crate) fn compile(
         ops: &[GlaOperator],
         start: usize,

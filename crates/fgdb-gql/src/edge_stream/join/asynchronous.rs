@@ -133,10 +133,12 @@ impl AsyncEdgeJoinPlan {
     /// values, and intersect both sets with the current property authority.
     /// Every nested expansion retains its own relation selector.
     ///
-    /// Correlated fixed-hop EXISTS/NOT EXISTS scopes and the external input's
-    /// nullable/required scopes contribute their local predicates and
-    /// projections to the same union. Independent scans, variable walks, collections, complete
-    /// metadata and unproved instructions return `None`, even under LIMIT zero.
+    /// Correlated fixed-hop EXISTS/NOT EXISTS and collection scopes, and the
+    /// external input's nullable/required scopes, contribute their local
+    /// predicates and projections to the same union. Independent scans,
+    /// variable walks, complete metadata and unproved instructions return
+    /// `None`, even under LIMIT zero. Collection witnesses retain the ordinary
+    /// driver's governed list storage and traversal order.
     /// The ordinary join compiler and complete-record profiles are unchanged.
     #[must_use]
     pub fn selected_property_demand(&self) -> Option<EdgeScanPropertySelection> {
@@ -155,14 +157,28 @@ impl AsyncEdgeJoinPlan {
                     }
                 }
                 Instruction::Probe(probe) => probe.include_selected_properties(&mut selected)?,
-                Instruction::Collect(_) => return None,
+                Instruction::Collect(collection) => {
+                    collection.include_selected_properties(&mut selected)?;
+                }
             }
         }
         let GlaOperator::ProjectValues { columns } = self.inner.projection.as_ref() else {
             return None;
         };
         for column in columns {
-            selected.include_projection(column)?;
+            if let ValueProjection::Collected { group } = column {
+                // The value comes only from a complete collection whose
+                // predicates and witness projection were proved above. Do
+                // not broaden the single-edge projection proof for lists.
+                if !joined.stages.iter().flatten().any(|instruction| {
+                    matches!(instruction, Instruction::Collect(collection)
+                        if collection.group == *group as usize)
+                }) {
+                    return None;
+                }
+            } else {
+                selected.include_projection(column)?;
+            }
         }
         if let Some(optional) = &self.optional {
             optional.include_selected_properties(&mut selected)?;

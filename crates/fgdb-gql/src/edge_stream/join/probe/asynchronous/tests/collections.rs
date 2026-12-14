@@ -175,6 +175,9 @@ fn async_fixed_collections_match_finite_products_with_masked_and_parallel_witnes
                     let definition = collection(direction, two, None);
                     let frozen = definition.canonical_bytes();
                     let plan = AsyncEdgeJoinPlan::compile(definition.plan()).unwrap();
+                    let selected = plan.selected_property_demand().unwrap();
+                    assert!(selected.edge.is_empty());
+                    assert!(selected.endpoints.is_empty());
                     assert!(AsyncEdgeJoinPlan::compile_sort_input(definition.plan()).is_ok());
                     assert_eq!(definition.canonical_bytes(), frozen);
                     let mut cursor = AsyncEdgeJoinCursor::new(source, plan, wide(), ok);
