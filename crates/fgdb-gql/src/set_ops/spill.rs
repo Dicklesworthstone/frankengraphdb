@@ -743,7 +743,7 @@ impl AsyncSpillSetPlan {
                 .plan()
                 .operators()
                 .iter()
-                .any(|op| matches!(op, GlaOperator::Probe { .. }))
+                .any(|op| matches!(op, GlaOperator::Probe { .. } | GlaOperator::Collect { .. }))
         {
             let (plan, tail) = AsyncVertexProbePlan::compile_sort_input(pattern.plan())
                 .map_err(SpillSetBuildError::Vertex)?;

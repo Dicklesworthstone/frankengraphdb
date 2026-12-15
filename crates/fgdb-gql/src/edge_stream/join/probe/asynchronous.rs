@@ -297,7 +297,7 @@ impl Probe {
     async fn accepts_async_outer<S, O, F, C>(
         &self,
         bindings: &[Option<VId>],
-        outer: O,
+        mut outer: O,
         source: &mut S,
         meter: &mut Meter<F>,
     ) -> ScanResult<bool, S::Error, C>
@@ -308,7 +308,7 @@ impl Probe {
         C: Send,
     {
         let found = self
-            .visit_witnesses_async(bindings, outer, source, meter, &mut |_, _, _, _, _| {
+            .visit_witnesses_async(bindings, &mut outer, source, meter, &mut |_, _, _, _, _| {
                 Ok(true)
             })
             .await?;
@@ -321,7 +321,7 @@ impl Probe {
     async fn visit_witnesses_async<S, O, F, C, Visit>(
         &self,
         bindings: &[Option<VId>],
-        mut outer: O,
+        outer: &mut O,
         source: &mut S,
         meter: &mut Meter<F>,
         visit: &mut Visit,
@@ -342,10 +342,10 @@ impl Probe {
     {
         let mut state = self.start_async(bindings, source, meter)?;
         while let Some(paths) = self
-            .next_witness_async(&mut state, &mut outer, source, meter)
+            .next_witness_async(&mut state, outer, source, meter)
             .await?
         {
-            if visit(&state.ids, &paths, source, &outer, meter)? {
+            if visit(&state.ids, &paths, source, outer, meter)? {
                 return Ok(true);
             }
         }
@@ -636,20 +636,58 @@ impl Collection {
         F: FnMut() -> Result<(), C> + Send,
         C: Send,
     {
-        use crate::algebra::GraphValue;
-        use crate::algebra_exec::collect_witness_element;
-
-        let mut values = Vec::new();
-        let nodes = self.tuple.as_ref().map_or(1, |columns| columns.len() + 1);
         let frame = EdgeOuter::<S> {
             records: outer_records,
             choices: &outer.choices,
             seq,
         };
+        self.evaluate_async_outer(&outer.bindings, frame, source, meter)
+            .await
+    }
+
+    /// The same complete witness driver under one admitted real vertex. All
+    /// retained cells belong to this root until their output copy has its own
+    /// reservation; child backtracking cannot refund the accumulated list.
+    pub(crate) async fn evaluate_vertex_async<S, F, C>(
+        &self,
+        vid: VId,
+        root: &mut S::RootRecord,
+        source: &mut S,
+        meter: &mut Meter<F>,
+        seq: CommitSeq,
+    ) -> ScanResult<crate::algebra::GraphValue, S::Error, C>
+    where
+        S: AsyncGraphWalkSource,
+        F: FnMut() -> Result<(), C> + Send,
+        C: Send,
+    {
+        let frame = VertexOuter::<S> { vid, root, seq };
+        self.evaluate_async_outer(&[Some(vid)], frame, source, meter)
+            .await
+    }
+
+    async fn evaluate_async_outer<S, O, F, C>(
+        &self,
+        bindings: &[Option<VId>],
+        mut outer: O,
+        source: &mut S,
+        meter: &mut Meter<F>,
+    ) -> ScanResult<crate::algebra::GraphValue, S::Error, C>
+    where
+        S: AsyncEdgeJoinSource,
+        O: Outer<S>,
+        F: FnMut() -> Result<(), C> + Send,
+        C: Send,
+    {
+        use crate::algebra::GraphValue;
+        use crate::algebra_exec::collect_witness_element;
+
+        let mut values = Vec::new();
+        let nodes = self.tuple.as_ref().map_or(1, |columns| columns.len() + 1);
         self.probe
             .visit_witnesses_async(
-                &outer.bindings,
-                frame,
+                bindings,
+                &mut outer,
                 source,
                 meter,
                 &mut |bindings, paths, source, owner, meter| {
@@ -693,11 +731,8 @@ impl Collection {
             )
             .await?;
         meter.event(GlaExecutionEvent::ScratchEntry)?;
-        source
-            .evaluation_event(
-                outer_records.last().expect("outer collection record"),
-                GlaExecutionEvent::ScratchEntry,
-            )
+        outer
+            .observe(source, GlaExecutionEvent::ScratchEntry)
             .map_err(|error| GqlQueryError::Source(EdgeScanError::Source(error)))?;
         Ok(GraphValue::List(values.into_boxed_slice()))
     }

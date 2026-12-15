@@ -1196,12 +1196,13 @@ fn anonymous_fallible_predicates_keep_their_typed_pre_source_refusal() {
 }
 
 #[test]
-fn collection_async_profiles_still_refuse_before_source_construction() {
+fn collection_async_profiles_require_the_governed_scope_adapter() {
     use crate::algebra::{GraphColumn, GraphMatchClause, GraphPatternBuilder};
     use crate::stream::{AsyncVertexProbePlan, AsyncVertexScanPlan};
 
     let pattern = collection_pattern(GlaDirection::Forward, Some(0));
     assert!(AsyncVertexScanPlan::compile(pattern.plan()).is_err());
+    assert!(AsyncVertexProbePlan::compile(pattern.plan()).is_ok());
     let mut outer = GraphPatternBuilder::new();
     outer.vertex("a").unwrap();
     let mut inner = GraphPatternBuilder::new();
@@ -1223,16 +1224,18 @@ fn collection_async_profiles_still_refuse_before_source_construction() {
         )
         .unwrap();
     assert!(VertexScanPlan::compile(pattern.plan()).is_ok());
-    let operator = pattern
-        .plan()
-        .operators()
-        .iter()
-        .position(|operator| matches!(operator, GlaOperator::Collect { .. }))
-        .unwrap();
-    assert_eq!(
-        AsyncVertexProbePlan::compile(pattern.plan()).unwrap_err(),
-        VertexScanBuildError { operator },
-    );
+    assert!(AsyncVertexScanPlan::compile(pattern.plan()).is_err());
+    assert!(AsyncVertexProbePlan::compile(pattern.plan()).is_ok());
+    for text in [
+        "MATCH (a) RETURN a,[p = (a)-[:R*1..2]->(b) | p] AS found LIMIT 0",
+        "MATCH (a) RETURN a,[(x)-[r:R]->(b) | r] AS found LIMIT 0",
+    ] {
+        let pattern = prepare(text);
+        assert!(
+            AsyncVertexProbePlan::compile(pattern.plan()).is_err(),
+            "{text}"
+        );
+    }
 }
 
 mod independent;

@@ -67,13 +67,24 @@ pub(super) fn collect<S: VertexScanSource, C>(
             &mut || record().map_err(|error| error.map_source(EdgeScanError::Source)),
         )
         .map_err(|error| error.map_source(unpack))?;
-    if endpoint_ordered && let GraphValue::List(values) = &mut value {
+    normalize_collection(&mut value, endpoint_ordered, control)?;
+    Ok(value)
+}
+
+// Both source postures use the same anonymous-hop order proof and normalize
+// before a later row expression can observe properties or raise an error.
+pub(super) fn normalize_collection<E>(
+    value: &mut GraphValue,
+    endpoint_ordered: bool,
+    control: &mut impl FnMut(VertexScanEvent) -> Result<(), E>,
+) -> Result<(), E> {
+    if endpoint_ordered && let GraphValue::List(values) = value {
         // Reuse the governed, allocation-free sorter on the list we already
         // retain. Normalize before the row VM reads properties or evaluates
         // computed elements, whose order can affect visible expression errors.
         crate::set_ops::sort_canonical_values(values, &mut |event| control(vertex_event(event)))?;
     }
-    Ok(value)
+    Ok(())
 }
 
 /// Dynamic values in a collected witness use the same admitted property

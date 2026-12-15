@@ -1,4 +1,4 @@
-//! Vertex-rooted intake for the existing indexed asynchronous semi/anti kernel.
+//! Vertex-rooted intake for the existing indexed asynchronous scope kernel.
 //! This explicit capability leaves the ordinary row-local source unchanged.
 
 use super::*;
@@ -6,12 +6,12 @@ use crate::edge_stream::{
     AsyncGraphWalkSource, EdgeScanError, EdgeScanPropertySelection, EdgeScanSourceError,
 };
 
-/// A vertex scan with correlated EXISTS/NOT EXISTS bindings. Fixed edges and
-/// finite variable-length atoms reuse the native probe compiler and endpoint
-/// support kernel. Independent scans, nested/optional scopes, unbounded walks
-/// and unsupported captured paths refuse before a source is constructed.
-/// Collections also refuse: this source contract does not reserve their
-/// retained witness payloads across awaited reads.
+/// A vertex scan with correlated EXISTS/NOT EXISTS and fixed-hop collections.
+/// Fixed edges and finite variable-length existential atoms reuse the native
+/// probe compiler and endpoint support kernel. Collection values retain their
+/// root reservation through every child await and get an independent output
+/// owner before delivery. Independent scans, nested/optional scopes, variable
+/// collection bodies and unsupported captures refuse before source intake.
 #[derive(Clone)]
 pub struct AsyncVertexProbePlan<Row = VId> {
     inner: VertexScanPlan<Row>,
@@ -28,22 +28,37 @@ impl<Row: VertexScanOutput> AsyncVertexProbePlan<Row> {
         if !plan
             .operators()
             .iter()
-            .any(|op| matches!(op, GlaOperator::Probe { .. }))
+            .any(|op| matches!(op, GlaOperator::Probe { .. } | GlaOperator::Collect { .. }))
         {
             return Err(VertexScanBuildError { operator: 0 });
         }
-        if let Some(operator) = plan
-            .operators()
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(at, op)| match op {
-                GlaOperator::ScanVertices | GlaOperator::Collect { .. } => Some(at),
-                GlaOperator::VarLengthExpand { bounds, .. } if !bounds.is_bounded() => Some(at),
-                _ => None,
-            })
-        {
-            return Err(VertexScanBuildError { operator });
+        let operators = plan.operators();
+        for (operator, op) in operators.iter().enumerate().skip(1) {
+            match op {
+                GlaOperator::ScanVertices => return Err(VertexScanBuildError { operator }),
+                GlaOperator::VarLengthExpand { bounds, .. } if !bounds.is_bounded() => {
+                    return Err(VertexScanBuildError { operator });
+                }
+                GlaOperator::Collect { end, .. } => {
+                    let body = operators
+                        .get(operator + 1..*end as usize)
+                        .ok_or(VertexScanBuildError { operator })?;
+                    if let Some(offset) = body.iter().position(|op| {
+                        matches!(
+                            op,
+                            GlaOperator::ScanVertices
+                                | GlaOperator::VarLengthExpand { .. }
+                                | GlaOperator::Probe { .. }
+                                | GlaOperator::Collect { .. }
+                        )
+                    }) {
+                        return Err(VertexScanBuildError {
+                            operator: operator + 1 + offset,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -57,13 +72,14 @@ impl<Row: VertexScanOutput> AsyncVertexProbePlan<Row> {
         Self { inner, columns }
     }
 
-    /// Prove the selected fields needed by the root, every fixed-hop probe
+    /// Prove the selected fields needed by the root, every fixed-hop scope
     /// binding, and all projected cells, including hidden ordering inputs.
     /// Root keys share the endpoint set because a probe can revisit its root.
     /// This is only a demand proof; the source still authorizes each topology
     /// and intersects both selections with the current property scope.
-    /// Variable walks, independent scans, collections and complete metadata
-    /// remain outside this bounded selection profile.
+    /// Variable walks, independent scans and complete metadata remain outside
+    /// this bounded selection profile. Collection witnesses contain only the
+    /// checked identity/path values, with no implicit property demand.
     #[must_use]
     pub fn selected_property_demand(&self) -> Option<EdgeScanPropertySelection> {
         let mut selected = EdgeScanPropertySelection {
@@ -80,14 +96,25 @@ impl<Row: VertexScanOutput> AsyncVertexProbePlan<Row> {
                 Test::Identity(_) => {}
                 Test::Binding(instruction) => selected.include_instruction(instruction)?,
                 Test::Probe(probe) => probe.include_selected_properties(&mut selected)?,
-                Test::Collect(_) => return None,
+                Test::Collect(collection) => {
+                    collection.include_selected_properties(&mut selected)?;
+                }
             }
         }
         match self.inner.projection.as_ref() {
             GlaOperator::Project { .. } => {}
             GlaOperator::ProjectValues { columns } => {
                 for column in columns {
-                    selected.include_projection(column)?;
+                    if let ValueProjection::Collected { group } = column {
+                        if !self.inner.tests.iter().any(|test| {
+                            matches!(test, Test::Collect(collection)
+                                if collection.group == *group as usize)
+                        }) {
+                            return None;
+                        }
+                    } else {
+                        selected.include_projection(column)?;
+                    }
                 }
             }
             _ => return None,
@@ -114,9 +141,10 @@ impl<Row> core::fmt::Debug for AsyncVertexProbePlan<Row> {
     }
 }
 
-/// One real root record and the existing probe's governed active bindings.
+/// One real root record and the existing scope's governed active bindings.
 /// Root and incidence reads share one source, snapshot, policy and memory
-/// owner. No graph snapshot or neighbor/result bag is built by this cursor.
+/// owner. Only demanded collection values are retained; source intake never
+/// builds a graph snapshot or neighbor bag.
 /// A failed or dropped polled pull drops the source and makes it terminal.
 pub struct AsyncVertexProbeCursor<S: AsyncGraphWalkSource, F, Row = VId> {
     source: Option<S>,
@@ -258,6 +286,9 @@ impl<S: AsyncGraphWalkSource, F, Row: VertexScanOutput> AsyncVertexProbeCursor<S
             let Some(mut record) = candidate.record else {
                 continue;
             };
+            // Declared after the root so every accumulated value drops before
+            // the reservation that admitted it, also on error or cancellation.
+            let mut collected = Vec::new();
             let mut accepted = true;
             for test in self.plan.inner.tests.iter() {
                 row_event(
@@ -278,6 +309,46 @@ impl<S: AsyncGraphWalkSource, F, Row: VertexScanOutput> AsyncVertexProbeCursor<S
                             )
                             .await
                             .map_err(|error| error.map_source(probe_error))?
+                    }
+                    Test::Collect(collection) => {
+                        while collected.len() <= collection.group {
+                            row_event(
+                                meter,
+                                &mut |event| {
+                                    source.root_evaluation_event(&record, gla_event(event))
+                                },
+                                VertexScanEvent::ScratchEntry,
+                            )?;
+                            collected.push(None);
+                        }
+                        let mut value = {
+                            let mut loan = ProbeMeter::new(meter);
+                            collection
+                                .evaluate_vertex_async(
+                                    candidate.vid,
+                                    &mut record,
+                                    source,
+                                    &mut loan.inner,
+                                    self.snapshot_seq,
+                                )
+                                .await
+                                .map_err(|error| error.map_source(probe_error))?
+                        };
+                        super::super::probe::normalize_collection(
+                            &mut value,
+                            self.plan.inner.endpoint_ordered_collections,
+                            &mut |event| {
+                                row_event(
+                                    meter,
+                                    &mut |event| {
+                                        source.root_evaluation_event(&record, gla_event(event))
+                                    },
+                                    event,
+                                )
+                            },
+                        )?;
+                        collected[collection.group] = Some(value);
+                        true
                     }
                     native => {
                         accepts_native_test(native, candidate.vid, record.as_row(), &mut |event| {
@@ -302,7 +373,7 @@ impl<S: AsyncGraphWalkSource, F, Row: VertexScanOutput> AsyncVertexProbeCursor<S
             if let Some((row, guard)) = self.plan.inner.project_accepted::<true, _, _, _, _>(
                 candidate.vid,
                 record.as_row(),
-                &[],
+                &collected,
                 &mut self.skip,
                 meter,
                 (
@@ -314,7 +385,16 @@ impl<S: AsyncGraphWalkSource, F, Row: VertexScanOutput> AsyncVertexProbeCursor<S
                             &mut |event| meter.event(vertex_event(event)),
                         ))
                     },
-                    |event| source.root_evaluation_event(&record, gla_event(event)),
+                    |guard, event| {
+                        if collected.is_empty() {
+                            source.root_evaluation_event(&record, gla_event(event))
+                        } else {
+                            // Collected payloads are copied by the native row
+                            // projector. Charge that copy to the delivered
+                            // guard, which can outlive the root and source.
+                            source.join_output_event(guard, gla_event(event))
+                        }
+                    },
                 ),
             )? {
                 return Ok(Some(AsyncVertexScanOutput { row, guard }));

@@ -485,12 +485,14 @@ impl<Row: VertexScanOutput> VertexScanPlan<Row> {
             &collected,
             skip,
             meter,
-            (reserve, observe),
+            (reserve, |_, event| observe(event)),
         )
     }
 
     // Both asynchronous intake contracts reuse this exact post-predicate
-    // kernel. Probe completion cannot skip window, budget or projection work.
+    // kernel. Scope completion cannot skip window, budget or projection work.
+    // The output owner is available to the observer so retained collection
+    // copies can stay charged after the source record has been released.
     fn project_accepted<const EMIT: bool, E, F, C, Guard>(
         &self,
         vid: VId,
@@ -500,7 +502,7 @@ impl<Row: VertexScanOutput> VertexScanPlan<Row> {
         meter: &mut Meter<F>,
         controls: (
             impl FnOnce(&mut Meter<F>) -> ScanResult<Guard, E, C>,
-            impl FnMut(VertexScanEvent) -> Result<(), E>,
+            impl FnMut(&mut Guard, VertexScanEvent) -> Result<(), E>,
         ),
     ) -> ScanResult<Option<(Row, Guard)>, E, C>
     where
@@ -515,9 +517,9 @@ impl<Row: VertexScanOutput> VertexScanPlan<Row> {
         if EMIT {
             let _ = meter.next_result_count()?;
         }
-        let guard = reserve(meter)?;
+        let mut guard = reserve(meter)?;
         let value = Row::project(vid, row, &self.projection, collected, &mut |event| {
-            row_event(meter, &mut observe, event)
+            row_event(meter, &mut |event| observe(&mut guard, event), event)
         })?;
         if EMIT {
             meter.emit()?;
