@@ -48,6 +48,11 @@ pub struct MaintainedUnionArm<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaintainedUnionBody<'a> {
     Arm(Box<MaintainedUnionArm<'a>>),
+    /// Execute only this recipe's invocation pipeline, through completed
+    /// summary and window. Its left/outer agree with the shared UNION owner;
+    /// its restore/output are not separate physical owners. Summary rows end
+    /// in exactly the common key, with temporary restored originals removed.
+    Aggregate(Box<MaintainedFilteredAggregate<'a>>),
     Union {
         quantifier: GraphSetQuantifier,
         left: Box<Self>,
@@ -445,9 +450,9 @@ impl PreparedGraphSet {
         }))
     }
 
-    /// Prove an unpaged Inner/Optional Apply whose body combines row-local
-    /// branches through UNION or UNION ALL. Each complete source retains the
-    /// ordinary keyed-Apply effect proof and independent host admission. All
+    /// Prove an unpaged Inner/Optional Apply whose body combines row-local or
+    /// aggregate branches through UNION or UNION ALL. Each complete source
+    /// retains the ordinary keyed-Apply effect proof and host admission. All
     /// branch expressions are downstream of active arguments, including a
     /// sibling with no imports or a source-free body.
     ///
@@ -456,8 +461,10 @@ impl PreparedGraphSet {
     /// the slots used by an individual branch. NULLs, nested values and scoped
     /// restoration keep the same exact identity contract as a single body.
     /// Only transparent scopes and positional identity ALL projections may
-    /// wrap a union. Aggregate, nested-call, reader/ordinal, order/page and
-    /// arbitrary post-union stages retain their existing refusals.
+    /// wrap a union. Aggregate arms retain their complete grouping, empty/HAVING
+    /// completion, collection-order and input-page proofs. Nested-call,
+    /// reader/ordinal, terminal order/page and arbitrary post-union stages
+    /// retain their existing refusals.
     pub fn incremental_apply_union_with_control<E>(
         &self,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
@@ -548,6 +555,14 @@ impl PreparedGraphSet {
                 left: Box::new(left),
                 right: Box::new(right),
             }));
+        }
+        if let Some(arm) = self.filtered_aggregate_body_with_control(Some(query), control)? {
+            charge(outer.column_types().len(), control)?;
+            if &arm.outer != outer {
+                return Ok(None);
+            }
+            control(GlaExecutionEvent::ScratchEntry)?;
+            return Ok(Some(MaintainedUnionBody::Aggregate(Box::new(arm))));
         }
         let Some(arm) = self.keyed_apply_body_with_control(Some(query), None, control)? else {
             return Ok(None);

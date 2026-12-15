@@ -719,6 +719,17 @@ impl PreparedGraphSet {
         &self,
         control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
     ) -> Result<Option<MaintainedFilteredAggregate<'_>>, E> {
+        self.filtered_aggregate_body_with_control(None, control)
+    }
+
+    /// A UNION arm keeps the complete shared import identity even when its
+    /// aggregate reads only a subset. Its completed summary feeds the set
+    /// merge before the owning Apply restores outer occurrence weights.
+    pub(super) fn filtered_aggregate_body_with_control<'a, E>(
+        &'a self,
+        branch: Option<&'a PreparedGraphSet>,
+        control: &mut impl FnMut(GlaExecutionEvent) -> Result<(), E>,
+    ) -> Result<Option<MaintainedFilteredAggregate<'a>>, E> {
         control(GlaExecutionEvent::Work)?;
         if !self.unadorned_incremental_node() {
             return Ok(None);
@@ -735,7 +746,15 @@ impl PreparedGraphSet {
         if matches!(kind, ApplyKind::Collect { .. }) {
             return Ok(None);
         }
-        let terminal = bounded_window_input(self);
+        let union_arm = branch.is_some();
+        let body_query = branch.unwrap_or(body_query);
+        // The UNION slice has no terminal branch-window owner. Input pages
+        // remain inside this aggregate's existing complete-input proof.
+        let terminal = if union_arm {
+            None
+        } else {
+            bounded_window_input(self)
+        };
         let mut tail = Vec::new();
         let Some(group_input) =
             summary_stages(body_query, imports, terminal, None, &mut tail, control)?
@@ -797,7 +816,10 @@ impl PreparedGraphSet {
             }
             SetNode::Values => (None, Cow::Borrowed(source), None),
             _ => {
-                let Some(base) = body_base(source, imports.is_empty()) else {
+                // A legacy UNION sibling may import nothing while another
+                // sibling requires the shared frame. Its source is still
+                // total, and aggregation remains gated by active common keys.
+                let Some(base) = body_base(source, imports.is_empty() || union_arm) else {
                     return Ok(None);
                 };
                 if !independent(base.right, control)? {
@@ -815,7 +837,8 @@ impl PreparedGraphSet {
             }
             None => Vec::new(),
         };
-        let needed = if original_keys.is_empty()
+        let needed = if !union_arm
+            && original_keys.is_empty()
             && summary
                 .aggregate_specs()
                 .eq([(GraphAggregateFunction::CountRows, None)])
@@ -856,10 +879,16 @@ impl PreparedGraphSet {
         };
         charge(slots.len() * 2, control)?;
         let mut key_slots = Vec::with_capacity(slots.len());
+        if union_arm {
+            charge(imports.len(), control)?;
+            key_slots.extend_from_slice(imports);
+        }
         let mut values = Vec::with_capacity(slots.len());
         for (column, &slot) in slots.iter().enumerate() {
             if needed.as_ref().is_none_or(|needed| needed[column]) {
-                key_slots.push(slot);
+                if !union_arm {
+                    key_slots.push(slot);
+                }
                 values.push(GraphSetValue::Column(slot));
             } else {
                 // Keep the checked frame width and type until the projection.
@@ -1316,7 +1345,7 @@ impl PreparedGraphSet {
                 }
             }
         }
-        let Some((post_group, None)) =
+        let Some((mut post_group, None)) =
             summary_steps(completed, tail, &restored, key_width, control)?
         else {
             return Ok(None);
@@ -1326,6 +1355,18 @@ impl PreparedGraphSet {
         if types.get(..width) != Some(body_query.types.as_slice()) {
             return Ok(None);
         }
+        if union_arm && !restored.is_empty() {
+            // Reattached originals have served every post-group stage. Each
+            // sibling must merge only its exports and the SAME common key,
+            // even when their temporary restored-original suffixes differ.
+            charge(width + key_width, control)?;
+            let values = (0..width + key_width).map(GraphSetValue::Column).collect();
+            let Some(trimmed) = project(types, values, control)? else {
+                return Ok(None);
+            };
+            post_group.push(trimmed);
+        }
+        let types = post_group.last().expect("completed group").column_types();
         let window = if let Some(terminal) = terminal {
             let Some((order, _)) = terminal.incremental_result_order() else {
                 return Ok(None);
@@ -1372,15 +1413,34 @@ impl PreparedGraphSet {
         let Some(public) = project(&types, values, control)? else {
             return Ok(None);
         };
-        if public.column_types() != self.types.as_slice() {
-            return Ok(None);
-        }
-        charge(self.types.len(), control)?;
-        let Ok(named) = RowProjectionSpec::selection(
-            self.types.clone(),
-            self.columns.clone(),
-            &[GraphSetPredicateOp::Truth(Some(true))],
-        ) else {
+        let (types, columns) = if union_arm {
+            charge(left_width + body_query.types.len(), control)?;
+            let types: Vec<_> = left
+                .types
+                .iter()
+                .chain(&body_query.types)
+                .copied()
+                .collect();
+            if public.column_types() != types.as_slice() {
+                return Ok(None);
+            }
+            let columns = left
+                .columns
+                .iter()
+                .chain(&body_query.columns)
+                .cloned()
+                .collect();
+            (types, columns)
+        } else {
+            if public.column_types() != self.types.as_slice() {
+                return Ok(None);
+            }
+            charge(self.types.len(), control)?;
+            (self.types.clone(), self.columns.clone())
+        };
+        let Ok(named) =
+            RowProjectionSpec::selection(types, columns, &[GraphSetPredicateOp::Truth(Some(true))])
+        else {
             return Ok(None);
         };
         control(GlaExecutionEvent::Work)?;

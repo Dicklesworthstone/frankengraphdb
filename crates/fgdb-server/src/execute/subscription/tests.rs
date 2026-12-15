@@ -3360,6 +3360,29 @@ fn correlated_union_subscriptions_preserve_outer_bags_and_signed_delivery() {
     );
 }
 
+#[test]
+fn correlated_aggregate_union_subscriptions_preserve_outer_bags_and_signed_delivery() {
+    // Each branch sees two copies per value before grouping. Multiplying by
+    // the outer bag before COUNT would reject support = 2 and change delivery.
+    check_correlated_unwind_rows_delivery(
+        concat!(
+            "SUBSCRIBE TO MATCH (a:Owner) UNWIND [7,7] AS token ",
+            "WITH a,token,[a.score] AS scores OPTIONAL CALL (scores) { ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score,score+1,score+1] END AS value ",
+            "WITH value,count(*) AS support WHERE support = 2 RETURN value UNION ",
+            "UNWIND scores AS score UNWIND CASE WHEN score IS NULL THEN [] ",
+            "ELSE [score,score,NULL,NULL] END AS value ",
+            "WITH value,count(*) AS support WHERE support = 2 RETURN value UNION ",
+            "UNWIND [] AS value ",
+            "WITH value,count(*) AS support WHERE support = 2 RETURN value ",
+            "} RETURN a,value"
+        ),
+        "subscription-correlated-aggregate-union",
+        true,
+    );
+}
+
 fn check_correlated_unwind_rows_delivery(
     query: &'static str,
     database_name: &'static str,

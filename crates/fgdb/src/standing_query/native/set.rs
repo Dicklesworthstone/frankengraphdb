@@ -20,7 +20,8 @@ use fgdb_gql::row_projection::RowProjectionSpec;
 use fgdb_gql::row_window::RowWindowSpec;
 use fgdb_gql::{
     GraphSetColumnType, GraphSetExecutionError, GraphSetOperation, GraphSetProjection,
-    GraphSetQuantifier, GraphSetValue, MaintainedUnionBody, PreparedGraphSet,
+    GraphSetQuantifier, GraphSetValue, MaintainedFilteredAggregate, MaintainedUnionBody,
+    PreparedGraphSet,
 };
 use fgdb_prism::{
     Directedness, FnxAlgorithm, FnxOutput, FnxWeightSpec, FoundationAlgorithm, ParallelEdgePolicy,
@@ -1137,6 +1138,16 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                 }
                 Ok(input)
             }
+            MaintainedUnionBody::Aggregate(plan) => {
+                let right =
+                    self.compile_group_input(cx, plan.right.as_ref(), policy, checkpoint)?;
+                // Aggregate arms share the parent's active invocation domain.
+                // Empty global summaries and HAVING belong to each arm; only
+                // the complete UNION restores outer weights or OPTIONAL NULLs.
+                let (input, _, _) =
+                    self.compile_aggregate_body(cx, [outer, right], *plan, policy, checkpoint)?;
+                Ok(input)
+            }
             MaintainedUnionBody::Union {
                 quantifier,
                 left,
@@ -1156,6 +1167,143 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
                 Ok(input)
             }
         }
+    }
+
+    /// Compile the existing private aggregate stages for either one CALL or a
+    /// UNION arm. Returning the tail keeps restoration with the enclosing CALL
+    /// and avoids introducing a second aggregate or empty-group evaluator.
+    fn compile_aggregate_body(
+        &mut self,
+        cx: &QueryCx,
+        [outer, right]: [usize; 2],
+        plan: MaintainedFilteredAggregate<'_>,
+        policy: GqlQueryPolicy,
+        checkpoint: &mut impl FnMut() -> Result<(), StandingQueryError>,
+    ) -> Result<(usize, RowJoinSpec, Vec<RowProjectionSpec>), StandingQueryError> {
+        let state = self.database.prepare_standing_projection(
+            cx,
+            outer,
+            plan.arguments,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        let arguments = self.append_private(StandingQuery::Projection(Box::new(state)));
+        checkpoint()?;
+        let state = self.database.prepare_standing_join_spec(
+            cx,
+            [arguments, right],
+            &plan.join,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        let mut input = self.append_private(StandingQuery::Join(Box::new(state)));
+        checkpoint()?;
+        // Expansion and its frame-restoring projection are private stages,
+        // with no public-row charge on their fanout.
+        for (index, spec) in plan.body.into_iter().enumerate() {
+            let state = self.database.prepare_standing_projection(
+                cx,
+                input,
+                spec,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            input = self.append_private(StandingQuery::Projection(Box::new(state)));
+            checkpoint()?;
+            if let Some((after, spec)) = &plan.body_window
+                && index + 1 == *after
+            {
+                // Select each invocation's input page before later body
+                // expressions, grouping, and empty-summary completion.
+                let state = self.database.prepare_standing_window(
+                    cx,
+                    input,
+                    spec.clone(),
+                    policy,
+                    self.database.standing_queries.len(),
+                )?;
+                input = self.append_private(StandingQuery::Window(Box::new(state)));
+                checkpoint()?;
+            }
+        }
+        if let Some(spec) = plan.empty_seed {
+            // An internally filtered global summary needs a real empty
+            // group for each active invocation. Neutral NULL inputs follow
+            // every original body effect; the real-row marker excludes seeds
+            // from COUNT(*).
+            let state = self.database.prepare_standing_projection(
+                cx,
+                arguments,
+                spec,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            let seed = self.append_private(StandingQuery::Projection(Box::new(state)));
+            checkpoint()?;
+            let state = self.database.prepare_standing_set(
+                cx,
+                [input, seed],
+                SetOperation::UnionAll,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            input = self.append_private(StandingQuery::Set(Box::new(state)));
+            checkpoint()?;
+        }
+        let state = self.database.prepare_standing_group_rows(
+            cx,
+            input,
+            plan.group,
+            policy,
+            self.database.standing_queries.len(),
+            &plan.group_columns,
+            &plan.group_types,
+        )?;
+        let grouped = self.append_private(StandingQuery::Group(Box::new(state)));
+        checkpoint()?;
+        let state = self.database.prepare_standing_projection(
+            cx,
+            arguments,
+            plan.invocations,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        let invocations = self.append_private(StandingQuery::Projection(Box::new(state)));
+        checkpoint()?;
+        let state = self.database.prepare_standing_join_spec(
+            cx,
+            [invocations, grouped],
+            &plan.complete,
+            policy,
+            self.database.standing_queries.len(),
+        )?;
+        input = self.append_private(StandingQuery::Join(Box::new(state)));
+        checkpoint()?;
+        for spec in plan.summary {
+            let state = self.database.prepare_standing_projection(
+                cx,
+                input,
+                spec,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            input = self.append_private(StandingQuery::Projection(Box::new(state)));
+            checkpoint()?;
+        }
+        if let Some(spec) = plan.window {
+            // Page completed groups, including post-group filters and empty
+            // global summaries, before restoring any outer occurrences.
+            let state = self.database.prepare_standing_window(
+                cx,
+                input,
+                spec,
+                policy,
+                self.database.standing_queries.len(),
+            )?;
+            input = self.append_private(StandingQuery::Window(Box::new(state)));
+            checkpoint()?;
+        }
+        Ok((input, plan.restore, plan.output))
     }
 
     fn compile_apply(
@@ -1257,146 +1405,24 @@ impl<'a, V: Vfs + Clone> Staging<'a, V> {
             let state = self.database.prepare_standing_projection(
                 cx,
                 left,
-                plan.outer,
+                plan.outer.clone(),
                 policy,
                 self.database.standing_queries.len(),
             )?;
             let outer = self.append(StandingQuery::Projection(Box::new(state)));
             checkpoint()?;
-            let state = self.database.prepare_standing_projection(
-                cx,
-                outer,
-                plan.arguments,
-                input_policy,
-                self.database.standing_queries.len(),
-            )?;
-            let arguments = self.append_private(StandingQuery::Projection(Box::new(state)));
-            checkpoint()?;
-            let state = self.database.prepare_standing_join_spec(
-                cx,
-                [arguments, right],
-                &plan.join,
-                input_policy,
-                self.database.standing_queries.len(),
-            )?;
-            let mut input = self.append_private(StandingQuery::Join(Box::new(state)));
-            checkpoint()?;
-            // Expansion and its frame-restoring projection are ordinary
-            // private stages, with no public-row charge on their fanout.
-            for (index, spec) in plan.body.into_iter().enumerate() {
-                let state = self.database.prepare_standing_projection(
-                    cx,
-                    input,
-                    spec,
-                    input_policy,
-                    self.database.standing_queries.len(),
-                )?;
-                input = self.append_private(StandingQuery::Projection(Box::new(state)));
-                checkpoint()?;
-                if let Some((after, spec)) = &plan.body_window
-                    && index + 1 == *after
-                {
-                    // The page belongs to each active argument tuple, before
-                    // later body expressions, grouping and empty completion.
-                    let state = self.database.prepare_standing_window(
-                        cx,
-                        input,
-                        spec.clone(),
-                        input_policy,
-                        self.database.standing_queries.len(),
-                    )?;
-                    input = self.append_private(StandingQuery::Window(Box::new(state)));
-                    checkpoint()?;
-                }
-            }
-            if let Some(spec) = plan.empty_seed {
-                // An internally filtered global summary needs a real empty
-                // group for each active invocation. Neutral NULL arguments are
-                // introduced only after every original body effect; COUNT(*)
-                // uses the recipe's real-row marker to exclude these seeds.
-                let state = self.database.prepare_standing_projection(
-                    cx,
-                    arguments,
-                    spec,
-                    input_policy,
-                    self.database.standing_queries.len(),
-                )?;
-                let seed = self.append_private(StandingQuery::Projection(Box::new(state)));
-                checkpoint()?;
-                let state = self.database.prepare_standing_set(
-                    cx,
-                    [input, seed],
-                    SetOperation::UnionAll,
-                    input_policy,
-                    self.database.standing_queries.len(),
-                )?;
-                input = self.append_private(StandingQuery::Set(Box::new(state)));
-                checkpoint()?;
-            }
-            let state = self.database.prepare_standing_group_rows(
-                cx,
-                input,
-                plan.group,
-                input_policy,
-                self.database.standing_queries.len(),
-                &plan.group_columns,
-                &plan.group_types,
-            )?;
-            let grouped = self.append_private(StandingQuery::Group(Box::new(state)));
-            checkpoint()?;
-            let state = self.database.prepare_standing_projection(
-                cx,
-                arguments,
-                plan.invocations,
-                input_policy,
-                self.database.standing_queries.len(),
-            )?;
-            let invocations = self.append_private(StandingQuery::Projection(Box::new(state)));
-            checkpoint()?;
-            let state = self.database.prepare_standing_join_spec(
-                cx,
-                [invocations, grouped],
-                &plan.complete,
-                input_policy,
-                self.database.standing_queries.len(),
-            )?;
-            input = self.append_private(StandingQuery::Join(Box::new(state)));
-            checkpoint()?;
-            for spec in plan.summary {
-                let state = self.database.prepare_standing_projection(
-                    cx,
-                    input,
-                    spec,
-                    input_policy,
-                    self.database.standing_queries.len(),
-                )?;
-                input = self.append_private(StandingQuery::Projection(Box::new(state)));
-                checkpoint()?;
-            }
-            if let Some(spec) = plan.window {
-                // The page consumes completed groups from each invocation,
-                // including post-group filters and empty global summaries.
-                // Original outer occurrences rejoin only after selection.
-                let state = self.database.prepare_standing_window(
-                    cx,
-                    input,
-                    spec,
-                    input_policy,
-                    self.database.standing_queries.len(),
-                )?;
-                input = self.append_private(StandingQuery::Window(Box::new(state)));
-                checkpoint()?;
-            }
+            let (mut input, restore, output) =
+                self.compile_aggregate_body(cx, [outer, right], plan, input_policy, checkpoint)?;
             let state = self.database.prepare_standing_join_spec(
                 cx,
                 [outer, input],
-                &plan.restore,
+                &restore,
                 policy,
                 self.database.standing_queries.len(),
             )?;
             input = self.append(StandingQuery::Join(Box::new(state)));
             checkpoint()?;
-            for spec in plan.output {
+            for spec in output {
                 let state = self.database.prepare_standing_projection(
                     cx,
                     input,

@@ -121,11 +121,36 @@ fn union_body_footprint(
             // once by the complete invocation, never once per UNION arm.
             circuit(cx, arm.right.as_ref(), scoped)?.append(stages)
         }
+        fgdb_gql::MaintainedUnionBody::Aggregate(plan) => {
+            aggregate_body_footprint(cx, plan, scoped)
+        }
         fgdb_gql::MaintainedUnionBody::Union { left, right, .. } => {
             union_body_footprint(cx, left, scoped)?
                 .combine(union_body_footprint(cx, right, scoped)?, 1)
         }
     }
+}
+
+fn aggregate_body_footprint(
+    cx: &QueryCx,
+    plan: &fgdb_gql::MaintainedFilteredAggregate<'_>,
+    scoped: bool,
+) -> Result<Footprint, StandingQueryError> {
+    // Match compile_aggregate_body: DISTINCT arguments, argument/RHS join,
+    // Group, key-only invocation projection and empty-summary completion,
+    // plus the ordered body/summary stages and optional seed/window owners.
+    // The enclosing CALL owns outer normalization and final restoration.
+    let stages = plan
+        .body
+        .len()
+        .checked_add(plan.summary.len())
+        .and_then(|count| count.checked_add(usize::from(plan.window.is_some())))
+        .and_then(|count| count.checked_add(usize::from(plan.body_window.is_some())))
+        .and_then(|count| count.checked_add(2 * usize::from(plan.empty_seed.is_some())))
+        .and_then(|count| count.checked_add(5))
+        .and_then(|count| u64::try_from(count).ok())
+        .ok_or(StandingQueryError::Unsupported)?;
+    circuit(cx, plan.right.as_ref(), scoped)?.append(stages)
 }
 
 fn circuit(
@@ -259,26 +284,16 @@ fn circuit(
     if let Some(plan) = query.incremental_filtered_aggregate_with_control(&mut |_| {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)
     })? {
-        // Match the shared invocation-domain circuit exactly: outer keys,
-        // DISTINCT arguments, argument/RHS join, ordered body stages (including
-        // UNWIND and its frame-restoring projection), optional neutral-seed
-        // projection and UNION ALL for global HAVING, Group,
-        // key-only invocation projection, empty-summary completion, post-group
-        // stages, optional invocation-local window, restoration join, and the
-        // public output projections.
+        // The same body footprint serves aggregate UNION arms. A standalone
+        // CALL adds its own outer keys, restoration and public projections.
         let stages = plan
-            .body
+            .output
             .len()
-            .checked_add(plan.output.len())
-            .and_then(|count| count.checked_add(plan.summary.len()))
-            .and_then(|count| count.checked_add(usize::from(plan.window.is_some())))
-            .and_then(|count| count.checked_add(usize::from(plan.body_window.is_some())))
-            .and_then(|count| count.checked_add(2 * usize::from(plan.empty_seed.is_some())))
-            .and_then(|count| count.checked_add(7))
+            .checked_add(2)
             .and_then(|count| u64::try_from(count).ok())
             .ok_or(StandingQueryError::Unsupported)?;
         return circuit(cx, plan.left, scoped)?
-            .combine(circuit(cx, plan.right.as_ref(), scoped)?, stages);
+            .combine(aggregate_body_footprint(cx, &plan, scoped)?, stages);
     }
     if let Some(plan) = query.incremental_apply_window_with_control(&mut |_| {
         cx.checkpoint().map_err(StandingQueryError::Interrupted)
