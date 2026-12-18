@@ -12,3 +12,6 @@ workspace = true
 asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3", version = "=0.7.0", default-features = false }
 fgdb-crypto = { path = "../fgdb-crypto" }
 fgdb-types = { path = "../fgdb-types" }
+
+[dev-dependencies]
+fgdb-order = { path = "../fgdb-order" }

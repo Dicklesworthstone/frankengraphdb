@@ -375,18 +375,26 @@ status = "live"
 unit = "artifact"
 
 # Owner: fgdb-w1-format-test-corpora-lyf.
+# `fgdb-fuzz` remains `planned` in workspace_topology.toml; this golden corpus
+# replay harness runs as a live integration test in active `fgdb-codec`
+# alongside `idr_generated_encoder_decoder_roundtrip`.
 [[checker]]
 symbol = "idr_golden_corpus_replay"
-kind = "stub"
-artifact = "crates/fgdb-fuzz/tests/durable_golden_corpus.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-codec/tests/durable_golden_corpus.rs"
+status = "live"
+unit = "symbol"
 
 # Owner: fgdb-w2-object-identity-t0f.
+# `fgdb-ecs` remains `planned` in workspace_topology.toml; this BLAKE3
+# four-layer identity recomputation checker runs in active `fgdb-chronicle`,
+# which owns the landed §5.1 identity pipeline.
 [[checker]]
 symbol = "idr_blake3_identity_recompute"
-kind = "stub"
-artifact = "crates/fgdb-ecs/tests/object_identity_recompute.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-chronicle/tests/object_identity_recompute.rs"
+status = "live"
+unit = "symbol"
 
 # --- Invariant-spine checker/negative-test stubs (fgdb-g0-invariant-spine).
 # --- Pre-Genesis: symbols are registered and resolvable; the implementing
@@ -1081,30 +1089,36 @@ path = "scripts/lib/private_subject.sh"
 role = "library"
 reason = "fgdb-g0-spine-e2e-red-measures-harness-not-spine-iy7e + fgdb-gate-workdir-lifetime-and-reaper-ruling-1dra: source-only content-keyed subject builder used by six registered G0 gates. Each caller owns and executes its freshness and residue controls, retains both the shared parent-namespace lease and child liveness lock for its full process lifetime, and publishes the strict inode-aware REAPABLE-AFTER record; the library itself reports no verdict"
 
-# Owner: fgdb-w2-root-bootstrap-hbf. Planned runtime evidence for the a01 bootstrap frames.
+# Owner: fgdb-w2-root-bootstrap-hbf. Runtime evidence for the a01 bootstrap frames.
 [[checker]]
 symbol = "w2_root_bootstrap_recovery_matrix"
-kind = "stub"
+kind = "cargo-test"
 artifact = "crates/fgdb-chronicle/tests/root_bootstrap_recovery_matrix.rs"
-status = "stub"
+status = "live"
+unit = "symbol"
 
-# Owner: fgdb-w2-object-identity-t0f. Planned runtime evidence for the a01 reference wire types.
+# Owner: fgdb-w2-object-identity-t0f. Runtime evidence for the a01 reference wire types.
 [[checker]]
 symbol = "w2_identity_pipeline_roundtrip"
-kind = "stub"
+kind = "cargo-test"
 artifact = "crates/fgdb-types/tests/identity_pipeline_roundtrip.rs"
-status = "stub"
+status = "live"
+unit = "symbol"
 
-# Owner: fgdb-w12-role-transition-formats-g823. Planned runtime evidence for the a01 role-transition unions.
+# Owner: fgdb-w12-role-transition-formats-g823. Deterministic role-transition simulation
+# over `fgdb-order` + `fgdb-chronicle` (live multi-host network transport remains unexercised).
 [[checker]]
 symbol = "w12_role_transition_sim"
-kind = "stub"
+kind = "cargo-test"
 artifact = "crates/fgdb-chronicle/tests/role_transition_sim.rs"
-status = "stub"
+status = "live"
+unit = "symbol"
 
-# Owner: fgdb-w12-remote-trust-retention-formats-64s2. Planned runtime evidence for the a01 remote trust/retention formats.
+# Owner: fgdb-w12-remote-trust-retention-formats-64s2. Deterministic remote release handshake
+# over `fgdb-chronicle` + `fgdb-crypto` (live multi-host network transport remains unexercised).
 [[checker]]
 symbol = "w12_remote_release_handshake"
-kind = "stub"
+kind = "cargo-test"
 artifact = "crates/fgdb-chronicle/tests/remote_release_handshake.rs"
-status = "stub"
+status = "live"
+unit = "symbol"

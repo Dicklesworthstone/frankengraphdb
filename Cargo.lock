@@ -665,6 +665,7 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "fgdb-crypto",
+ "fgdb-order",
  "fgdb-types",
 ]
 
