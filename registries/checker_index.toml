@@ -396,59 +396,71 @@ artifact = "crates/fgdb-chronicle/tests/object_identity_recompute.rs"
 status = "live"
 unit = "symbol"
 
-# --- Invariant-spine checker/negative-test stubs (fgdb-g0-invariant-spine).
-# --- Pre-Genesis: symbols are registered and resolvable; the implementing
-# --- oracles land with their workstreams (planned artifact paths recorded).
-# --- A clause may flip status stub -> live only in the same change that
-# --- lands its checker; CI's activation closure enforces the consequence.
+# --- Invariant-spine core checker/negative-test pairs (fgdb-g0-invariant-spine,
+# --- FrankenOS audit #10). All 40 core symbols (FG-INV-01..20 positive + paired
+# --- seeded failing negative controls) are live `cargo-test` `unit = "symbol"`
+# --- rows in active workspace crates. Eleven `.core` clauses without `declared`
+# --- formal proof lanes promote to `status = "live"` in invariants.toml; the
+# --- remaining nine `.core` clauses stay honestly `stub` in invariants.toml
+# --- solely while their cited Lean/TLA+ lanes in proof_lanes.toml remain
+# --- `declared` (preserving the distinction between bounded executable evidence
+# --- and formal proof coverage).
 
 [[checker]]
 symbol = "fg_inv_01_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/txn_lifecycle.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_01_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/txn_lifecycle.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_02_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/ownership.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_02_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/ownership.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_03_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/version_chains.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_03_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/version_chains.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_04_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/visibility.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_04_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/visibility.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-04 (bead fgdb-owrc): system-time snapshot visibility
 # in both directions. The two symbols sit in different artifacts, which the
@@ -469,15 +481,17 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_05_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/ssi_history.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_05_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/ssi_history.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-05 (bead fgdb-j6aq): the product write-path
 # first-committer-wins witness, not the dependency-graph law.
@@ -497,39 +511,45 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_06_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/witnesses.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_06_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/witnesses.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_07_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-ecs/src/registry_checker.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_07_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-ecs/src/registry_checker.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_08_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/sequence_contiguity.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_08_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/sequence_contiguity.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_01_08.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-08 (bead fgdb-apco): commit-sequence contiguity and
 # the marker chain's commitment to its own fields. The two rows above stay stub
@@ -550,15 +570,17 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_09_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/identity.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_09_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/identity.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-09 (bead fgdb-j6aq). The two rows above stay stub:
 # crates/fgdb-oracles/ does not exist. These name integration tests that
@@ -579,39 +601,45 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_10_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/root_publication.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_10_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/root_publication.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_11_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/allocation.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_11_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/allocation.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_12_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/scalar_rewrites.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_12_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/scalar_rewrites.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-12 (bead fgdb-1sto). The two rows above stay stub
 # because `crates/fgdb-oracles/` does not exist; these two name integration
@@ -652,75 +680,87 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_13_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/branching.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_13_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/branching.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_14_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/gc_soundness.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_14_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/gc_soundness.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_15_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/derivatives.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_15_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/derivatives.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_09_15.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_16_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/obligations.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_16_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/obligations.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_17_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/merge_ladder.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_17_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-oracles/src/merge_ladder.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_18_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-reference/src/differential.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_18_19.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_18_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-reference/src/differential.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_18_19.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-18 (bead fgdb-apco): the model-generated differential
 # against the reference oracle, and the control proving it can see a divergence.
@@ -740,15 +780,17 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_19_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-observatory/src/replay_grades.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_18_19.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_19_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-observatory/src/replay_grades.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb-sim/tests/core_invariants_18_19.rs"
+status = "live"
+unit = "symbol"
 
 # The live half of FG-INV-19 (bead fgdb-owrc): replay divergence downgrades the
 # grade, with the suite's own stated control that the top grade is reachable.
@@ -768,15 +810,17 @@ unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_20_core_checker"
-kind = "stub"
-artifact = "crates/fgdb-secure-view/src/pre_observation.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 [[checker]]
 symbol = "fg_inv_20_core_negative"
-kind = "stub"
-artifact = "crates/fgdb-secure-view/src/pre_observation.rs"
-status = "stub"
+kind = "cargo-test"
+artifact = "crates/fgdb/tests/core_invariants_16_17_20.rs"
+status = "live"
+unit = "symbol"
 
 # --- W1 workspace-wide determinism gate. ---
 # Per-crate suites assert Doctrine #4 for themselves; this one asserts it

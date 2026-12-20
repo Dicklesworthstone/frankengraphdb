@@ -27009,6 +27009,14 @@ pub fn load_and_verify(repo_root: &Path) -> Result<Catalog, Vec<Violation>> {
 /// Resolve implementation ownership and evidence identifiers against the
 /// repository's authoritative Beads, crate, and checker registries.
 pub fn verify_repository_bindings(repo_root: &Path, catalog: &Catalog) -> Vec<Violation> {
+    verify_repository_bindings_with_checkers(repo_root, catalog, None)
+}
+
+pub fn verify_repository_bindings_with_checkers(
+    repo_root: &Path,
+    catalog: &Catalog,
+    checker_index_override: Option<Vec<model::Checker>>,
+) -> Vec<Violation> {
     let architecture = match architecture::load_from_repo(repo_root) {
         Ok(registry) => registry,
         Err(_) => {
@@ -27115,7 +27123,7 @@ pub fn verify_repository_bindings(repo_root: &Path, catalog: &Catalog) -> Vec<Vi
         }
     }
 
-    let checkers = match load_appendix_checker_index(repo_root) {
+    let checkers = match checker_index_override.or_else(|| load_appendix_checker_index(repo_root)) {
         Some(checkers) => checkers,
         None => {
             out.push(Violation::new(

@@ -189,10 +189,15 @@ fn spine_neg_inactive_reachable_clause() {
         "absent set must name FG-INV-04.core: {:?}",
         report.absent
     );
-    // Dependency expansion pulls in the (also stub) dependency clauses.
+    // Dependency expansion pulls in FG-INV-03.core (now live via checked
+    // `lean-version-chain` + live core checkers) and FG-INV-08.core (still
+    // stub while `tla-raft-marker-interaction` is declared).
     assert!(
-        report.absent.contains("FG-INV-03.core") && report.absent.contains("FG-INV-08.core"),
-        "dependency closure must surface FG-INV-03/08 stubs: {:?}",
+        report.reachable.contains("FG-INV-03.core")
+            && !report.absent.contains("FG-INV-03.core")
+            && report.absent.contains("FG-INV-08.core"),
+        "dependency closure must satisfy live FG-INV-03.core while surfacing stub FG-INV-08.core: reachable={:?} absent={:?}",
+        report.reachable,
         report.absent
     );
     // Capability attribution names the offending atom.
@@ -203,6 +208,14 @@ fn spine_neg_inactive_reachable_clause() {
             .is_some_and(|cs| cs.contains("FG-INV-04.core")),
         "capability attribution missing: {:?}",
         report.absent_capabilities
+    );
+    // Live capabilities with satisfied dependencies now compile to a non-empty satisfied closure.
+    let live_report = closure::compute(&r, &manifest(&["txn-lifecycle", "mvcc-storage"]));
+    assert!(
+        live_report.ok()
+            && live_report.reachable.contains("FG-INV-01.core")
+            && live_report.reachable.contains("FG-INV-03.core"),
+        "live capabilities must produce a non-empty satisfied closure: {live_report:?}"
     );
     // The empty (pre-Genesis) manifest remains satisfied.
     assert!(closure::compute(&r, &manifest(&[])).ok());

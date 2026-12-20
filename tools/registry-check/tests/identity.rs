@@ -2296,13 +2296,26 @@ fn appendix_a_repository_bindings_resolve_beads_crates_checkers_and_events() {
     );
 
     let mut stub_live = catalog.clone();
-    // Any registered STUB symbol proves the rule; this one is deliberately a
-    // deeply-blocked oracle checker (crates/fgdb-oracles does not exist), so it
-    // stays stub far longer than a checker whose subsystem is already in-tree.
-    // It previously cited idr_generated_encoder_decoder_roundtrip, which has
-    // since gone live now that its harness landed.
-    stub_live.evidence[0].checker_ids = vec!["fg_inv_01_core_checker".to_owned()];
-    let violations = appendix_a::verify_repository_bindings(&root, &stub_live);
+    // All 120 shipped rows in `registries/checker_index.toml` are now live
+    // (FrankenOS audit #10 promoted the final 40 core invariant checkers), so
+    // synthesize an in-memory stub row to prove the live-vs-planned binding law
+    // without leaving a dead stub in the shipped registry.
+    let mut checkers_with_stub = registry_check::model::load_registries(&root.join("registries"))
+        .expect("shipped registries load")
+        .checker_index;
+    checkers_with_stub.push(registry_check::model::Checker {
+        symbol: "synthetic_appendix_stub_checker".to_owned(),
+        kind: "stub".to_owned(),
+        artifact: "crates/fgdb-oracles/src/synthetic_stub.rs".to_owned(),
+        status: "stub".to_owned(),
+        unit: None,
+    });
+    stub_live.evidence[0].checker_ids = vec!["synthetic_appendix_stub_checker".to_owned()];
+    let violations = appendix_a::verify_repository_bindings_with_checkers(
+        &root,
+        &stub_live,
+        Some(checkers_with_stub.clone()),
+    );
     assert!(
         violations
             .iter()
@@ -2310,7 +2323,11 @@ fn appendix_a_repository_bindings_resolve_beads_crates_checkers_and_events() {
         "live evidence was allowed to cite a stub checker: {violations:?}"
     );
     stub_live.evidence[0].status = "planned".to_owned();
-    let violations = appendix_a::verify_repository_bindings(&root, &stub_live);
+    let violations = appendix_a::verify_repository_bindings_with_checkers(
+        &root,
+        &stub_live,
+        Some(checkers_with_stub),
+    );
     assert!(
         violations.is_empty(),
         "planned evidence must be allowed to cite a registered stub checker: {violations:?}"

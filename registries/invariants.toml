@@ -102,32 +102,32 @@ twenty_id_hash = "fnv1a64:204a4b17c8ecc57f"
 # that cross-check quantified over an EMPTY SET and passed — an exit code
 # indistinguishable from a fully enforced spine.
 #
-# THE SET IS NO LONGER EMPTY. Eight clauses are live across seven invariant ids —
-# `FG-INV-04.pinned-snapshot-visibility`, `FG-INV-05.first-committer-wins`,
+# THE SET IS NO LONGER EMPTY. Nineteen clauses are live across fourteen
+# invariant ids: the original eight subordinate clauses
+# (`FG-INV-04.pinned-snapshot-visibility`, `FG-INV-05.first-committer-wins`,
 # `FG-INV-08.commit-sequence-contiguity`,
 # `FG-INV-09.four-layer-identity-recomputation`,
 # `FG-INV-18.generated-history-differential`,
 # `FG-INV-12.canonical-scalar-coherence`, `FG-INV-12.hash-coherence` and
-# `FG-INV-19.replay-grade-monotonicity` (beads fgdb-1sto, fgdb-j6aq,
-# fgdb-owrc). Each binds a property of its invariant whose apparatus already
-# runs on every `cargo test`: the canonical-scalar law suite in `fgdb-types`,
-# the identity pipeline in `fgdb-chronicle`, the first-committer-wins witness
-# and the pinned-snapshot read on the embedded `fgdb` product paths, and the
-# replay grader in `fgdb-sim`.
+# `FG-INV-19.replay-grade-monotonicity` — beads fgdb-1sto, fgdb-j6aq,
+# fgdb-owrc) PLUS eleven `.core` clauses whose formal proof prerequisites are
+# satisfied (`FG-INV-01.core`, `FG-INV-03.core` via checked `lean-version-chain`,
+# `FG-INV-06.core`, `FG-INV-07.core`, `FG-INV-09.core`, `FG-INV-11.core`,
+# `FG-INV-12.core`, `FG-INV-16.core`, `FG-INV-18.core`, `FG-INV-19.core`, and
+# `FG-INV-20.core` — FrankenOS audit #10).
 #
-# EVERY ONE OF THEM IS A NARROWING, and each carries a comment above its row
-# saying so and naming what stays with its `.core`. That is not politeness. A
-# live clause is counted by the ledger below as enforcement, so a statement
-# that reaches past its apparatus converts a stub into a false claim — which is
-# exactly what happened once here and was caught by an independent verifier:
-# `FG-INV-12.canonical-scalar-coherence` shipped claiming "equality, hashing,
-# ordering, and encoding" while binding nothing that touched a hash. Write the
-# statement to the apparatus, not to the Appendix F sentence.
+# All forty `fg_inv_01_core_{checker,negative}` .. `fg_inv_20_core_{checker,negative}`
+# symbols in `registries/checker_index.toml` are now live executable Rust
+# `cargo-test` checks and paired seeded failing negative controls. The remaining
+# nine `.core` clauses (`FG-INV-02/04/05/08/10/13/14/15/17.core`) remain
+# `status = "stub"` here SOLELY because their cited Lean/TLA+ lanes in
+# `registries/proof_lanes.toml` are still `status = "declared"`, preserving the
+# honest distinction between bounded executable oracle evidence and full formal
+# proof coverage (`proof_lane_declared_while_clause_promoted`).
 #
-# Every `.core` clause is still stub, and an ID counts as enforced only when
-# EVERY clause under it does, so `expected_enforced_invariants` stays 0 while
-# six clauses are enforced. That asymmetry is the honest shape: the law now
-# quantifies over something real without claiming any subsystem is verified.
+# An ID counts as enforced only when EVERY clause under it is live, so
+# `expected_enforced_invariants` is 11 (`FG-INV-01, 03, 06, 07, 09, 11, 12,
+# 16, 18, 19, 20`) while 19 of 28 clauses are enforced.
 #
 # These two numbers are what make the zero mean "deliberately zero" instead of
 # "nothing was examined", in the same shape sample_capability_manifest.toml's
@@ -159,8 +159,8 @@ twenty_id_hash = "fnv1a64:204a4b17c8ecc57f"
 # test fails naming the missing key while every registry law stays silent.
 # Never weaken that assertion back to a count; it is the only guard against
 # this class.
-expected_enforced_clauses = 8
-expected_enforced_invariants = 0
+expected_enforced_clauses = 19
+expected_enforced_invariants = 11
 
 # The CLOSED vocabulary of capability atoms an activation_predicate or a
 # capability manifest may name (bead fgdb-regcheck-closure-vacuous-no-control-hp0f).
@@ -219,7 +219,7 @@ negative_test_entrypoint = "fg_inv_01_core_negative"
 model_or_proof_scope = "Runtime CAS-model oracles and concurrency test campaigns per the enforcement column; no formal lane bound to this clause."
 owner = "fgdb-txn"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -267,7 +267,7 @@ model_or_proof_scope = "Chain-shape property is Lean-scoped via the cited lane; 
 proof_lane = "lean-version-chain"
 owner = "fgdb-strata"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -385,7 +385,7 @@ negative_test_entrypoint = "fg_inv_06_core_negative"
 model_or_proof_scope = "Constructor/refinement contracts with mutation-complete differential coverage; no dedicated formal lane (conservatism argued per constructor)."
 owner = "fgdb-txn"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -408,7 +408,7 @@ negative_test_entrypoint = "fg_inv_07_core_negative"
 model_or_proof_scope = "Generated registry checkers over the identity registries (g0-identity-registries) plus protocol-order models; no dedicated formal lane."
 owner = "fgdb-ecs"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -476,7 +476,7 @@ negative_test_entrypoint = "fg_inv_09_core_negative"
 model_or_proof_scope = "Identity/digest recomputation oracles generated from the identity registries; fuzz campaigns over every transcript arm; no dedicated formal lane."
 owner = "fgdb-ecs"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # A NARROWING of FG-INV-09's first Appendix F sentence, not a quote of it
@@ -546,7 +546,7 @@ negative_test_entrypoint = "fg_inv_11_core_negative"
 model_or_proof_scope = "Per-profile allocator models and crash campaigns; the DirectoryBound residual-risk boundary (block-level volume rollback) is a declared threat-model exclusion, not a proven property."
 owner = "fgdb-chronicle"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -569,7 +569,7 @@ negative_test_entrypoint = "fg_inv_12_core_negative"
 model_or_proof_scope = "Scalar-law property/fuzz suites and rewrite metamorphics; no dedicated formal lane."
 owner = "fgdb-types"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # CORRECTED 2026-09-04 (bead fgdb-owrc, on an independent verifier's finding):
@@ -723,7 +723,7 @@ negative_test_entrypoint = "fg_inv_16_core_negative"
 model_or_proof_scope = "Safety arms are leak/quiescence-oracle scoped; the liveness arm holds only under the declared quorum/storage/network/time/continuity/resource fairness assumptions stated in the bounded-liveness models."
 owner = "fgdb-txn"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # -----------------------------------------------------------------------------
@@ -770,7 +770,7 @@ negative_test_entrypoint = "fg_inv_18_core_negative"
 model_or_proof_scope = "Differential against the reference oracle (fgdb-reference) is the primary apparatus; rebuild drills prove derived-state discardability; no dedicated formal lane."
 owner = "fgdb-reference"
 first_gate = "G1"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # A NARROWING of FG-INV-18, not a quote (bead fgdb-apco). The Appendix F
@@ -821,7 +821,7 @@ negative_test_entrypoint = "fg_inv_19_core_negative"
 model_or_proof_scope = "Slot-grade derivation is generated-resolver scoped; replay reproduction is CI-differential scoped (certificate + seq + seed => byte-identical re-execution)."
 owner = "fgdb-observatory"
 first_gate = "G3"
-status = "stub"
+status = "live"
 waiver = "forbidden"
 
 # A NARROWING of FG-INV-19, not a quote (bead fgdb-owrc). The Appendix F
@@ -865,5 +865,5 @@ negative_test_entrypoint = "fg_inv_20_core_negative"
 model_or_proof_scope = "Generated pre-observation type matrices plus noninterference test batteries; security applies before expansion, never as a post-filter (FG-CON-06 of AGENTS doctrine); no dedicated formal lane."
 owner = "fgdb-secure-view"
 first_gate = "G3"
-status = "stub"
+status = "live"
 waiver = "forbidden"

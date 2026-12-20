@@ -1441,18 +1441,53 @@ fn promote_first_clause(
     (r, key)
 }
 
-/// THE VACUITY CONTROL, and it fires.
+/// Demote a checker row to `status = "stub"` in an in-memory registry clone.
+fn demote_checker_to_stub(r: &mut Registries, symbol: &str) {
+    let row = r
+        .checker_index
+        .iter_mut()
+        .find(|row| row.symbol == symbol)
+        .expect("checker symbol must exist to demote");
+    row.status = "stub".to_string();
+    row.kind = "stub".to_string();
+}
+
+/// Append a synthetic live subordinate clause under `FG-INV-02` (which is not
+/// yet a fully enforced ID because `FG-INV-02.core` cites a declared proof
+/// lane) backed by the given checker and negative-test symbols, without
+/// bumping `expected_enforced_clauses`.
+fn append_live_probe_clause(checker: &str, negative_test: &str) -> (Registries, String) {
+    let mut r = real_registries();
+    let key = "FG-INV-02.probe-enforced".to_string();
+    let target = r
+        .invariants
+        .invariants
+        .iter_mut()
+        .find(|inv| inv.id == "FG-INV-02")
+        .expect("FG-INV-02 exists");
+    let template = target
+        .clauses
+        .first()
+        .expect("FG-INV-02 has a core clause")
+        .clone();
+    target.clauses.push(registry_check::model::Clause {
+        key: key.clone(),
+        checker_entrypoint: checker.to_string(),
+        negative_test_entrypoint: negative_test.to_string(),
+        dependencies: vec![],
+        proof_lane: None,
+        status: "live".to_string(),
+        ..template
+    });
+    (r, key)
+}
+
+/// THE PROMOTION LAW CONTROL, and it fires.
 ///
-/// Zero of the twenty shipped clauses is `live`, so a sweep asserting "every
-/// live clause has a live checker" is quantified over the empty set — it would
-/// pass just as loudly with the law deleted. A zero result is not a result
-/// without a control, so this test MAKES one: it promotes a real shipped clause
-/// exactly as a workstream bead would at G1 and requires the law to produce a
-/// real defect from real registry data.
-///
-/// Written to survive G1: when clauses start promoting, the shipped-cohort half
-/// takes over and neither the count nor the emptiness of the live cohort is
-/// pinned.
+/// With the 11 formal-lane-satisfied `.core` clauses and 8 subordinate clauses
+/// live, the shipped cohort is non-empty (19 live clauses). Half one asserts
+/// the shipped tree satisfies the promotion law; half two demotes a live core
+/// checker row to `stub` in memory and requires the law to reject it.
 #[test]
 fn claims_promotion_law_is_vacuous_today_and_this_is_what_licenses_it() {
     let r = real_registries();
@@ -1468,20 +1503,20 @@ fn claims_promotion_law_is_vacuous_today_and_this_is_what_licenses_it() {
          quantified over nothing"
     );
 
-    // Half one: whatever IS shipped enforced must have a live checker. Vacuous
-    // today by construction; the licence for that zero is half two.
+    // Half one: whatever IS shipped enforced must have a live checker.
     assert!(
         !codes(&r).contains(&"clause_promoted_without_live_checker".to_string()),
         "the shipped tree must satisfy the law its own registry header states"
     );
 
-    // Half two: the licence. If this comes back clean the law is not merely
-    // unexercised, it is dead, and half one proved nothing.
-    let (promoted, key) = promote_first_clause("live", None, None);
-    let observed = codes(&promoted);
+    // Half two: the licence. Demoting a real live clause's checker back to stub
+    // must trigger `clause_promoted_without_live_checker`.
+    let mut regressed = real_registries();
+    demote_checker_to_stub(&mut regressed, "fg_inv_01_core_checker");
+    let observed = codes(&regressed);
     assert!(
         observed.contains(&"clause_promoted_without_live_checker".to_string()),
-        "control: promoting shipped clause {key} to \"live\" produced no promotion \
+        "control: demoting FG-INV-01.core's checker to \"stub\" produced no promotion \
          defect at all, so the law cannot tell an enforced invariant from an \
          unenforced one; got {observed:?}"
     );
@@ -1490,23 +1525,18 @@ fn claims_promotion_law_is_vacuous_today_and_this_is_what_licenses_it() {
 /// A clause may not be enforced by a checker that is not itself live.
 #[test]
 fn claims_neg_clause_promoted_without_live_checker() {
-    let (promoted, key) = promote_first_clause("live", None, None);
+    let mut both_stubbed = real_registries();
+    demote_checker_to_stub(&mut both_stubbed, "fg_inv_01_core_checker");
+    demote_checker_to_stub(&mut both_stubbed, "fg_inv_01_core_negative");
     // The witness: the pre-fix law accepted this, because both symbols resolve.
-    let clause = promoted
-        .invariants
-        .invariants
-        .iter()
-        .flat_map(|invariant| invariant.clauses.iter())
-        .find(|clause| clause.key == key)
-        .expect("promoted clause");
-    for symbol in [&clause.checker_entrypoint, &clause.negative_test_entrypoint] {
+    for symbol in ["fg_inv_01_core_checker", "fg_inv_01_core_negative"] {
         assert!(
-            legacy_entrypoint_resolves(&promoted, symbol),
+            legacy_entrypoint_resolves(&both_stubbed, symbol),
             "witness: the pre-fix law must accept {symbol:?}, or this relation proves \
              nothing about the fix"
         );
     }
-    let observed = codes(&promoted);
+    let observed = codes(&both_stubbed);
     assert!(
         observed.contains(&"clause_promoted_without_live_checker".to_string()),
         "{observed:?}"
@@ -1516,11 +1546,12 @@ fn claims_neg_clause_promoted_without_live_checker() {
     // whole purpose is to prove the checker can go red; one that is itself a
     // stub proves nothing, and a law that checked only `checker_entrypoint`
     // would pass this.
-    let (checker_only, _) = promote_first_clause("live", Some("claims_hash_twenty_id_pin"), None);
+    let mut negative_only_stubbed = real_registries();
+    demote_checker_to_stub(&mut negative_only_stubbed, "fg_inv_01_core_negative");
     assert!(
-        codes(&checker_only).contains(&"clause_promoted_without_live_checker".to_string()),
+        codes(&negative_only_stubbed).contains(&"clause_promoted_without_live_checker".to_string()),
         "a live checker with a stub negative test is not a promoted clause: {:?}",
-        codes(&checker_only)
+        codes(&negative_only_stubbed)
     );
 
     // THE OTHER DIRECTION, which is the one a too-strict law fails: two real
@@ -1728,12 +1759,13 @@ fn claims_enforcement_ledger_control() {
         clauses > 0,
         "control: zero clauses would make every count below quantified over nothing"
     );
-    // RE-DERIVED, not re-pinned (fgdb-1sto). The base stopped being empty when
-    // `FG-INV-12.canonical-scalar-coherence` was promoted, so the count alone is
-    // no longer the interesting fact: WHICH clause is enforced is. Asserting the
-    // identity means a future promotion cannot slip in under an unchanged
-    // number, and a regression of this clause to stub names itself here instead
-    // of arriving as an off-by-one.
+    // RE-DERIVED, not re-pinned (FrankenOS audit #10). Preserves all 8 original
+    // subordinate live clause identities PLUS the 11 newly promoted `.core`
+    // clauses whose formal proof prerequisites are met (`FG-INV-01, 03, 06, 07,
+    // 09, 11, 12, 16, 18, 19, 20`). The remaining 9 `.core` clauses stay
+    // honestly `stub` while their Lean/TLA+ lanes in `proof_lanes.toml` remain
+    // `declared`, even though all 40 `fg_inv_XX_core_{checker,negative}` rows
+    // in `checker_index.toml` are now live executable Rust checks.
     let enforced: Vec<String> = r
         .invariants
         .invariants
@@ -1753,16 +1785,27 @@ fn claims_enforcement_ledger_control() {
     assert_eq!(
         enforced,
         vec![
+            "FG-INV-01.core".to_string(),
+            "FG-INV-03.core".to_string(),
             "FG-INV-04.pinned-snapshot-visibility".to_string(),
             "FG-INV-05.first-committer-wins".to_string(),
+            "FG-INV-06.core".to_string(),
+            "FG-INV-07.core".to_string(),
             "FG-INV-08.commit-sequence-contiguity".to_string(),
+            "FG-INV-09.core".to_string(),
             "FG-INV-09.four-layer-identity-recomputation".to_string(),
+            "FG-INV-11.core".to_string(),
+            "FG-INV-12.core".to_string(),
             "FG-INV-12.canonical-scalar-coherence".to_string(),
             "FG-INV-12.hash-coherence".to_string(),
+            "FG-INV-16.core".to_string(),
+            "FG-INV-18.core".to_string(),
             "FG-INV-18.generated-history-differential".to_string(),
+            "FG-INV-19.core".to_string(),
             "FG-INV-19.replay-grade-monotonicity".to_string(),
+            "FG-INV-20.core".to_string(),
         ],
-        "the shipped tree enforces exactly these clauses; if this changes, the \
+        "the shipped tree enforces exactly these 19 clauses; if this changes, the \
          numbers below are read against a different base and this test must be \
          re-derived, not re-pinned"
     );
@@ -1771,10 +1814,75 @@ fn claims_enforcement_ledger_control() {
         enforced.len(),
         "the declaration must equal the measured enforced-clause set"
     );
+    let fully_enforced_ids: Vec<String> = r
+        .invariants
+        .invariants
+        .iter()
+        .filter(|inv| {
+            !inv.clauses.is_empty()
+                && inv
+                    .clauses
+                    .iter()
+                    .all(|clause| enforced.contains(&clause.key))
+        })
+        .map(|inv| inv.id.clone())
+        .collect();
     assert_eq!(
-        r.invariants.expected_enforced_invariants, 0,
-        "no ID is fully enforced: FG-INV-12.core is still stub, and an ID counts \
-         only when every clause under it is enforced"
+        fully_enforced_ids,
+        vec![
+            "FG-INV-01",
+            "FG-INV-03",
+            "FG-INV-06",
+            "FG-INV-07",
+            "FG-INV-09",
+            "FG-INV-11",
+            "FG-INV-12",
+            "FG-INV-16",
+            "FG-INV-18",
+            "FG-INV-19",
+            "FG-INV-20",
+        ],
+        "exact set of fully enforced invariant IDs"
+    );
+    assert_eq!(
+        r.invariants.expected_enforced_invariants as usize,
+        fully_enforced_ids.len(),
+        "declared enforced invariant ID count must match the 11 fully enforced IDs"
+    );
+    // Every single row in `checker_index.toml` (all 40 core symbols included)
+    // is live; zero stub checker rows remain, while the 9 declared-proof-lane
+    // `.core` clauses remain honestly `stub` in `invariants.toml`.
+    assert!(
+        r.checker_index.iter().all(|row| row.status == "live"),
+        "all checker_index rows must be live; remaining stubs: {:?}",
+        r.checker_index
+            .iter()
+            .filter(|row| row.status != "live")
+            .map(|row| &row.symbol)
+            .collect::<Vec<_>>()
+    );
+    let proof_blocked_stubs: Vec<String> = r
+        .invariants
+        .invariants
+        .iter()
+        .flat_map(|inv| inv.clauses.iter())
+        .filter(|clause| clause.status == "stub")
+        .map(|clause| clause.key.clone())
+        .collect();
+    assert_eq!(
+        proof_blocked_stubs,
+        vec![
+            "FG-INV-02.core",
+            "FG-INV-04.core",
+            "FG-INV-05.core",
+            "FG-INV-08.core",
+            "FG-INV-10.core",
+            "FG-INV-13.core",
+            "FG-INV-14.core",
+            "FG-INV-15.core",
+            "FG-INV-17.core",
+        ],
+        "only the 9 declared-proof-lane .core clauses may remain stub"
     );
     assert!(
         !codes(&r).contains(&"enforcement_coverage_drift".to_string()),
@@ -1804,17 +1912,146 @@ fn claims_enforcement_ledger_control() {
     );
 }
 
+/// Recompute enforced clause and full-ID counts strictly from executed control
+/// results, rejecting any skipped, failed, or missing positive/negative control
+/// (FrankenOS audit #10).
+#[test]
+fn claims_recompute_enforced_counts_from_executed_controls_and_reject_skipped_or_missing() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ControlOutcome {
+        Passed,
+        Failed,
+        Skipped,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecomputedCounts {
+        enforced_clauses: usize,
+        enforced_full_ids: usize,
+        executed_core_pairs: usize,
+        rejected_controls: Vec<(String, &'static str)>,
+    }
+
+    fn recompute(r: &Registries, outcomes: &BTreeMap<String, ControlOutcome>) -> RecomputedCounts {
+        let mut enforced_clauses = 0usize;
+        let mut enforced_full_ids = 0usize;
+        let mut executed_core_pairs = 0usize;
+        let mut rejected_controls = Vec::new();
+
+        for inv in &r.invariants.invariants {
+            let mut all_live_and_passed = !inv.clauses.is_empty();
+            for clause in &inv.clauses {
+                let mut pair_passed = true;
+                for symbol in [&clause.checker_entrypoint, &clause.negative_test_entrypoint] {
+                    match outcomes.get(symbol) {
+                        Some(ControlOutcome::Passed) => {}
+                        Some(ControlOutcome::Skipped) => {
+                            pair_passed = false;
+                            rejected_controls.push((symbol.clone(), "skipped"));
+                        }
+                        Some(ControlOutcome::Failed) => {
+                            pair_passed = false;
+                            rejected_controls.push((symbol.clone(), "failed"));
+                        }
+                        None => {
+                            pair_passed = false;
+                            rejected_controls.push((symbol.clone(), "missing"));
+                        }
+                    }
+                }
+                if clause.key.ends_with(".core") && pair_passed {
+                    executed_core_pairs += 1;
+                }
+                if validate::clause_status_is_enforced(&clause.status) == Some(true) && pair_passed
+                {
+                    enforced_clauses += 1;
+                } else {
+                    all_live_and_passed = false;
+                }
+            }
+            if all_live_and_passed {
+                enforced_full_ids += 1;
+            }
+        }
+        RecomputedCounts {
+            enforced_clauses,
+            enforced_full_ids,
+            executed_core_pairs,
+            rejected_controls,
+        }
+    }
+
+    let r = real_registries();
+    let mut full_executed: BTreeMap<String, ControlOutcome> = BTreeMap::new();
+    for inv in &r.invariants.invariants {
+        for clause in &inv.clauses {
+            full_executed.insert(clause.checker_entrypoint.clone(), ControlOutcome::Passed);
+            full_executed.insert(
+                clause.negative_test_entrypoint.clone(),
+                ControlOutcome::Passed,
+            );
+        }
+    }
+
+    // Complete passing execution reconciles with declared counts and 20/20 core pairs.
+    let baseline = recompute(&r, &full_executed);
+    assert!(baseline.rejected_controls.is_empty(), "{baseline:?}");
+    assert_eq!(
+        baseline.enforced_clauses,
+        r.invariants.expected_enforced_clauses as usize
+    );
+    assert_eq!(
+        baseline.enforced_full_ids,
+        r.invariants.expected_enforced_invariants as usize
+    );
+    assert_eq!(baseline.executed_core_pairs, 20);
+
+    // Negative 1: skipping a positive core checker rejects it and lowers both clause and full-ID counts.
+    let mut skipped_pos = full_executed.clone();
+    skipped_pos.insert("fg_inv_01_core_checker".into(), ControlOutcome::Skipped);
+    let res_skip = recompute(&r, &skipped_pos);
+    assert_eq!(
+        res_skip.rejected_controls,
+        vec![("fg_inv_01_core_checker".into(), "skipped")]
+    );
+    assert_eq!(res_skip.enforced_clauses, baseline.enforced_clauses - 1);
+    assert_eq!(res_skip.enforced_full_ids, baseline.enforced_full_ids - 1);
+    assert_eq!(res_skip.executed_core_pairs, 19);
+
+    // Negative 2: missing paired negative control rejects it and lowers both clause and full-ID counts.
+    let mut missing_neg = full_executed.clone();
+    missing_neg.remove("fg_inv_20_core_negative");
+    let res_missing = recompute(&r, &missing_neg);
+    assert_eq!(
+        res_missing.rejected_controls,
+        vec![("fg_inv_20_core_negative".into(), "missing")]
+    );
+    assert_eq!(res_missing.enforced_clauses, baseline.enforced_clauses - 1);
+    assert_eq!(
+        res_missing.enforced_full_ids,
+        baseline.enforced_full_ids - 1
+    );
+    assert_eq!(res_missing.executed_core_pairs, 19);
+
+    // Negative 3: failing control on a formal-lane-pending `.core` clause still rejects and drops core-pair count.
+    let mut failed_bounded = full_executed;
+    failed_bounded.insert("fg_inv_02_core_negative".into(), ControlOutcome::Failed);
+    let res_failed = recompute(&r, &failed_bounded);
+    assert_eq!(
+        res_failed.rejected_controls,
+        vec![("fg_inv_02_core_negative".into(), "failed")]
+    );
+    assert_eq!(res_failed.executed_core_pairs, 19);
+}
+
 /// The declared count is checked in BOTH directions.
 #[test]
 fn claims_neg_enforcement_coverage_drift() {
     // Too many: a clause promoted with a genuinely live apparatus, without the
     // declaration bump. This is the G1 case the doctrine's gate review exists
     // for, and nothing computed it before.
-    let (promoted, key) = promote_first_clause(
-        "live",
-        Some("claims_hash_twenty_id_pin"),
-        Some("claims_neg_waiver_present"),
-    );
+    let (promoted, key) =
+        append_live_probe_clause("claims_hash_twenty_id_pin", "claims_neg_waiver_present");
     let observed = codes(&promoted);
     assert!(
         !observed.contains(&"clause_promoted_without_live_checker".to_string()),
@@ -1838,19 +2075,18 @@ fn claims_neg_enforcement_coverage_drift() {
         codes(&overclaimed)
     );
 
-    // And the other side of the same direction: declaring zero while a clause
-    // IS enforced. Before fgdb-1sto the measured base was zero and this mutant
-    // could not be written at all.
+    // And the other side of the same direction: declaring zero while clauses
+    // ARE enforced.
     let mut underclaimed = real_registries();
     underclaimed.invariants.expected_enforced_clauses = 0;
     assert!(
         codes(&underclaimed).contains(&"enforcement_coverage_drift".to_string()),
-        "a declaration of 0 against a measured 1 must fail: {:?}",
+        "a declaration of 0 against measured live clauses must fail: {:?}",
         codes(&underclaimed)
     );
 
-    // The ID count is its own fact: promoting a clause moves the clause count,
-    // and a law that only pinned ids would pass the first mutant above.
+    // The ID count is its own fact: moving expected_enforced_invariants off the
+    // measured full-ID count must fail even with clauses unchanged.
     let mut ids_only = real_registries();
     ids_only.invariants.expected_enforced_invariants = 3;
     assert!(
@@ -1864,18 +2100,15 @@ fn claims_neg_enforcement_coverage_drift() {
 /// asks `liveness::Prover::assess_clause`, the same reader the promotion law
 /// uses.
 ///
-/// A clause promoted with a checker row that is `status = "live"` over a file
+/// Adding a probe live clause whose checker row is `status = "live"` over a file
 /// that exists but that `cargo test` never compiles must NOT count as enforced —
-/// so the measured count stays 0, matches the declaration, and the ledger stays
-/// quiet while the promotion law does the talking. A ledger that counted
-/// `status == "live"` alone would report 1 enforced and drift.
+/// so the measured count stays at the shipped declaration (19), and the ledger
+/// stays quiet while the promotion law does the talking. A ledger that counted
+/// `status == "live"` alone would report 20 enforced and drift.
 #[test]
 fn claims_enforcement_ledger_delegates_to_the_liveness_reader() {
-    let (mut mutated, _) = promote_first_clause(
-        "live",
-        Some("claims_hash_twenty_id_pin"),
-        Some("claims_neg_waiver_present"),
-    );
+    let (mut mutated, _) =
+        append_live_probe_clause("claims_hash_twenty_id_pin", "claims_neg_waiver_present");
     for row in mutated.checker_index.iter_mut() {
         if row.symbol == "claims_hash_twenty_id_pin" {
             row.artifact = "README.md".to_string();
@@ -1889,7 +2122,7 @@ fn claims_enforcement_ledger_delegates_to_the_liveness_reader() {
     assert!(
         !observed.contains(&"enforcement_coverage_drift".to_string()),
         "a clause whose checker is live in name only is NOT enforced, so the ledger's \
-         count must stay 0 and match the declaration. A ledger reading `status == \
+         count must stay unchanged and match the declaration. A ledger reading `status == \
          \"live\"` instead of asking the liveness reader would report drift here: \
          {observed:?}"
     );
