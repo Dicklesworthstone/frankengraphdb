@@ -660,7 +660,7 @@ fn text_at<R: GraphSymbolResolver>(
     let parameters = captured.as_ref();
     let at = prepared.bound_snapshot_seq(parameters, selected_cut(view, execution))?;
     check_selected_cut(execution, at)?;
-    result_rows(
+    let out = result_rows(
         native_at(
             &prepared,
             parameters,
@@ -671,7 +671,9 @@ fn text_at<R: GraphSymbolResolver>(
             policy,
         )?,
         at,
-    )
+    )?;
+    view.read_meter.record_native_gql(out.1 as u64);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -708,7 +710,7 @@ fn prepared_at(
         .native
         .bound_snapshot_seq(params, selected_cut(view, execution))?;
     check_selected_cut(execution, at)?;
-    result_rows(
+    let out = result_rows(
         native_at(
             &prepared.native,
             params,
@@ -719,7 +721,9 @@ fn prepared_at(
             policy,
         )?,
         at,
-    )
+    )?;
+    view.read_meter.record_native_gql(out.1 as u64);
+    Ok(out)
 }
 impl<R, C, B> AuthorizedReadSession<'_, R, C, B> {
     /// Release the generation and trusted state, with no source reads or clock

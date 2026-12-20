@@ -613,6 +613,7 @@ impl<V: Vfs + Clone> Database<V> {
                 .map_err(|error| QueryError::Unsupported {
                     diagnostics: vec![format!("result digest refused: {error}")],
                 })?;
+        self.read_meter.record_certified(rows.len() as u64);
         Ok((
             result,
             NativeResultCertificate {
@@ -779,6 +780,7 @@ impl<V: Vfs + Clone> Database<V> {
                 replayed: digest,
             });
         }
+        self.read_meter.record_replay(rows.len() as u64);
         Ok(result)
     }
 }

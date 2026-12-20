@@ -60,15 +60,19 @@ mod set_aggregate_queries {
                     GqlQueryError::Source(GraphAggregateError::Source(GqlError::Read(error)))
                 })?;
             // A CALL input runs in Prism at this same sequence.
-            cx.with_restriction(|| {
+            let result = cx.with_restriction(|| {
                 let evidence = std::cell::RefCell::new(evidence);
                 query.execute_governed_from_source(
                     policy,
                     fgdb_gql::with_element_metadata(
                         fgdb_gql::procedure_row_source(
                             |pattern, remaining| {
-                                self.execute_graph_pattern_governed_at(
-                                    cx, pattern, as_of, remaining,
+                                crate::gql_exec::execute_pattern_at(
+                                    self,
+                                    pattern,
+                                    as_of,
+                                    remaining,
+                                    || cx.checkpoint(),
                                 )
                             },
                             |pattern, seeds, remaining| {
@@ -134,7 +138,9 @@ mod set_aggregate_queries {
                     ),
                     || cx.checkpoint(),
                 )
-            })
+            })?;
+            self.read_meter.record_native_gql(result.value.len() as u64);
+            Ok(result)
         }
     }
 
@@ -163,14 +169,18 @@ mod set_aggregate_queries {
             self.snapshot.check_frontier(as_of).map_err(|error| {
                 GqlQueryError::Source(GraphAggregateError::Source(GqlError::Read(error)))
             })?;
-            cx.with_restriction(|| {
+            let result = cx.with_restriction(|| {
                 query.execute_governed_from_source(
                     policy,
                     fgdb_gql::with_element_metadata(
                         fgdb_gql::procedure_row_source(
                             |pattern, remaining| {
-                                self.execute_graph_pattern_governed_at(
-                                    cx, pattern, as_of, remaining,
+                                crate::gql_exec::execute_pattern_at(
+                                    self,
+                                    pattern,
+                                    as_of,
+                                    remaining,
+                                    || cx.checkpoint(),
                                 )
                             },
                             |pattern, seeds, remaining| {
@@ -236,7 +246,9 @@ mod set_aggregate_queries {
                     ),
                     || cx.checkpoint(),
                 )
-            })
+            })?;
+            self.read_meter.record_native_gql(result.value.len() as u64);
+            Ok(result)
         }
     }
 

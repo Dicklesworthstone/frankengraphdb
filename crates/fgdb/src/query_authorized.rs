@@ -193,6 +193,8 @@ struct Execution<'cx, 'permit, Clock> {
     // immutable owner travels with it; a refusal or dropped execution cannot
     // warm another generation or publish a partly admitted population.
     pending_counts: Option<(Arc<Snapshot>, source::exact_counts::ExactCounts)>,
+    // False for plan-only EXPLAIN calls that never observe graph storage.
+    observed_storage: bool,
 }
 
 /// Signed work units charged in one Warden call while the allowance covers
@@ -231,6 +233,7 @@ impl<'cx, 'permit, Clock: FnMut() -> u64> Execution<'cx, 'permit, Clock> {
             sealed: None,
             required_cut: None,
             pending_counts: None,
+            observed_storage: true,
         }
     }
     fn tracking(
@@ -613,6 +616,9 @@ fn authorized_with_errors<V: Vfs + Clone, Row, Error>(
             .borrow_mut()
             .deliver(rows.len())
             .map_err(map_error)?;
+        if execution.borrow().observed_storage {
+            database.read_meter.record_native_gql(rows.len() as u64);
+        }
         Ok(rows)
     })
 }

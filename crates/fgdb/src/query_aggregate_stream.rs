@@ -142,12 +142,20 @@ where
 pub struct NativeAggregateCursor<'q> {
     inner: Box<dyn AggregatePull + 'q>,
     layout: OutputLayout,
+    read_meter: std::sync::Arc<crate::read_meter::ReadMeter>,
+    started: bool,
 }
 impl<'q> NativeAggregateCursor<'q> {
-    fn new(cursor: impl AggregatePull + 'q, layout: OutputLayout) -> Self {
+    fn new(
+        cursor: impl AggregatePull + 'q,
+        layout: OutputLayout,
+        read_meter: std::sync::Arc<crate::read_meter::ReadMeter>,
+    ) -> Self {
         Self {
             inner: Box::new(cursor),
             layout,
+            read_meter,
+            started: false,
         }
     }
     /// The physical source chosen structurally before any candidate is read.
@@ -196,7 +204,15 @@ impl<'q> NativeAggregateCursor<'q> {
 impl Iterator for NativeAggregateCursor<'_> {
     type Item = Result<GraphAggregateRow, NativeError>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next_row()
+        if !self.started {
+            self.started = true;
+            self.read_meter.record_native_gql(0);
+        }
+        let item = self.inner.next_row();
+        if matches!(item, Some(Ok(_))) {
+            self.read_meter.record_native_gql_row();
+        }
+        item
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
@@ -322,11 +338,13 @@ impl PreparedNativeRead {
                 view.stream_global_aggregate_governed_at(cx, &plan, as_of, policy)
                     .map_err(QueryError::AggregateStream)?,
                 layout,
+                std::sync::Arc::clone(&view.read_meter),
             )),
             AggregatePlan::Edge(plan) => Ok(NativeAggregateCursor::new(
                 view.stream_global_edge_aggregate_governed_at(cx, &plan, as_of, policy)
                     .map_err(QueryError::EdgeAggregateStream)?,
                 layout,
+                std::sync::Arc::clone(&view.read_meter),
             )),
         }
     }

@@ -295,6 +295,7 @@ impl<V: Vfs + Clone> Database<V> {
                     namespace: keys.namespace,
                     beacon_indexes: crate::query::BeaconQueryIndexes::default(),
                     statement_clock: None,
+                    read_meter: std::sync::Arc::new(crate::read_meter::ReadMeter::new()),
                 };
                 view.check_sealed_source(&partition, as_of)?;
                 partition

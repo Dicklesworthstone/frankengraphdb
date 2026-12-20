@@ -281,6 +281,7 @@ impl ResidentIndex {
                 namespace: database.keys.namespace,
                 beacon_indexes: QueryIndexes::default(),
                 statement_clock: database.statement_clock.clone(),
+                read_meter: Arc::clone(&database.read_meter),
             });
             Ok(())
         })
@@ -653,6 +654,7 @@ impl ResidentIndex {
                 namespace: current.namespace,
                 beacon_indexes: QueryIndexes::default(),
                 statement_clock: current.statement_clock.clone(),
+                read_meter: Arc::clone(&current.read_meter),
             })
         } else {
             None
@@ -772,6 +774,7 @@ impl<V: Vfs + Clone> Database<V> {
                         namespace: self.keys.namespace,
                         beacon_indexes: QueryIndexes::default(),
                         statement_clock: self.statement_clock.clone(),
+                        read_meter: Arc::clone(&self.read_meter),
                     })
                 } else {
                     None

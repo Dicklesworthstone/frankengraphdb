@@ -296,6 +296,7 @@ impl<V: Vfs + Clone> Database<V> {
                 refuse_element_identity(selected.statement())?;
                 execution.borrow_mut().checkpoint()?;
                 if let Some(explain) = crate::query::explain::explain_prefix(selected.statement()) {
+                    execution.borrow_mut().observed_storage = false;
                     return rows_of(
                         explain_authorized(explain, selected.parameters(), resolver, || {
                             execution.borrow_mut().checkpoint()

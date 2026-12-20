@@ -447,6 +447,7 @@ fn cold_view(db: &Database<MemVfs>) -> crate::EmbeddedReadView {
         namespace: db.keys.namespace,
         beacon_indexes: Default::default(),
         statement_clock: db.statement_clock.clone(),
+        read_meter: std::sync::Arc::clone(&db.read_meter),
     }
 }
 

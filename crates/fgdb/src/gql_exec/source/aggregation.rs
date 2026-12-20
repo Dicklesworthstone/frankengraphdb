@@ -57,13 +57,16 @@ impl<V: Vfs + Clone> Database<V> {
             .map_err(|error| {
                 GqlQueryError::Source(GraphAggregateError::Source(GqlError::Read(error)))
             })?;
-        if let Some(plan) = aggregate_scan(&self.snapshot, as_of, aggregate) {
+        let result = if let Some(plan) = aggregate_scan(&self.snapshot, as_of, aggregate) {
             let view = self.read_session().map_err(|error| {
                 GqlQueryError::Source(GraphAggregateError::Source(GqlError::Read(error)))
             })?;
-            return scan_or_count_labels(&view, cx, aggregate, &plan, as_of, policy);
-        }
-        cx.with_restriction(|| execute_at(self, aggregate, as_of, policy, || cx.checkpoint()))
+            scan_or_count_labels(&view, cx, aggregate, &plan, as_of, policy)?
+        } else {
+            cx.with_restriction(|| execute_at(self, aggregate, as_of, policy, || cx.checkpoint()))?
+        };
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 
     pub fn execute_temporal_graph_aggregate_text_governed(
@@ -96,10 +99,13 @@ impl EmbeddedReadView {
         self.snapshot.check_frontier(as_of).map_err(|error| {
             GqlQueryError::Source(GraphAggregateError::Source(GqlError::Read(error)))
         })?;
-        if let Some(plan) = aggregate_scan(&self.snapshot, as_of, aggregate) {
-            return scan_or_count_labels(self, cx, aggregate, &plan, as_of, policy);
-        }
-        cx.with_restriction(|| execute_at(self, aggregate, as_of, policy, || cx.checkpoint()))
+        let result = if let Some(plan) = aggregate_scan(&self.snapshot, as_of, aggregate) {
+            scan_or_count_labels(self, cx, aggregate, &plan, as_of, policy)?
+        } else {
+            cx.with_restriction(|| execute_at(self, aggregate, as_of, policy, || cx.checkpoint()))?
+        };
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 
     pub fn execute_temporal_graph_aggregate_text_governed(
@@ -586,7 +592,7 @@ impl<V: Vfs + Clone> Database<V> {
             })?;
         // A CALL stage runs in Prism at this same snapshot, so its rows and
         // every pattern leaf read one generation.
-        cx.with_restriction(|| {
+        let result = cx.with_restriction(|| {
             let evidence = std::cell::RefCell::new(evidence);
             query.execute_governed_from_source(
                 policy,
@@ -664,7 +670,9 @@ impl<V: Vfs + Clone> Database<V> {
                 ),
                 || cx.checkpoint(),
             )
-        })
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 
     pub fn execute_temporal_graph_set_text_governed(
@@ -699,7 +707,7 @@ impl EmbeddedReadView {
                 error,
             )))
         })?;
-        cx.with_restriction(|| {
+        let result = cx.with_restriction(|| {
             query.execute_governed_from_source(
                 policy,
                 fgdb_gql::with_element_metadata(
@@ -776,7 +784,9 @@ impl EmbeddedReadView {
                 ),
                 || cx.checkpoint(),
             )
-        })
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 
     pub fn execute_temporal_graph_set_text_governed(
@@ -850,7 +860,7 @@ impl<V: Vfs + Clone> Database<V> {
             .and_then(|()| self.snapshot.check_frontier(as_of))
             .map_err(GqlError::Read)
             .map_err(GqlQueryError::Source)?;
-        cx.with_restriction(|| {
+        let result = cx.with_restriction(|| {
             execute_shortest_at(
                 &self.snapshot,
                 source,
@@ -862,7 +872,9 @@ impl<V: Vfs + Clone> Database<V> {
                 policy,
                 || cx.checkpoint(),
             )
-        })
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 }
 
@@ -903,7 +915,7 @@ impl EmbeddedReadView {
             .check_frontier(as_of)
             .map_err(GqlError::Read)
             .map_err(GqlQueryError::Source)?;
-        cx.with_restriction(|| {
+        let result = cx.with_restriction(|| {
             execute_shortest_at(
                 &self.snapshot,
                 source,
@@ -915,7 +927,9 @@ impl EmbeddedReadView {
                 policy,
                 || cx.checkpoint(),
             )
-        })
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 }
 

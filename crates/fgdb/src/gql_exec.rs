@@ -30,16 +30,20 @@ pub(crate) trait GqlSnapshotReader {
 }
 impl<V: Vfs + Clone> GqlSnapshotReader for Database<V> {
     fn gql_vertex_at(&self, vid: VId, as_of: CommitSeq) -> Result<Option<VertexRow>, ReadError> {
-        Database::vertex_at(self, vid, as_of)
+        self.ensure_readable()?;
+        self.snapshot.vertex_at(vid, as_of)
     }
     fn gql_edge_at(&self, eid: EId, as_of: CommitSeq) -> Result<Option<EdgeRecord>, ReadError> {
-        Database::edge_at(self, eid, as_of)
+        self.ensure_readable()?;
+        self.snapshot.edge_at(eid, as_of)
     }
     fn gql_vertices_at(&self, as_of: CommitSeq) -> Result<Vec<VertexRow>, ReadError> {
-        Database::vertices_at(self, as_of)
+        self.ensure_readable()?;
+        self.snapshot.vertices_at(as_of)
     }
     fn gql_edges_at(&self, as_of: CommitSeq) -> Result<Vec<EdgeRecord>, ReadError> {
-        Database::edges_at(self, as_of)
+        self.ensure_readable()?;
+        self.snapshot.edges_at(as_of)
     }
     fn gql_admitted_snapshot(&self, as_of: CommitSeq) -> Result<Option<&Snapshot>, ReadError> {
         self.ensure_readable()?;
@@ -49,16 +53,16 @@ impl<V: Vfs + Clone> GqlSnapshotReader for Database<V> {
 }
 impl GqlSnapshotReader for EmbeddedReadView {
     fn gql_vertex_at(&self, vid: VId, as_of: CommitSeq) -> Result<Option<VertexRow>, ReadError> {
-        EmbeddedReadView::vertex_at(self, vid, as_of)
+        self.snapshot.vertex_at(vid, as_of)
     }
     fn gql_edge_at(&self, eid: EId, as_of: CommitSeq) -> Result<Option<EdgeRecord>, ReadError> {
-        EmbeddedReadView::edge_at(self, eid, as_of)
+        self.snapshot.edge_at(eid, as_of)
     }
     fn gql_vertices_at(&self, as_of: CommitSeq) -> Result<Vec<VertexRow>, ReadError> {
-        EmbeddedReadView::vertices_at(self, as_of)
+        self.snapshot.vertices_at(as_of)
     }
     fn gql_edges_at(&self, as_of: CommitSeq) -> Result<Vec<EdgeRecord>, ReadError> {
-        EmbeddedReadView::edges_at(self, as_of)
+        self.snapshot.edges_at(as_of)
     }
     fn gql_admitted_snapshot(&self, as_of: CommitSeq) -> Result<Option<&Snapshot>, ReadError> {
         self.snapshot.check_frontier(as_of)?;
@@ -246,7 +250,9 @@ impl<V: Vfs + Clone> Database<V> {
         plan: &BoundPlan,
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, GqlError> {
-        execute_at(plan, self, as_of).map_err(GqlError::Read)
+        let rows = execute_at(plan, self, as_of).map_err(GqlError::Read)?;
+        self.read_meter.record_gql(rows.len() as u64);
+        Ok(rows)
     }
     pub fn execute_prepared_gql_certified(
         &self,
@@ -299,7 +305,11 @@ impl<V: Vfs + Clone> Database<V> {
             .and_then(|()| self.snapshot.check_frontier(as_of))
             .map_err(GqlError::Read)
             .map_err(fgdb_gql::GqlQueryError::Source)?;
-        cx.with_restriction(|| execute_pattern_at(self, pattern, as_of, policy, || cx.checkpoint()))
+        let result = cx.with_restriction(|| {
+            execute_pattern_at(self, pattern, as_of, policy, || cx.checkpoint())
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 
     /// Execute a prepared connected pattern under [`fgdb_gql::free_join::CalibratedFreeJoin`]
@@ -326,7 +336,7 @@ impl<V: Vfs + Clone> Database<V> {
             .and_then(|()| self.snapshot.check_frontier(as_of))
             .map_err(GqlError::Read)
             .map_err(fgdb_gql::GqlQueryError::Source)?;
-        cx.with_restriction(|| {
+        let (result, card) = cx.with_restriction(|| {
             let checkpoint = || cx.checkpoint();
             checkpoint().map_err(fgdb_gql::GqlQueryError::Interrupted)?;
             let admitted = AdmittedGqlSnapshot::admit_logical(pattern.plan().clone(), self, as_of)
@@ -335,7 +345,9 @@ impl<V: Vfs + Clone> Database<V> {
             admitted
                 .execute_governed_calibrated(policy, calibration, checkpoint)
                 .map_err(|error| error.map_source(GqlError::Read))
-        })
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok((result, card))
     }
 }
 
@@ -355,7 +367,9 @@ impl EmbeddedReadView {
         plan: &BoundPlan,
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, GqlError> {
-        execute_at(plan, self, as_of).map_err(GqlError::Read)
+        let rows = execute_at(plan, self, as_of).map_err(GqlError::Read)?;
+        self.read_meter.record_gql(rows.len() as u64);
+        Ok(rows)
     }
     pub fn execute_gql(&self, statement: &str, bind: &RelationBind) -> Result<Vec<VId>, GqlError> {
         self.execute_gql_at(statement, bind, as_of_for_view(self))
@@ -436,11 +450,15 @@ impl EmbeddedReadView {
             .check_frontier(as_of)
             .map_err(GqlError::Read)
             .map_err(fgdb_gql::GqlQueryError::Source)?;
-        cx.with_restriction(|| execute_pattern_at(self, pattern, as_of, policy, || cx.checkpoint()))
+        let result = cx.with_restriction(|| {
+            execute_pattern_at(self, pattern, as_of, policy, || cx.checkpoint())
+        })?;
+        self.read_meter.record_native_gql(result.value.len() as u64);
+        Ok(result)
     }
 }
 
-fn execute_pattern_at<R: GqlSnapshotReader + ?Sized, C, Row: GlaOutput>(
+pub(crate) fn execute_pattern_at<R: GqlSnapshotReader + ?Sized, C, Row: GlaOutput>(
     reader: &R,
     pattern: &PreparedGraphPattern<Row>,
     as_of: CommitSeq,

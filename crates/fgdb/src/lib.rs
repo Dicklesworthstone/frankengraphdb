@@ -161,6 +161,8 @@ use schema_catalog::SchemaState;
 pub use schema_catalog::{SymbolCatalogError, SymbolCatalogOpenError, SymbolCatalogReadView};
 mod prepared_write;
 mod query;
+mod read_meter;
+pub use read_meter::ReadCounts;
 mod scrub;
 mod standing_query;
 pub use fgdb_delta_types::zset::components::kcore::CoreProjection;
@@ -2433,6 +2435,7 @@ pub struct EmbeddedReadView {
     // Read-only opens and graph-only resident source views carry no registry.
     beacon_indexes: query::BeaconQueryIndexes,
     statement_clock: Option<query::StatementClock>,
+    pub(crate) read_meter: Arc<read_meter::ReadMeter>,
 }
 
 /// Owner-side historical graph reads at one explicitly recorded branch marker.
@@ -2523,6 +2526,7 @@ pub struct WeakEmbeddedReadView {
     namespace: DatabaseSecurityNamespaceId,
     beacon_indexes: query::BeaconQueryIndexes,
     statement_clock: Option<query::StatementClock>,
+    read_meter: Arc<read_meter::ReadMeter>,
 }
 
 impl WeakEmbeddedReadView {
@@ -2534,6 +2538,7 @@ impl WeakEmbeddedReadView {
             namespace: self.namespace,
             beacon_indexes: self.beacon_indexes.clone(),
             statement_clock: self.statement_clock.clone(),
+            read_meter: Arc::clone(&self.read_meter),
         })
     }
 }
@@ -2547,7 +2552,17 @@ impl EmbeddedReadView {
             namespace: self.namespace,
             beacon_indexes: self.beacon_indexes.clone(),
             statement_clock: self.statement_clock.clone(),
+            read_meter: Arc::clone(&self.read_meter),
         }
+    }
+
+    /// Cumulative per-entry-point read counts observed on this read view.
+    ///
+    /// Views acquired via [`Database::pinned_read_view`] or
+    /// [`Database::read_session`] share their parent database's meter.
+    #[must_use]
+    pub fn read_meter(&self) -> ReadCounts {
+        self.read_meter.snapshot()
     }
 
     /// The exact published frontier this view is pinned to.
@@ -2592,10 +2607,13 @@ impl EmbeddedReadView {
         &self,
         after: CommitSeq,
     ) -> Result<impl Iterator<Item = &LogicalDeltaBatch> + '_, ReadError> {
-        self.snapshot
+        let iter = self
+            .snapshot
             .delta_index
             .since(after)
-            .map_err(read_error_from_index)
+            .map_err(read_error_from_index)?;
+        self.read_meter.record_delta_since_call();
+        Ok(read_meter::MeteredDeltaIter::new(iter, &self.read_meter))
     }
 
     /// The live destinations of `src` over `relation` at this view's frontier.
@@ -2610,7 +2628,9 @@ impl EmbeddedReadView {
         relation: RelationId,
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, ReadError> {
-        self.snapshot.neighbours_at(src, relation, as_of)
+        let rows = self.snapshot.neighbours_at(src, relation, as_of)?;
+        self.read_meter.record_neighbours(rows.len() as u64);
+        Ok(rows)
     }
 
     /// The live sources of edges arriving at `dst` at this view's frontier.
@@ -2625,7 +2645,9 @@ impl EmbeddedReadView {
         relation: RelationId,
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, ReadError> {
-        self.snapshot.in_neighbours_at(dst, relation, as_of)
+        let rows = self.snapshot.in_neighbours_at(dst, relation, as_of)?;
+        self.read_meter.record_neighbours(rows.len() as u64);
+        Ok(rows)
     }
 
     /// The edge `eid` at this view's frontier.
@@ -2635,7 +2657,10 @@ impl EmbeddedReadView {
 
     /// The edge `eid` at a sequence within this view.
     pub fn edge_at(&self, eid: EId, as_of: CommitSeq) -> Result<Option<EdgeRecord>, ReadError> {
-        self.snapshot.edge_at(eid, as_of)
+        let edge = self.snapshot.edge_at(eid, as_of)?;
+        let prop_count = edge.as_ref().map_or(0, |record| record.props.len() as u64);
+        self.read_meter.record_edge(prop_count);
+        Ok(edge)
     }
 
     /// The vertex `vid` at this view's frontier.
@@ -2645,7 +2670,10 @@ impl EmbeddedReadView {
 
     /// The vertex `vid` at a sequence within this view.
     pub fn vertex_at(&self, vid: VId, as_of: CommitSeq) -> Result<Option<VertexRow>, ReadError> {
-        self.snapshot.vertex_at(vid, as_of)
+        let vertex = self.snapshot.vertex_at(vid, as_of)?;
+        let prop_count = vertex.as_ref().map_or(0, |row| row.props.len() as u64);
+        self.read_meter.record_vertex(prop_count);
+        Ok(vertex)
     }
 
     /// Every vertex at this view's frontier, in ascending VId order.
@@ -2655,7 +2683,11 @@ impl EmbeddedReadView {
 
     /// Every vertex at a sequence within this view.
     pub fn vertices_at(&self, as_of: CommitSeq) -> Result<Vec<VertexRow>, ReadError> {
-        self.snapshot.vertices_at(as_of)
+        let rows = self.snapshot.vertices_at(as_of)?;
+        let prop_count: u64 = rows.iter().map(|row| row.props.len() as u64).sum();
+        self.read_meter
+            .record_vertices(rows.len() as u64, prop_count);
+        Ok(rows)
     }
 
     /// Every edge at this view's frontier, in ascending EId order.
@@ -2665,7 +2697,10 @@ impl EmbeddedReadView {
 
     /// Every edge at a sequence within this view.
     pub fn edges_at(&self, as_of: CommitSeq) -> Result<Vec<EdgeRecord>, ReadError> {
-        self.snapshot.edges_at(as_of)
+        let rows = self.snapshot.edges_at(as_of)?;
+        let prop_count: u64 = rows.iter().map(|record| record.props.len() as u64).sum();
+        self.read_meter.record_edges(rows.len() as u64, prop_count);
+        Ok(rows)
     }
 
     /// Read one relation at a sequence within this pinned view.
@@ -2674,7 +2709,15 @@ impl EmbeddedReadView {
         relation: RelationId,
         as_of: CommitSeq,
     ) -> Result<RelationEdgeRead, ReadError> {
-        self.snapshot.edges_by_relation_at(relation, as_of)
+        let read = self.snapshot.edges_by_relation_at(relation, as_of)?;
+        let prop_count: u64 = read
+            .edges
+            .iter()
+            .map(|record| record.props.len() as u64)
+            .sum();
+        self.read_meter
+            .record_edges(read.edges.len() as u64, prop_count);
+        Ok(read)
     }
 
     /// Verification seam for the zero-copy acquisition law. This compares
@@ -2895,6 +2938,8 @@ pub struct Database<V: Vfs = UnixVfs> {
     /// Explicit host calendar authority for per-statement temporal bindings.
     /// It is neither durable state nor the runtime's monotonic timer.
     statement_clock: Option<query::StatementClock>,
+    /// Cumulative per-entry-point read counters shared with pinned read views.
+    pub(crate) read_meter: Arc<read_meter::ReadMeter>,
     coordinator: CommitCoordinator<V>,
     store: BlockStore<V>,
     /// The ONE mutable object in the directory (doctrine 5): the dual-slot
@@ -3322,6 +3367,7 @@ impl<V: Vfs + Clone> Database<V> {
                 namespace: database.keys.namespace,
                 beacon_indexes: database.maintained_beacon.query_indexes().clone(),
                 statement_clock: database.statement_clock.clone(),
+                read_meter: Arc::clone(&database.read_meter),
             }),
             Err(OpenError::Commit(CommitError::WriterAlreadyOpen)) if lagging.is_some() => {
                 Self::read_published(cx, &keys, lagging.expect("guarded")).await
@@ -3476,6 +3522,7 @@ impl<V: Vfs + Clone> Database<V> {
                 namespace: keys.namespace,
                 beacon_indexes: query::BeaconQueryIndexes::default(),
                 statement_clock: None,
+                read_meter: Arc::new(read_meter::ReadMeter::new()),
             })
         })
     }
@@ -3780,6 +3827,7 @@ impl<V: Vfs + Clone> Database<V> {
             active_registration_scope: None,
             maintained_beacon: query::BeaconRegistry::default(),
             statement_clock: None,
+            read_meter: Arc::new(read_meter::ReadMeter::new()),
         })
     }
 
@@ -3798,6 +3846,17 @@ impl<V: Vfs + Clone> Database<V> {
         &self.crypto_verification_events
     }
 
+    /// Cumulative per-entry-point read counts observed on this database handle
+    /// and any [`EmbeddedReadView`] pinned from it.
+    ///
+    /// Monotone non-decreasing over the handle lifetime. Consumers can compare
+    /// snapshots before and after an authorization check or query to prove
+    /// zero substrate reads on refusal or bounded scans without full sweeps.
+    #[must_use]
+    pub fn read_meter(&self) -> ReadCounts {
+        self.read_meter.snapshot()
+    }
+
     /// Pin the current healthy published generation for in-process reads.
     ///
     /// The returned view shares the decoded immutable state and owns no writer
@@ -3812,6 +3871,7 @@ impl<V: Vfs + Clone> Database<V> {
             namespace: self.keys.namespace,
             beacon_indexes: self.maintained_beacon.query_indexes().clone(),
             statement_clock: self.statement_clock.clone(),
+            read_meter: Arc::clone(&self.read_meter),
         })
     }
 
@@ -5655,7 +5715,9 @@ impl<V: Vfs + Clone> Database<V> {
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.in_neighbours_at(dst, relation, as_of)
+        let rows = self.snapshot.in_neighbours_at(dst, relation, as_of)?;
+        self.read_meter.record_neighbours(rows.len() as u64);
+        Ok(rows)
     }
 
     /// [`Database::neighbours`] as of `as_of` — the system-time read B1 makes
@@ -5669,7 +5731,9 @@ impl<V: Vfs + Clone> Database<V> {
         as_of: CommitSeq,
     ) -> Result<Vec<VId>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.neighbours_at(src, relation, as_of)
+        let rows = self.snapshot.neighbours_at(src, relation, as_of)?;
+        self.read_meter.record_neighbours(rows.len() as u64);
+        Ok(rows)
     }
 
     /// Execute one pinned GQL statement — `MATCH (a)-[:R]->(b) RETURN b` —
@@ -5693,7 +5757,9 @@ impl<V: Vfs + Clone> Database<V> {
             fgdb_gql::BindError::Parse(parse) => GqlError::Parse(parse),
             unbound => GqlError::Bind(unbound),
         })?;
-        gql_exec::execute(&plan, self).map_err(GqlError::Read)
+        let rows = gql_exec::execute(&plan, self).map_err(GqlError::Read)?;
+        self.read_meter.record_gql(rows.len() as u64);
+        Ok(rows)
     }
 
     /// Execute the pinned GQL MATCH against one historical commit sequence.
@@ -5707,7 +5773,9 @@ impl<V: Vfs + Clone> Database<V> {
             fgdb_gql::BindError::Parse(parse) => GqlError::Parse(parse),
             unbound => GqlError::Bind(unbound),
         })?;
-        gql_exec::execute_at(&plan, self, as_of).map_err(GqlError::Read)
+        let rows = gql_exec::execute_at(&plan, self, as_of).map_err(GqlError::Read)?;
+        self.read_meter.record_gql(rows.len() as u64);
+        Ok(rows)
     }
 
     /// [`Database::execute_gql`], plus the replayable certificate Genesis
@@ -5813,7 +5881,10 @@ impl<V: Vfs + Clone> Database<V> {
     /// sequence.
     pub fn edge_at(&self, eid: EId, as_of: CommitSeq) -> Result<Option<EdgeRecord>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.edge_at(eid, as_of)
+        let edge = self.snapshot.edge_at(eid, as_of)?;
+        let prop_count = edge.as_ref().map_or(0, |record| record.props.len() as u64);
+        self.read_meter.record_edge(prop_count);
+        Ok(edge)
     }
 
     /// The vertex `vid` — its labels and properties — at the published
@@ -5832,7 +5903,10 @@ impl<V: Vfs + Clone> Database<V> {
     /// exist yet — or no longer did.
     pub fn vertex_at(&self, vid: VId, as_of: CommitSeq) -> Result<Option<VertexRow>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.vertex_at(vid, as_of)
+        let vertex = self.snapshot.vertex_at(vid, as_of)?;
+        let prop_count = vertex.as_ref().map_or(0, |row| row.props.len() as u64);
+        self.read_meter.record_vertex(prop_count);
+        Ok(vertex)
     }
 
     /// Every vertex visible at the published frontier, in ascending VId
@@ -5845,7 +5919,11 @@ impl<V: Vfs + Clone> Database<V> {
     /// as every `*_at` read.
     pub fn vertices_at(&self, as_of: CommitSeq) -> Result<Vec<VertexRow>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.vertices_at(as_of)
+        let rows = self.snapshot.vertices_at(as_of)?;
+        let prop_count: u64 = rows.iter().map(|row| row.props.len() as u64).sum();
+        self.read_meter
+            .record_vertices(rows.len() as u64, prop_count);
+        Ok(rows)
     }
 
     /// Every edge visible at the published frontier — endpoints, relation,
@@ -5859,7 +5937,10 @@ impl<V: Vfs + Clone> Database<V> {
     /// last-statement-wins precedence as the point lookups.
     pub fn edges_at(&self, as_of: CommitSeq) -> Result<Vec<EdgeRecord>, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.edges_at(as_of)
+        let rows = self.snapshot.edges_at(as_of)?;
+        let prop_count: u64 = rows.iter().map(|record| record.props.len() as u64).sum();
+        self.read_meter.record_edges(rows.len() as u64, prop_count);
+        Ok(rows)
     }
 
     /// Every visible edge of one relation, under the same frontier, history
@@ -5871,7 +5952,15 @@ impl<V: Vfs + Clone> Database<V> {
         as_of: CommitSeq,
     ) -> Result<RelationEdgeRead, ReadError> {
         self.ensure_readable()?;
-        self.snapshot.edges_by_relation_at(relation, as_of)
+        let read = self.snapshot.edges_by_relation_at(relation, as_of)?;
+        let prop_count: u64 = read
+            .edges
+            .iter()
+            .map(|record| record.props.len() as u64)
+            .sum();
+        self.read_meter
+            .record_edges(read.edges.len() as u64, prop_count);
+        Ok(read)
     }
 
     /// The sequence the healthy derived partition has caught up to.
@@ -5940,10 +6029,13 @@ impl<V: Vfs + Clone> Database<V> {
         after: CommitSeq,
     ) -> Result<impl Iterator<Item = &LogicalDeltaBatch> + '_, ReadError> {
         self.ensure_readable()?;
-        self.snapshot
+        let iter = self
+            .snapshot
             .delta_index
             .since(after)
-            .map_err(read_error_from_index)
+            .map_err(read_error_from_index)?;
+        self.read_meter.record_delta_since_call();
+        Ok(read_meter::MeteredDeltaIter::new(iter, &self.read_meter))
     }
 
     /// Authenticate and retain every committed delta strictly after `after`.
