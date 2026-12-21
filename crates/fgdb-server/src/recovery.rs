@@ -7,7 +7,7 @@
 //! interrupted recovery leaves the slot fenced; there is no retry loop.
 
 mod subscriptions;
-pub(crate) use subscriptions::OwnedSubscription;
+pub(crate) use subscriptions::{OwnedDurableSubscription, OwnedSubscription};
 
 use crate::commits::CommitSignal;
 use asupersync::Cx;

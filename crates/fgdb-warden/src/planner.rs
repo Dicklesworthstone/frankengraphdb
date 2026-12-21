@@ -125,6 +125,122 @@ impl PlannerPredicates {
         Some(bytes)
     }
 
+    /// Canonical identity of this capability's durable authorization scope:
+    /// branch, effective rights, logically normalized CNF label clauses,
+    /// relation scope, and effective property visibility (excluding per-request
+    /// budget limits and validity timestamps so valid token renewals preserve
+    /// standing-query continuity while any scope or grant change fails closed).
+    #[must_use]
+    pub fn authorization_scope_identity(&self) -> Option<Vec<u8>> {
+        const DOMAIN: &[u8] = b"fgdb:warden-auth-scope:v1\0";
+        let Self {
+            branch,
+            label_clauses,
+            relations,
+            properties,
+            denied_properties,
+            rights,
+            limits: _,
+            not_before_ms: _,
+            expires_at_ms: _,
+        } = self;
+
+        // Reduce conjunctive label clauses to their canonical minimal antichain,
+        // matching `same_graph_scope` equivalence exactly.
+        let mut minimal_clauses: Vec<&BTreeSet<LabelId>> = Vec::with_capacity(label_clauses.len());
+        for (idx, clause) in label_clauses.iter().enumerate() {
+            let subsumed = label_clauses.iter().enumerate().any(|(other_idx, other)| {
+                if other_idx == idx {
+                    return false;
+                }
+                if other == clause {
+                    other_idx < idx
+                } else {
+                    other.is_subset(clause)
+                }
+            });
+            if !subsumed {
+                minimal_clauses.push(clause);
+            }
+        }
+        minimal_clauses.sort_by(|left, right| left.iter().cmp(right.iter()));
+
+        let effective_props_only: Option<Vec<PropertyKeyId>> = match properties {
+            Scope::All => None,
+            Scope::Only(allowed) => Some(
+                allowed
+                    .iter()
+                    .copied()
+                    .filter(|key| !denied_properties.contains(key))
+                    .collect(),
+            ),
+        };
+
+        let clause_words = minimal_clauses.iter().try_fold(0usize, |acc, clause| {
+            acc.checked_add(1)?.checked_add(clause.len())
+        })?;
+        let relation_words = match relations {
+            Scope::All => 0usize,
+            Scope::Only(values) => values.len().checked_add(1)?,
+        };
+        let prop_words = match &effective_props_only {
+            None => denied_properties.len().checked_add(1)?,
+            Some(values) => values.len().checked_add(1)?,
+        };
+        // Domain + branch_len + branch + rights + clause_count + clauses +
+        // relation_tag + relations + prop_tag + props.
+        let fixed_words = 3usize;
+        let needed = fixed_words
+            .checked_add(clause_words)?
+            .checked_add(relation_words)?
+            .checked_add(prop_words)?
+            .checked_mul(size_of::<u64>())?
+            .checked_add(DOMAIN.len())?
+            .checked_add(branch.len())?
+            .checked_add(2)?;
+        const MAX_BYTES: usize = DOMAIN.len()
+            + size_of::<u64>() * (crate::MAX_CAVEATS * (crate::MAX_SCOPE_ORDINALS + 1) + 32)
+            + crate::MAX_NAME_BYTES;
+        if needed > MAX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(needed).ok()?;
+        let append_word = |bytes: &mut Vec<u8>, word: u64| {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        };
+        bytes.extend_from_slice(DOMAIN);
+        append_word(&mut bytes, branch.len() as u64);
+        bytes.extend_from_slice(branch.as_bytes());
+        append_word(&mut bytes, rights.bits());
+        append_word(&mut bytes, minimal_clauses.len() as u64);
+        for clause in minimal_clauses {
+            append_word(&mut bytes, clause.len() as u64);
+            for label in clause {
+                append_word(&mut bytes, label.0);
+            }
+        }
+        append_scope_identity(&mut bytes, relations, |id| id.0);
+        match &effective_props_only {
+            None => {
+                bytes.push(0);
+                append_word(&mut bytes, denied_properties.len() as u64);
+                for property in denied_properties {
+                    append_word(&mut bytes, property.0);
+                }
+            }
+            Some(effective) => {
+                bytes.push(1);
+                append_word(&mut bytes, effective.len() as u64);
+                for property in effective {
+                    append_word(&mut bytes, property.0);
+                }
+            }
+        }
+        debug_assert_eq!(bytes.len(), needed);
+        Some(bytes)
+    }
+
     /// Compare authenticated effective predicates, never token spelling or
     /// public bindings. Every axis must narrow independently; an empty visible
     /// population does not excuse widened metadata, rights, time or budgets.
@@ -734,5 +850,79 @@ impl ExecutionPermit<'_, ReadAccess> {
         let value = open();
         self.checkpoint_at(now_ms)?;
         Ok(Some(value))
+    }
+}
+
+#[cfg(test)]
+mod authorization_scope_identity_tests {
+    use super::*;
+    use crate::{Grant, Restriction};
+    use asupersync::security::key::AuthKey;
+    use fgdb_delta_types::SchemaEpoch;
+    use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+    fn auth() -> Authority {
+        Authority::new(
+            AuthKey::from_seed(1707),
+            DatabaseSecurityNamespaceId([0x44; 32]),
+            "main",
+            SchemaEpoch(0),
+            1,
+        )
+        .unwrap()
+    }
+
+    fn base_grant() -> Grant {
+        Grant {
+            branch: "main".into(),
+            labels: Scope::only([LabelId(1), LabelId(2)]),
+            relations: Scope::only([RelationId(1)]),
+            properties: Scope::only([PropertyKeyId(1), PropertyKeyId(2)]),
+            rights: Rights::Read,
+            limits: QueryLimits {
+                max_nodes: 1000,
+                max_work: 10_000,
+                max_rows: 1000,
+            },
+            expires_at_ms: 50_000,
+        }
+    }
+
+    #[test]
+    fn authorization_scope_identity_ignores_expiry_and_limits_and_canonicalizes_cnf() {
+        let authority = auth();
+        let mut grant_a = base_grant();
+        grant_a.expires_at_ms = 50_000;
+        let tok_a = authority
+            .issue_at(&grant_a, 1_000)
+            .unwrap()
+            .attenuate(Restriction::Labels(Scope::only([LabelId(1)])))
+            .unwrap()
+            .attenuate(Restriction::DenyProperties([PropertyKeyId(2)].into()))
+            .unwrap();
+
+        let mut grant_b = base_grant();
+        grant_b.expires_at_ms = 900_000;
+        grant_b.limits.max_work = 999_999;
+        grant_b.labels = Scope::only([LabelId(1)]);
+        grant_b.properties = Scope::only([PropertyKeyId(1)]);
+        let tok_b = authority.issue_at(&grant_b, 1_000).unwrap();
+
+        let pred_a = authority.verify_at(&tok_a, "main", 2_000).unwrap();
+        let pred_b = authority.verify_at(&tok_b, "main", 2_000).unwrap();
+        assert!(pred_a.predicates().same_graph_scope(pred_b.predicates()));
+        assert_eq!(
+            pred_a.predicates().authorization_scope_identity(),
+            pred_b.predicates().authorization_scope_identity()
+        );
+
+        let mut grant_rw = grant_b.clone();
+        grant_rw.rights = Rights::ReadWrite;
+        let tok_rw = authority.issue_at(&grant_rw, 1_000).unwrap();
+        let pred_rw = authority.verify_at(&tok_rw, "main", 2_000).unwrap();
+        assert_ne!(
+            pred_b.predicates().authorization_scope_identity(),
+            pred_rw.predicates().authorization_scope_identity()
+        );
     }
 }

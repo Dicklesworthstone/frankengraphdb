@@ -120,6 +120,7 @@ pub use aegis::{AegisReplicaCoordinator, SingleMemberPublisher};
 pub use backup::{BackupError, HistoryBackup};
 pub use beacon::{BeaconCheckpointReport, BeaconIndexConfig, BeaconIndexStatus};
 pub use buffered::{BufferedDefaultRead, BufferedReadConfig};
+pub use execute::{DurableDelivery, ServedDurableError, ServedDurableSubscription};
 pub use fgdb_protocol::http2::Http2Config;
 pub use fgdb_resource::{
     Admitted as AdmittedResources, ResourceAxis, ResourceCeiling, ResourceError, ResourceVector,
@@ -285,6 +286,9 @@ pub struct DatabaseConfig {
     /// Subscription registrations this database admits over the server's
     /// lifetime: a registration lives as long as the open database.
     pub max_subscriptions: usize,
+    /// Bounded replay retention and on-disk checkpoint ceiling for served
+    /// standing-query subscriptions.
+    pub subscription_retention: fgdb::DurableRetentionPolicy,
     /// Maximum consecutive retained commits combined into one subscription
     /// delta. One preserves atomic tick delivery. Larger values opt every
     /// subscription on this database into exact net-state catch-up: transient
@@ -331,6 +335,7 @@ impl DatabaseConfig {
             write_policy: GraphWriteProgramPolicy::new(query_policy, 100_000, 100_000, 100_000),
             max_statements: 64,
             max_subscriptions: 64,
+            subscription_retention: fgdb::DurableRetentionPolicy::default(),
             subscription_max_coalesced_ticks: NonZeroUsize::MIN,
             ordered_reads: None,
             buffered_reads: None,
@@ -548,6 +553,7 @@ pub(crate) struct Served {
     pub(crate) write_policy: GraphWriteProgramPolicy,
     pub(crate) max_statements: usize,
     pub(crate) max_subscriptions: usize,
+    pub(crate) subscription_retention: fgdb::DurableRetentionPolicy,
     pub(crate) subscription_max_coalesced_ticks: NonZeroUsize,
     pub(crate) subscriptions: Arc<AtomicUsize>,
     pub(crate) commits: Arc<commits::CommitSignal>,
@@ -792,6 +798,7 @@ impl Server {
                 write_policy: config.write_policy,
                 max_statements: config.max_statements,
                 max_subscriptions: config.max_subscriptions,
+                subscription_retention: config.subscription_retention,
                 subscription_max_coalesced_ticks: config.subscription_max_coalesced_ticks,
                 subscriptions,
                 commits,
@@ -821,6 +828,199 @@ impl Server {
         self.databases
             .get(name)
             .map(|database| database.db.status())
+    }
+
+    /// Register a durable standing-query subscription on `database` with a
+    /// verified Warden capability token. Persists an authenticated dual-slot
+    /// checkpoint on disk and returns the live subscription handle, pending
+    /// initial baseline delivery, and initial resume token.
+    pub async fn subscribe_durable(
+        &self,
+        cx: &Cx,
+        database: &str,
+        token: &CapabilityToken,
+        subscription_id: &str,
+        statement: &str,
+        parameters: &[(String, fgdb_protocol::body::WireValue)],
+    ) -> Result<
+        (
+            ServedDurableSubscription,
+            DurableDelivery,
+            fgdb::DurableResumeToken,
+        ),
+        ServedDurableError,
+    > {
+        let served = self
+            .databases
+            .get(database)
+            .ok_or_else(|| ServedDurableError::UnknownDatabase(database.to_owned()))?;
+        execute::subscribe_durable(
+            cx,
+            served,
+            database,
+            token,
+            subscription_id,
+            statement,
+            parameters,
+        )
+        .await
+    }
+
+    /// Resume a durable standing-query subscription from its authenticated
+    /// on-disk checkpoint and `resume_token`, replaying committed Chronicle
+    /// history since the last durable acknowledgement.
+    ///
+    /// Fails closed with [`ServedDurableError::ReplacementBaselineRequired`]
+    /// when continuity cannot be proven (stale/invalid token, compacted history,
+    /// changed authorization scope/grants/policy epoch, schema epoch change,
+    /// or corrupted checkpoint files).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_durable_subscription(
+        &self,
+        cx: &Cx,
+        database: &str,
+        token: &CapabilityToken,
+        subscription_id: &str,
+        statement: &str,
+        parameters: &[(String, fgdb_protocol::body::WireValue)],
+        resume_token: &fgdb::DurableResumeToken,
+    ) -> Result<ServedDurableSubscription, ServedDurableError> {
+        let served = self
+            .databases
+            .get(database)
+            .ok_or_else(|| ServedDurableError::UnknownDatabase(database.to_owned()))?;
+        execute::resume_durable(
+            cx,
+            served,
+            database,
+            token,
+            subscription_id,
+            statement,
+            parameters,
+            resume_token,
+        )
+        .await
+    }
+
+    /// Poll the next baseline or delta batch from a served durable subscription.
+    pub async fn poll_durable_subscription(
+        &self,
+        cx: &Cx,
+        token: &CapabilityToken,
+        subscription: &mut ServedDurableSubscription,
+    ) -> Result<Option<DurableDelivery>, ServedDurableError> {
+        let served = self
+            .databases
+            .get(subscription.database_name())
+            .ok_or_else(|| {
+                ServedDurableError::UnknownDatabase(subscription.database_name().to_owned())
+            })?;
+        execute::poll_durable(cx, served, token, subscription).await
+    }
+
+    /// Durably acknowledge a delivered batch to disk before advancing progress.
+    pub async fn acknowledge_durable_subscription(
+        &self,
+        cx: &Cx,
+        token: &CapabilityToken,
+        subscription: &mut ServedDurableSubscription,
+        receipt: &fgdb::SubscriptionReceipt,
+    ) -> Result<fgdb::DurableAckReceipt, ServedDurableError> {
+        let served = self
+            .databases
+            .get(subscription.database_name())
+            .ok_or_else(|| {
+                ServedDurableError::UnknownDatabase(subscription.database_name().to_owned())
+            })?;
+        execute::acknowledge_durable(cx, served, token, subscription, receipt).await
+    }
+
+    /// Explicitly reset a served durable subscription to a fresh replacement
+    /// baseline after retention eviction or circuit unavailability.
+    pub async fn reset_durable_subscription(
+        &self,
+        cx: &Cx,
+        token: &CapabilityToken,
+        subscription: &mut ServedDurableSubscription,
+    ) -> Result<(DurableDelivery, fgdb::DurableResumeToken), ServedDurableError> {
+        let served = self
+            .databases
+            .get(subscription.database_name())
+            .ok_or_else(|| {
+                ServedDurableError::UnknownDatabase(subscription.database_name().to_owned())
+            })?;
+        execute::reset_durable(cx, served, token, subscription).await
+    }
+
+    /// Inspect bounded retention and backpressure diagnostics for a served
+    /// durable subscription.
+    pub async fn durable_subscription_backpressure(
+        &self,
+        cx: &Cx,
+        token: &CapabilityToken,
+        subscription: &ServedDurableSubscription,
+    ) -> Result<fgdb::DurableBackpressureStatus, ServedDurableError> {
+        let served = self
+            .databases
+            .get(subscription.database_name())
+            .ok_or_else(|| {
+                ServedDurableError::UnknownDatabase(subscription.database_name().to_owned())
+            })?;
+        execute::backpressure_durable(cx, served, token, subscription).await
+    }
+
+    /// Trusted-host maintenance operation advancing a served database's durable
+    /// standing-query history retention floor.
+    pub async fn advance_standing_retention_floor(
+        &self,
+        cx: &Cx,
+        database: &str,
+        floor: fgdb_types::CommitSeq,
+    ) -> Result<fgdb_types::CommitSeq, ServedDurableError> {
+        let served = self
+            .databases
+            .get(database)
+            .ok_or_else(|| ServedDurableError::UnknownDatabase(database.to_owned()))?;
+        let _operation = served
+            .db
+            .enter()
+            .map_err(|_| ServedDurableError::Unavailable(served.db.status()))?;
+        let mut guard = served
+            .db
+            .write(cx)
+            .await
+            .map_err(|_| ServedDurableError::Unavailable(served.db.status()))?;
+        let contexts = PurposeContexts::narrow_runtime_root(cx);
+        guard
+            .advance_standing_retention_floor(&contexts.commit(), floor)
+            .await
+            .map_err(ServedDurableError::from)
+    }
+
+    /// Trusted-host diagnostic returning the two alternating on-disk checkpoint
+    /// slot paths for `subscription_id`.
+    pub async fn durable_standing_query_slot_paths(
+        &self,
+        cx: &Cx,
+        database: &str,
+        subscription_id: &str,
+    ) -> Result<[std::path::PathBuf; 2], ServedDurableError> {
+        let served = self
+            .databases
+            .get(database)
+            .ok_or_else(|| ServedDurableError::UnknownDatabase(database.to_owned()))?;
+        let _operation = served
+            .db
+            .enter()
+            .map_err(|_| ServedDurableError::Unavailable(served.db.status()))?;
+        let guard = served
+            .db
+            .read(cx)
+            .await
+            .map_err(|_| ServedDurableError::Unavailable(served.db.status()))?;
+        guard
+            .durable_standing_query_slot_paths(subscription_id)
+            .map_err(ServedDurableError::from)
     }
 
     /// Inspect configured retrieval-index freshness, checkpoint admission and

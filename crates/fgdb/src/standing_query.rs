@@ -1,14 +1,22 @@
-//! Database-owned session-local maintained queries.
+//! Database-owned maintained standing queries and durable subscriptions.
 //!
 //! Native GQL, recursive topology and analytics share one owner registry,
 //! commit hook, admission meter, failure fence and explicit rebuild lifecycle.
-//! Registrations are not durable subscriptions and do not survive reopening.
+//! Direct `register_standing*` registrations are session-local; crash-safe
+//! durable standing-query subscriptions with BLAKE3-authenticated dual-slot
+//! checkpoints and fail-closed resume live in [`durable`].
 
 mod aggregate;
 mod capability;
 mod closure;
 mod components;
 mod constant;
+pub mod durable;
+pub use durable::{
+    ContinuityRefusalReason, DurableAckReceipt, DurableBackpressureStatus, DurableResumeToken,
+    DurableRetentionPolicy, DurableSubscription, DurableSubscriptionConfig,
+    DurableSubscriptionError, ReplacementBaselineRequired,
+};
 mod filter;
 mod group;
 mod joins;
@@ -937,6 +945,17 @@ impl<V: Vfs + Clone> Database<V> {
         }
     }
 
+    pub(in crate::standing_query) fn physical_frontier_for_node(&self, index: usize) -> CommitSeq {
+        if let Some((_, scope)) = self.containing_capability_scope(index) {
+            scope.physical_frontier
+        } else if let Some(StandingQuery::CapabilityScope(scope)) = self.standing_queries.get(index)
+        {
+            scope.physical_frontier
+        } else {
+            self.snapshot.frontier
+        }
+    }
+
     /// Repair any kind of maintained result without changing its handle or
     /// definition. Both aggregate and recursive views rebuild from the same
     /// authoritative current snapshot, including after delta retirement. Preparation
@@ -1420,11 +1439,23 @@ pub(crate) fn publish(
     schema: &crate::schema_catalog::SchemaState,
     batch: &LogicalDeltaBatch,
 ) {
+    publish_range(queries, 0..queries.len(), cx, schema, batch);
+}
+
+/// Publish one committed batch into a contiguous slice of standing-query nodes
+/// while preserving absolute dependency indices into `queries`.
+pub(in crate::standing_query) fn publish_range(
+    queries: &mut [StandingQuery],
+    range: std::ops::Range<usize>,
+    cx: &CommitCx,
+    schema: &crate::schema_catalog::SchemaState,
+    batch: &LogicalDeltaBatch,
+) {
     let topology = schema.topology_compatibility(cx, batch);
-    let total_len = queries.len();
+    let end_limit = range.end.min(queries.len());
     let mut active_scope: Option<(usize, usize)> = None;
-    let mut index = 0;
-    while index < total_len {
+    let mut index = range.start.min(end_limit);
+    while index < end_limit {
         if let Some((scope_idx, members_end)) = active_scope
             && index >= members_end
         {
@@ -1442,7 +1473,7 @@ pub(crate) fn publish(
             continue;
         }
         if let StandingQuery::CapabilityScope(scope) = query {
-            let members_end = scope.members_end.min(total_len);
+            let members_end = scope.members_end.min(end_limit);
             if scope.failure.is_some() {
                 index = members_end.max(index + 1);
                 continue;
@@ -1541,7 +1572,9 @@ pub(crate) fn publish(
             StandingQuery::Window(query) => query.maintain(effective_batch, prior, &mut meter),
             StandingQuery::Group(query) => query.maintain(effective_batch, prior, &mut meter),
             StandingQuery::Constant(query) => query.maintain(effective_batch, &mut meter),
-            StandingQuery::Replay(query) => query.maintain(effective_batch, prior, &mut meter),
+            StandingQuery::Replay(query) => {
+                query.maintain(effective_batch, batch.commit_seq(), prior, &mut meter)
+            }
         };
         // A relational node reads no graph: its affected identities are the
         // ones its graph sources re-derived in this tick.

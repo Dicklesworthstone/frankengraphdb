@@ -55,6 +55,23 @@ impl PreparedNativeRead {
     where
         E: From<SubscriptionError>,
     {
+        self.subscribe_authorized_with_visible(database, cx, params, scope, None, setup, admit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::standing_query) fn subscribe_authorized_with_visible<V: Vfs + Clone, T, E>(
+        &self,
+        database: &mut Database<V>,
+        cx: &QueryCx,
+        params: &GqlParameters,
+        scope: &fgdb_warden::PlannerPredicates,
+        visible_frontier_override: Option<CommitSeq>,
+        setup: NativeSubscriptionSetup,
+        admit: impl FnOnce(&[String], &Arc<SubscriptionBatch>) -> Result<T, E>,
+    ) -> Result<(NativeSubscription, T), E>
+    where
+        E: From<SubscriptionError>,
+    {
         if scope.is_unrestricted_graph() {
             return self.subscribe_scoped(database, cx, params, setup, admit);
         }
@@ -76,10 +93,12 @@ impl PreparedNativeRead {
             self.subscription_footprint_authorized(cx, params, scope)
                 .map_err(SubscriptionError::from)?;
         }
-        let cap_state = crate::standing_query::capability::State::build(
+        let cap_state = crate::standing_query::capability::State::build_at(
             database,
             scope.clone(),
             setup.maintenance,
+            database.snapshot.frontier,
+            visible_frontier_override,
             &mut checkpoint,
         )
         .map_err(SubscriptionError::from)?;
@@ -196,6 +215,12 @@ impl NativeSubscription {
         self.ownership.as_ref().is_some_and(|ownership| {
             !ownership.released && !ownership.shared.load(Ordering::Acquire)
         })
+    }
+
+    pub(in crate::standing_query) fn ownership_range(&self) -> Option<Range<usize>> {
+        self.ownership
+            .as_ref()
+            .map(|ownership| ownership.range.clone())
     }
 
     /// Host-owned terminal cleanup after a request has ended or lost authority.

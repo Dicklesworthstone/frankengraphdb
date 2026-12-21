@@ -43,13 +43,14 @@ impl<V: Vfs + Clone> Database<V> {
         let StandingQuery::Replay(state) = self.admitted_standing_query(cx, replay)? else {
             return Err(StandingQueryError::Unsupported.into());
         };
+        let physical = state.physical_at(at).unwrap_or(at);
         let mut consumer = self.open_standing_subscription(cx, &state.source)?;
         let rows = self.standing_replay_snapshot(cx, replay, at, policy)?;
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
         consumer.replay = Some(replay.clone());
         // Fresh owner, serial zero, no ACK and no pending frame. Reuse the
         // existing publisher rather than minting a caller-selected ACK token.
-        let baseline = consumer.publish(at, rows)?;
+        let baseline = consumer.publish_with_physical(at, physical, rows)?;
         Ok((consumer, baseline))
     }
 }

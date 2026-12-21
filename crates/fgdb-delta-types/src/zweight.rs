@@ -215,6 +215,44 @@ impl ZWeight {
         self.checked_mul(&Self::from_i128(factor), limit)
     }
 
+    /// Canonical `(sign, limbs_le)` representation for lossless serialization.
+    ///
+    /// `sign` is `-1`, `0`, or `1`. Zero always yields an empty limb slice;
+    /// nonzero values yield little-endian base-`2^64` magnitude limbs with a
+    /// nonzero most-significant limb.
+    #[must_use]
+    pub fn canonical_sign_and_limbs(&self) -> (i8, Vec<u64>) {
+        let sign = self.signum();
+        let count = self.magnitude_limb_count();
+        let mut limbs = Vec::with_capacity(count);
+        for index in 0..count {
+            limbs.push(self.magnitude_limb(index));
+        }
+        (sign, limbs)
+    }
+
+    /// Reconstruct a canonical [`ZWeight`] from `(sign, limbs_le)` under `limit`.
+    ///
+    /// Rejects noncanonical signs, trailing zero limbs, zero with magnitude,
+    /// nonzero without magnitude, and limb counts above `limit`.
+    #[must_use]
+    pub fn from_canonical_sign_and_limbs(
+        sign: i8,
+        limbs_le: &[u64],
+        limit: LimbLimit,
+    ) -> Option<Self> {
+        let bigint_sign = match sign {
+            0 => fgdb_bigint::Sign::Zero,
+            1 => fgdb_bigint::Sign::Positive,
+            -1 => fgdb_bigint::Sign::Negative,
+            _ => return None,
+        };
+        let boxed = limbs_le.to_vec().into_boxed_slice();
+        BigInt::from_canonical_limbs(bigint_sign, boxed, limit)
+            .ok()
+            .map(Self::from_bigint)
+    }
+
     fn signum(&self) -> i8 {
         match &self.repr {
             Repr::Fast(value) => match value.cmp(&0) {
@@ -736,5 +774,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn canonical_sign_and_limbs_round_trips_inline_and_promoted_weights() {
+        let cases = [
+            ZWeight::ZERO,
+            ZWeight::ONE,
+            ZWeight::from_i128(-1),
+            ZWeight::from_i128(i128::MIN),
+            ZWeight::from_i128(i128::MAX),
+            promoted_positive_boundary(),
+            promoted_negative_boundary(),
+        ];
+        for weight in &cases {
+            let (sign, limbs) = weight.canonical_sign_and_limbs();
+            let decoded = ZWeight::from_canonical_sign_and_limbs(sign, &limbs, TEST_LIMIT).unwrap();
+            assert_eq!(&decoded, weight);
+            assert_canonical(&decoded);
+        }
+        assert!(ZWeight::from_canonical_sign_and_limbs(0, &[1], TEST_LIMIT).is_none());
+        assert!(ZWeight::from_canonical_sign_and_limbs(1, &[], TEST_LIMIT).is_none());
+        assert!(ZWeight::from_canonical_sign_and_limbs(1, &[1, 0], TEST_LIMIT).is_none());
+        assert!(ZWeight::from_canonical_sign_and_limbs(2, &[1], TEST_LIMIT).is_none());
     }
 }

@@ -32,6 +32,7 @@ impl Limits {
 pub struct StandingReplayBatch {
     from: CommitSeq,
     frontier: CommitSeq,
+    physical_frontier: CommitSeq,
     rows: Arc<ZSet<Vec<QueryValue>>>,
     units: usize,
 }
@@ -51,6 +52,13 @@ impl StandingReplayBatch {
     }
     pub fn frontier(&self) -> CommitSeq {
         self.frontier
+    }
+    /// Physical Chronicle commit sequence corresponding to this replay tick.
+    /// Equals [`Self::frontier`] for unrestricted queries; for capability-scoped
+    /// subscriptions (`FG-INV-20`), identifies the exact underlying physical commit
+    /// without exposing it as the visible frontier.
+    pub fn physical_frontier(&self) -> CommitSeq {
+        self.physical_frontier
     }
     pub fn rows(&self) -> &ZSet<Vec<QueryValue>> {
         &self.rows
@@ -74,18 +82,43 @@ pub struct StandingReplayWindow {
 
 struct History {
     baseline: CommitSeq,
+    baseline_physical: CommitSeq,
     frames: VecDeque<Arc<StandingReplayBatch>>,
     rows: usize,
     units: usize,
 }
 impl History {
+    #[cfg(test)]
     fn new(at: CommitSeq) -> Self {
+        Self::new_with_physical(at, at)
+    }
+    fn new_with_physical(at: CommitSeq, physical_at: CommitSeq) -> Self {
         Self {
             baseline: at,
+            baseline_physical: physical_at,
             frames: VecDeque::new(),
             rows: 0,
             units: 0,
         }
+    }
+    fn physical_at(&self, visible: CommitSeq) -> Option<CommitSeq> {
+        if visible == self.baseline && self.frames.is_empty() {
+            return Some(self.baseline_physical);
+        }
+        if let Some(first) = self.frames.front()
+            && visible == first.from
+        {
+            return Some(if visible == self.baseline {
+                self.baseline_physical
+            } else {
+                // Evicted prefix: exact physical cut precedes retained frames.
+                first.physical_frontier
+            });
+        }
+        self.frames
+            .iter()
+            .find(|frame| frame.frontier == visible)
+            .map(|frame| frame.physical_frontier)
     }
     fn frontier(&self) -> CommitSeq {
         self.frames
@@ -138,9 +171,21 @@ impl History {
         Ok(Some(frame))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prepare(
         &mut self,
         at: CommitSeq,
+        rows: ZSet<Vec<QueryValue>>,
+        limits: Limits,
+        meter: &mut Meter<'_>,
+    ) -> Result<Update<'_>, StandingQueryFailure> {
+        self.prepare_with_physical(at, at, rows, limits, meter)
+    }
+
+    fn prepare_with_physical(
+        &mut self,
+        at: CommitSeq,
+        physical_at: CommitSeq,
         rows: ZSet<Vec<QueryValue>>,
         limits: Limits,
         meter: &mut Meter<'_>,
@@ -222,6 +267,7 @@ impl History {
         let frame = Arc::new(StandingReplayBatch {
             from,
             frontier: at,
+            physical_frontier: physical_at,
             rows: Arc::new(rows),
             units,
         });
@@ -279,6 +325,7 @@ impl State {
     pub(super) fn maintain(
         &mut self,
         batch: &LogicalDeltaBatch,
+        physical_at: CommitSeq,
         sources: &[StandingQuery],
         meter: &mut Meter<'_>,
     ) -> Result<(), StandingQueryFailure> {
@@ -305,8 +352,14 @@ impl State {
         let rows = source.native_delta_for_replay(layout, meter)?;
         meter.stats.delta_rows =
             u64::try_from(rows.len()).map_err(|_| StandingQueryFailure::WorkBudget)?;
-        self.history.prepare(at, rows, self.limits, meter)?.commit();
+        self.history
+            .prepare_with_physical(at, physical_at, rows, self.limits, meter)?
+            .commit();
         Ok(())
+    }
+
+    pub(in crate::standing_query) fn physical_at(&self, visible: CommitSeq) -> Option<CommitSeq> {
+        self.history.physical_at(visible)
     }
 }
 
@@ -354,11 +407,12 @@ impl<V: Vfs + Clone> Database<V> {
     ) -> Result<State, StandingQueryError> {
         self.standing_native_columns(cx, source)?;
         let frontier = self.admitted_standing_query(cx, source)?.status().1;
+        let physical = self.physical_frontier_for_node(source.index);
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
         Ok(State {
             source: source.clone(),
             limits,
-            history: History::new(frontier),
+            history: History::new_with_physical(frontier, physical),
             policy,
             frontier,
             stats: StandingQueryStats::default(),

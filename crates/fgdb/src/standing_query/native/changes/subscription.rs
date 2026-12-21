@@ -21,6 +21,14 @@ pub struct SubscriptionReceipt {
     owner: Arc<()>,
     serial: u64,
 }
+impl SubscriptionReceipt {
+    pub(in crate::standing_query) fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub(in crate::standing_query) fn belongs_to(&self, owner: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.owner, owner)
+    }
+}
 
 /// A complete native BAG delivery. A snapshot REPLACES the consumer's bag;
 /// a delta is integrated exactly once into the acknowledged preceding bag.
@@ -32,6 +40,7 @@ pub struct SubscriptionBatch {
     receipt: SubscriptionReceipt,
     from: Option<CommitSeq>,
     frontier: CommitSeq,
+    physical_frontier: CommitSeq,
     rows: Arc<ZSet<Vec<QueryValue>>>,
 }
 impl core::fmt::Debug for SubscriptionBatch {
@@ -54,6 +63,13 @@ impl SubscriptionBatch {
     }
     pub fn frontier(&self) -> CommitSeq {
         self.frontier
+    }
+    /// Physical Chronicle commit sequence corresponding to this batch.
+    /// Equals [`Self::frontier`] for unrestricted queries; for capability-scoped
+    /// subscriptions (`FG-INV-20`), identifies the physical cut for durable
+    /// checkpointing without replacing the visible frontier.
+    pub fn physical_frontier(&self) -> CommitSeq {
+        self.physical_frontier
     }
     pub fn is_snapshot(&self) -> bool {
         self.from.is_none()
@@ -307,28 +323,45 @@ impl NativeSubscription {
             }
             cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
             return self
-                .publish_shared(frame.frontier(), frame.shared_rows())
+                .publish_shared_with_physical(
+                    frame.frontier(),
+                    frame.physical_frontier(),
+                    frame.shared_rows(),
+                )
                 .map(Some);
         }
+        let physical = database.physical_frontier_for_node(self.handle.index);
         let (frontier, rows) = match self.acknowledged {
             Some(from) => database.standing_native_delta(cx, &self.handle, from, policy)?,
             None => database.standing_native_bag(cx, &self.handle, policy)?,
         };
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
-        self.publish(frontier, rows).map(Some)
+        self.publish_shared_with_physical(frontier, physical, Arc::new(rows))
+            .map(Some)
     }
 
+    #[cfg(test)]
     fn publish(
         &mut self,
         frontier: CommitSeq,
         rows: ZSet<Vec<QueryValue>>,
     ) -> Result<Arc<SubscriptionBatch>, SubscriptionError> {
-        self.publish_shared(frontier, Arc::new(rows))
+        self.publish_shared_with_physical(frontier, frontier, Arc::new(rows))
     }
 
-    fn publish_shared(
+    fn publish_with_physical(
         &mut self,
         frontier: CommitSeq,
+        physical_frontier: CommitSeq,
+        rows: ZSet<Vec<QueryValue>>,
+    ) -> Result<Arc<SubscriptionBatch>, SubscriptionError> {
+        self.publish_shared_with_physical(frontier, physical_frontier, Arc::new(rows))
+    }
+
+    fn publish_shared_with_physical(
+        &mut self,
+        frontier: CommitSeq,
+        physical_frontier: CommitSeq,
         rows: Arc<ZSet<Vec<QueryValue>>>,
     ) -> Result<Arc<SubscriptionBatch>, SubscriptionError> {
         if self.closed {
@@ -348,11 +381,49 @@ impl NativeSubscription {
             },
             from: self.acknowledged,
             frontier,
+            physical_frontier,
             rows,
         });
         self.pending = Some(Arc::clone(&frame));
         self.serial = serial;
         Ok(frame)
+    }
+
+    pub(in crate::standing_query) fn owner_token(&self) -> &Arc<()> {
+        &self.owner
+    }
+
+    pub(in crate::standing_query) fn private_handle(&self) -> &StandingQueryHandle {
+        &self.handle
+    }
+
+    pub(in crate::standing_query) fn private_replay_handle(&self) -> Option<&StandingQueryHandle> {
+        self.replay.as_ref()
+    }
+
+    pub(in crate::standing_query) fn pending_batch(&self) -> Option<&Arc<SubscriptionBatch>> {
+        self.pending.as_ref()
+    }
+
+    pub(in crate::standing_query) fn restore_durable_cursor(
+        &mut self,
+        acknowledged: Option<CommitSeq>,
+        serial: u64,
+        pending_snapshot: Option<(CommitSeq, CommitSeq, ZSet<Vec<QueryValue>>)>,
+    ) -> Result<Option<Arc<SubscriptionBatch>>, SubscriptionError> {
+        if self.closed {
+            return Err(SubscriptionError::Closed);
+        }
+        self.acknowledged = acknowledged;
+        self.last_ack = None;
+        self.serial = serial;
+        self.pending = None;
+        match pending_snapshot {
+            Some((frontier, physical, rows)) => self
+                .publish_with_physical(frontier, physical, rows)
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Acknowledge only a frame issued to THIS subscription. Retrying the last

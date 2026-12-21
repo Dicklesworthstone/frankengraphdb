@@ -255,7 +255,11 @@ impl<V: Vfs + Clone> Database<V> {
         directory: impl AsRef<std::path::Path>,
         keys: &crate::DatabaseKeys,
         range: (Option<MarkerRef>, MarkerRef),
-        mut visit: impl FnMut(MarkerRef, &fgdb_delta_types::LogicalDeltaTemplate, &[u8]) -> Result<(), E>,
+        mut visit: impl FnMut(
+            MarkerRef,
+            &fgdb_delta_types::LogicalDeltaTemplate,
+            &[u8],
+        ) -> Result<(), E>,
     ) -> Result<Digest, E>
     where
         E: From<fgdb_chronicle::commit::verify::HistoryVerificationError> + From<RebuildError>,
@@ -269,10 +273,12 @@ impl<V: Vfs + Clone> Database<V> {
             range,
             crate::template_digest,
             |marker, bytes| {
-                let template = keys.decode_template(&bytes).map_err(|error| RebuildError::Decode {
-                    commit_seq: marker.commit_seq.0,
-                    error,
-                })?;
+                let template =
+                    keys.decode_template(&bytes)
+                        .map_err(|error| RebuildError::Decode {
+                            commit_seq: marker.commit_seq.0,
+                            error,
+                        })?;
                 visit(marker, &template, &bytes)
             },
         )
@@ -484,7 +490,7 @@ impl<V: Vfs + Clone> Database<V> {
         Ok(Some(batch))
     }
 
-    fn delta_replay_identity(&self) -> IdentityTuple {
+    pub(crate) fn delta_replay_identity(&self) -> IdentityTuple {
         // Reuse the root publication's sole identity construction, including
         // the current embedded DirectoryBound incarnation/visibility posture.
         // Generation, manifest and bootstrap bytes are not cursor identity.
@@ -501,6 +507,13 @@ impl<V: Vfs + Clone> Database<V> {
             return Err(DeltaReplayError::InvalidRange { after, through });
         }
         self.snapshot.check_frontier(through)?;
+        if after < self.delta_retention_floor {
+            return Err(DeltaReplayError::Read(ReadError::DeltaCursorRetired {
+                asked: after,
+                retained_after: self.delta_retention_floor,
+                frontier: self.snapshot.frontier,
+            }));
+        }
         let index = &self.snapshot.delta_index;
         if index.retained_after_commit_seq() != self.delta_materialized_after {
             // Same distinction as ensure_delta_window: an omitted checkpoint

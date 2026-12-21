@@ -19,6 +19,9 @@ const LIMBS: LimbLimit = LimbLimit::new(4);
 type Coalesced = Option<(CommitSeq, ZSet<Vec<QueryValue>>)>;
 type Entry<'a> = (&'a Vec<QueryValue>, &'a ZWeight);
 
+pub(in crate::standing_query) type CoalescedWithPhysical =
+    Option<(CommitSeq, CommitSeq, ZSet<Vec<QueryValue>>)>;
+
 impl<V: Vfs + Clone> Database<V> {
     /// Read the exact NET change for up to `max_ticks` retained commits after
     /// `after`. The returned frontier is the end of that complete prefix, not
@@ -73,6 +76,38 @@ impl<V: Vfs + Clone> Database<V> {
                 checkpoint: &mut checkpoint,
             };
             state.history.coalesce(after, max_ticks, &mut meter)
+        })
+    }
+
+    pub(in crate::standing_query) fn standing_replay_coalesced_with_physical(
+        &self,
+        cx: &QueryCx,
+        replay: &StandingQueryHandle,
+        after: CommitSeq,
+        max_ticks: NonZeroUsize,
+        policy: GqlQueryPolicy,
+    ) -> Result<CoalescedWithPhysical, StandingQueryError> {
+        let StandingQuery::Replay(state) = self.admitted_standing_query(cx, replay)? else {
+            return Err(StandingQueryError::Unsupported);
+        };
+        if state.history.frontier() != state.frontier {
+            return Err(StandingQueryError::Delivery(
+                StandingQueryFailure::InvalidDelta,
+            ));
+        }
+        cx.with_restriction(|| {
+            let mut checkpoint = || {
+                cx.checkpoint()
+                    .map_err(|_| StandingQueryFailure::Interrupted)
+            };
+            let mut meter = Meter {
+                policy,
+                stats: StandingQueryStats::default(),
+                checkpoint: &mut checkpoint,
+            };
+            state
+                .history
+                .coalesce_with_physical(after, max_ticks, &mut meter)
         })
     }
 
@@ -140,11 +175,26 @@ impl History {
         max_ticks: NonZeroUsize,
         meter: &mut Meter<'_>,
     ) -> Result<Coalesced, StandingQueryError> {
+        Ok(self
+            .coalesce_with_physical(after, max_ticks, meter)?
+            .map(|(frontier, _, rows)| (frontier, rows)))
+    }
+
+    fn coalesce_with_physical(
+        &self,
+        after: CommitSeq,
+        max_ticks: NonZeroUsize,
+        meter: &mut Meter<'_>,
+    ) -> Result<CoalescedWithPhysical, StandingQueryError> {
         let Some((frontier, range)) = self.select_range(after, max_ticks, meter)? else {
             return Ok(None);
         };
+        let physical = self
+            .frames
+            .get(range.end - 1)
+            .map_or(frontier, |frame| frame.physical_frontier);
         let rows = self.collect_range(range, false, meter)?;
-        Ok(Some((frontier, rows)))
+        Ok(Some((frontier, physical, rows)))
     }
 
     fn difference(

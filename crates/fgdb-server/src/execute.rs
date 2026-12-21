@@ -29,7 +29,11 @@ pub(crate) use prepared::{prepare_read, read_prepared, read_prepared_session, ru
 pub(crate) use read_batch::{
     ReadBatchAnswer, read_batch, read_prepared_batch, read_statement_batch,
 };
-pub(crate) use subscription::{poll, subscribe};
+pub use subscription::{DurableDelivery, ServedDurableError, ServedDurableSubscription};
+pub(crate) use subscription::{
+    acknowledge_durable, backpressure_durable, poll, poll_durable, reset_durable, resume_durable,
+    subscribe, subscribe_durable,
+};
 pub(crate) use transaction::{NativeReadTransaction, NativeWriteTransaction};
 
 use crate::recovery::{Generation, Unavailable};
@@ -595,7 +599,8 @@ async fn read_inner(
     authorize_read(db, token)?;
     let contexts = PurposeContexts::narrow_runtime_root(cx);
     let query = crate::query_cx(&contexts);
-    let parameters = db.parameters(&statement.parameters)
+    let parameters = db
+        .parameters(&statement.parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
     if db.db.fixed_buffered().is_some() {
         return buffered::collect(cx, db, token, None, &statement.statement, &parameters).await;

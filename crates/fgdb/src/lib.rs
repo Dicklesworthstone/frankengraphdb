@@ -176,7 +176,10 @@ pub use fgdb_delta_types::zset::components::kcore::CoreProjection;
 pub use scrub::CapsuleRecoveryError;
 pub use scrub::{LostCapsule, ScrubCrashPoint, ScrubSummary};
 pub use standing_query::{
-    NativeSubscription, NativeSubscriptionSetup, StandingNativeCursor, StandingNativeDeltaCursor,
+    ContinuityRefusalReason, DurableAckReceipt, DurableBackpressureStatus, DurableResumeToken,
+    DurableRetentionPolicy, DurableSubscription, DurableSubscriptionConfig,
+    DurableSubscriptionError, NativeSubscription, NativeSubscriptionSetup,
+    ReplacementBaselineRequired, StandingNativeCursor, StandingNativeDeltaCursor,
     StandingQueryError, StandingQueryFailure, StandingQueryHandle, StandingQueryStats,
     StandingQueryView, StandingReplayBatch, StandingReplayWindow, SubscribeError,
     SubscriptionBatch, SubscriptionError, SubscriptionReceipt,
@@ -2981,6 +2984,9 @@ pub struct Database<V: Vfs = UnixVfs> {
     /// Prefix omitted by checkpoint open, distinct from a subsequently retired
     /// window. Only explicit authenticated reconstruction can lower this cut.
     delta_materialized_after: CommitSeq,
+    /// Explicit monotonic retention floor for committed delta history.
+    /// Any delta/standing-query replay strictly below this floor is refused.
+    delta_retention_floor: CommitSeq,
     /// Exact native preparation state retained before the first mutation of a
     /// lazy-open writer. Historical staging at or above that cut can replay the
     /// loaded suffix without reading the omitted origin prefix. Captured only
@@ -3827,6 +3833,7 @@ impl<V: Vfs + Clone> Database<V> {
             next_txn_obligation: 0,
             identity_allocation: Arc::new(std::sync::Mutex::new(identity_allocation)),
             delta_materialized_after,
+            delta_retention_floor: CommitSeq::ORIGIN,
             preparation_anchor: None,
             handle_owner: Arc::new(()),
             standing_queries: Vec::new(),
@@ -5979,6 +5986,43 @@ impl<V: Vfs + Clone> Database<V> {
     pub fn frontier(&self) -> Result<CommitSeq, ReadError> {
         self.ensure_readable()?;
         Ok(self.snapshot.frontier)
+    }
+
+    /// The current durable schema catalog epoch of this healthy database handle.
+    pub fn schema_epoch(&self) -> Result<fgdb_delta_types::SchemaEpoch, ReadError> {
+        self.ensure_readable()?;
+        Ok(self.snapshot.schema.catalog.epoch())
+    }
+
+    /// Explicitly retire committed delta history through `through`.
+    ///
+    /// Monotonically advances the in-memory delta retention floor and retires
+    /// any retained prefix up to `through` so delta replay and standing-query
+    /// resume below `through` fail closed with retirement/compaction refusals.
+    pub fn retire_delta_history(&mut self, through: CommitSeq) -> Result<CommitSeq, ReadError> {
+        self.ensure_readable()?;
+        self.snapshot.check_frontier(through)?;
+        if through > self.delta_retention_floor {
+            self.delta_retention_floor = through;
+        }
+        let retained = self.snapshot.delta_index.retained_after_commit_seq();
+        if through > retained {
+            Arc::make_mut(&mut self.snapshot)
+                .delta_index
+                .retire_prefix(through)
+                .map_err(read_error_from_index)?;
+        }
+        Ok(self.delta_retention_floor)
+    }
+
+    pub(crate) fn effective_delta_retention_floor(&self) -> CommitSeq {
+        let index_floor = self.snapshot.delta_index.retained_after_commit_seq();
+        let explicit_index_floor = if index_floor != self.delta_materialized_after {
+            index_floor
+        } else {
+            CommitSeq::ORIGIN
+        };
+        self.delta_retention_floor.max(explicit_index_floor)
     }
 
     /// The keyed permutation this database issues vertex identities from

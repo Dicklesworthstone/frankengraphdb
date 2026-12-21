@@ -32,6 +32,14 @@ use fgdb_warden::{PlannerPredicates, QueryLimits};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod durable;
+pub use durable::{DurableDelivery, ServedDurableError, ServedDurableSubscription};
+pub(crate) use durable::{
+    acknowledge_durable, backpressure_durable, poll_durable, reset_durable, resume_durable,
+    subscribe_durable,
+};
+
+#[cfg(test)]
 const REPLAY_RETENTION: [usize; 3] = [1024, 100_000, 1 << 22];
 
 pub(crate) struct Subscription {
@@ -310,6 +318,7 @@ struct Reservation {
     nodes: u64,
 }
 
+#[cfg(test)]
 fn reserve(
     policy: GqlQueryPolicy,
     limits: QueryLimits,
@@ -317,6 +326,26 @@ fn reserve(
     remaining_scratch: u64,
     nodes: u64,
     source_width: u64,
+) -> Result<Reservation, Refusal> {
+    reserve_with_retention(
+        policy,
+        limits,
+        remaining_work,
+        remaining_scratch,
+        nodes,
+        source_width,
+        REPLAY_RETENTION,
+    )
+}
+
+fn reserve_with_retention(
+    policy: GqlQueryPolicy,
+    limits: QueryLimits,
+    remaining_work: u64,
+    remaining_scratch: u64,
+    nodes: u64,
+    source_width: u64,
+    retention: [usize; 3],
 ) -> Result<Reservation, Refusal> {
     if nodes == 0 {
         return Err(budget());
@@ -370,7 +399,7 @@ fn reserve(
         setup: NativeSubscriptionSetup {
             maintenance,
             delivery,
-            retention: REPLAY_RETENTION,
+            retention,
         },
         wire_work: share,
         wire_scratch: scratch,
@@ -425,7 +454,8 @@ pub(crate) async fn subscribe(
     let mut guard = db.db.write(cx).await.map_err(Refusal::from)?;
     let generation = guard.generation();
     permit.checkpoint_at(unix_millis()).map_err(authorization)?;
-    let parameters = db.parameters(&statement.parameters)
+    let parameters = db
+        .parameters(&statement.parameters)
         .map_err(|error| Refusal::new(ErrorCode::Statement, error.to_string()))?;
     // Registration binds one instant into the maintained circuit. Tick replay
     // and later polling never consult a moving host calendar.
@@ -460,13 +490,14 @@ pub(crate) async fn subscribe(
     let (nodes, source_width) = prepared
         .subscription_footprint_authorized(&query, parameters, &scope)
         .map_err(native_refusal)?;
-    let reservation = reserve(
+    let reservation = reserve_with_retention(
         db.query_policy,
         limits,
         preparation.remaining,
         preparation.scratch,
         nodes,
         source_width,
+        db.subscription_retention.as_replay_limits(),
     )?;
     permit
         .charge_nodes_at(unix_millis(), reservation.nodes)

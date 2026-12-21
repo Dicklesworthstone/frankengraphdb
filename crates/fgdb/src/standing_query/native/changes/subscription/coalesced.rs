@@ -56,8 +56,8 @@ impl NativeSubscription {
         self.serial
             .checked_add(1)
             .ok_or(SubscriptionError::ReceiptExhausted)?;
-        let (frontier, rows) = database
-            .standing_replay_coalesced(cx, replay, from, max_ticks, policy)?
+        let (frontier, physical_frontier, rows) = database
+            .standing_replay_coalesced_with_physical(cx, replay, from, max_ticks, policy)?
             .ok_or(StandingQueryError::Delivery(
                 StandingQueryFailure::InvalidDelta,
             ))?;
@@ -70,7 +70,8 @@ impl NativeSubscription {
         // No consumer mutation precedes this final checkpoint. The existing
         // publication owns the complete bag and mints one monotone receipt.
         cx.checkpoint().map_err(StandingQueryError::Interrupted)?;
-        self.publish(frontier, rows).map(Some)
+        self.publish_with_physical(frontier, physical_frontier, rows)
+            .map(Some)
     }
 }
 

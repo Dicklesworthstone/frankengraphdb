@@ -81,9 +81,29 @@ impl State {
         policy: GqlQueryPolicy,
         checkpoint: &mut dyn FnMut() -> Result<(), StandingQueryFailure>,
     ) -> Result<Self, StandingQueryError> {
+        Self::build_at(
+            database,
+            scope,
+            policy,
+            database.snapshot.frontier,
+            None,
+            checkpoint,
+        )
+    }
+
+    pub(in crate::standing_query) fn build_at<V: Vfs + Clone>(
+        database: &Database<V>,
+        scope: PlannerPredicates,
+        policy: GqlQueryPolicy,
+        as_of: CommitSeq,
+        visible_frontier_override: Option<CommitSeq>,
+        checkpoint: &mut dyn FnMut() -> Result<(), StandingQueryFailure>,
+    ) -> Result<Self, StandingQueryError> {
         checkpoint().map_err(StandingQueryError::Maintenance)?;
-        let raw_vertices = database.vertices().map_err(StandingQueryError::Read)?;
-        let raw_edges = database.edges().map_err(StandingQueryError::Read)?;
+        let raw_vertices = database
+            .vertices_at(as_of)
+            .map_err(StandingQueryError::Read)?;
+        let raw_edges = database.edges_at(as_of).map_err(StandingQueryError::Read)?;
 
         let mut vertices = BTreeMap::new();
         for row in raw_vertices {
@@ -141,12 +161,13 @@ impl State {
         let has_visible = vertices
             .values()
             .any(|vertex| scope.allows_vertex_set(&vertex.all_labels));
-        let visible_frontier = CommitSeq(u64::from(has_visible));
+        let visible_frontier =
+            visible_frontier_override.unwrap_or_else(|| CommitSeq(u64::from(has_visible)));
 
         Ok(Self {
             scope,
             policy,
-            physical_frontier: database.snapshot.frontier,
+            physical_frontier: as_of,
             visible_frontier,
             members_end: usize::MAX,
             stats: StandingQueryStats::default(),
