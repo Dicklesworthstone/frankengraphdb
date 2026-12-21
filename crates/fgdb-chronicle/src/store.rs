@@ -393,6 +393,17 @@ impl<V: Vfs> RootStore<V> {
         }
     }
 
+    /// Read `manifest.root` read-only and check whether its failure to yield a
+    /// credible slot is due to an authenticated incompatible `format_major`
+    /// rather than corruption. Writes nothing.
+    pub async fn detect_unsupported_format_major(
+        &self,
+        cx: &impl StorageReadCx,
+    ) -> Result<Option<(u16, u16)>, StoreError> {
+        let bytes = self.read_file(cx).await?;
+        Ok(crate::root::detect_unsupported_format_major(&bytes))
+    }
+
     /// PUBLISH. Write `next` into the slot that is not currently selected,
     /// then fsync.
     ///

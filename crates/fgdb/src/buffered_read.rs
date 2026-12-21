@@ -841,12 +841,8 @@ impl<V: Vfs + Clone> Database<V> {
         // without repairing a torn tail, and the store is opened only to read.
         // A lagging root refuses below, so nothing here ever needs to heal.
         let probe = RootStore::with_vfs(vfs.clone(), path);
-        let slot = match probe.current(cx).await {
-            Ok(slot) => slot,
-            Err(SlotStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(BufferedOpenError::RecoveryRequired);
-            }
-            Err(error) => return Err(OpenError::Slot(error).into()),
+        let Some(slot) = crate::read_current_root_slot(cx, &probe, path).await? else {
+            return Err(BufferedOpenError::RecoveryRequired);
         };
         validate_plain_slot(&slot, &keys, path)?;
         let manifest = ManifestVersion(ObjectId(slot.root_manifest_oid));

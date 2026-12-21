@@ -1,0 +1,21 @@
+# Standalone downstream consumer workspace qualifying `fgdb` strictly via
+# public APIs (`Dicklesworthstone/frankengraphdb#8`).
+
+[workspace]
+
+[package]
+name = "audit08-system-graph-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3", version = "=0.7.0", default-features = false }
+fgdb = { path = "../../../crates/fgdb" }
+fgdb-beacon = { path = "../../../crates/fgdb-beacon" }
+fgdb-chronicle = { path = "../../../crates/fgdb-chronicle" }
+fgdb-crypto = { path = "../../../crates/fgdb-crypto" }
+fgdb-delta-types = { path = "../../../crates/fgdb-delta-types" }
+fgdb-gql = { path = "../../../crates/fgdb-gql" }
+fgdb-strata = { path = "../../../crates/fgdb-strata" }
+fgdb-types = { path = "../../../crates/fgdb-types" }

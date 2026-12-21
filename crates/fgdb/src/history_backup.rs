@@ -289,6 +289,7 @@ fn source_open_requires_recovery(error: &OpenError) -> bool {
         | OpenError::SlotUnrecoverable { .. } => true,
         OpenError::AlreadyADatabase { .. }
         | OpenError::SlotGenerationExhausted(_)
+        | OpenError::UnsupportedStorageFormat { .. }
         | OpenError::UnsupportedManifestFormat { .. }
         | OpenError::NotEmpty { .. }
         | OpenError::InjectedCreateCrash(_) => false,

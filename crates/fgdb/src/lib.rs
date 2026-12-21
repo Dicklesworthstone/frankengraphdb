@@ -306,6 +306,48 @@ pub(crate) type SendFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + S
 pub use fgdb_chronicle::commit::CrashPoint;
 pub use fgdb_strata::store::BlockStoreCrashPoint;
 
+/// Explicit version descriptor for the embedded library and its durable on-disk
+/// storage formats.
+///
+/// Downstream consumers can inspect [`SUPPORTED_STORAGE_FORMAT`] and
+/// [`Database::storage_format_version`] to record and verify compatibility
+/// against the opened database's root-slot major/minor version and the crate's
+/// active capsule, manifest, partition-root, catalog, and durable standing-query
+/// formats. Major-version mismatches fail closed at open time with
+/// [`OpenError::UnsupportedStorageFormat`] or
+/// [`OpenError::UnsupportedManifestFormat`] without modifying on-disk files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageFormatVersion {
+    /// Crate semver string of `fgdb` (from `CARGO_PKG_VERSION`).
+    pub library_version: &'static str,
+    /// `manifest.root` dual-slot major format version (breaking compatibility boundary).
+    pub root_major: u16,
+    /// `manifest.root` dual-slot minor format version (additive minor compatibility).
+    pub root_minor: u16,
+    /// Chronicle committed-effect capsule container format version.
+    pub capsule_format: u16,
+    /// Latest Strata manifest format version supported by this build.
+    pub manifest_format: u16,
+    /// Latest Strata partition-root format version supported by this build.
+    pub partition_root_format: u16,
+    /// Strata symbol-catalog object format version.
+    pub catalog_format: u16,
+    /// Durable standing-query dual-slot checkpoint format version.
+    pub durable_standing_query_format: u16,
+}
+
+/// The active storage format version written and supported by this build of `fgdb`.
+pub const SUPPORTED_STORAGE_FORMAT: StorageFormatVersion = StorageFormatVersion {
+    library_version: env!("CARGO_PKG_VERSION"),
+    root_major: fgdb_chronicle::ROOT_FORMAT_MAJOR,
+    root_minor: fgdb_chronicle::ROOT_FORMAT_MINOR,
+    capsule_format: fgdb_chronicle::CAPSULE_FORMAT_V1,
+    manifest_format: fgdb_strata::manifest::MANIFEST_FORMAT_V5,
+    partition_root_format: fgdb_strata::root::runs::ROOT_FORMAT_V8,
+    catalog_format: fgdb_strata::catalog::CATALOG_FORMAT_V1,
+    durable_standing_query_format: 1,
+};
+
 /// The runtime the `fgdb` CLI and benchmarks run a database under: asupersync's
 /// default runtime plus a blocking pool for filesystem I/O.
 ///
@@ -646,6 +688,18 @@ pub enum OpenError {
     SlotDisagreesWithStream {
         path: PathBuf,
         slot_manifest: ObjectId,
+    },
+    /// `manifest.root` carries an authenticated tear-checked root slot whose
+    /// `format_major` this build does not support (for example, a database
+    /// written by a newer major storage format that requires an upgraded binary
+    /// or explicit migration). Refused before reading partition objects and
+    /// with zero bytes written to disk.
+    UnsupportedStorageFormat {
+        path: PathBuf,
+        found_major: u16,
+        found_minor: u16,
+        supported_major: u16,
+        supported_minor: u16,
     },
     /// The root slot names a manifest in a format this build does not read:
     /// a newer binary wrote the database. Refused by name when the manifest
@@ -1102,6 +1156,19 @@ impl core::fmt::Display for OpenError {
             Self::SlotUnrecoverable { path, detail } => write!(
                 f,
                 "the root file in {} selected no credible slot: {detail}",
+                path.display()
+            ),
+            Self::UnsupportedStorageFormat {
+                path,
+                found_major,
+                found_minor,
+                supported_major,
+                supported_minor,
+            } => write!(
+                f,
+                "the root file in {} uses unsupported storage format v{found_major}.{found_minor} \
+                 (this build supports v{supported_major}.{supported_minor}); an upgraded binary \
+                 or explicit migration is required",
                 path.display()
             ),
             Self::UnsupportedManifestFormat {
@@ -2958,6 +3025,10 @@ pub struct Database<V: Vfs = UnixVfs> {
     slot_store: RootStore<V>,
     /// The generation the NEXT slot publication will carry; monotone.
     slot_generation: u64,
+    /// On-disk `manifest.root` `(format_major, format_minor)` observed when
+    /// opening this handle, updated to `(ROOT_FORMAT_MAJOR, ROOT_FORMAT_MINOR)`
+    /// whenever this build publishes a new slot.
+    slot_format: (u16, u16),
     keys: DatabaseKeys,
     snapshot: Arc<Snapshot>,
     /// Admitted membership of the published root, aligned with the snapshot's
@@ -3694,7 +3765,7 @@ impl<V: Vfs + Clone> Database<V> {
         //   - anything else: not this database's lawful slot; refuse.
         let slot_store = RootStore::with_vfs(vfs.clone(), path);
         let manifest_len = manifest_bytes_len(&snapshot)?;
-        let slot_generation = match slot_store.recover(cx).await {
+        let (slot_generation, slot_format) = match slot_store.recover(cx).await {
             Err(SlotStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 ensure_slot_target_resolves(cx, &store, &snapshot, path).await?;
                 let slot = spine_slot(&keys, 1, snapshot.manifest, manifest_len);
@@ -3702,14 +3773,20 @@ impl<V: Vfs + Clone> Database<V> {
                     .create(cx, &slot)
                     .await
                     .map_err(OpenError::Slot)?;
-                1
+                (
+                    1,
+                    (
+                        fgdb_chronicle::ROOT_FORMAT_MAJOR,
+                        fgdb_chronicle::ROOT_FORMAT_MINOR,
+                    ),
+                )
             }
             Err(error) => return Err(OpenError::Slot(error)),
             Ok(RootSelection::Selected { slot, .. })
             | Ok(RootSelection::IdenticalPair { slot }) => {
                 validate_plain_slot(&slot, &keys, path)?;
                 if slot.root_manifest_oid == snapshot.manifest.0.0 {
-                    slot.slot_generation
+                    (slot.slot_generation, (slot.format_major, slot.format_minor))
                 } else {
                     let stale = ManifestVersion(ObjectId(slot.root_manifest_oid));
                     let resolvable = match store.resolve_manifest(cx, stale).await {
@@ -3756,7 +3833,13 @@ impl<V: Vfs + Clone> Database<V> {
                         .publish_evidenced(cx, &next)
                         .await
                         .map_err(OpenError::Slot)?;
-                    healed
+                    (
+                        healed,
+                        (
+                            fgdb_chronicle::ROOT_FORMAT_MAJOR,
+                            fgdb_chronicle::ROOT_FORMAT_MINOR,
+                        ),
+                    )
                 }
             }
             Ok(selection) => {
@@ -3818,6 +3901,7 @@ impl<V: Vfs + Clone> Database<V> {
             store,
             slot_store,
             slot_generation,
+            slot_format,
             keys,
             state: DatabaseState::Healthy { published_frontier },
             snapshot: Arc::new(snapshot),
@@ -3842,6 +3926,24 @@ impl<V: Vfs + Clone> Database<V> {
             statement_clock: None,
             read_meter: Arc::new(read_meter::ReadMeter::new()),
         })
+    }
+
+    /// The active storage format version written and supported by this build of
+    /// `fgdb`.
+    #[must_use]
+    pub const fn supported_storage_format() -> StorageFormatVersion {
+        SUPPORTED_STORAGE_FORMAT
+    }
+
+    /// The storage format version of this opened database handle, reporting the
+    /// actual on-disk `manifest.root` major/minor version currently active.
+    #[must_use]
+    pub const fn storage_format_version(&self) -> StorageFormatVersion {
+        StorageFormatVersion {
+            root_major: self.slot_format.0,
+            root_minor: self.slot_format.1,
+            ..SUPPORTED_STORAGE_FORMAT
+        }
     }
 
     /// The handle's truthfulness state. This is diagnostic state, not a
@@ -5488,6 +5590,10 @@ impl<V: Vfs + Clone> Database<V> {
                 source: Box::new(RebuildError::Slot(error)),
             })?;
         self.slot_generation = next_generation;
+        self.slot_format = (
+            fgdb_chronicle::ROOT_FORMAT_MAJOR,
+            fgdb_chronicle::ROOT_FORMAT_MINOR,
+        );
 
         // There are no further awaits before the graph/delta generation swap.
         // Only now may make_mut dissociate a weak view, or copy metadata for a
@@ -6354,6 +6460,10 @@ impl<V: Vfs + Clone> Database<V> {
             .await
             .map_err(RebuildError::Slot)?;
         self.slot_generation = next_generation;
+        self.slot_format = (
+            fgdb_chronicle::ROOT_FORMAT_MAJOR,
+            fgdb_chronicle::ROOT_FORMAT_MINOR,
+        );
         self.heads.versions = versions;
         self.snapshot = Arc::new(snapshot);
         self.published_root = published_root;
@@ -7121,6 +7231,32 @@ async fn require_repair_checkpoint<V: Vfs>(
 
 /// Authenticate the selected opener before reading or repairing its storage.
 /// Callers hold Chronicle's writer lease throughout this check and admission.
+pub(crate) async fn read_current_root_slot<V: Vfs>(
+    cx: &CommitCx,
+    probe: &RootStore<V>,
+    path: &Path,
+) -> Result<Option<fgdb_chronicle::RootSlot>, OpenError> {
+    match probe.current(cx).await {
+        Ok(slot) => Ok(Some(slot)),
+        Err(SlotStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(SlotStoreError::NoCredibleRoot) => {
+            if let Ok(Some((found_major, found_minor))) =
+                probe.detect_unsupported_format_major(cx).await
+            {
+                return Err(OpenError::UnsupportedStorageFormat {
+                    path: path.to_path_buf(),
+                    found_major,
+                    found_minor,
+                    supported_major: fgdb_chronicle::ROOT_FORMAT_MAJOR,
+                    supported_minor: fgdb_chronicle::ROOT_FORMAT_MINOR,
+                });
+            }
+            Err(OpenError::Slot(SlotStoreError::NoCredibleRoot))
+        }
+        Err(error) => Err(OpenError::Slot(error)),
+    }
+}
+
 async fn authenticated_root_store<V: Vfs + Clone>(
     cx: &CommitCx,
     vfs: &V,
@@ -7128,10 +7264,8 @@ async fn authenticated_root_store<V: Vfs + Clone>(
     keys: &DatabaseKeys,
 ) -> Result<RootStore<V>, OpenError> {
     let probe = RootStore::with_vfs(vfs.clone(), path);
-    match probe.current(cx).await {
-        Ok(slot) => validate_plain_slot(&slot, keys, path)?,
-        Err(SlotStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(OpenError::Slot(error)),
+    if let Some(slot) = read_current_root_slot(cx, &probe, path).await? {
+        validate_plain_slot(&slot, keys, path)?;
     }
     Ok(probe)
 }
@@ -7314,12 +7448,8 @@ async fn read_slot_with_source_limits<V: Vfs>(
     )>,
     OpenError,
 > {
-    let slot = match probe.current(cx).await {
-        Ok(slot) => slot,
-        Err(SlotStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(OpenError::Slot(error)),
+    let Some(slot) = read_current_root_slot(cx, probe, path).await? else {
+        return Ok(None);
     };
     validate_plain_slot(&slot, keys, path)?;
     let claimed = ManifestVersion(ObjectId(slot.root_manifest_oid));

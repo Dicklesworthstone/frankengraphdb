@@ -2331,6 +2331,7 @@ fn open_failure(error: fgdb::OpenError) -> Failure {
         | E::ForeignSlot { .. }
         | E::WrongDek { .. }
         | E::SlotDisagreesWithStream { .. }
+        | E::UnsupportedStorageFormat { .. }
         | E::UnsupportedManifestFormat { .. }
         | E::SlotUnrecoverable { .. }
         | E::NotEmpty { .. } => Failure::open(error),

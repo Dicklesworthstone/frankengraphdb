@@ -480,6 +480,46 @@ pub fn select_root(file_bytes: &[u8]) -> RootSelection {
     }
 }
 
+/// Inspect a `manifest.root` image when `select_root` found no credible slot:
+/// if at least one 4096-byte slot carries valid `ROOT_MAGIC` and a valid tear
+/// checksum, but declares a `format_major != ROOT_FORMAT_MAJOR` (for example,
+/// written by a newer storage-format major version requiring migration or an
+/// upgraded binary), return the highest incompatible `(format_major, format_minor)`.
+///
+/// Returns `None` if the file length is malformed, if any slot is already a
+/// valid `ROOT_FORMAT_MAJOR` slot, or if no slot passes magic + tear-checksum
+/// verification (which indicates corruption rather than a version mismatch).
+pub fn detect_unsupported_format_major(file_bytes: &[u8]) -> Option<(u16, u16)> {
+    if file_bytes.len() != ROOT_FILE_LEN {
+        return None;
+    }
+    let mut unsupported: Option<(u16, u16)> = None;
+    for offset in [SLOT_A_OFFSET, SLOT_B_OFFSET] {
+        let Some(slot) = file_bytes.get(offset..offset + SLOT_LEN) else {
+            continue;
+        };
+        if RootSlot::parse(slot).is_ok() {
+            return None;
+        }
+        if slot.get(..4) != Some(&ROOT_MAGIC) {
+            continue;
+        }
+        let expected = tear_checksum(&slot[..CHECKSUM_OFFSET]);
+        if slot.get(CHECKSUM_OFFSET..) != Some(&expected.0) {
+            continue;
+        }
+        let found_major = u16::from_be_bytes([slot[4], slot[5]]);
+        let found_minor = u16::from_be_bytes([slot[6], slot[7]]);
+        if found_major != ROOT_FORMAT_MAJOR {
+            unsupported = match unsupported {
+                Some(prev) if prev >= (found_major, found_minor) => Some(prev),
+                _ => Some((found_major, found_minor)),
+            };
+        }
+    }
+    unsupported
+}
+
 /// A minimal big-endian reader. Bounds are guaranteed by the fixed slot size,
 /// which `parse` validates before constructing one.
 struct Cursor<'a> {

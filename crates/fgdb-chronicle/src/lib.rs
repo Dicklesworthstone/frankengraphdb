@@ -52,6 +52,7 @@ pub mod symbolize;
 pub mod transfer;
 pub mod validate;
 
+pub use capsule::CAPSULE_FORMAT_V1;
 pub use commit::{CommitCoordinator, CommitError, CommitScanSummary, CrashPoint};
 pub use identity::{
     CipherDescriptor, CryptoVerificationEvent, CryptoVerificationSink, EncodedObject,
@@ -69,8 +70,9 @@ pub use pack::{
     SubobjectLocator, WriteKeyDomain,
 };
 pub use root::{
-    IdentityTuple, RootBootstrap, RootRecoveryError, RootSelection, RootSlot, SlotError,
-    recover_root_object, select_root,
+    IdentityTuple, ROOT_FILE_LEN, ROOT_FORMAT_MAJOR, ROOT_FORMAT_MINOR, ROOT_MAGIC, RootBootstrap,
+    RootRecoveryError, RootSelection, RootSlot, SLOT_LEN, SlotError, TEAR_CHECKSUM_DOMAIN,
+    detect_unsupported_format_major, recover_root_object, select_root,
 };
 pub use scrub::{LostReason, ScrubReport, ScrubVerdict, scrub_object};
 pub use store::{
