@@ -8,6 +8,7 @@ mod aggregation;
 pub mod algebra;
 mod algebra_exec;
 mod branch_text;
+mod catalog_ddl;
 mod cheapest_path;
 mod cheapest_path_stream;
 mod cheapest_path_text;
@@ -92,7 +93,12 @@ pub use cheapest_path_text::{
     BoundGraphCheapestPathQuery, GraphCheapestPathTextError, GraphCheapestPathTextErrorKind,
     PreparedGraphCheapestPathText,
 };
-pub use construct::{GqlUnsupportedConstruct, GqlUnsupportedConstructKind};
+pub use catalog_ddl::{
+    CatalogDdlError, CatalogDdlErrorKind, CatalogScriptStep, GraphBranchRef, GraphBranchSelector,
+    GraphCatalogDdl, GraphRevisionSelector, MAX_CATALOG_NAME_BYTES, MAX_CATALOG_SCRIPT_STATEMENTS,
+    PreparedGraphCatalogScript,
+};
+pub use construct::{GqlHostCapabilities, GqlUnsupportedConstruct, GqlUnsupportedConstructKind};
 pub use pipeline_aggregate_text::{
     GraphPipelineAggregateTextError, GraphPipelineAggregateTextErrorKind,
     PreparedGraphPipelineAggregateText,

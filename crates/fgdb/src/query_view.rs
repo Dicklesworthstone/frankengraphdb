@@ -179,7 +179,7 @@ impl PreparedNativeRead {
 
     // Shared by native snapshot entrypoints. Only non-temporal plans use the
     // supplied default; temporal plans bind and validate their own exact cut.
-    pub(super) fn execute_in_view_at_seq(
+    pub(crate) fn execute_in_view_at_seq(
         &self,
         view: &EmbeddedReadView,
         cx: &QueryCx,

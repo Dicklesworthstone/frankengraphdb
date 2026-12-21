@@ -147,6 +147,12 @@ pub use pinned_tzdb::{PinnedTzdb, TzdbArtifactError, TzdbTransition, TzdbZone};
 
 mod gql_cert;
 mod gql_exec;
+mod graph_catalog;
+pub use graph_catalog::{
+    CatalogBranchInfo, CatalogBranchSnapshot, CatalogCrashPoint, CatalogExecutionOutcome,
+    CatalogMergeConflictKind, CatalogStepKind, CatalogStepReceipt, DEFAULT_BRANCH_NAME,
+    DEFAULT_GRAPH_NAME, GraphCatalog, GraphCatalogError,
+};
 mod memvfs;
 mod origin_birth;
 pub use origin_birth::OriginBirthError;

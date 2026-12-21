@@ -52,12 +52,76 @@ impl core::fmt::Display for GqlUnsupportedConstruct {
 }
 impl core::error::Error for GqlUnsupportedConstruct {}
 
+/// Host capability profile for [`GqlUnsupportedConstruct::find_for_host`].
+///
+/// Hosts without a durable graph or branch catalog keep unsupported constructs
+/// explicit rather than letting a statement compiler report a misleading error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GqlHostCapabilities {
+    /// Host supports `CREATE [OR REPLACE] [PROPERTY] GRAPH` and `DROP [PROPERTY] GRAPH`.
+    pub graph_ddl: bool,
+    /// Host supports `CREATE BRANCH`, `MERGE BRANCH`, and `DROP BRANCH`.
+    pub branch_ddl: bool,
+    /// Host resolves `AT BRANCH` selectors against a branch catalog.
+    pub branch_selector: bool,
+}
+
+impl GqlHostCapabilities {
+    /// Single-graph host without graph/branch DDL or branch selectors.
+    #[must_use]
+    pub const fn single_graph() -> Self {
+        Self {
+            graph_ddl: false,
+            branch_ddl: false,
+            branch_selector: false,
+        }
+    }
+
+    /// Host that resolves `AT BRANCH` against an externally managed branch view,
+    /// without graph or branch DDL.
+    #[must_use]
+    pub const fn branch_selector_only() -> Self {
+        Self {
+            graph_ddl: false,
+            branch_ddl: false,
+            branch_selector: true,
+        }
+    }
+
+    /// Catalog-backed host supporting graph DDL, branch DDL, and `AT BRANCH`.
+    #[must_use]
+    pub const fn full_catalog() -> Self {
+        Self {
+            graph_ddl: true,
+            branch_ddl: true,
+            branch_selector: true,
+        }
+    }
+}
+
 impl GqlUnsupportedConstruct {
     /// The first unsupported construct in `text`, scanning every statement of
     /// a script. `branches` says whether the host resolves `AT BRANCH`; a host
     /// without a branch catalog has it reported too.
     #[must_use]
     pub fn find(text: &str, branches: bool) -> Option<Self> {
+        Self::find_for_host(
+            text,
+            GqlHostCapabilities {
+                graph_ddl: false,
+                branch_ddl: false,
+                branch_selector: branches,
+            },
+        )
+    }
+
+    /// The first construct in `text` that `capabilities` does not support,
+    /// carrying the exact byte offset of its leading keyword.
+    #[must_use]
+    pub fn find_for_host(text: &str, capabilities: GqlHostCapabilities) -> Option<Self> {
+        if capabilities.graph_ddl && capabilities.branch_ddl && capabilities.branch_selector {
+            return None;
+        }
         let tokens = tokens(text);
         tokens.iter().enumerate().find_map(|(index, token)| {
             let Token::Word(word, offset) = *token else {
@@ -76,25 +140,31 @@ impl GqlUnsupportedConstruct {
                 if is(skip, "PROPERTY") {
                     skip += 1;
                 }
-                if is(skip, "GRAPH") {
+                if is(skip, "GRAPH") && !capabilities.graph_ddl {
                     GqlUnsupportedConstructKind::CreateGraph
-                } else if is(0, "BRANCH") {
+                } else if is(0, "BRANCH") && !capabilities.branch_ddl {
                     GqlUnsupportedConstructKind::CreateBranch
                 } else {
                     return None;
                 }
             } else if word.eq_ignore_ascii_case("DROP") {
                 let skip = usize::from(is(0, "PROPERTY"));
-                if is(skip, "GRAPH") {
+                if is(skip, "GRAPH") && !capabilities.graph_ddl {
                     GqlUnsupportedConstructKind::DropGraph
-                } else if is(0, "BRANCH") {
+                } else if is(0, "BRANCH") && !capabilities.branch_ddl {
                     GqlUnsupportedConstructKind::DropBranch
                 } else {
                     return None;
                 }
-            } else if word.eq_ignore_ascii_case("MERGE") && is(0, "BRANCH") {
+            } else if word.eq_ignore_ascii_case("MERGE")
+                && is(0, "BRANCH")
+                && !capabilities.branch_ddl
+            {
                 GqlUnsupportedConstructKind::MergeBranch
-            } else if word.eq_ignore_ascii_case("AT") && is(0, "BRANCH") && !branches {
+            } else if word.eq_ignore_ascii_case("AT")
+                && is(0, "BRANCH")
+                && !capabilities.branch_selector
+            {
                 GqlUnsupportedConstructKind::BranchSelector
             } else {
                 return None;

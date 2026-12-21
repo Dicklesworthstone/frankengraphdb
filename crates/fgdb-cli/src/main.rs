@@ -2625,8 +2625,28 @@ fn dispatch(args: &[String], robot: bool, out: &mut impl Write) -> Result<(), Fa
                         &contexts.commit(), &contexts.query(), &options, keys, robot, out,
                     ).await;
                 }
+                let catalog_supported_host = matches!(command, "query" | "write")
+                    && !options.buffered.enabled()
+                    && !options.fnx.is_sealed()
+                    && !options.fnx_call
+                    && !options.spill.enabled()
+                    && !options.stream
+                    && options.certify_to.is_none()
+                    && options.rows.is_none()
+                    && !options.weighted_path.enabled()
+                    && options.at_revision.is_none();
                 if matches!(command, "query" | "write" | "diff" | "import-csv") {
-                    refusal::unsupported_construct(&options.text)?;
+                    if catalog_supported_host
+                        && (fgdb_gql::PreparedGraphCatalogScript::contains_catalog_syntax(&options.text)
+                            || options.db.join("catalog_meta").is_dir())
+                    {
+                        return run_catalog_command(
+                            command, &contexts, &options, keys, robot, out,
+                        ).await;
+                    }
+                    if !catalog_supported_host {
+                        refusal::unsupported_construct(&options.text)?;
+                    }
                 }
                 // This is execution binding, before any graph is opened. One
                 // UNWIND statement shares one instant across every input row;
@@ -2929,6 +2949,111 @@ fn dispatch(args: &[String], robot: bool, out: &mut impl Write) -> Result<(), Fa
         _ => Err(Failure::usage(
             "unknown or missing subcommand; use fgdb help",
         )),
+    }
+}
+
+/// Execute graph/branch catalog DDL or branch-qualified reads/writes through
+/// the durable [`fgdb::GraphCatalog`] native GQL path.
+async fn run_catalog_command(
+    command: &str,
+    contexts: &PurposeContexts,
+    options: &Options,
+    keys: DatabaseKeys,
+    robot: bool,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let map_catalog_err = |err: fgdb::GraphCatalogError| match err {
+        fgdb::GraphCatalogError::Open(open) => open_failure(*open),
+        fgdb::GraphCatalogError::Io(io) => Failure::io(io),
+        other => Failure::statement(other),
+    };
+    // Parse completely before touching the database directory so invalid syntax
+    // reports its exact byte offset without opening or mutating any files.
+    let parsed =
+        fgdb_gql::PreparedGraphCatalogScript::parse_with_params(&options.text, &options.params)
+            .map_err(Failure::statement)?;
+    if command == "query" {
+        if let Some(ddl_step) = parsed
+            .steps()
+            .iter()
+            .find(|step| matches!(step, fgdb_gql::CatalogScriptStep::Ddl(_)))
+        {
+            return Err(Failure::statement(fgdb::GraphCatalogError::ReadOnlyHost {
+                offset: ddl_step.offset(),
+            }));
+        }
+    }
+
+    let mut catalog = fgdb::GraphCatalog::open(&contexts.commit(), &options.db, keys)
+        .await
+        .map_err(map_catalog_err)?;
+
+    if command == "query" {
+        let outcome = catalog
+            .query_gql(
+                &contexts.commit(),
+                &contexts.query(),
+                &options.text,
+                &options.params,
+                options,
+                options.budget.policy(),
+            )
+            .await
+            .map_err(map_catalog_err)?;
+        return match outcome {
+            fgdb::CatalogExecutionOutcome::Rows {
+                revision, result, ..
+            } => render(result, revision.0, "rows", robot, out),
+            fgdb::CatalogExecutionOutcome::CatalogUpdated { .. } => Err(Failure::coded(
+                refusal::Code::Permission,
+                "query is read-only: run this write statement with fgdb write",
+            )),
+        };
+    }
+
+    if let Some(expected) = options.if_current
+        && catalog.generation() != expected
+    {
+        return Err(Failure::coded(
+            refusal::Code::Conflict,
+            "the expected frontier is no longer current; no write was executed",
+        ));
+    }
+
+    let outcome = catalog
+        .execute_gql(
+            &contexts.txn(),
+            &contexts.query(),
+            &contexts.commit(),
+            &options.text,
+            &options.params,
+            options,
+            options.coordinate,
+            options.budget.policy(),
+        )
+        .await
+        .map_err(map_catalog_err)?;
+
+    match outcome {
+        fgdb::CatalogExecutionOutcome::Rows {
+            revision, result, ..
+        } => render(result, revision.0, "written", robot, out),
+        fgdb::CatalogExecutionOutcome::CatalogUpdated {
+            catalog_generation,
+            statements,
+            ..
+        } => {
+            if robot {
+                emit(
+                    out,
+                    &format!(
+                        r#"{{"v":1,"event":"result","kind":"written","seq":{catalog_generation},"statements":{statements}}}"#
+                    ),
+                )
+            } else {
+                writeln!(out, "completed at seq {catalog_generation}").map_err(Failure::io)
+            }
+        }
     }
 }
 

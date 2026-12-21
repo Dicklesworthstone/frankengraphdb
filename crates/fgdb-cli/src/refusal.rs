@@ -115,7 +115,11 @@ fn classify_one(error: &(dyn Error + 'static)) -> Option<(Code, Option<usize>)> 
         fgdb_gql::GraphEdgeUpsertTextError,
         fgdb_gql::GraphCheapestPathTextError,
         fgdb_gql::GraphBranchTextError,
+        fgdb_gql::CatalogDdlError,
     );
+    if let Some(error) = error.downcast_ref::<fgdb::GraphCatalogError>() {
+        return classify_catalog(error);
+    }
     if let Some(error) = error.downcast_ref::<fgdb::QueryError>() {
         return query(error);
     }
@@ -224,6 +228,44 @@ fn classify_one(error: &(dyn Error + 'static)) -> Option<(Code, Option<usize>)> 
         return Some((Code::Permission, None));
     }
     None
+}
+
+fn classify_catalog(error: &fgdb::GraphCatalogError) -> Option<(Code, Option<usize>)> {
+    use fgdb::GraphCatalogError as E;
+    match error {
+        E::Parse(err) => Some((err.class().into(), Some(err.offset))),
+        E::UnsupportedHost(construct) => Some((Code::Unsupported, Some(construct.offset))),
+        E::Authorization(_) | E::ReadOnlyHost { .. } => Some((Code::Permission, error.offset())),
+        E::GraphNotFound { .. } | E::BranchNotFound { .. } => {
+            Some((Code::NotFound, error.offset()))
+        }
+        E::GraphAlreadyExists { .. }
+        | E::BranchAlreadyExists { .. }
+        | E::LiveReadersActive { .. }
+        | E::MergeBaseMoved { .. }
+        | E::MergeConflict { .. }
+        | E::ConcurrentModification { .. } => Some((Code::Conflict, error.offset())),
+        E::CannotDropDefaultGraph { .. }
+        | E::CannotDropDefaultBranch { .. }
+        | E::RevisionOutOfRange { .. }
+        | E::MergeSameBranch { .. }
+        | E::MergeCrossGraph { .. } => Some((Code::InvalidValue, error.offset())),
+        E::Query { offset, source } => {
+            let (code, inner_off) = query(source).unwrap_or((Code::Execution, None));
+            Some((code, Some(inner_off.map_or(*offset, |o| *offset + o))))
+        }
+        E::Write { offset, source } => {
+            let (code, inner_off) = classify(source.as_ref()).unwrap_or((Code::Execution, None));
+            Some((code, Some(inner_off.map_or(*offset, |o| *offset + o))))
+        }
+        E::Open(_) => Some((Code::Open, None)),
+        E::Io(_) => Some((Code::Io, None)),
+        E::Read(_)
+        | E::WriteBatch(_)
+        | E::SymbolCatalog(_)
+        | E::CorruptCatalog(_)
+        | E::InjectedCrash(_) => Some((Code::Execution, None)),
+    }
 }
 
 fn query(error: &fgdb::QueryError) -> Option<(Code, Option<usize>)> {

@@ -2379,17 +2379,19 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
         Option<&'a str>,
     );
     let corpus: &[Case] = &[
-        // The 2026-10-20 reality check's table (R12). Pattern comprehension and
-        // a list-valued SET and read/write CALL bodies now run. Read-only
-        // query refuses implemented writes with permission; DDL is unsupported.
+        // The 2026-10-20 reality check's table (R12). Graph/branch DDL and
+        // AT BRANCH are now executed by the native catalog host; read-only
+        // `query` refuses DDL/writes with `permission`, while unsupported
+        // single-generation hosts (`--buffered`, `diff`, `transaction`) keep
+        // explicit `unsupported` diagnostics at the exact keyword byte offset.
         (
-            "write",
+            "query",
             &[],
             "CREATE GRAPH social",
             3,
-            "unsupported",
+            "permission",
             Some(0),
-            Some("byte 0: CREATE GRAPH is not supported yet (graph DDL)"),
+            Some("byte 0: query is read-only: run this write or DDL statement with a write host"),
         ),
         (
             "query",
@@ -2401,18 +2403,18 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
             Some("query is read-only: run this write statement with fgdb write"),
         ),
         (
-            "write",
-            &[],
+            "query",
+            &["--buffered"],
             "CREATE BRANCH what_if FROM social@trunk",
             3,
             "unsupported",
             Some(0),
             Some("byte 0: CREATE BRANCH is not supported yet (branch DDL)"),
         ),
-        // Graph and branch DDL, and a branch selector without a catalog.
+        // Graph and branch DDL, and a branch selector on unsupported hosts.
         (
-            "write",
-            &[],
+            "query",
+            &["--buffered"],
             "DROP GRAPH social",
             3,
             "unsupported",
@@ -2420,8 +2422,8 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
             None,
         ),
         (
-            "write",
-            &[],
+            "query",
+            &["--buffered"],
             "MERGE BRANCH what_if INTO trunk",
             3,
             "unsupported",
@@ -2430,7 +2432,7 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
         ),
         (
             "query",
-            &[],
+            &["--buffered"],
             "MATCH (p:Person) AT BRANCH what_if RETURN p.name",
             3,
             "unsupported",
@@ -2438,8 +2440,8 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
             Some("byte 17: AT BRANCH is not supported here: there is no branch catalog"),
         ),
         (
-            "write",
-            &[],
+            "query",
+            &["--buffered"],
             "MATCH (p:Person {name: 'Ada'}) AT BRANCH what_if SET p.born = 1816",
             3,
             "unsupported",
@@ -2664,11 +2666,12 @@ fn refusals_carry_a_stable_code_and_a_readable_message() {
         step.terminal().get("diagnostics").array()[0].string(),
         "transaction step 1: byte 0: CREATE GRAPH is not supported yet (graph DDL)"
     );
-    // Human mode names the code before the message.
+    // Human mode names the code before the message (on an unsupported host).
     let human = run(
         false,
         &[
-            "write",
+            "query",
+            "--buffered",
             "--db",
             &db.db,
             "--key-file",

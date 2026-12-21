@@ -396,9 +396,16 @@ fn query_refuses_a_write_statement_without_mutating_or_echoing_it() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("424242"));
         assert_eq!(directory_bytes(&fixture.db()), before);
     }
-    // A write binder must succeed before a read refusal becomes permission.
-    // Graph DDL still has no executable write plan.
-    let unsupported = fixture.robot("query", &["CREATE GRAPH social"]);
+    // Graph DDL is now an executable write statement on the native catalog path:
+    // read-only `query` refuses it with `permission` without mutating disk bytes.
+    let read_only_ddl = fixture.robot("query", &["CREATE GRAPH social"]);
+    refused(&read_only_ddl, 3, "query");
+    assert!(rows(&read_only_ddl).is_empty());
+    assert!(String::from_utf8_lossy(&read_only_ddl.stdout).contains("\"code\":\"permission\""));
+    assert_eq!(directory_bytes(&fixture.db()), before);
+    // An unsupported single-generation host (`--buffered`) still refuses
+    // graph/branch constructs explicitly with `unsupported`.
+    let unsupported = fixture.robot("query", &["--buffered", "CREATE GRAPH social"]);
     refused(&unsupported, 3, "query");
     assert!(rows(&unsupported).is_empty());
     assert!(String::from_utf8_lossy(&unsupported.stdout).contains("\"code\":\"unsupported\""));
