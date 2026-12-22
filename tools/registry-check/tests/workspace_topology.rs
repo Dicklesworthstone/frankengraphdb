@@ -70,7 +70,9 @@ const ID_TABLE_PIN: &str = "fnv1a64:038e596f60f3489a";
 // topology-check: 492f280d activated fgdb-server and made the server posture
 // live (9fcb6c08eb39d100 -> 714ca6dea8bd6d6b), and 9bea2ebe activated
 // fgdb-bolt (714ca6dea8bd6d6b -> fcb90ac21a190481). This constant follows.
-const SEMANTIC_CONTRACT_PIN: &str = "fnv1a64:fcb90ac21a190481";
+// Then the asupersync foundation row moved to the nkeys backport, 78b64636 ->
+// df38967b (fcb90ac21a190481 -> 40359c01ec95de51).
+const SEMANTIC_CONTRACT_PIN: &str = "fnv1a64:40359c01ec95de51";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -595,7 +597,7 @@ fn topology_neg_live_crate_declared_planned() {
 #[test]
 fn topology_neg_foundation_revision_drift() {
     let codes = codes_after(
-        "pinned_rev = \"78b64636e99fea4ea2d868096576021dd3b8e519\"",
+        "pinned_rev = \"df38967b85ea4fc85987340254de8745431efe3f\"",
         "pinned_rev = \"0000000000000000000000000000000000000000\"",
     );
     assert_reports(&codes, "foundation_rev_drift");
